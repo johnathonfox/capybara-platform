@@ -43,7 +43,6 @@ use crate::admin::confirm::{self, BeginOutcome, PanicPhase};
 use crate::admin::panic::{ErrorItem, PanicOutcome, PanicReport};
 use crate::api;
 use crate::components::capabilities::use_capabilities;
-use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 
 /// Which of three states the top-of-screen banner is in, ordered most to
@@ -111,6 +110,15 @@ pub(crate) fn admin_gate(available: Option<Option<bool>>) -> AdminGate {
         Some(Some(true)) => AdminGate::Allowed,
         // Answered `false`, or the fetch errored. Both refuse.
         Some(_) => AdminGate::Denied,
+    }
+}
+
+/// [`admin_gate`], except that once access has been confirmed (`confirmed`),
+/// a refetch that errors keeps it; an explicit `false` still refuses.
+pub(crate) fn admin_gate_latched(available: Option<Option<bool>>, confirmed: bool) -> AdminGate {
+    match available {
+        Some(None) if confirmed => AdminGate::Allowed,
+        other => admin_gate(other),
     }
 }
 
@@ -250,7 +258,22 @@ const UNREACHABLE_NOTICE: &str = "The server function could not reach core-api. 
 #[component]
 pub fn AdminPanic() -> Element {
     let caps_res = use_capabilities();
-    let gate = use_memo(move || admin_gate(caps_res().map(|r| r.ok().map(|c| c.admin_available))));
+    // Capabilities are refetched every 60s. A refetch ERROR must not take
+    // back access already confirmed: that unmounts the screen mid-sweep and
+    // drops the narrow sweeps' reports. Only an explicit `false` does, and
+    // core-api checks the role on every sweep regardless.
+    let mut admin_confirmed = use_signal(|| false);
+    use_effect(move || {
+        if let Some(Ok(c)) = caps_res() {
+            admin_confirmed.set(c.admin_available);
+        }
+    });
+    let gate = use_memo(move || {
+        admin_gate_latched(
+            caps_res().map(|r| r.ok().map(|c| c.admin_available)),
+            admin_confirmed(),
+        )
+    });
 
     // OWNERSHIP OF `phase`, AND WHAT LOSING IT COSTS (Task 4; carry-forward
     // (b) from Task 2's review; corrected per the Task 4 review, Important
@@ -272,8 +295,8 @@ pub fn AdminPanic() -> Element {
     // mid-sweep (or right after one finishes) destroys the visible report.**
     // The remounted screen starts at plain `Idle`, with nothing on screen to
     // say a sweep ever ran — and this app has no OTHER surface that shows
-    // `unprotected`; it exists only in core-api's `admin_actions` row,
-    // unless an operator queries the database directly. That is the exact
+    // `unprotected` for this sweep until Sweep history (gap #82) re-reads
+    // core-api's `admin_actions` row below. That is the exact
     // "reads as nothing happened" failure this screen's brief bans for
     // `Unreadable`/`Unreachable`, reached through a different door: not a
     // bad response, but F5.
@@ -284,9 +307,8 @@ pub fn AdminPanic() -> Element {
     // renders `AlreadyRunning` with the server's own message — so a reload
     // *during* a sweep does not silently start a second one. But if the
     // sweep already finished server-side before the reload, a re-fire is
-    // simply a brand-new sweep; nothing here tells the operator "you just
-    // reloaded — check `admin_actions` for the last sweep's report before
-    // firing again."
+    // simply a brand-new sweep. Sweep history (gap #82) now lists it, and
+    // the Idle note points there before firing again.
     //
     // **Correction to an earlier claim in this comment: this is not "as
     // high as this screen goes."** `RequireAuth` (`crate::auth`) is the
@@ -316,6 +338,9 @@ pub fn AdminPanic() -> Element {
     // ran, on the one screen with no other surface for `unprotected`. Restored
     // AFTER hydration, never in a `use_signal` initializer.
     let mut restored = use_signal(|| Option::<crate::admin::persist::PersistedSweep>::None);
+    // Gap #82: bumped when any sweep settles, so Sweep history re-reads the
+    // audit row core-api wrote before it answered.
+    let mut history_gen = use_signal(|| 0u32);
     use_effect(move || {
         let Some(username) = username_now() else {
             return; // session not known yet
@@ -336,9 +361,8 @@ pub fn AdminPanic() -> Element {
         // softened default.
         AdminGate::Checking => {
             return rsx! {
-                div { class: "min-h-screen bg-slate-50",
-                    NavHeader {}
-                    div { class: "mx-auto max-w-3xl p-6",
+                div { class: "min-w-0",
+                    div { class: "mx-auto max-w-6xl p-6",
                         div {
                             role: "status",
                             class: "rounded-md border border-slate-300 bg-white p-4 text-sm text-slate-600",
@@ -350,9 +374,8 @@ pub fn AdminPanic() -> Element {
         }
         AdminGate::Denied => {
             return rsx! {
-                div { class: "min-h-screen bg-slate-50",
-                    NavHeader {}
-                    div { class: "mx-auto max-w-3xl p-6",
+                div { class: "min-w-0",
+                    div { class: "mx-auto max-w-6xl p-6",
                         div {
                             role: "alert",
                             class: "rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900",
@@ -428,6 +451,7 @@ pub fn AdminPanic() -> Element {
                     // since it only ever sees whatever is in `typed` at
                     // click time.
                     typed.set(String::new());
+                    history_gen.with_mut(|g| *g += 1);
                 }
                 confirm::SettleOutcome::Ignored => {
                     // A late response for a superseded attempt (see
@@ -443,39 +467,35 @@ pub fn AdminPanic() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-3xl p-6",
-                h1 { class: "mb-1 text-xl font-bold text-red-800", "Emergency: close everything" }
-                p { class: "mb-6 text-sm text-slate-600",
-                    "Cancels every resting order and closes every open position, account-wide \
-                     (CLAUDE.md #9 — this is not a per-user action). Broker-held stops are \
-                     cancelled as part of the sweep, so a position whose close does not succeed \
-                     may be left with none."
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-red-800", "Close everything" }
+                p { class: "mb-6 max-w-3xl text-[15px] leading-relaxed text-slate-600",
+                    "Cancels every resting order and closes every open position on the account, \
+                     including bot positions. Broker-held stops are cancelled as part of the \
+                     sweep, so a position whose close fails may be left with none."
                 }
 
                 if in_flight {
                     div {
                         role: "status",
-                        class: "mb-6 rounded-md border border-amber-400 bg-amber-50 p-4 text-sm text-amber-900",
-                        p { class: "font-semibold", "Sweep running…" }
-                        p {
-                            "This can take a while — one open-orders list, N cancels, one \
-                             position read, and one place per instrument, all paced through a \
-                             single shared rate limiter. While it is genuinely running, a second \
-                             click — or a reload that tries again — is refused with 409 rather \
-                             than starting a second sweep. That protection ends when the sweep \
-                             does: once it has finished, firing again starts a real new sweep, \
-                             so do not re-fire to check whether the first one landed."
+                        class: "mb-6 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-900",
+                        p { class: "font-semibold", "Sweep running. Stay on this page." }
+                        p { class: "mt-1",
+                            "Its report is only shown here. Leaving or reloading does not stop the \
+                             sweep, but you would lose the report. Do not fire again to check on it."
                         }
-                        // B5-BL1a. The nav links sit live above this banner and
-                        // nothing warned against using them. Leaving the page
-                        // mid-sweep does not stop the sweep — it only destroys
-                        // the one surface that will show what it left exposed.
-                        p { class: "mt-2 font-semibold",
-                            "Do not navigate away or reload while this runs. The sweep continues \
-                             server-side either way, but its report is only ever shown on this \
-                             page and cannot be recovered here once it is gone."
+                        // The mechanics, for whoever is debugging. Nothing removed,
+                        // only folded away (UI review: operator copy first).
+                        details { class: "mt-2 text-xs",
+                            summary { class: "cursor-pointer", "What is happening" }
+                            p { class: "mt-1",
+                                "One open-orders list, N cancels, one position read, and one place per \
+                                 instrument, all paced through a single shared rate limiter. While it \
+                                 runs, a second click or a reload that tries again is refused with 409 \
+                                 rather than starting a second sweep. Once it has finished, firing \
+                                 again starts a real new sweep."
+                            }
                         }
                     }
                 }
@@ -521,7 +541,7 @@ pub fn AdminPanic() -> Element {
                     div { class: "mb-6", PanicOutcomeView { outcome: outcome.clone() } }
                 }
 
-                div { class: "mb-6 rounded-md border border-red-300 bg-white p-4 shadow-sm",
+                div { class: "mb-6 rounded-xl border border-red-300 bg-white p-4",
                     label { class: "mb-2 block text-sm font-semibold text-slate-800",
                         "Type "
                         span { class: "font-mono", "{confirm::REQUIRED_PHRASE}" }
@@ -537,11 +557,42 @@ pub fn AdminPanic() -> Element {
                     button {
                         r#type: "button",
                         disabled: fire_disabled,
-                        class: "mt-3 rounded-md bg-red-700 px-4 py-2 text-sm font-bold text-white transition disabled:opacity-50",
+                        class: "mt-3 {crate::components::ui::BTN_DANGER}",
                         onclick: move |_| on_fire(()),
-                        if in_flight { "Working…" } else { "PANIC — close everything now" }
+                        if in_flight { "Working…" } else { "Close everything now" }
                     }
                 }
+
+                h2 { class: "mb-2 text-base font-semibold text-slate-900", "Narrower sweeps" }
+                div { class: "mb-6 grid gap-4 md:grid-cols-2",
+                    NarrowSweepCard {
+                        sweep: api::NarrowSweep::CancelAllOrders,
+                        title: "Cancel all orders",
+                        body: "Cancels every resting order on the account and closes nothing. This \
+                               also removes every protective stop: positions stay open with no \
+                               broker-held exit. For one runaway bot, deactivating it or cancelling \
+                               its orders on its strategy page is narrower.",
+                        disabled: in_flight,
+                        on_settled: move |_| history_gen.with_mut(|g| *g += 1),
+                    }
+                    NarrowSweepCard {
+                        sweep: api::NarrowSweep::FlattenAllPositions,
+                        title: "Close all positions",
+                        // core-api sizes each close by the broker's
+                        // qty_available, which a resting stop or bracket
+                        // reserves in full (`submit/close.rs`): those come
+                        // back "nothing closeable" and stay open.
+                        body: "Closes open positions at market and cancels nothing. A position \
+                               whose stop or bracket is resting at the broker cannot be closed \
+                               this way: the broker holds its quantity for the stop, so it is \
+                               refused and stays open. To close protected positions, use Close \
+                               everything above, which cancels first.",
+                        disabled: in_flight,
+                        on_settled: move |_| history_gen.with_mut(|g| *g += 1),
+                    }
+                }
+
+                SweepHistory { refresh: history_gen() }
 
                 // B5-BL1a. Said on the Idle screen only — once a report is on
                 // screen the operator can see for themselves that there is one,
@@ -549,16 +600,283 @@ pub fn AdminPanic() -> Element {
                 // surface that is supposed to be read first.
                 if matches!(current_phase, PanicPhase::Idle) {
                     p { class: "text-xs text-slate-500",
-                        "This page shows the last sweep fired from this browser tab, and keeps \
-                         it across a reload — but not across a new tab or a restart, and no \
-                         other screen displays one. If a sweep may have run elsewhere, check \
-                         core-api's "
-                        span { class: "font-mono", "admin_actions" }
-                        " table before firing another: re-firing is a real new sweep, not a way \
-                         to re-read an old one."
+                        "This page shows the last sweep fired from this browser tab and keeps it \
+                         across a reload. A sweep fired elsewhere (another tab, device, or the MCP \
+                         tools) is in Sweep history below: check it before firing another. \
+                         Re-firing is a real new sweep, not a way to re-read an old one."
                     }
                 }
             }
+        }
+    }
+}
+
+/// The phrase each narrower sweep asks for. Like Panic's, deliberately not
+/// something typed by reflex: both sweeps act on the whole account.
+pub(crate) fn narrow_phrase(sweep: api::NarrowSweep) -> &'static str {
+    match sweep {
+        api::NarrowSweep::CancelAllOrders => "CANCEL ALL ORDERS",
+        api::NarrowSweep::FlattenAllPositions => "CLOSE ALL POSITIONS",
+    }
+}
+
+/// How loud a narrow sweep's banner is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarrowTone {
+    /// Something the operator must act on: stops gone, or the outcome is
+    /// not known.
+    Alarm,
+    /// Nothing was there to act on.
+    Quiet,
+}
+
+/// The banner for a narrower sweep's report: `(tone, title, text)`. Never
+/// [`sweep_banner_state`]'s "Clean sweep": that wording rests on panic_all's
+/// second broker-truth read, which neither narrow endpoint takes, and
+/// core-api always sends their `unprotected` as `[]`
+/// (`core-api/src/admin/http.rs`). Cancel-all removes every protective stop
+/// by design, and a flatten's closes are submissions, not fills.
+///
+/// It states only what the report proves. A lost sweep task (`*_task`
+/// scope) or a report with errors and nothing done is "not confirmed", not
+/// "stops removed" or "still open": a failed `DELETE /v2/orders` cancels
+/// nothing, and a lost flatten task may have sent closes.
+pub(crate) fn narrow_headline(
+    sweep: api::NarrowSweep,
+    report: &PanicReport,
+) -> (NarrowTone, &'static str, String) {
+    let failed = report.errors.len();
+    if report.errors.iter().any(|e| e.scope.ends_with("_task")) {
+        return (
+            NarrowTone::Alarm,
+            "Outcome unknown",
+            "The sweep did not report back, so nothing here is confirmed: orders may or may not \
+             have been cancelled, and positions may or may not have been closed. Check Orders \
+             and Positions at the broker before firing anything again."
+                .to_string(),
+        );
+    }
+    match sweep {
+        api::NarrowSweep::CancelAllOrders => {
+            let done = report.canceled.len();
+            if done == 0 && failed == 0 {
+                return (
+                    NarrowTone::Quiet,
+                    "Nothing to cancel",
+                    "The broker held no resting orders. Nothing was cancelled and no stop was \
+                     removed."
+                        .to_string(),
+                );
+            }
+            if done == 0 {
+                return (
+                    NarrowTone::Alarm,
+                    "Not completed",
+                    format!(
+                        "No cancel was confirmed and {failed} error(s) came back. Orders, \
+                         including stops, may still be resting. Check Orders before firing again."
+                    ),
+                );
+            }
+            let mut text = format!(
+                "{done} order(s) cancelled and nothing closed. Every protective stop among them \
+                 went too: open positions have no broker-held exit until they are protected \
+                 again. Check Positions."
+            );
+            if failed > 0 {
+                text.push_str(&format!(
+                    " {failed} error(s) came back: some orders may still be resting."
+                ));
+            }
+            (NarrowTone::Alarm, "Stops removed", text)
+        }
+        api::NarrowSweep::FlattenAllPositions => {
+            let sent = report.flattened.len();
+            if sent == 0 && failed == 0 {
+                return (
+                    NarrowTone::Quiet,
+                    "Nothing to close",
+                    "No open position was found. Nothing was sent.".to_string(),
+                );
+            }
+            let mut text = format!(
+                "{sent} close(s) sent at market. A submission is not a fill. Resting orders, \
+                 including stops, were not touched. Check Positions and Orders."
+            );
+            if failed > 0 {
+                text.push_str(&format!(
+                    " {failed} close(s) were refused or failed: those positions are probably \
+                     still open (one whose stop holds its quantity is refused)."
+                ));
+            }
+            (NarrowTone::Alarm, "Closes submitted, not confirmed", text)
+        }
+    }
+}
+
+/// One of the narrower sweeps (gap #6): arm, type the sweep's phrase, then
+/// confirm. Both act on the whole account, so they take the same kind of
+/// typed guard as Panic rather than two clicks on one spot.
+#[component]
+fn NarrowSweepCard(
+    sweep: api::NarrowSweep,
+    title: &'static str,
+    body: &'static str,
+    disabled: bool,
+    on_settled: EventHandler<()>,
+) -> Element {
+    let mut armed = use_signal(|| false);
+    let mut typed = use_signal(String::new);
+    let mut running = use_signal(|| false);
+    let mut outcome = use_signal(|| Option::<PanicOutcome>::None);
+    let csrf = use_csrf_token();
+    let phrase = narrow_phrase(sweep);
+    let phrase_ok = typed() == phrase;
+    let fire = move |_| {
+        // Synchronous, first: `running` is set before any spawn, so a second
+        // click in the same frame returns here even though the button has not
+        // re-rendered as disabled yet.
+        if running() || typed() != phrase {
+            return;
+        }
+        running.set(true);
+        let token = csrf.clone();
+        spawn(async move {
+            let o = api::admin_narrow_sweep(sweep, token)
+                .await
+                .unwrap_or(PanicOutcome::Unreachable);
+            outcome.set(Some(o));
+            running.set(false);
+            armed.set(false);
+            typed.set(String::new());
+            on_settled.call(());
+        });
+    };
+    let input_id = match sweep {
+        api::NarrowSweep::CancelAllOrders => "narrow-cancel-phrase",
+        api::NarrowSweep::FlattenAllPositions => "narrow-flatten-phrase",
+    };
+    rsx! {
+        div { class: "flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4",
+            h3 { class: "text-sm font-semibold text-slate-900", "{title}" }
+            p { class: "text-[13px] leading-relaxed text-slate-600", "{body}" }
+            if armed() {
+                label { r#for: input_id, class: "flex flex-col gap-1 text-[13px] text-slate-700",
+                    span {
+                        "Type "
+                        span { class: "font-mono font-semibold", "{phrase}" }
+                        " to confirm"
+                    }
+                    input {
+                        id: input_id,
+                        r#type: "text",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        class: "rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900",
+                        disabled: running(),
+                        value: "{typed}",
+                        oninput: move |e| typed.set(e.value()),
+                    }
+                }
+            }
+            div { class: "flex flex-wrap gap-2",
+                if armed() {
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_DANGER,
+                        disabled: disabled || running() || !phrase_ok,
+                        onclick: fire,
+                        if running() { "Working…" } else { "Confirm: {title.to_lowercase()} now" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_SECONDARY,
+                        disabled: running(),
+                        onclick: move |_| {
+                            armed.set(false);
+                            typed.set(String::new());
+                        },
+                        "Keep"
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_DANGER_OUTLINE,
+                        disabled,
+                        onclick: move |_| {
+                            outcome.set(None);
+                            typed.set(String::new());
+                            armed.set(true);
+                        },
+                        "{title}…"
+                    }
+                }
+            }
+            match outcome() {
+                Some(PanicOutcome::Swept(report)) => rsx! {
+                    NarrowSweptView { sweep, report }
+                },
+                Some(o) => rsx! {
+                    PanicOutcomeView { outcome: o }
+                },
+                None => rsx! {},
+            }
+        }
+    }
+}
+
+/// A narrower sweep's report: its own alert (see [`narrow_headline`]), every
+/// error, then what was cancelled or closed, for the record.
+#[component]
+fn NarrowSweptView(sweep: api::NarrowSweep, report: PanicReport) -> Element {
+    let (tone, title, text) = narrow_headline(sweep, &report);
+    rsx! {
+        if tone == NarrowTone::Alarm {
+            div {
+                role: "alert",
+                class: "rounded-lg border-2 border-red-700 bg-red-50 p-4 text-red-900",
+                p { class: "mb-1 text-sm font-bold uppercase tracking-wide", "{title}" }
+                p { class: "text-sm", "{text}" }
+            }
+        } else {
+            div {
+                role: "status",
+                class: "rounded-lg border border-slate-300 bg-slate-50 p-4 text-slate-800",
+                p { class: "mb-1 text-sm font-semibold", "{title}" }
+                p { class: "text-sm", "{text}" }
+            }
+        }
+        if !report.errors.is_empty() {
+            div { class: "rounded-md border border-red-300 bg-white p-3",
+                h4 { class: "mb-1 text-xs font-semibold text-red-800", "Errors ({report.errors.len()})" }
+                ul { class: "space-y-1",
+                    for (i , e) in report.errors.iter().enumerate() {
+                        li { key: "{i}", class: "font-mono text-xs text-red-900", "{error_line(e)}" }
+                    }
+                }
+            }
+        }
+        match sweep {
+            api::NarrowSweep::CancelAllOrders => rsx! {
+                if !report.canceled.is_empty() {
+                    ul { class: "space-y-1 rounded-md border border-slate-200 bg-white p-3",
+                        for (i , c) in report.canceled.iter().enumerate() {
+                            li { key: "{i}", class: "font-mono text-xs text-slate-800", "{c.broker_order_id}: {c.status}" }
+                        }
+                    }
+                }
+            },
+            api::NarrowSweep::FlattenAllPositions => rsx! {
+                if !report.flattened.is_empty() {
+                    ul { class: "space-y-1 rounded-md border border-slate-200 bg-white p-3",
+                        for (i , f) in report.flattened.iter().enumerate() {
+                            li { key: "{i}", class: "font-mono text-xs text-slate-800",
+                                "{f.instrument_id}: qty {f.qty}, submission status \"{f.status}\""
+                            }
+                        }
+                    }
+                }
+            },
         }
     }
 }
@@ -718,9 +1036,282 @@ fn SweptView(report: PanicReport) -> Element {
     }
 }
 
+/// One history row's status, in the past tense, and whether it is alarming.
+/// Never "Clean sweep": that phrase is for the report on screen right now.
+pub(crate) fn historical_summary(rec: &crate::admin::history::SweepRecord) -> (bool, String) {
+    use crate::admin::history::SweepRecord;
+    match rec {
+        SweepRecord::Panic { report, .. } => match sweep_banner_state(report) {
+            SweepBannerState::Unprotected => (
+                true,
+                format!(
+                    "Left {} position(s) possibly without a broker-held stop at the time: {}.",
+                    report.unprotected.len(),
+                    report.unprotected.join(", ")
+                ),
+            ),
+            SweepBannerState::Unclear => (
+                true,
+                "Did not complete cleanly: nothing could be confirmed safe at the time.".to_string(),
+            ),
+            SweepBannerState::Clean => (
+                false,
+                "No position beyond dust was left without a stop at the time.".to_string(),
+            ),
+        },
+        SweepRecord::Narrow { sweep, report, .. } => {
+            let (tone, title, _) = narrow_headline(*sweep, report);
+            (
+                tone == NarrowTone::Alarm,
+                format!(
+                    "{title} · {} cancelled, {} close(s) sent, {} error(s)",
+                    report.canceled.len(),
+                    report.flattened.len(),
+                    report.errors.len()
+                ),
+            )
+        }
+        SweepRecord::PanicNoCompletion { .. } => (
+            true,
+            "No completion recorded: still running, or interrupted (restart or deploy). Check the broker."
+                .to_string(),
+        ),
+        SweepRecord::Unreadable { .. } => (
+            true,
+            "This record could not be read. It is NOT a clean sweep.".to_string(),
+        ),
+    }
+}
+
+/// Sweep history (gap #82): every recorded sweep on this account, from any
+/// browser, device or the MCP tools. Re-read when a sweep on this page
+/// settles (`refresh`) and on demand.
+#[component]
+fn SweepHistory(refresh: u32) -> Element {
+    let mut res = use_resource(use_reactive!(|(refresh,)| async move {
+        let _ = refresh;
+        api::admin_actions(SWEEP_HISTORY_LIMIT).await
+    }));
+    rsx! {
+        div { class: "mb-6",
+            div { class: "mb-2 flex items-center gap-3",
+                h2 { class: "text-base font-semibold text-slate-900", "Sweep history" }
+                button {
+                    r#type: "button",
+                    class: crate::components::ui::BTN_ROW,
+                    onclick: move |_| res.restart(),
+                    "Refresh"
+                }
+            }
+            match res() {
+                None => rsx! {
+                    p { class: "text-sm text-slate-500", role: "status", "Loading sweep history…" }
+                },
+                Some(Err(_)) => rsx! {
+                    p { class: "rounded-md bg-amber-50 p-3 text-sm text-amber-900", role: "status",
+                        "Sweep history could not be loaded. That is not the same as no sweeps; check the broker."
+                    }
+                },
+                Some(Ok(list)) => rsx! {
+                    SweepHistoryTable { list, now_ms: crate::admin::persist::now_ms() }
+                },
+            }
+        }
+    }
+}
+
+const SWEEP_HISTORY_LIMIT: u32 = 50;
+
+#[component]
+pub(crate) fn SweepHistoryTable(list: api::AdminActionList, now_ms: f64) -> Element {
+    let records = crate::admin::history::classify(&list.actions);
+    let entries = records.len();
+    let shown = list.actions.len();
+    rsx! {
+        p { class: "mb-2 text-xs text-slate-500",
+            "Account-wide: emergency sweeps recorded on this account from any browser, device or the MCP tools, newest first. Not complete: a sweep whose audit write failed, or a cancel-all / close-all interrupted by a restart, leaves no record. Each entry describes the account when it was recorded, not now. {entries} entries from the newest {shown} of {list.total} audit records (Close everything writes two: its start and its completion)."
+        }
+        if records.is_empty() {
+            p { class: "text-sm text-slate-500", "No emergency sweep has been recorded on this account." }
+        }
+        ul { class: "divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white",
+            for rec in records.iter() {
+                {
+                    let row = rec.row().clone();
+                    let (alarming, line) = historical_summary(rec);
+                    let age = crate::admin::history::recorded_age(row.ts_ns, now_ms);
+                    let age_text = age.clone().map(|a| format!(" {a}")).unwrap_or_default();
+                    rsx! {
+                        li { key: "{row.id}", class: "px-4 py-3 text-sm",
+                            div { class: "flex flex-wrap items-baseline gap-x-3 gap-y-1",
+                                span { class: "font-mono text-xs text-slate-500",
+                                    "{crate::components::ui::format_et(row.ts_ns)}"
+                                    if let Some(a) = &age { " · {a}" }
+                                }
+                                span { class: "font-semibold text-slate-900",
+                                    "{crate::admin::history::action_label(&row.action)}"
+                                }
+                                // A text node: the actor is verbatim, MCP caller included.
+                                span { class: "text-slate-600", "by {row.username}" }
+                            }
+                            p {
+                                class: if alarming { "mt-1 font-medium text-red-800" } else { "mt-1 text-slate-700" },
+                                "{line}"
+                            }
+                            details { class: "mt-1",
+                                summary { class: "cursor-pointer text-xs text-slate-500", "Details" }
+                                p { class: "mt-1 text-xs font-semibold text-amber-800",
+                                    "Recorded{age_text}. Positions may have changed since. This is not current state."
+                                }
+                                HistoryDetail { rec: rec.clone() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HistoryDetail(rec: crate::admin::history::SweepRecord) -> Element {
+    use crate::admin::history::SweepRecord;
+    let report = match &rec {
+        SweepRecord::Panic { report, .. } | SweepRecord::Narrow { report, .. } => {
+            Some(report.clone())
+        }
+        _ => None,
+    };
+    let raw = match &rec {
+        SweepRecord::Unreadable { raw, .. } => Some(raw.clone()),
+        _ => None,
+    };
+    rsx! {
+        if let Some(raw) = raw {
+            pre { class: "mt-1 overflow-x-auto rounded bg-slate-50 p-2 text-xs text-slate-700", "{raw}" }
+        }
+        if let Some(r) = report {
+            ul { class: "mt-1 space-y-0.5 text-xs text-slate-700",
+                if !r.unprotected.is_empty() {
+                    li { class: "text-red-800",
+                        "Possibly without a stop at the time: {r.unprotected.join(\", \")}"
+                    }
+                }
+                li { "{r.canceled.len()} order(s) cancelled" }
+                for f in r.flattened.iter() {
+                    li { key: "{f.instrument_id}", "Close {f.instrument_id} {f.qty}: {f.status}" }
+                }
+                for (i , e) in r.errors.iter().enumerate() {
+                    li { key: "{i}", class: "text-red-800",
+                        "{e.scope} · {error_instrument(e)} · {e.error}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn error_instrument(e: &crate::admin::panic::ErrorItem) -> String {
+    e.instrument_id
+        .clone()
+        .unwrap_or_else(|| "(no instrument)".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn history_row(
+        id: i64,
+        action: &str,
+        username: &str,
+        result: serde_json::Value,
+    ) -> api::AdminActionView {
+        api::AdminActionView {
+            id,
+            action: action.into(),
+            username: username.into(),
+            ts_ns: 1_700_000_000_000_000_000,
+            result,
+        }
+    }
+
+    fn render_history(rows: Vec<api::AdminActionView>, total: i64) -> String {
+        crate::testing::render(
+            SweepHistoryTable,
+            SweepHistoryTableProps {
+                list: api::AdminActionList {
+                    total,
+                    actions: rows,
+                },
+                now_ms: 0.0,
+            },
+        )
+    }
+
+    #[test]
+    fn sweep_history_says_what_it_covers_and_is_never_an_alert() {
+        let clean =
+            serde_json::json!({"canceled": [], "flattened": [], "errors": [], "unprotected": []});
+        let html = render_history(
+            vec![
+                history_row(
+                    3,
+                    "cancel_all",
+                    "it-service (caller: mcp-server)",
+                    clean.clone(),
+                ),
+                history_row(2, "panic", "admin", serde_json::json!({"unexpected": true})),
+                history_row(
+                    1,
+                    "panic_started",
+                    "admin",
+                    serde_json::json!({"status": "started"}),
+                ),
+            ],
+            7,
+        );
+        assert!(html.contains("Account-wide"), "{html}");
+        // Three audit rows, two entries: the start folds into its completion.
+        assert!(
+            html.contains("2 entries from the newest 3 of 7 audit records"),
+            "{html}"
+        );
+        assert!(html.contains("This is not current state."), "{html}");
+        assert!(
+            html.contains("it-service (caller: mcp-server)"),
+            "MCP actor verbatim: {html}"
+        );
+        assert!(
+            !html.contains("role=\"alert\""),
+            "history never alerts: {html}"
+        );
+        assert!(html.contains("It is NOT a clean sweep."), "{html}");
+        assert!(!html.contains("Clean sweep:"), "{html}");
+        // id 1 pairs with the unreadable id 2: a completion WAS recorded,
+        // so it never reads as interrupted.
+        assert!(!html.contains("No completion recorded"), "{html}");
+    }
+
+    #[test]
+    fn sweep_history_empty_and_escaped() {
+        let html = render_history(vec![], 0);
+        assert!(
+            html.contains("No emergency sweep has been recorded on this account."),
+            "{html}"
+        );
+        let report = serde_json::json!({"canceled": [], "flattened": [], "unprotected": ["AAPL.US"],
+            "errors": [{"scope": "flatten", "instrument_id": "AAPL.US", "error": "<script>x</script>"}]});
+        let html = render_history(vec![history_row(1, "panic", "admin", report)], 1);
+        assert!(
+            !html.contains("<script>x</script>"),
+            "server text is a text node: {html}"
+        );
+        assert!(
+            html.contains("possibly without a broker-held stop at the time: AAPL.US"),
+            "{html}"
+        );
+    }
 
     #[test]
     fn a_clean_sweep_headline_says_clean_and_names_no_ids() {
@@ -783,6 +1374,94 @@ mod tests {
     // broken session, a non-admin, a disarmed deployment or a dead core-api,
     // none of which a paper run stages. `crate::testing` renders them without
     // needing any of that.
+
+    fn report_with(canceled: usize, flattened: usize, errors: usize) -> PanicReport {
+        serde_json::from_value(serde_json::json!({
+            "canceled": (0..canceled).map(|i| serde_json::json!({"broker_order_id": format!("o{i}"), "status": "canceled"})).collect::<Vec<_>>(),
+            "flattened": (0..flattened).map(|i| serde_json::json!({"instrument_id": format!("I{i}.US"), "qty": "1", "status": "accepted", "broker_order_id": null})).collect::<Vec<_>>(),
+            "errors": (0..errors).map(|i| serde_json::json!({"scope": "cancel", "instrument_id": null, "error": format!("e{i}")})).collect::<Vec<_>>(),
+            "unprotected": [],
+        }))
+        .expect("fixture parses")
+    }
+
+    #[test]
+    fn a_clean_cancel_all_never_reads_as_a_clean_sweep() {
+        // Security review, 2026-10-08: core-api always sends `unprotected: []`
+        // for the narrow sweeps, so reusing the Panic banner turned a
+        // cancel-all that just removed every stop into "Clean sweep".
+        let r = report_with(3, 0, 0);
+        assert_eq!(sweep_banner_state(&r), SweepBannerState::Clean, "the trap");
+        let (tone, title, text) = narrow_headline(api::NarrowSweep::CancelAllOrders, &r);
+        assert_eq!(tone, NarrowTone::Alarm);
+        assert_eq!(title, "Stops removed");
+        assert!(text.contains("3 order(s) cancelled"));
+        assert!(text.contains("no broker-held exit"));
+        assert!(!text.to_lowercase().contains("clean"));
+    }
+
+    #[test]
+    fn a_flatten_all_says_submitted_not_filled_and_counts_failures() {
+        let (_, title, text) =
+            narrow_headline(api::NarrowSweep::FlattenAllPositions, &report_with(0, 2, 1));
+        assert_eq!(title, "Closes submitted, not confirmed");
+        assert!(text.contains("2 close(s) sent"));
+        assert!(text.contains("not a fill"));
+        assert!(text.contains("1 close(s) were refused or failed"));
+    }
+
+    #[test]
+    fn a_narrow_report_claims_only_what_it_proves() {
+        // Second-round review, 2026-10-08: errors-only and lost-task reports
+        // used to read "Stops removed" / "positions are still open".
+        let cancel = api::NarrowSweep::CancelAllOrders;
+        let flatten = api::NarrowSweep::FlattenAllPositions;
+
+        // A failed DELETE /v2/orders: nothing cancelled, one error.
+        let (tone, title, text) = narrow_headline(cancel, &report_with(0, 0, 1));
+        assert_eq!((tone, title), (NarrowTone::Alarm, "Not completed"));
+        assert!(text.contains("may still be resting"), "{text}");
+        assert!(!text.contains("Every protective stop"), "{text}");
+
+        // Nothing at the broker: quiet, and says no stop was removed.
+        let (tone, title, _) = narrow_headline(cancel, &report_with(0, 0, 0));
+        assert_eq!((tone, title), (NarrowTone::Quiet, "Nothing to cancel"));
+        let (tone, title, _) = narrow_headline(flatten, &report_with(0, 0, 0));
+        assert_eq!((tone, title), (NarrowTone::Quiet, "Nothing to close"));
+
+        // A lost sweep task: unknown, for either sweep, whatever else it says.
+        let mut lost = report_with(2, 0, 0);
+        lost.errors.push(crate::admin::panic::ErrorItem {
+            scope: "flatten_all_task".into(),
+            instrument_id: None,
+            error: "outcome UNKNOWN".into(),
+        });
+        for sweep in [cancel, flatten] {
+            let (tone, title, text) = narrow_headline(sweep, &lost);
+            assert_eq!((tone, title), (NarrowTone::Alarm, "Outcome unknown"));
+            assert!(text.contains("nothing here is confirmed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_refetch_error_keeps_confirmed_admin_access_but_false_revokes_it() {
+        assert_eq!(admin_gate_latched(Some(None), true), AdminGate::Allowed);
+        assert_eq!(admin_gate_latched(Some(None), false), AdminGate::Denied);
+        assert_eq!(
+            admin_gate_latched(Some(Some(false)), true),
+            AdminGate::Denied
+        );
+        assert_eq!(admin_gate_latched(None, true), AdminGate::Checking);
+    }
+
+    #[test]
+    fn each_narrow_sweep_has_its_own_phrase_distinct_from_panic() {
+        let a = narrow_phrase(api::NarrowSweep::CancelAllOrders);
+        let b = narrow_phrase(api::NarrowSweep::FlattenAllPositions);
+        assert_ne!(a, b);
+        assert_ne!(a, confirm::REQUIRED_PHRASE);
+        assert_ne!(b, confirm::REQUIRED_PHRASE);
+    }
 
     fn view(outcome: PanicOutcome) -> String {
         crate::testing::render(PanicOutcomeView, PanicOutcomeViewProps { outcome })

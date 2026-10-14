@@ -25,6 +25,7 @@ use context_sources::{DailyBar, Movers};
 use crate::config::ScanConfig;
 use crate::filters;
 use crate::screener::{self, SignalSet};
+use contracts::idea_ops::drop_reason;
 
 /// Drop counts by reason, recorded with the scan in core-api.
 pub type Drops = BTreeMap<String, i64>;
@@ -74,11 +75,11 @@ pub fn shortlist(
     for b in today {
         let sym = b.symbol.as_str();
         if !contracts::registry::is_equity_symbol(sym) {
-            drop(drops, "not_equity_symbol");
+            drop(drops, drop_reason::NOT_EQUITY_SYMBOL);
             continue;
         }
         if held.contains(sym) {
-            drop(drops, "held");
+            drop(drops, drop_reason::HELD);
             continue;
         }
         if let Err(r) = filters::price_floor(b.close, cfg.min_price) {
@@ -86,7 +87,7 @@ pub fn shortlist(
             continue;
         }
         let Some(chg) = prev_close.get(sym).and_then(|p| change_pct(b.close, *p)) else {
-            drop(drops, "no_previous_close");
+            drop(drops, drop_reason::NO_PREVIOUS_CLOSE);
             continue;
         };
         rows.push(Shortlisted {
@@ -111,7 +112,9 @@ pub fn shortlist(
     let keep = cfg.shortlist.max(movers_kept);
     let cut = rows.len().saturating_sub(keep);
     if cut > 0 {
-        *drops.entry("below_shortlist".into()).or_default() += cut as i64;
+        *drops
+            .entry(drop_reason::BELOW_SHORTLIST.into())
+            .or_default() += cut as i64;
     }
     rows.truncate(keep);
     rows
@@ -140,7 +143,7 @@ pub fn rank(
         .into_iter()
         .filter_map(|row| {
             let Some(b) = bars.get(&row.symbol) else {
-                drop(drops, "bars_unavailable");
+                drop(drops, drop_reason::BARS_UNAVAILABLE);
                 return None;
             };
             if let Err(r) = filters::volume_floor(b, cfg.min_avg_volume_20d) {

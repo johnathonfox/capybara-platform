@@ -12,4 +12,5 @@ pub mod net_worth;
 pub mod scanner;
 pub mod setup;
 pub mod strategy_detail;
+pub mod system_health;
 pub mod trading;

@@ -23,8 +23,13 @@ services = [
     'strategy-controller', 'scanner', 'idea-scout', 'bank-sync',
 ]
 
+# The consolidator image also carries the batch tools its `gap-stats` CronJob
+# runs (deploy/k8s/base/jobs.yaml, F-21; suspended in the local overlay, so
+# they are there for `kubectl create job --from=cronjob/gap-stats`).
+tools = {'consolidator': 'gap-stats backfill'}
 for s in services:
-    docker_build('capybara/' + s, '.', dockerfile='Dockerfile', build_args={'SERVICE': s})
+    docker_build('capybara/' + s, '.', dockerfile='Dockerfile',
+                 build_args={'SERVICE': s, 'TOOLS': tools.get(s, '')})
 
 # web-ui doesn't fit the shared SERVICE=-arg image: it needs its own
 # Dockerfile (dx/wasm/node, no librdkafka bus deps), so it gets its own

@@ -424,6 +424,55 @@ mod tests {
         assert!(matches!(err, CoreApiError::Parse(_)), "{err:?}");
     }
 
+    /// Gap #25 made `GET /positions` rows carry the broker's valuation
+    /// (strings, or null when the broker omits one). This is the exact body
+    /// core-api serves for the captured positions frame
+    /// (`core-api/tests/positions_http_it.rs`), plus a row whose valuation is
+    /// all null. bot-runtime reads only the first three fields, so both still
+    /// decode, unchanged.
+    #[tokio::test]
+    async fn get_positions_ignores_the_valuation_fields_core_api_added() {
+        let app = Router::new().route(
+            "/positions",
+            get(|| async {
+                Json(serde_json::json!([
+                    {
+                        "instrument_id": "BTC-USD.X",
+                        "qty": "0.00022948",
+                        "avg_price": "63906.79",
+                        "side": "long",
+                        "market_value": "14.672674",
+                        "cost_basis": "14.66533",
+                        "unrealized_pl": "0.007344",
+                        "unrealized_plpc": "0.0005",
+                        "current_price": "63938.79"
+                    },
+                    {
+                        "instrument_id": "AAPL.US",
+                        "qty": "-2",
+                        "avg_price": "200.25",
+                        "side": null,
+                        "market_value": null,
+                        "cost_basis": null,
+                        "unrealized_pl": null,
+                        "unrealized_plpc": null,
+                        "current_price": null
+                    }
+                ]))
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let positions = HttpCoreApiClient::new(base, "t".to_string())
+            .get_positions()
+            .await
+            .unwrap();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].symbol, "BTC-USD.X");
+        assert_eq!(positions[0].qty, Decimal::new(22948, 8));
+        assert_eq!(positions[0].avg_price, Decimal::new(6390679, 2));
+        assert_eq!(positions[1].qty, Decimal::from(-2));
+    }
+
     #[tokio::test]
     async fn get_positions_surfaces_a_non_2xx_status_as_an_error() {
         let app = Router::new().route(

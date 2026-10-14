@@ -98,7 +98,11 @@ pub struct OrderRequest {
     /// entry records the level, and core-api places the real order when the fill
     /// arrives.
     ///
-    /// `None` for every manual order. An EQUITY bot entry leaves it unset too —
+    /// Manual orders set it too since PR #217: the ticket's "post-fill stop"
+    /// sends it on a buy (or an equity sell, which protects a short), and
+    /// `submit::http::protective_stop_refusal` refuses the shapes the fill
+    /// trigger would act on wrongly (F-18). An EQUITY bot entry in regular hours
+    /// leaves it unset (out of hours it cannot carry a bracket and uses this) —
     /// it carries a genuine attached bracket, which is strictly better because
     /// it is atomic with the entry and leaves no unprotected window. Core-api
     /// nonetheless RECORDS a level for those, read out of the bracket's own

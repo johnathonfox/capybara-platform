@@ -11,7 +11,7 @@ use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaRunView};
 use crate::app::Route;
-use crate::components::NavHeader;
+use crate::components::ui::Tone;
 use crate::ideas;
 use crate::ideas::agents;
 
@@ -24,9 +24,8 @@ pub fn IdeaDetail(id: String) -> Element {
     });
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-4xl p-6",
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
                 Link { to: Route::Ideas {}, class: "text-sm text-slate-500 hover:text-slate-800", "← All ideas" }
                 match detail() {
                     None => rsx! { div { class: "mt-4 text-sm text-slate-500", "Loading idea…" } },
@@ -103,13 +102,13 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             Fact { label: "Confidence", value: confidence.unwrap_or_else(|| "—".into()) }
             Fact { label: "Holding period", value: horizon.map(|h| format!("{h} days")).unwrap_or_else(|| "—".into()) }
             Fact { label: "Expires", value: ideas::expiry_cell(&status, &i.expires_at) }
-            Fact { label: "Source", value: if i.origin == "adhoc" { format!("You ({})", i.requested_by.clone().unwrap_or_default()) } else { "Post-close scan".into() } }
+            Fact { label: "Source", value: if i.origin == "adhoc" { format!("You ({})", i.requested_by.clone().unwrap_or_default()) } else { "Daily scan".into() } }
         }
 
         if matches!(status.as_str(), "analyzed" | "loaded") {
             div { class: "mb-4 flex items-center gap-3 rounded-md bg-emerald-50 p-3 text-sm text-emerald-900",
                 Link {
-                    class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-800",
+                    class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                     to: crate::app::Route::TradingIdea { id: i.id.clone() },
                     "Load into ticket"
                 }
@@ -166,10 +165,113 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             events: agents::timeline(&i.scan_date, &i.created_at, &i.loaded_at, &i.submitted_at, &i.decided_at)
         }
 
+        IdeaOrders { id: i.id.clone() }
+
         RunsSection { runs: detail.runs.clone(), total: total_cost.to_string(), gate: i.gate.clone() }
 
         if can_dismiss {
             DismissButton { id: i.id.clone(), symbol: i.symbol.clone(), on_change }
+        }
+    }
+}
+
+/// What became of one attempt, in words: the broker's status once it has
+/// reported the order, else what the submission record proves. Fixed copy;
+/// the broker's reason is shown separately as a text node.
+pub fn attempt_status(a: &api::IdeaOrderAttempt) -> (Tone, String) {
+    if let Some(o) = &a.order {
+        let status = contracts::ws::canonical_status(&o.status);
+        return (
+            crate::components::ui::order_status_tone(&status),
+            crate::components::ui::humanize(&status),
+        );
+    }
+    match a.submission_status.as_str() {
+        "rejected" => (Tone::Bad, "Refused before reaching the broker".into()),
+        "failed" => (Tone::Bad, "Not placed".into()),
+        "pending" => (Tone::Warn, "Sending, not confirmed".into()),
+        "submitted" => (
+            Tone::Neutral,
+            "Sent; the broker has not reported it yet".into(),
+        ),
+        other => (Tone::Warn, format!("Unknown ({other})")),
+    }
+}
+
+/// The orders placed from this idea (gap #13), read from the submission
+/// records so a refused or failed attempt still shows. Read-only.
+#[component]
+fn IdeaOrders(id: String) -> Element {
+    let rid = id.clone();
+    let res = use_resource(use_reactive!(|(rid,)| async move {
+        let out = api::idea_orders(rid.clone()).await;
+        (rid, out)
+    }));
+    let now = res()
+        .filter(|(for_id, _)| *for_id == id)
+        .map(|(_, r)| r.map_err(|_| ()));
+    rsx! {
+        IdeaOrdersList { attempts: now }
+    }
+}
+
+#[component]
+pub fn IdeaOrdersList(attempts: Option<Result<Vec<api::IdeaOrderAttempt>, ()>>) -> Element {
+    rsx! {
+        Section { title: "Orders from this idea".to_string(),
+            p { class: "mb-2 text-xs text-slate-500",
+                "Account orders placed from this idea, newest first. Exits and a bracket's broker-placed legs are not linked."
+            }
+            match attempts {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading orders…" } },
+                Some(Err(())) => rsx! {
+                    p { class: "text-sm text-red-700", role: "alert", "Could not load orders for this idea." }
+                },
+                Some(Ok(list)) if list.is_empty() => rsx! {
+                    p { class: "text-sm text-slate-500", "No order has been placed from this idea." }
+                },
+                Some(Ok(list)) => rsx! {
+                    ul { class: "divide-y divide-slate-200 text-[13px]",
+                        for a in list.iter() {
+                            {
+                                let (tone, status) = attempt_status(a);
+                                let side = contracts::ws::canonical_side(&a.side);
+                                rsx! {
+                                    li { key: "{a.client_order_id}", class: "py-2",
+                                        div { class: "flex flex-wrap items-center gap-2",
+                                            span { class: "font-mono text-xs text-slate-500", "{crate::components::ui::format_et(a.ts_submitted_ns)}" }
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&side)), "{side}" }
+                                            span { class: "font-mono font-semibold text-slate-900", "{a.instrument_id}" }
+                                            if let Some(o) = &a.order {
+                                                span { class: "font-mono text-slate-700", "qty {o.qty} · filled {o.filled_qty}" }
+                                                if let Some(px) = &o.avg_fill_px {
+                                                    span { class: "font-mono text-slate-700", "@ {px}" }
+                                                }
+                                            }
+                                            span { class: crate::components::ui::chip_class(tone), "{status}" }
+                                        }
+                                        if let Some(o) = &a.order {
+                                            if !o.reason.is_empty() {
+                                                // A text node, never dangerous_inner_html.
+                                                div { class: "mt-1 text-xs text-red-700", "{o.reason}" }
+                                            }
+                                        }
+                                        for leg in a.protective_legs.iter() {
+                                            div { key: "{leg.order_id}", class: "mt-1 ml-6 flex flex-wrap items-center gap-2 text-xs text-slate-600",
+                                                span { "Protective stop" }
+                                                span { class: "font-mono", "qty {leg.qty}" }
+                                                span { class: crate::components::ui::chip_class(crate::components::ui::order_status_tone(&contracts::ws::canonical_status(&leg.status))),
+                                                    "{crate::components::ui::humanize(&contracts::ws::canonical_status(&leg.status))}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
         }
     }
 }
@@ -194,23 +296,50 @@ fn Section(title: String, children: Element) -> Element {
     }
 }
 
+/// One "Sources" chip: `(ok, text, title)`. A source's status is `"ok"` or
+/// idea-scout's `SourceError` (`{vendor, kind, status, message}`,
+/// `crates/context-sources`). It used to render as raw JSON, e.g. `profile:
+/// {"kind":"not_found",...}` for SOXS, an ETF with no company profile. The
+/// chip names the outcome and the vendor; the vendor's message goes in the
+/// title.
+pub fn source_chip(name: &str, status: &serde_json::Value) -> (bool, String, String) {
+    if status.as_str() == Some("ok") {
+        return (true, format!("{name}: ok"), format!("{name} was read."));
+    }
+    let field = |k: &str| status.get(k).and_then(|v| v.as_str());
+    let vendor = field("vendor").unwrap_or("the vendor");
+    let what = match field("kind") {
+        Some("not_found") => "none",
+        Some("refused") => "refused",
+        Some("rate_limited") => "rate-limited",
+        Some("upstream") => "unavailable",
+        Some("malformed") => "unreadable",
+        _ => "not read",
+    };
+    let why = match field("kind") {
+        Some("not_found") => format!("{vendor} has nothing for this symbol (common for ETFs)."),
+        Some("refused") => format!("{vendor} refused the request (key or plan)."),
+        Some("rate_limited") => format!("{vendor} rate-limited the request."),
+        Some("upstream") => format!("{vendor} could not be reached, or failed."),
+        Some("malformed") => format!("{vendor} answered with data that was refused."),
+        _ => "The status was not recognised.".to_string(),
+    };
+    let detail = field("message")
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    (
+        false,
+        format!("{name}: {what}"),
+        format!("{name} was not used. {why}{detail}"),
+    )
+}
+
 #[component]
 fn ContextSection(ctx: IdeaContextView) -> Element {
-    let sources: Vec<(String, String)> = ctx
+    let sources: Vec<(bool, String, String)> = ctx
         .source_status
         .as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string()),
-                    )
-                })
-                .collect()
-        })
+        .map(|m| m.iter().map(|(k, v)| source_chip(k, v)).collect())
         .unwrap_or_default();
     let shortable = match ctx.shortable {
         Some(true) => "Yes",
@@ -233,10 +362,11 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
             if !sources.is_empty() {
                 p { class: "mt-3 text-xs font-medium text-slate-500", "Sources" }
                 ul { class: "flex flex-wrap gap-2 text-xs",
-                    for (name, st) in sources.iter() {
+                    for (ok, text, title) in sources.iter() {
                         li {
-                            class: if st == "ok" { "rounded bg-emerald-50 px-2 py-0.5 text-emerald-800" } else { "rounded bg-amber-50 px-2 py-0.5 text-amber-800" },
-                            "{name}: {st}"
+                            class: if *ok { "rounded bg-emerald-50 px-2 py-0.5 text-emerald-800" } else { "rounded bg-amber-50 px-2 py-0.5 text-amber-800" },
+                            title: "{title}",
+                            "{text}"
                         }
                     }
                 }
@@ -317,6 +447,9 @@ fn TurnItem(n: usize, turn: agents::Turn) -> Element {
                         p { class: if is_news { "mb-2 text-xs font-medium text-amber-800" } else { "mb-2 text-xs text-slate-400" }, "{blurb}" }
                     }
                     pre { class: "whitespace-pre-wrap break-words font-sans text-sm text-slate-700", "{body}" }
+                    if turn.cut_at_token_limit {
+                        p { class: "mt-1 text-xs font-medium text-amber-800", "Stopped at its token limit: this answer may be cut short, and the roles after it were told so." }
+                    }
                     if turn.truncated {
                         p { class: "mt-1 text-xs text-slate-400", "Cut at {agents::count(agents::STORED_CHARS as u64)} characters when it was stored." }
                     }
@@ -332,7 +465,7 @@ fn RankSection(score: Option<String>, facts: Option<serde_json::Value>) -> Eleme
     rsx! {
         Section { title: "Why the scanner picked it",
             p { class: "mb-2 text-xs text-slate-400",
-                "The post-close scan ranks the whole market to decide which symbols the committee looks at. It is a shortlist, not a forecast: the previous system's backtest found these rankings had no predictive power."
+                "The daily scan ranks the whole market to decide which symbols the committee looks at. It is a shortlist, not a forecast: the previous system's backtest found these rankings had no predictive power."
             }
             if let Some(s) = score {
                 p { class: "mb-2 text-sm text-slate-700", "Rank score " span { class: "font-mono", "{s}" } }
@@ -483,9 +616,134 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn source_chips_name_the_outcome_not_raw_json() {
+        let (ok, text, _) = source_chip("news", &serde_json::json!("ok"));
+        assert!(ok);
+        assert_eq!(text, "news: ok");
+        // Seen on the paper host 2026-10-09 for SOXS.
+        let soxs = serde_json::json!({"kind":"not_found","message":"no profile for SOXS","status":null,"vendor":"finnhub"});
+        let (ok, text, title) = source_chip("profile", &soxs);
+        assert!(!ok);
+        assert_eq!(text, "profile: none");
+        assert!(!text.contains('{'));
+        assert!(
+            title.contains("finnhub has nothing for this symbol"),
+            "{title}"
+        );
+        assert!(title.ends_with("no profile for SOXS"), "{title}");
+        let (_, text, _) =
+            source_chip("x", &serde_json::json!({"kind":"upstream","vendor":"fred"}));
+        assert_eq!(text, "x: unavailable");
+        let (_, text, title) = source_chip("x", &serde_json::json!(42));
+        assert_eq!(text, "x: not read");
+        assert!(title.contains("not recognised"));
+    }
+
     use super::*;
     use crate::testing::render;
     use serde_json::json;
+
+    fn attempt(status: &str, order: Option<(&str, &str)>, legs: &[&str]) -> api::IdeaOrderAttempt {
+        let view = |id: &str, st: &str, reason: &str| api::OrderView {
+            order_id: id.into(),
+            broker_order_id: "b".into(),
+            instrument_id: "NVDA.US".into(),
+            side: "BUY".into(),
+            status: st.into(),
+            origin: "MANUAL".into(),
+            qty: "2".into(),
+            filled_qty: "0".into(),
+            avg_fill_px: None,
+            limit_px: Some("100".into()),
+            reason: reason.into(),
+            ts_ns: 1,
+            strategy_id: None,
+            strategy_version: None,
+            idea_id: None,
+        };
+        api::IdeaOrderAttempt {
+            client_order_id: format!("capy-{status}"),
+            submission_status: status.into(),
+            ts_submitted_ns: 1,
+            side: "BUY".into(),
+            instrument_id: "NVDA.US".into(),
+            order: order.map(|(st, reason)| view("capy-x", st, reason)),
+            protective_legs: legs.iter().map(|l| view(l, "NEW", "")).collect(),
+        }
+    }
+
+    #[test]
+    fn every_attempt_says_what_became_of_it() {
+        assert_eq!(
+            attempt_status(&attempt("rejected", None, &[])).1,
+            "Refused before reaching the broker"
+        );
+        assert_eq!(
+            attempt_status(&attempt("failed", None, &[])).1,
+            "Not placed"
+        );
+        assert_eq!(
+            attempt_status(&attempt("pending", None, &[])).1,
+            "Sending, not confirmed"
+        );
+        assert_eq!(
+            attempt_status(&attempt("submitted", None, &[])).1,
+            "Sent; the broker has not reported it yet"
+        );
+        // Once the broker reported it, its status wins.
+        assert_eq!(
+            attempt_status(&attempt("submitted", Some(("FILLED", "")), &[])).1,
+            "Filled"
+        );
+    }
+
+    #[test]
+    fn the_orders_list_nests_legs_and_escapes_the_reason() {
+        let html = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Ok(vec![
+                    attempt(
+                        "submitted",
+                        Some(("CANCELED", "<b>x</b>")),
+                        &["capy-x-prot-0"],
+                    ),
+                    attempt("rejected", None, &[]),
+                ])),
+            },
+        );
+        assert!(html.contains("Protective stop"), "{html}");
+        assert!(
+            html.contains("Refused before reaching the broker"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<b>x</b>"),
+            "the broker reason is a text node: {html}"
+        );
+        let empty = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Ok(vec![])),
+            },
+        );
+        assert!(
+            empty.contains("No order has been placed from this idea."),
+            "{empty}"
+        );
+        let failed = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Err(())),
+            },
+        );
+        assert!(
+            failed.contains("Could not load orders for this idea."),
+            "{failed}"
+        );
+    }
 
     fn run(id: i64, transcript: serde_json::Value, runner_verdict: &str) -> IdeaRunView {
         IdeaRunView {

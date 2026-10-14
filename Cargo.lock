@@ -849,6 +849,7 @@ dependencies = [
  "chrono-tz",
  "metrics",
  "metrics-exporter-prometheus",
+ "proptest",
  "rustls",
  "serde",
  "serde_json",
@@ -1106,6 +1107,7 @@ dependencies = [
  "redis",
  "reqwest 0.12.28",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "sha2",
@@ -2148,6 +2150,7 @@ version = "0.1.0"
 dependencies = [
  "alpaca-rs-client",
  "anyhow",
+ "axum",
  "bus",
  "chrono",
  "common",
@@ -2160,6 +2163,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "tower",
  "tracing",
 ]
 
@@ -3018,6 +3022,7 @@ name = "idea-scout"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "chrono-tz",
  "common",
@@ -3033,6 +3038,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "trade-idea",
 ]
 
 [[package]]
@@ -3582,6 +3588,7 @@ dependencies = [
  "alpaca-rs-client",
  "chrono",
  "contracts",
+ "proptest",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -5978,6 +5985,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "metrics",
+ "promotion",
  "serde_json",
  "sqlx",
  "tokio",

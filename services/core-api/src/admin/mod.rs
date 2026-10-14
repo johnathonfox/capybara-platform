@@ -57,6 +57,7 @@ pub mod cancel;
 pub mod db;
 pub mod flatten;
 pub mod guard;
+pub mod history;
 pub mod http;
 pub mod panic;
 pub mod panic_guard;

@@ -18,14 +18,17 @@ async fn pool() -> sqlx::PgPool {
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     // Every table with a foreign key into `strategies` must be named here.
     // Postgres refuses to truncate a referenced table otherwise, and R-BL5's
-    // `strategy_active_versions` added a second referencing table. Listed
+    // `strategy_active_versions` added a second referencing table and
+    // DECISIONS 22's `strategy_brief_runs` a third. Listed
     // explicitly rather than `TRUNCATE ... CASCADE`: CASCADE would silently
     // extend to whatever gets added next, and a fixture that quietly wipes a
     // table nobody listed is how a test starts passing for the wrong reason.
-    sqlx::query("TRUNCATE strategy_promotions, strategy_active_versions, strategies")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "TRUNCATE strategy_promotions, strategy_active_versions, strategy_brief_runs, strategies",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     pool
 }
 
@@ -756,6 +759,7 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
     for uri in [
         "/strategies?status=approved",
         "/strategies/definitely-unknown-strategy-id/promotions",
+        "/strategy-fleet",
     ] {
         let resp = get(&app, uri).await;
         assert_eq!(
@@ -768,6 +772,14 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
     // 404 rather than 200, but the point is the same: it reached the handler.
     let resp = get(&app, "/strategies/definitely-unknown-strategy-id").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Gap #31: the fleet route lives outside `/strategies/{id}`, so an id
+    // spelled `active` or `fleet` still reaches `get_one` (404 for an unknown
+    // id, not a fleet body).
+    for id in ["active", "fleet"] {
+        let resp = get(&app, &format!("/strategies/{id}")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{id}");
+    }
 }
 
 /// An extended-sessions spec is activatable now that the runtime enforces the

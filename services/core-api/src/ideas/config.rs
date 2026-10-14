@@ -22,6 +22,12 @@ pub struct IdeasConfig {
     pub max_context_bytes: usize,
     pub list_default_limit: i64,
     pub list_max_limit: i64,
+    /// `GET /ideas/runs` (UI gap #76): rows per page, and how many New York
+    /// days the window covers by default and at most.
+    pub runs_default_limit: i64,
+    pub runs_max_limit: i64,
+    pub runs_default_days: i64,
+    pub runs_max_days: i64,
     pub sweep_interval_secs: u64,
     pub gate: IdeaGateConfig,
 }
@@ -40,6 +46,10 @@ impl IdeasConfig {
             max_context_bytes: common::config::env_parse("IDEA_MAX_CONTEXT_BYTES", 512 * 1024),
             list_default_limit: common::config::env_parse("IDEA_LIST_DEFAULT_LIMIT", 100),
             list_max_limit: common::config::env_parse("IDEA_LIST_MAX_LIMIT", 500),
+            runs_default_limit: common::config::env_parse("IDEA_RUNS_DEFAULT_LIMIT", 50),
+            runs_max_limit: common::config::env_parse("IDEA_RUNS_MAX_LIMIT", 500),
+            runs_default_days: common::config::env_parse("IDEA_RUNS_DEFAULT_DAYS", 7),
+            runs_max_days: common::config::env_parse("IDEA_RUNS_MAX_DAYS", 90),
             sweep_interval_secs: common::config::env_parse("IDEA_SWEEP_INTERVAL_SECS", 60),
             gate: IdeaGateConfig {
                 min_risk_reward: dec_env("IDEA_MIN_RISK_REWARD", g.min_risk_reward),

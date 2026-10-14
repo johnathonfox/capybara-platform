@@ -58,6 +58,7 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     extended_hours(req, registry, &mut out);
     auction(req, ctx, registry, &mut out);
     bracket_legs(req, &mut out);
+    advanced_order_class(req, registry, &mut out);
     shortability(req, ctx, &mut out);
     // Entry gates. An emergency close (panic/flatten) and an ordinary
     // reduce-only close both skip them: each is sized by
@@ -453,6 +454,57 @@ fn bracket_legs(req: &OrderRequest, out: &mut Vec<Violation>) {
     }
 }
 
+/// The classes Alpaca calls advanced. `simple` (or empty) is the default
+/// class, and the one fractional and notional orders MUST use.
+fn is_advanced_class(class: &str) -> bool {
+    matches!(class, "bracket" | "oto" | "oco" | "otoco")
+}
+
+/// What an advanced order class needs from the order (BACKLOG F-18):
+///
+/// - not crypto at all: Alpaca refuses every advanced class on crypto, so the
+///   operator is pointed at the post-fill stop instead of being told to
+///   change the size, which would only reach the same broker refusal;
+/// - a whole-share order: Alpaca refuses advanced classes on a fractional
+///   `qty`, and a `notional` order is always fractional
+///   (docs/verification/2026-08-04-r-bl8-bot-emitted-order.md).
+///
+/// Checked here so the caller gets a violation, not a vendor 502 that reads
+/// as "nothing placed, retry" for an order that can never be accepted. The
+/// auction gate refuses the same sizes for its own reason.
+fn advanced_order_class(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>) {
+    let class = req.order_class.as_str();
+    if !is_advanced_class(class) {
+        return;
+    }
+    let crypto = registry
+        .instrument(&req.instrument_id)
+        .is_some_and(|i| i.asset_class == AssetClass::Crypto);
+    if crypto {
+        out.push(violation(
+            ViolationCode::CryptoOrderClass,
+            format!(
+                "the broker refuses order_class {class} on crypto; a crypto buy is protected \
+                 with protective_stop_px instead"
+            ),
+        ));
+        return;
+    }
+    if matches!(money(&req.notional), Money::Positive(_)) {
+        out.push(violation(
+            ViolationCode::FractionalOrderClass,
+            format!("order_class {class} needs a whole-share qty; a notional order is fractional"),
+        ));
+    } else if let Money::Positive(qty) = money(&req.qty) {
+        if qty.fract() != Decimal::ZERO {
+            out.push(violation(
+                ViolationCode::FractionalOrderClass,
+                format!("order_class {class} needs a whole-share qty, got {qty}"),
+            ));
+        }
+    }
+}
+
 /// Shortability gate: a `sell` that would drive the net position below zero —
 /// opening or increasing a SHORT (`net_position − order_qty < 0`) — is rejected
 /// when the broker marks the asset non-shortable (`ctx.shortable ==
@@ -543,21 +595,63 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
     }
 }
 
-/// Reference price for notional estimation: the limit price, else the quote mid,
-/// else the stop price. `None` when none is available.
+/// Reference price for notional estimation:
+/// 1. for a `limit` or `stop_limit` order, the limit price, raised for a sell
+///    to a two-sided quote's higher side;
+/// 2. else, for a two-sided quote (both sides above zero), its higher side
+///    `max(bid, ask)`, raised to the stop price for a `stop` order;
+/// 3. else the stop price.
+///
+/// `None` when none is available, so `size_limits` fails closed.
+///
+/// The higher side, never the mid (BACKLOG `F-30`). A quote can carry a stub
+/// side: IEX's own AAPL book after the close answered a `0.01` bid against a
+/// `335.99` ask (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`), whose mid
+/// checks an order at half its price. The higher side bounds what a buy pays
+/// (the ask) and what a sell gives up (the bid) alike, so a stub on one side
+/// of a two-sided quote never lowers the estimate. A one-sided quote is not a
+/// price: its only side may itself be the stub (a `0.01` bid with no ask).
+/// The overnight-gap gate takes the same two-sided higher side
+/// (`submit::gap_gate::quote_price`). A buy stop above the market fills near
+/// its stop, so the stop raises it.
+///
+/// A limit bounds what a buy pays, but not what a sell trades: a sell limit
+/// below the market fills at or above its limit, up to the market (BACKLOG
+/// `F-32`). `marketability` refuses a plain one during the session, but not
+/// while the market is closed, nor an auction (`opg`/`cls`) limit, and never a
+/// stop-limit, so a sell of a million shares at a limit of `0.01` was sized at
+/// 10,000. A sell's limit is raised to the two-sided quote's higher side,
+/// which leaves a sell limit above the market at its limit. A stub ask can
+/// therefore make a sell read as over the cap; that fails closed, as it does
+/// for a market order. With no two-sided quote the limit stands alone, as
+/// before: refusing there would refuse every resting sell limit whenever the
+/// quote read fails.
+///
+/// Only a `limit` or `stop_limit` order's limit is a price. A stray
+/// `limit_price` on a `market` or `stop` order is not refused upstream, and
+/// it bounds nothing: such an order trades at the market or past its stop.
 fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
-    if let Money::Positive(limit) = money(&req.limit_price) {
-        return Some(limit);
+    let quoted = ctx
+        .quote
+        .as_ref()
+        .filter(|q| q.bid > Decimal::ZERO && q.ask > Decimal::ZERO)
+        .map(|q| q.bid.max(q.ask));
+    let limited = matches!(req.order_type.as_str(), "limit" | "stop_limit");
+    if let (true, Money::Positive(limit)) = (limited, money(&req.limit_price)) {
+        return Some(match quoted {
+            Some(px) if req.side == "sell" => limit.max(px),
+            _ => limit,
+        });
     }
-    if let Some(quote) = ctx.quote.as_ref() {
-        if let Some(sum) = quote.bid.checked_add(quote.ask) {
-            return sum.checked_div(Decimal::from(2));
-        }
+    let stop = match money(&req.stop_price) {
+        Money::Positive(stop) => Some(stop),
+        _ => None,
+    };
+    match (quoted, stop) {
+        (Some(px), Some(stop)) if req.order_type == "stop" => Some(px.max(stop)),
+        (Some(px), _) => Some(px),
+        (None, stop) => stop,
     }
-    if let Money::Positive(stop) = money(&req.stop_price) {
-        return Some(stop);
-    }
-    None
 }
 
 /// Notional and quantity caps. Notional is `notional` if given, else
@@ -577,12 +671,14 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
     // (notional check, overflow reject, or qty check) sets it.
     let mut size_enforced = false;
 
+    // The estimate, and for a qty-sized order the quantity and price it was
+    // made from, so a refusal names the price it judged.
     let estimated = match &notional {
-        Money::Positive(n) => Some(*n),
+        Money::Positive(n) => Some((*n, None)),
         _ => match &qty {
             Money::Positive(q) => match reference_price(req, ctx) {
                 Some(px) => match q.checked_mul(px) {
-                    Some(product) => Some(product),
+                    Some(product) => Some((product, Some((*q, px)))),
                     None => {
                         out.push(violation(
                             ViolationCode::ExceedsNotional,
@@ -597,13 +693,16 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
             _ => None,
         },
     };
-    if let Some(estimated) = estimated {
+    if let Some((estimated, priced)) = estimated {
         size_enforced = true;
         if estimated > ctx.limits.max_notional {
+            let basis = priced
+                .map(|(q, px)| format!(" ({q} at {px})"))
+                .unwrap_or_default();
             out.push(violation(
                 ViolationCode::ExceedsNotional,
                 format!(
-                    "estimated notional {estimated} exceeds max {}",
+                    "estimated notional {estimated}{basis} exceeds max {}",
                     ctx.limits.max_notional
                 ),
             ));
@@ -1007,6 +1106,105 @@ mod tests {
             .contains(&ViolationCode::MissingPrice));
     }
 
+    /// F-18: Alpaca takes an advanced order class on whole shares only.
+    #[test]
+    fn an_order_class_needs_a_whole_share_qty() {
+        for class in ["bracket", "oto"] {
+            let mut req = market_buy();
+            req.order_class = class.to_string();
+            req.take_profit = Some(TakeProfit {
+                limit_price: "120".to_string(),
+            });
+            req.stop_loss = Some(StopLoss {
+                stop_price: "90".to_string(),
+                limit_price: None,
+            });
+            assert!(
+                !evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: whole qty passes"
+            );
+
+            let mut frac = req.clone();
+            frac.qty = Some("1.5".to_string());
+            assert!(
+                evaluate(&frac, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: fractional qty refused"
+            );
+
+            let mut dollars = req.clone();
+            dollars.qty = None;
+            dollars.notional = Some("500".to_string());
+            assert!(
+                evaluate(&dollars, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: notional refused"
+            );
+        }
+        // oco/otoco are advanced too.
+        for class in ["oco", "otoco"] {
+            let mut req = market_buy();
+            req.order_class = class.to_string();
+            req.qty = Some("1.5".to_string());
+            assert!(
+                evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}"
+            );
+        }
+        // A simple order may be fractional or notional, whether the class is
+        // left empty or sent explicitly as "simple" (review of F-18).
+        for class in ["", "simple"] {
+            let mut frac = market_buy();
+            frac.order_class = class.to_string();
+            frac.qty = Some("1.5".to_string());
+            let mut dollars = market_buy();
+            dollars.order_class = class.to_string();
+            dollars.qty = None;
+            dollars.notional = Some("500".to_string());
+            for req in [frac, dollars] {
+                assert!(
+                    !evaluate(&req, &ctx(), &registry())
+                        .codes()
+                        .contains(&ViolationCode::FractionalOrderClass),
+                    "{class:?}: {req:?}"
+                );
+            }
+        }
+    }
+
+    /// F-18 review: an advanced class on crypto is refused for being crypto,
+    /// not for its size, so the message cannot lead to a whole-unit retry the
+    /// broker also refuses.
+    #[test]
+    fn an_order_class_on_crypto_is_refused_as_crypto() {
+        let mut req = market_buy();
+        req.instrument_id = "BTC-USD.X".to_string();
+        req.order_class = "bracket".to_string();
+        req.qty = Some("1".to_string());
+        req.take_profit = Some(TakeProfit {
+            limit_price: "120".to_string(),
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "90".to_string(),
+            limit_price: None,
+        });
+        let codes = evaluate(&req, &ctx(), &registry()).codes();
+        assert!(
+            codes.contains(&ViolationCode::CryptoOrderClass),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.contains(&ViolationCode::FractionalOrderClass),
+            "{codes:?}"
+        );
+    }
+
     // LESSONS §2: a plain-stop bracket leg (stop_loss with a null limit) must be
     // accepted, never crash or reject.
     #[test]
@@ -1162,6 +1360,207 @@ mod tests {
         let codes = evaluate(&req, &context, &registry()).codes();
         assert!(!codes.contains(&ViolationCode::UnpricedSize));
         assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    // ---- the size cap's reference price (BACKLOG F-30) ----
+
+    fn quoted(bid: &str, ask: &str) -> MarketContext {
+        let mut c = ctx();
+        c.quote = Some(Touch {
+            bid: Decimal::from_str(bid).unwrap(),
+            ask: Decimal::from_str(ask).unwrap(),
+            ts_ns: 1_000,
+        });
+        c
+    }
+
+    fn priced_at(req: &OrderRequest, c: &MarketContext) -> Option<Decimal> {
+        reference_price(req, c)
+    }
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn a_market_order_is_priced_at_the_quotes_higher_side() {
+        assert_eq!(priced_at(&market_buy(), &ctx()), Some(d("101")));
+        assert_eq!(priced_at(&market_sell(), &ctx()), Some(d("101")));
+        // A crossed book: the bid is the higher side.
+        assert_eq!(
+            priced_at(&market_buy(), &quoted("102", "101")),
+            Some(d("102"))
+        );
+    }
+
+    /// The captured IEX frame: a stub bid no longer halves the estimate, for a
+    /// buy or a sell.
+    #[test]
+    fn a_stub_bid_never_lowers_the_estimate() {
+        let c = quoted("0.01", "335.99");
+        assert_eq!(priced_at(&market_buy(), &c), Some(d("335.99")));
+        assert_eq!(priced_at(&market_sell(), &c), Some(d("335.99")));
+    }
+
+    /// A one-sided quote's only side may be the stub: a 0.01 bid with no ask
+    /// would check a buy of a million shares at 10,000. It is not a price, so
+    /// the order fails closed, or is bounded by the qty cap; a stop order
+    /// falls back to its stop as with no quote. Both sides zero used to
+    /// estimate 0 and pass as enforced.
+    #[test]
+    fn a_quote_that_is_not_two_sided_is_not_a_price() {
+        for (bid, ask) in [("0.01", "0"), ("0", "50"), ("0", "0")] {
+            let mut c = quoted(bid, ask);
+            assert_eq!(priced_at(&market_buy(), &c), None, "{bid}/{ask}");
+            assert_eq!(priced_at(&market_sell(), &c), None, "{bid}/{ask}");
+            let mut stop = market_sell();
+            stop.order_type = "stop".into();
+            stop.stop_price = Some("45".into());
+            assert_eq!(priced_at(&stop, &c), Some(d("45")), "{bid}/{ask}");
+            c.limits.max_qty = None;
+            let mut huge = market_buy();
+            huge.qty = Some("1000000".into());
+            assert!(
+                evaluate(&huge, &c, &registry())
+                    .codes()
+                    .contains(&ViolationCode::UnpricedSize),
+                "{bid}/{ask}"
+            );
+            c.limits.max_qty = Some(Decimal::from(10_000));
+            assert_eq!(evaluate(&market_buy(), &c, &registry()), Decision::Accept);
+        }
+    }
+
+    #[test]
+    fn a_stop_is_raised_to_its_stop_price_and_a_limit_still_wins() {
+        let mut buy_stop = market_buy();
+        buy_stop.order_type = "stop".into();
+        buy_stop.stop_price = Some("120".into());
+        assert_eq!(priced_at(&buy_stop, &ctx()), Some(d("120")));
+        let mut sell_stop = market_sell();
+        sell_stop.order_type = "stop".into();
+        sell_stop.stop_price = Some("90".into());
+        assert_eq!(priced_at(&sell_stop, &ctx()), Some(d("101")));
+        // No quote: the stop alone, as before.
+        let mut bare = ctx();
+        bare.quote = None;
+        assert_eq!(priced_at(&sell_stop, &bare), Some(d("90")));
+        let mut stop_limit = buy_stop.clone();
+        stop_limit.order_type = "stop_limit".into();
+        stop_limit.limit_price = Some("121".into());
+        assert_eq!(priced_at(&stop_limit, &ctx()), Some(d("121")));
+        let mut limit = market_buy();
+        limit.order_type = "limit".into();
+        limit.limit_price = Some("99".into());
+        assert_eq!(priced_at(&limit, &quoted("0.01", "335.99")), Some(d("99")));
+    }
+
+    // ---- a sell's limit is raised to the market (BACKLOG F-32) ----
+
+    fn sell_limit(px: &str) -> OrderRequest {
+        let mut r = market_sell();
+        r.order_type = "limit".into();
+        r.limit_price = Some(px.into());
+        r
+    }
+
+    #[test]
+    fn a_sell_limit_below_the_market_is_priced_at_the_market() {
+        assert_eq!(priced_at(&sell_limit("0.01"), &ctx()), Some(d("101")));
+        assert_eq!(priced_at(&sell_limit("100.5"), &ctx()), Some(d("101")));
+        // Above the market, the limit is the bound.
+        assert_eq!(priced_at(&sell_limit("150"), &ctx()), Some(d("150")));
+        let mut stop_limit = sell_limit("90");
+        stop_limit.order_type = "stop_limit".into();
+        stop_limit.stop_price = Some("95".into());
+        assert_eq!(priced_at(&stop_limit, &ctx()), Some(d("101")));
+    }
+
+    /// A buy pays at most its limit: unchanged, below or above the market.
+    #[test]
+    fn a_buy_limit_is_still_priced_at_its_limit() {
+        let mut buy = sell_limit("99");
+        buy.side = "buy".into();
+        assert_eq!(priced_at(&buy, &ctx()), Some(d("99")));
+        buy.limit_price = Some("150".into());
+        assert_eq!(priced_at(&buy, &ctx()), Some(d("150")));
+    }
+
+    /// With no two-sided quote there is no market to raise it to: the limit
+    /// stands, rather than refusing every resting sell limit on a failed read.
+    #[test]
+    fn a_sell_limit_without_a_two_sided_quote_keeps_its_limit() {
+        let mut bare = ctx();
+        bare.quote = None;
+        assert_eq!(priced_at(&sell_limit("0.01"), &bare), Some(d("0.01")));
+        assert_eq!(
+            priced_at(&sell_limit("0.01"), &quoted("0", "101")),
+            Some(d("0.01"))
+        );
+    }
+
+    /// A stray limit price on a market or stop order is not a price: the order
+    /// trades at the market or past its stop, so a market buy carrying
+    /// `limit_price: 0.01` is priced at the quote, not at 0.01.
+    #[test]
+    fn a_stray_limit_price_on_a_market_or_stop_order_is_ignored() {
+        let mut market = market_buy();
+        market.limit_price = Some("0.01".into());
+        assert_eq!(priced_at(&market, &ctx()), Some(d("101")));
+        let mut stop = market.clone();
+        stop.order_type = "stop".into();
+        stop.stop_price = Some("120".into());
+        assert_eq!(priced_at(&stop, &ctx()), Some(d("120")));
+        let mut bare = ctx();
+        bare.quote = None;
+        bare.limits.max_qty = None;
+        assert_eq!(priced_at(&market, &bare), None);
+        assert!(evaluate(&market, &bare, &registry())
+            .codes()
+            .contains(&ViolationCode::UnpricedSize));
+    }
+
+    /// The reach: after the close `marketability` is skipped, so only the size
+    /// cap stands between a deep sell limit and the open.
+    #[test]
+    fn a_deep_sell_limit_after_the_close_is_refused_at_the_market() {
+        let mut c = ctx();
+        c.market_open = false;
+        c.limits.max_notional = Decimal::from(25_000);
+        c.limits.max_qty = None;
+        let mut req = sell_limit("0.01");
+        req.qty = Some("1000000".into());
+        let Decision::Reject(violations) = evaluate(&req, &c, &registry()) else {
+            panic!("a million at 101 is over 25,000");
+        };
+        let v = violations
+            .iter()
+            .find(|v| v.code == ViolationCode::ExceedsNotional)
+            .expect("exceeds_notional");
+        assert_eq!(
+            v.message,
+            "estimated notional 101000000 (1000000 at 101) exceeds max 25000"
+        );
+    }
+
+    /// A refusal names the quantity and the price it judged.
+    #[test]
+    fn an_over_cap_estimate_names_its_price() {
+        let mut c = quoted("0.01", "335.99");
+        c.limits.max_notional = Decimal::from(25_000);
+        let mut req = market_buy();
+        req.qty = Some("100".into());
+        let Decision::Reject(violations) = evaluate(&req, &c, &registry()) else {
+            panic!("100 at 335.99 is over 25,000");
+        };
+        let v = violations
+            .iter()
+            .find(|v| v.code == ViolationCode::ExceedsNotional)
+            .expect("exceeds_notional");
+        assert_eq!(
+            v.message,
+            "estimated notional 33599.00 (100 at 335.99) exceeds max 25000"
+        );
     }
 
     fn oversized_emergency_close() -> OrderRequest {
@@ -1506,6 +1905,72 @@ mod tests {
             let mut req = market_buy();
             req.qty = Some(qty.to_string());
             prop_assert_eq!(evaluate(&req, &ctx(), &registry()), Decision::Accept);
+        }
+
+        // F-30: with no limit, a two-sided quote prices a market order at no
+        // less than either side (so never below the mid), and the notional
+        // cap fires exactly when qty × max(bid, ask) is over it. A quote with
+        // a side at zero is no price: with no qty cap the order fails closed.
+        // Zero sides are drawn often (1 in 8) so both branches are exercised.
+        #[test]
+        fn the_size_cap_judges_the_quotes_higher_side(
+            qty in 1u32..10_000,
+            bid_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
+            ask_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
+            cap in 1u32..5_000_000,
+            sell in any::<bool>(),
+        ) {
+            let (bid, ask) = (Decimal::new(bid_cents.into(), 2), Decimal::new(ask_cents.into(), 2));
+            let mut c = ctx();
+            c.quote = Some(Touch { bid, ask, ts_ns: 1_000 });
+            c.limits.max_notional = Decimal::from(cap);
+            c.limits.max_qty = None;
+            let mut req = if sell { market_sell() } else { market_buy() };
+            req.qty = Some(qty.to_string());
+            let codes = evaluate(&req, &c, &registry()).codes();
+            if bid_cents > 0 && ask_cents > 0 {
+                let px = reference_price(&req, &c).unwrap();
+                prop_assert!(px >= bid && px >= ask);
+                prop_assert!(px >= (bid + ask) / Decimal::TWO);
+                let over = Decimal::from(qty) * bid.max(ask) > Decimal::from(cap);
+                prop_assert_eq!(codes.contains(&ViolationCode::ExceedsNotional), over);
+                prop_assert!(!codes.contains(&ViolationCode::UnpricedSize));
+            } else {
+                prop_assert_eq!(reference_price(&req, &c), None);
+                prop_assert!(codes.contains(&ViolationCode::UnpricedSize));
+                prop_assert!(!codes.contains(&ViolationCode::ExceedsNotional));
+            }
+        }
+
+        // F-32: a sell limit is never sized below its limit or either side of
+        // a two-sided quote; a buy limit is sized at exactly its limit; with a
+        // quote that is not two-sided, any limit stands alone. A stop-limit's
+        // stop is drawn on its own, so a lower stop can never pull it down.
+        #[test]
+        fn a_limit_is_raised_to_the_market_for_a_sell_only(
+            limit_cents in 1u32..2_000_000,
+            stop_cents in 1u32..2_000_000,
+            bid_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
+            ask_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
+            stop_limit in any::<bool>(),
+        ) {
+            let cents = |c: u32| Decimal::new(c.into(), 2);
+            let (limit, bid, ask) = (cents(limit_cents), cents(bid_cents), cents(ask_cents));
+            let mut c = ctx();
+            c.quote = Some(Touch { bid, ask, ts_ns: 1_000 });
+            let mut req = market_sell();
+            req.order_type = if stop_limit { "stop_limit" } else { "limit" }.into();
+            req.limit_price = Some(limit.to_string());
+            req.stop_price = stop_limit.then(|| cents(stop_cents).to_string());
+            let two_sided = bid_cents > 0 && ask_cents > 0;
+            let sell = reference_price(&req, &c).unwrap();
+            if two_sided {
+                prop_assert_eq!(sell, limit.max(bid).max(ask));
+            } else {
+                prop_assert_eq!(sell, limit);
+            }
+            req.side = "buy".into();
+            prop_assert_eq!(reference_price(&req, &c), Some(limit));
         }
 
         // Determinism: the same input yields the same decision.

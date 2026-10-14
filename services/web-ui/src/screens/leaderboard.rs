@@ -16,7 +16,7 @@
 use dioxus::prelude::*;
 
 use crate::api::{leaderboard, LeaderboardEntry};
-use crate::components::{rank_row_class, NavHeader};
+use crate::components::rank_row_class;
 
 /// How a metric cell renders when the value is absent (no backtest).
 pub fn metric_cell(v: &Option<String>) -> String {
@@ -48,10 +48,9 @@ pub fn Leaderboard() -> Element {
     let board = use_resource(leaderboard);
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-5xl p-6",
-                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Confidence leaderboard" }
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Confidence leaderboard" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Strategies ranked by a composite of recomputed backtest metrics. Strategies with no backtest yet are listed unranked."
                 }
@@ -76,18 +75,18 @@ pub fn Leaderboard() -> Element {
 #[component]
 fn LeaderboardTable(entries: Vec<LeaderboardEntry>) -> Element {
     rsx! {
-        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+        div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                thead { class: "bg-slate-100 text-xs font-medium text-slate-500",
                     tr {
-                        th { class: "px-4 py-2", "Rank" }
-                        th { class: "px-4 py-2", "Strategy" }
-                        th { class: "px-4 py-2", "Score" }
-                        th { class: "px-4 py-2", "Sharpe" }
-                        th { class: "px-4 py-2", "Return %" }
-                        th { class: "px-4 py-2", "Max DD %" }
-                        th { class: "px-4 py-2", "Trades" }
-                        th { class: "px-4 py-2", "Realized P&L" }
+                        th { class: "px-4 py-2", scope: "col", "Rank" }
+                        th { class: "px-4 py-2", scope: "col", "Strategy" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Score" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Sharpe" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Return %" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Max DD %" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Trades" }
+                        th { class: "px-4 py-2 text-right", scope: "col", "Realized P&L" }
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
@@ -102,13 +101,16 @@ fn LeaderboardTable(entries: Vec<LeaderboardEntry>) -> Element {
                             rsx! {
                                 tr { key: "{entry.id}", class: rank_row_class(entry.rank),
                                     td { class: "px-4 py-2 font-mono", "{rank_text}" }
-                                    td { class: "px-4 py-2", "{entry.id}" }
-                                    td { class: "px-4 py-2", "{score_text}" }
-                                    td { class: "px-4 py-2", "{sharpe_text}" }
-                                    td { class: "px-4 py-2", "{return_text}" }
-                                    td { class: "px-4 py-2", "{drawdown_text}" }
-                                    td { class: "px-4 py-2", "{trades_text}" }
-                                    td { class: "px-4 py-2 font-mono", "{entry.realized_pnl}" }
+                                    td { class: "px-4 py-2",
+                                        // UI review: leaderboard ids now open the strategy.
+                                        Link { to: crate::app::Route::StrategyDetail { id: entry.id.clone() }, class: "text-brand-strong hover:underline", "{entry.id}" }
+                                    }
+                                    td { class: "px-4 py-2 text-right font-mono", "{score_text}" }
+                                    td { class: "px-4 py-2 text-right font-mono", "{sharpe_text}" }
+                                    td { class: "px-4 py-2 text-right font-mono", "{return_text}" }
+                                    td { class: "px-4 py-2 text-right font-mono", "{drawdown_text}" }
+                                    td { class: "px-4 py-2 text-right font-mono", "{trades_text}" }
+                                    td { class: "px-4 py-2 text-right font-mono font-semibold {crate::components::account_panel::tone_from_wire(&entry.realized_pnl)}", "{entry.realized_pnl}" }
                                 }
                             }
                         }

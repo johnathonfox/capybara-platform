@@ -25,6 +25,7 @@ use crate::risk::context::{MarketContext, RiskLimits};
 use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
 use crate::risk::validate::evaluate;
+use crate::submit::gap_gate::{GateOutcome, GateUnknown};
 use crate::submit::{
     alpaca::TradingClient, client_id, close, context, db, order, quote_cache, reject,
 };
@@ -93,23 +94,139 @@ pub fn router(state: SubmitState) -> Router {
         )
         .route("/positions", get(positions))
         .route("/positions/ledger", get(ledger_positions))
+        // Gap #1. Its own cache, built here so no `SubmitState` literal
+        // changes; static path, no clash with `/positions/{id}/...`.
+        .route(
+            "/positions/protection",
+            get(crate::submit::protection_view::position_protection).layer(axum::Extension(
+                std::sync::Arc::new(crate::submit::protection_view::ProtectionCache::new(
+                    crate::submit::protection_view::ProtectionViewConfig::from_env(),
+                )),
+            )),
+        )
         .route("/account/equity", get(account_equity))
+        .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))
         .route("/account/pnl", get(account_pnl))
+        // The ticket's quote strip: the risk engine's own touch, cached and
+        // shared (`submit::quote_view`). Humans only: no bot reads it.
+        .merge(
+            Router::new()
+                .route(
+                    "/market/quote/{instrument_id}",
+                    get(crate::submit::quote_view::market_quote),
+                )
+                .layer(axum::Extension(std::sync::Arc::new(
+                    crate::submit::quote_view::QuoteViewCache::new(
+                        crate::submit::quote_view::QuoteViewConfig::from_env(),
+                    ),
+                )))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
+        // The ticket's suggested bracket levels (`submit::levels`): daily
+        // bars, one paced read per symbol per session phase. Humans only.
+        // LEVELS_* are read here, at boot; a bad value stops core-api
+        // starting rather than suggesting levels from a typo.
+        .merge(
+            Router::new()
+                .route(
+                    "/market/levels/{instrument_id}",
+                    get(crate::submit::levels::market_levels),
+                )
+                .layer(axum::Extension(std::sync::Arc::new(
+                    crate::submit::levels::LevelsState::new(
+                        crate::submit::levels::LevelsConfig::from_env()
+                            .unwrap_or_else(|e| panic!("{e}")),
+                    ),
+                )))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
+        // Gap #20, part 1: read-only overnight-gap visibility.
+        .route(
+            "/risk/overnight-gap/stats",
+            get(crate::submit::gap_check::overnight_gap_stats),
+        )
+        .route(
+            "/risk/overnight-gap/positions",
+            get(crate::submit::gap_check::overnight_gap_positions),
+        )
+        // Gap #11: one paced broker read, on demand, humans only (the
+        // service token never asks). The list itself is pool-only, mounted
+        // outside the arm (`submissions::router`).
+        .merge(
+            Router::new()
+                .route(
+                    "/orders/submissions/{client_order_id}/broker",
+                    get(crate::submit::submissions::broker_lookup),
+                )
+                .layer(axum::Extension(
+                    crate::submit::submissions::SubmissionSettle(
+                        crate::submit::submissions::settle_or_default(),
+                    ),
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
         .with_state(state)
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// One broker position for `GET /positions`. The account-wide broker truth
+/// (principle 9).
+///
+/// The valuation fields (gap #25) are the broker's own figures at its own last
+/// price, as decimal strings with the broker's scale. Each is JSON `null` when
+/// the broker omits it, never `"0"`. They are additive, and bot-runtime and
+/// idea-scout read only the first three fields.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct PositionView {
     pub instrument_id: String,
     pub qty: String,
     pub avg_price: String,
+    /// `long`, `short`, or the broker's newer token.
+    pub side: Option<String>,
+    pub market_value: Option<String>,
+    pub cost_basis: Option<String>,
+    pub unrealized_pl: Option<String>,
+    /// A fraction of cost basis, as the broker sends it.
+    pub unrealized_plpc: Option<String>,
+    pub current_price: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct EquityView {
     pub equity: String,
     pub last_equity: String,
+}
+
+/// `GET /account/summary` (gap #24): whether the broker will let this
+/// account trade, and what it can spend. Money as decimal strings with the
+/// broker's scale; optional broker fields are JSON `null` when absent, never
+/// zero or false. Account-wide (principle 9).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AccountSummaryView {
+    pub status: String,
+    pub crypto_status: Option<String>,
+    pub currency: Option<String>,
+    pub equity: String,
+    pub last_equity: String,
+    pub cash: String,
+    pub buying_power: String,
+    pub regt_buying_power: Option<String>,
+    pub daytrading_buying_power: Option<String>,
+    pub non_marginable_buying_power: Option<String>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    pub pattern_day_trader: Option<bool>,
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
 }
 
 /// One instrument's net position **as the Postgres ledger computes it** —
@@ -199,34 +316,79 @@ pub(crate) fn map_ledger_positions(rows: Vec<(String, Decimal)>) -> Vec<LedgerPo
         .collect()
 }
 
+/// [`map_positions_reporting`]'s rows alone, for the tests.
+#[cfg(test)]
+pub(crate) fn map_positions(
+    raw: Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )>,
+    registry: &Registry,
+) -> Vec<PositionView> {
+    map_positions_reporting(raw, registry).0
+}
+
+/// The response header naming the broker symbols `GET /positions` left out
+/// (gap #25): comma-separated, empty when none. A header rather than a body
+/// field, so the array bot-runtime and idea-scout parse is unchanged. It lets
+/// an account-wide total say it is incomplete instead of quietly being so.
+pub const UNMAPPED_HEADER: &str = "x-positions-unmapped";
+
 /// Map broker-truth positions to the wire view, resolving each Alpaca symbol
 /// to its canonical instrument id and re-validating qty/avg_price are real
 /// decimals (LESSONS: parse to decimals at the boundary). An unmapped symbol
 /// or a non-decimal field is skipped (logged + metered), never fails the
 /// whole batch — the same resilient-per-element posture as
-/// `alpaca::parse_cancel_all`.
-pub(crate) fn map_positions(
-    raw: Vec<crate::submit::alpaca::BrokerPosition>,
+/// `alpaca::parse_cancel_all`. The skipped broker symbols are returned too,
+/// for [`UNMAPPED_HEADER`].
+pub(crate) fn map_positions_reporting(
+    raw: Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )>,
     registry: &Registry,
-) -> Vec<PositionView> {
-    raw.into_iter()
-        .filter_map(|p| {
-            let Some(instrument_id) =
-                registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
-            else {
-                tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
-                metrics::counter!("bot_positions_unmapped_total").increment(1);
-                return None;
-            };
-            let qty = Decimal::from_str(&p.qty).ok()?;
-            let avg_price = Decimal::from_str(&p.avg_entry_price).ok()?;
-            Some(PositionView {
-                instrument_id: instrument_id.to_string(),
-                qty: qty.to_string(),
-                avg_price: avg_price.to_string(),
-            })
+) -> (Vec<PositionView>, Vec<String>) {
+    let mut skipped = Vec::new();
+    let views = raw
+        .into_iter()
+        .filter_map(|(p, v)| {
+            let symbol = p.symbol.clone();
+            let view = map_one(p, v, registry);
+            if view.is_none() {
+                skipped.push(symbol);
+            }
+            view
         })
-        .collect()
+        .collect();
+    (views, skipped)
+}
+
+fn map_one(
+    p: crate::submit::alpaca::BrokerPosition,
+    v: crate::submit::alpaca::BrokerPositionValuation,
+    registry: &Registry,
+) -> Option<PositionView> {
+    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
+    let Some(instrument_id) =
+        registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
+    else {
+        tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
+        metrics::counter!("bot_positions_unmapped_total").increment(1);
+        return None;
+    };
+    let qty = Decimal::from_str(&p.qty).ok()?;
+    let avg_price = Decimal::from_str(&p.avg_entry_price).ok()?;
+    Some(PositionView {
+        instrument_id: instrument_id.to_string(),
+        qty: qty.to_string(),
+        avg_price: avg_price.to_string(),
+        side: v.side,
+        market_value: opt(v.market_value),
+        cost_basis: opt(v.cost_basis),
+        unrealized_pl: opt(v.unrealized_pl),
+        unrealized_plpc: opt(v.unrealized_plpc),
+        current_price: opt(v.current_price),
+    })
 }
 
 /// Validate + normalize the account snapshot's decimal fields. `None` on a
@@ -241,9 +403,56 @@ pub(crate) fn map_equity(acct: crate::submit::alpaca::BrokerAccount) -> Option<E
     })
 }
 
+/// Total: the SDK has already refused a non-decimal money field, so a bad
+/// frame fails the whole `get_account_summary` call instead of reaching here.
+pub(crate) fn map_account_summary(
+    s: crate::submit::alpaca::BrokerAccountSummary,
+) -> AccountSummaryView {
+    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
+    AccountSummaryView {
+        status: s.status,
+        crypto_status: s.crypto_status,
+        currency: s.currency,
+        equity: s.equity.to_string(),
+        last_equity: s.last_equity.to_string(),
+        cash: s.cash.to_string(),
+        buying_power: s.buying_power.to_string(),
+        regt_buying_power: opt(s.regt_buying_power),
+        daytrading_buying_power: opt(s.daytrading_buying_power),
+        non_marginable_buying_power: opt(s.non_marginable_buying_power),
+        multiplier: s.multiplier,
+        shorting_enabled: s.shorting_enabled,
+        pattern_day_trader: s.pattern_day_trader,
+        daytrade_count: s.daytrade_count,
+        trading_blocked: s.trading_blocked,
+        account_blocked: s.account_blocked,
+        transfers_blocked: s.transfers_blocked,
+        trade_suspended_by_user: s.trade_suspended_by_user,
+    }
+}
+
 async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
-    match st.client.list_positions().await {
-        Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
+    match st.client.list_positions_valued().await {
+        Ok(raw) => {
+            let (views, skipped) = map_positions_reporting(raw, &st.registry);
+            let mut resp = (StatusCode::OK, Json(views)).into_response();
+            // Broker symbols are [A-Z0-9./]; anything a header cannot carry
+            // still counts, as "?".
+            let names: Vec<&str> = skipped
+                .iter()
+                .map(|s| {
+                    if s.bytes().all(|b| b.is_ascii_graphic() && b != b',') {
+                        s.as_str()
+                    } else {
+                        "?"
+                    }
+                })
+                .collect();
+            if let Ok(v) = axum::http::HeaderValue::from_str(&names.join(",")) {
+                resp.headers_mut().insert(UNMAPPED_HEADER, v);
+            }
+            resp
+        }
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("list_positions: {e}")),
     }
 }
@@ -273,6 +482,15 @@ async fn account_equity(State(st): State<SubmitState>) -> axum::response::Respon
                 "get_account: non-decimal equity fields".into(),
             ),
         },
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
+    }
+}
+
+/// `GET /account/summary` — see [`AccountSummaryView`]. A broker failure is a
+/// 502, never zeros or "not blocked".
+async fn account_summary(State(st): State<SubmitState>) -> axum::response::Response {
+    match st.client.get_account_summary().await {
+        Ok(s) => (StatusCode::OK, Json(map_account_summary(s))).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
     }
 }
@@ -431,8 +649,15 @@ async fn cancel_orders_for_instrument(
 /// submission idempotent (`submit::client_id`); a malformed one is rejected
 /// up front rather than silently replaced by a server-minted id, because a
 /// caller that believes it holds the key would otherwise never be able to
-/// replay safely. `close_position` and the admin flatten path deliberately
-/// keep passing `None` — they have no caller to mint a key for them.
+/// replay safely. `close_position` takes an optional key the same way and
+/// answers a replay by the same rule ([`replay_answer`]); the admin flatten
+/// path deliberately keeps passing `None` — it has no caller to mint a key.
+///
+/// Every refusal a request can earn on its own terms runs before the
+/// overnight gap gate, which reads the account and a quote and counts what
+/// it finds (`F-22`); the numbered steps in the body give the order. A
+/// same-key replay of a row that is not `failed` is answered from that row
+/// before all of them, with no broker read and no counter.
 async fn place(
     State(st): State<SubmitState>,
     user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
@@ -458,12 +683,12 @@ async fn place(
         );
     }
 
-    // Validated BEFORE the gap check below, which reads the account, queries
-    // twice, and logs or counts what it finds. On 2026-09-11 an operator order
-    // with a malformed key logged "exceeds the overnight gap budget; allowed"
-    // and was then rejected here, so the warning counted an order that never
-    // went anywhere. A request that is already dead must not reach anything
-    // that records it.
+    // Validated BEFORE the gap check below, which reads the account and a
+    // quote, queries twice, and logs or counts what it finds. On 2026-09-11
+    // an operator order with a malformed key logged "exceeds the overnight
+    // gap budget; allowed" and was then rejected here, so the warning counted
+    // an order that never went anywhere. A request that is already dead must
+    // not reach anything that records it.
     let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
@@ -481,77 +706,40 @@ async fn place(
         );
     }
 
-    // Overnight gap budget (F-11). Sits beside the extended_hours check and on
-    // the same principle: this reads the AUTHENTICATED PRINCIPAL, not
-    // `strategy_id`, because strategy_id is wire-settable metadata a bot could
-    // simply omit. The risk engine judges the order; this judges the caller.
-    //
-    // A bot is refused. The operator is warned and allowed through: they can see
-    // the figures and decide, which a bot cannot.
-    //
-    // Unknown is NOT a refusal. Failing closed would block every instrument the
-    // stats job has not measured yet, and all crypto. It is allowed and
-    // counted -- never silently.
-    let gap_verdict = overnight_gap_verdict(&st, &req).await;
-    if let crate::risk::overnight_gap::GapVerdict::Breach(b)
-    | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = &gap_verdict
-    {
-        // #106: a short priced on the downside tail because its row predates
-        // `p99_gap_pct`. Still checked, but on the wrong tail -- counted so a
-        // stats job that was never rerun shows up rather than persisting.
-        if b.tail == crate::risk::overnight_gap::GapTail::DownsideStandInForShort {
-            metrics::counter!(
-                "overnight_gap_degraded",
-                "reason" => "short_priced_on_downside_tail",
-            )
-            .increment(1);
-        }
-    }
-    match gap_verdict {
-        crate::risk::overnight_gap::GapVerdict::Breach(b) => {
-            if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
-                return err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!(
-                        "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
-                         gap risk of {} against a daily-loss budget of {}",
-                        req.qty.as_deref().unwrap_or("?"),
-                        req.instrument_id,
-                        b.worst_case,
-                        b.budget
-                    ),
-                );
-            }
-            tracing::warn!(
-                instrument_id = %req.instrument_id,
-                worst_case = %b.worst_case,
-                budget = %b.budget,
-                "operator order exceeds the overnight gap budget; allowed"
-            );
-        }
-        crate::risk::overnight_gap::GapVerdict::Unknown(reason) => {
-            // If the stats job stops, every instrument decays to Unknown and the
-            // cap silently stops applying to everything. This counter is how
-            // that becomes visible rather than becoming the new normal.
-            metrics::counter!(
-                "overnight_gap_unknown",
-                "reason" => format!("{reason:?}"),
-            )
-            .increment(1);
-        }
-        crate::risk::overnight_gap::GapVerdict::WithinBudget(_)
-        | crate::risk::overnight_gap::GapVerdict::NotApplicable => {}
+    // A same-key replay is answered from its stored row HERE, as
+    // `write_ahead`'s `Duplicate` arm would answer it, and before anything
+    // below reads the broker or counts: nothing below can change a stored
+    // row, so nothing below should spend on it. It matters most to the gap
+    // gate, which adds the order's quantity to the ledger: a placed order's
+    // fill is already IN the ledger, so the gate would count it twice and
+    // could refuse (and count as refused) an order that was placed and
+    // filled. A `failed` row is a real retry (#82): nothing was placed, so it
+    // falls through to every check and to `reclaim_failed`. A read error
+    // falls through too; `write_ahead` still deduplicates. A new key finds
+    // no row, so its refusals keep the order below, for every principal.
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+        return replayed;
     }
 
+    // The order of what follows (F-22). Every check that can refuse a request
+    // on its own terms runs BEFORE the overnight gap gate, which reads the
+    // account and a quote and counts what it finds: a request that is already
+    // dead must not reach anything that records it (the 2026-09-11 lesson
+    // above, carried to every refusal).
+    //
+    // 1. The extended-session conversion first, so a converted entry is
+    //    priced at the limit it is actually sent with. Its counter counts
+    //    conversions, not placements.
     let req = route_entry_to_extended_session(&st, req, &user).await;
 
-    // #90: a bot's MARKET entry that could not become an extended-session limit
-    // must not be forwarded while the regular session is shut. The broker
-    // accepts it and queues it; it fills at the next open, hours later, on a
-    // decision made from yesterday's last bar — and a GTC entry keeps it alive
-    // past any session. Refused, not rewritten: the bot's decision is stale,
-    // and there is no shape of it worth placing. A human's un-ticked market
-    // order still queues, because the ticket asked them.
+    // 2. #90: a bot's MARKET entry that could not become an extended-session
+    //    limit must not be forwarded while the regular session is shut. The
+    //    broker accepts it and queues it; it fills at the next open, hours
+    //    later, on a decision made from yesterday's last bar — and a GTC entry
+    //    keeps it alive past any session. Refused, not rewritten: the bot's
+    //    decision is stale, and there is no shape of it worth placing. A
+    //    human's un-ticked market order still queues, because the ticket
+    //    asked them.
     if is_service(&user) {
         if let Some(inst) = st.registry.instrument(&req.instrument_id) {
             let asset_class = inst.asset_class;
@@ -572,7 +760,139 @@ async fn place(
             }
         }
     }
-    submit_order(&st, req, supplied_id).await
+
+    // 3. The refusals `submit_order` would make before writing anything: an
+    //    orphan strategy_version and an unusable protective_stop_px.
+    if let Some((code, message)) = pre_submit_refusal(&req, &st.registry) {
+        return err(code, message);
+    }
+
+    // 4. Overnight gap budget (F-11, F-22). Sits beside the extended_hours
+    //    check and on the same principle: this reads the AUTHENTICATED
+    //    PRINCIPAL, not `strategy_id`, because strategy_id is wire-settable
+    //    metadata a bot could simply omit. The risk engine judges the order;
+    //    this judges the caller.
+    //
+    //    A bot (or no principal) is refused. The operator is warned and
+    //    allowed through: they can see the figures and decide, which a bot
+    //    cannot.
+    //
+    //    An order that REDUCES the position (`gap_gate::reduces`: smaller, on
+    //    the same side or flat) is allowed from every principal, warned and
+    //    counted (F-28). Its verdict is about the remainder, which can still
+    //    breach, but refusing it would keep the larger position. A flip is
+    //    not a reduction.
+    //
+    //    Unknown is NOT a refusal. Failing closed would block every instrument
+    //    the stats job has not measured yet. It is allowed and counted by
+    //    reason -- never silently (operator, 2026-10-10).
+    let (gate, prefetched) = overnight_gap_gate(&st, &req).await;
+    match &gate {
+        GateOutcome::Verdict {
+            verdict,
+            price,
+            source,
+            reduces,
+        } => {
+            metrics::counter!("overnight_gap_priced_total", "source" => source.as_str())
+                .increment(1);
+            if let crate::risk::overnight_gap::GapVerdict::Breach(b)
+            | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = verdict
+            {
+                // #106: a short priced on the downside tail because its row
+                // predates `p99_gap_pct`. Still checked, but on the wrong
+                // tail -- counted so a stats job that was never rerun shows
+                // up rather than persisting.
+                if b.tail == crate::risk::overnight_gap::GapTail::DownsideStandInForShort {
+                    metrics::counter!(
+                        "overnight_gap_degraded",
+                        "reason" => "short_priced_on_downside_tail",
+                    )
+                    .increment(1);
+                }
+            }
+            if let crate::risk::overnight_gap::GapVerdict::Breach(b) = verdict {
+                if *reduces {
+                    metrics::counter!(
+                        "overnight_gap_breach_allowed_total",
+                        "reason" => "reduces_position",
+                    )
+                    .increment(1);
+                    tracing::warn!(
+                        instrument_id = %req.instrument_id,
+                        side = %req.side,
+                        qty = req.qty.as_deref().unwrap_or("?"),
+                        worst_case = %b.worst_case,
+                        budget = %b.budget,
+                        price = %price,
+                        price_source = source.as_str(),
+                        "order reduces a position already over the overnight gap budget; allowed"
+                    );
+                } else if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
+                    metrics::counter!("overnight_gap_refused_total", "reason" => "Breach")
+                        .increment(1);
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
+                             gap risk of {} against a daily-loss budget of {}, priced at {} ({})",
+                            req.qty.as_deref().unwrap_or("?"),
+                            req.instrument_id,
+                            b.worst_case,
+                            b.budget,
+                            price,
+                            source.as_str()
+                        ),
+                    );
+                } else {
+                    tracing::warn!(
+                        instrument_id = %req.instrument_id,
+                        worst_case = %b.worst_case,
+                        budget = %b.budget,
+                        price = %price,
+                        price_source = source.as_str(),
+                        "operator order exceeds the overnight gap budget; allowed"
+                    );
+                }
+            }
+        }
+        GateOutcome::Unknown(why) => {
+            // If the stats job stops, every instrument decays to Unknown and
+            // the cap silently stops applying to everything. This counter is
+            // how that becomes visible rather than becoming the new normal.
+            metrics::counter!("overnight_gap_unknown", "reason" => why.label()).increment(1);
+        }
+        GateOutcome::NotApplicable => {}
+    }
+
+    // 5. Write-ahead, context (reusing the gate's quote), risk, submit.
+    submit_order_with(&st, req, supplied_id, prefetched).await
+}
+
+/// The answer to a same-key replay, from the row stored under the key, or
+/// `None` to carry on: no key, no row, a `failed` row (#82: nothing was
+/// placed, so the retry is real and goes through every check), or a row that
+/// cannot be read (`write_ahead` still deduplicates). The rule
+/// `submit_order`'s `Duplicate` arm applies, asked first by both `place` and
+/// `close_position`, so a replay is answered before anything reads the
+/// broker, counts, prices or cancels.
+async fn replay_answer(
+    st: &SubmitState,
+    supplied_id: Option<&str>,
+) -> Option<axum::response::Response> {
+    let id = supplied_id?;
+    match db::submission_status(&st.pool, id).await {
+        Ok(Some(row)) if row.status != "failed" => Some(duplicate_response(row)),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                client_order_id = id,
+                "replay check: submission row read failed; left to write_ahead"
+            );
+            None
+        }
+    }
 }
 
 fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
@@ -606,109 +926,190 @@ async fn session_phase_now(st: &SubmitState) -> common::session::UsSessionPhase 
         .await
 }
 
-/// Resolve the overnight gap verdict for an order.
+/// The risk quote the gap gate read, handed to `build_market_context` so the
+/// order path makes that paced read once (`F-22`). Used only for the same
+/// instrument.
+pub(crate) struct PrefetchedQuote {
+    pub instrument_id: String,
+    pub rq: crate::submit::quote_view::RiskQuote,
+}
+
+/// One `instrument_gap_stats` row as the gate reads it: p1, p99, the sample
+/// count and the row's age in seconds.
+type GapStatRow = (Decimal, Option<Decimal>, i32, f64);
+
+/// `OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS`'s default: how long the gate waits for
+/// the stored 1m close before answering `NoPrice`/`StalePrice`. Far shorter
+/// than the display route's bound (`gap_check::BAR_READ_TIMEOUT`): this read
+/// sits on the order path, and an Unknown is allowed anyway.
+const DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS: u64 = 500;
+
+/// The overnight gap gate for one order (`F-11`, `F-22`): the async half of
+/// `submit::gap_gate`, which holds the pricing rules, the labels and their
+/// tests.
 ///
-/// Every input is optional in practice, and each missing one yields `Unknown`
-/// rather than a zero or a guess: a fabricated equity, price or position would
-/// produce a confident verdict about a number nobody measured.
-async fn overnight_gap_verdict(
+/// The reads run in this order, and each stops at the first thing that makes
+/// a verdict impossible, so nothing is read that could not be used:
+///
+/// 1. the registry: an unknown instrument is `UnknownInstrument`;
+/// 2. crypto is `NotApplicable` before any I/O (it trades continuously);
+/// 3. no marketdata pool is `MarketdataUnavailable`;
+/// 4. the statistic, through its TTL cache: anything but Known ends here,
+///    with no account or quote read;
+/// 5. the ledger's net position, then the order's quantity (a notional-only
+///    order is `NoSize`, unchecked by operator decision);
+/// 6. the account's equity, one paced call, read BEFORE the quote so the
+///    quote the order path reuses is as fresh as possible;
+/// 7. the price: the order's limit, else `quote_view::risk_quote` (one paced
+///    call, which `build_market_context` then reuses through the returned
+///    [`PrefetchedQuote`]), else the newest stored 1m close under
+///    `OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS`;
+/// 8. `overnight_gap::evaluate` on the RESULTING position.
+///
+/// A bot's market entry with a Known statistic that goes on to be judged by
+/// the risk engine therefore makes the same paced calls as before `F-22`
+/// (account, quote, clock, place); crypto and an equity without a Known
+/// statistic make one fewer (no account read). The quote is read before
+/// `write_ahead`, so an order that `submit_order_with` answers without
+/// building its market context throws it away: a same-key retry of a
+/// `failed` row that ends in a 409 or finds a racing retry's row, and a
+/// `write_ahead` error, each spend one paced quote read more than before
+/// `F-22`. A same-key replay of any other row does not get here: `place`
+/// answers it from its row first, with no read at all (only a failed read of
+/// that row lets it through, to `write_ahead`'s own `Duplicate` answer).
+async fn overnight_gap_gate(
     st: &SubmitState,
     req: &OrderRequest,
-) -> crate::risk::overnight_gap::GapVerdict {
-    use crate::risk::gap_stats::{GapRow, UnknownReason};
-    use crate::risk::overnight_gap::GapVerdict;
-    use rust_decimal::Decimal;
+) -> (GateOutcome, Option<PrefetchedQuote>) {
+    use crate::risk::gap_stats::{GapRow, GapStat};
+    use crate::submit::gap_gate;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    let Some(md) = st.marketdata_pool.clone() else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
-    };
+    let unknown = |why| (GateOutcome::Unknown(why), None);
     let Some(instrument) = st.registry.instrument(&req.instrument_id) else {
-        // An unknown instrument is rejected by the risk engine on its own terms;
-        // there is nothing for this check to say about it.
-        return GapVerdict::Unknown(UnknownReason::NoRow);
+        // The risk engine refuses it on its own terms.
+        return unknown(GateUnknown::UnknownInstrument);
     };
-    let is_crypto = matches!(
-        instrument.asset_class,
-        contracts::registry::AssetClass::Crypto
-    );
+    if instrument.asset_class == AssetClass::Crypto {
+        return (GateOutcome::NotApplicable, None);
+    }
+    let Some(md) = st.marketdata_pool.clone() else {
+        return unknown(GateUnknown::MarketdataUnavailable);
+    };
 
+    // A failed read is not a missing row: it is told apart here, because
+    // `get_or_fetch` folds both into `NoRow` (and caches neither).
+    let read_failed = AtomicBool::new(false);
+    let failed = &read_failed;
     let instrument_id = req.instrument_id.clone();
+    let stats_md = md.clone();
     let stat = st
         .gap_stats
-        .get_or_fetch(&req.instrument_id, is_crypto, || async move {
-            let row: Option<(Decimal, Option<Decimal>, i32, f64)> = sqlx::query_as(
+        .get_or_fetch(&req.instrument_id, false, || async move {
+            let row: Result<Option<GapStatRow>, _> = sqlx::query_as(
                 "SELECT p1_gap_pct, p99_gap_pct, sample_count, \
                         EXTRACT(EPOCH FROM (now() - computed_at))::float8 \
                  FROM instrument_gap_stats WHERE instrument_id = $1",
             )
             .bind(&instrument_id)
-            .fetch_optional(&md)
-            .await
-            .ok()
-            .flatten();
-            row.map(|(p1, p99, samples, age_secs)| GapRow {
-                p1_gap_pct: p1,
-                p99_gap_pct: p99,
-                sample_count: samples,
-                age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
-            })
+            .fetch_optional(&stats_md)
+            .await;
+            match row {
+                Ok(row) => row.map(|(p1, p99, samples, age_secs)| GapRow {
+                    p1_gap_pct: p1,
+                    p99_gap_pct: p99,
+                    sample_count: samples,
+                    age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, instrument_id, "overnight gap statistics read failed");
+                    failed.store(true, Ordering::Relaxed);
+                    None
+                }
+            }
         })
         .await;
+    match &stat {
+        GapStat::Known { .. } => {}
+        GapStat::Unknown(_) if read_failed.load(Ordering::Relaxed) => {
+            return unknown(GateUnknown::MarketdataUnavailable)
+        }
+        GapStat::Unknown(r) => return unknown(GateUnknown::Stat(*r)),
+        GapStat::NotApplicable => return (GateOutcome::NotApplicable, None),
+    }
 
-    // The RESULTING position, not the order: one that reduces exposure can never
-    // breach, and the same order is safe or unsafe depending on what is held.
     let Ok(current) = db::net_position(&st.pool, &req.instrument_id).await else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
+        return unknown(GateUnknown::LedgerUnavailable);
     };
-    // A notional-only order has no quantity to project a position from. That is
-    // Unknown, not zero: pretending it adds nothing would clear an order this
-    // check cannot actually judge.
-    let Some(qty_raw) = req.qty.as_deref() else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
-    };
-    let Ok(qty) = Decimal::from_str_exact(qty_raw.trim()) else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
-    };
-    let signed = if req.side.eq_ignore_ascii_case("sell") {
-        -qty
-    } else {
-        qty
-    };
-    // Saturating: `qty` is unbounded until the risk engine runs, after this
-    // (#92). `evaluate` reads a saturated position as a breach.
-    let net_after = current.saturating_add(signed);
-
-    let Ok(account) = st.client.get_account().await else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
-    };
-    let Ok(equity) = Decimal::from_str_exact(account.equity.trim()) else {
-        return GapVerdict::Unknown(UnknownReason::NoRow);
+    let net_after = match gap_gate::net_after(current, req) {
+        Ok(n) => n,
+        Err(why) => return unknown(why),
     };
 
-    // Price: the order's limit if it has one, else the last known quote mid via
-    // the same cache the marketability check uses. No quote means Unknown.
-    let limit = req
-        .limit_price
-        .as_deref()
-        .and_then(|p| Decimal::from_str_exact(p.trim()).ok())
-        .filter(|p| !p.is_zero());
-    let price = match limit {
-        Some(p) => p,
-        None => {
-            // Fall back to the cached touch mid -- the same last-value cache the
-            // marketability check reads. No quote means no price, which means
-            // Unknown rather than a guessed notional.
-            let Some(conn) = st.quote_cache.clone() else {
-                return GapVerdict::Unknown(UnknownReason::NoRow);
-            };
-            let Some(touch) = quote_cache::read(&conn, &req.instrument_id).await else {
-                return GapVerdict::Unknown(UnknownReason::NoRow);
-            };
-            touch.bid.saturating_add(touch.ask) / Decimal::from(2)
+    let equity = match st.client.get_account().await {
+        Ok(account) => Decimal::from_str_exact(account.equity.trim()).ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "overnight gap: account read failed");
+            None
         }
     };
+    let Some(equity) = equity else {
+        return unknown(GateUnknown::AccountUnavailable);
+    };
 
-    crate::risk::overnight_gap::evaluate(net_after, price, &stat, equity, st.overnight_gap_kill_pct)
+    // Each price source is read only when the one before it cannot price;
+    // `gap_gate::gap_price` then decides from what was read.
+    let mut prefetched = None;
+    let mut quote = None;
+    let mut bar = None;
+    let mut now_ns = common::time::now_unix_ns();
+    if gap_gate::limit_price(req).is_none() {
+        let rq = crate::submit::quote_view::risk_quote(st, &req.instrument_id).await;
+        now_ns = common::time::now_unix_ns();
+        quote = rq.touch.clone();
+        if gap_gate::quote_price(req, quote.as_ref(), now_ns).is_none() {
+            let wait = std::time::Duration::from_millis(common::config::env_parse(
+                "OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS",
+                DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS,
+            ));
+            bar = match tokio::time::timeout(
+                wait,
+                crate::submit::quote_view::last_bar(&md, &req.instrument_id, now_ns),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b.map(|b| (b.close, b.ts_open_ns)),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "overnight gap: last bar read failed");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(?wait, "overnight gap: last bar read timed out");
+                    None
+                }
+            };
+        }
+        prefetched = Some(PrefetchedQuote {
+            instrument_id: req.instrument_id.clone(),
+            rq,
+        });
+    }
+    let outcome = match gap_gate::gap_price(req, quote.as_ref(), bar, now_ns) {
+        Ok((price, source)) => GateOutcome::priced(
+            crate::risk::overnight_gap::evaluate(
+                net_after,
+                price,
+                &stat,
+                equity,
+                st.overnight_gap_kill_pct,
+            ),
+            price,
+            source,
+            gap_gate::reduces(current, net_after),
+        ),
+        Err(why) => GateOutcome::Unknown(why),
+    };
+    (outcome, prefetched)
 }
 
 /// Can this order shape become an extended-hours limit at all?
@@ -734,7 +1135,7 @@ fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
 /// So an equity order from a caller entitled to the extended session becomes a
 /// LIMIT priced THROUGH the touch, which is the only shape the venue accepts out
 /// there. Identical treatment, and the identical helper, to the close path
-/// (`extended_session_limit_px`) — the difference between an entry and an exit
+/// (`extended_session_price`) — the difference between an entry and an exit
 /// is not one the venue makes.
 ///
 /// **This is a conversion, not a coercion the audit trail hides.** The rewritten
@@ -749,7 +1150,7 @@ fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
 ///   rejection instead of an order);
 /// - `extended_hours` was not already set (an operator asking by hand is
 ///   already handled, and their explicit price must not be overwritten);
-/// - `extended_session_limit_px` returns a price, which itself requires an
+/// - `extended_session_price` returns a price, which itself requires an
 ///   equity, an extended session, an entitled principal, and a usable touch.
 ///
 /// `time_in_force` becomes `day`. Alpaca accepts `day` OR `gtc` here, and
@@ -783,8 +1184,10 @@ async fn route_entry_to_extended_session(
     let Some(inst) = st.registry.instrument(&req.instrument_id) else {
         return req;
     };
-    let Some(px) =
-        extended_session_limit_px(st, &req.instrument_id, inst.asset_class, &req.side, user).await
+    // Anything but a price leaves the market order as it was: unconverted, it is
+    // refused by #90 below when it carries a protective stop.
+    let ExtendedPrice::Limit(px) =
+        extended_session_price(st, &req.instrument_id, inst.asset_class, &req.side, user).await
     else {
         return req;
     };
@@ -840,6 +1243,17 @@ async fn close_position(
         Ok(id) => id,
         Err(message) => return bad_client_order_id("close", message),
     };
+    // A same-key replay is answered from its stored row FIRST, as `place`
+    // answers one. Nothing below may see a replay of a close that was placed:
+    // the pricing would read the quote again and could refuse it
+    // (`close_unpriced`, "Nothing was sent") about an order that WAS sent, and
+    // while that close rests it reserves the shares, so the
+    // `balance_is_reserved` branch would cancel it as the resting order in the
+    // way. Only a supplied key can name an earlier attempt; without one the
+    // close mints a new key in `submit_order`.
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+        return replayed;
+    }
 
     let ledger = match db::net_position(&st.pool, &instrument_id).await {
         Ok(n) => n,
@@ -894,6 +1308,56 @@ async fn close_position(
             }
         };
 
+    // Outside regular hours, a market order is not an exit — the broker refuses
+    // `market` with `extended_hours`, and without the flag it simply queues for
+    // the next open, which is not what anyone pressing Close after an earnings
+    // gap intends. So an equity close in the extended window becomes a limit
+    // priced THROUGH the touch, which is the only shape the venue accepts.
+    //
+    // Priced HERE, before the position read and any pre-close cancel, so an
+    // operator's close that cannot be priced is refused with nothing touched:
+    // the position keeps its broker-held protection, and the operator reads
+    // why. A service principal's is not refused (`unpriced_close`): it is sent
+    // as the ordinary market order, which queues for the next open, because
+    // bot-runtime does not retry a refused exit. After the lock, not before
+    // it, because the lock can wait seconds and the offset is sized for a
+    // touch read moments before the send (re-read after a pre-close cancel,
+    // below). The side is the ledger's, as `closeable_side_qty` decides it
+    // below.
+    //
+    // This path is an EXIT and can never create an unguarded position: it
+    // reduces one whose broker-held protection stays in place, and that stop
+    // cannot fire out here anyway (stops trigger on regular-session prints
+    // only). Extended-hours ENTRIES exist too, and are guarded differently —
+    // by the PostFill shape rather than a bracket, since Alpaca refuses
+    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
+    // `route_entry_to_extended_session`, not through here.
+    let extended_px = match close::close_side(ledger) {
+        None => None,
+        Some(side) => {
+            match extended_session_price(&st, &instrument_id, asset_class, side, &user).await {
+                ExtendedPrice::NotApplicable => None,
+                ExtendedPrice::Limit(px) => Some(px),
+                ExtendedPrice::Unpriced(reason) => {
+                    match unpriced_close(user.as_ref().map(|u| u.role.as_str())) {
+                        UnpricedClose::Refuse => return close_unpriced(&instrument_id, reason),
+                        // Counted and logged already, as
+                        // `extended_limit_refused_total{reason}`.
+                        UnpricedClose::QueueForOpen => {
+                            tracing::warn!(
+                                instrument_id = %instrument_id,
+                                reason,
+                                "service close has no extended-session price; sent as a \
+                                 market order that queues for the next open"
+                            );
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     // The snapshot, not `position_qty_available`: a 404 (the broker holds
     // nothing) and a fully reserved balance both read 0 there, and the cancel
     // below must only ever fire for the second (#91).
@@ -901,6 +1365,9 @@ async fn close_position(
         Ok(snapshot) => snapshot.map(|p| p.qty_available),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
+    // Whether either pre-close cancel below ran, so the extended price is
+    // re-read before the send.
+    let mut cancelled_first = false;
 
     // #168. The caller asked for the pre-close cancel to happen HERE, under the
     // lock, rather than as its own unlocked request. That is the whole point:
@@ -959,6 +1426,7 @@ async fn close_position(
             Ok(snapshot) => snapshot.map(|p| p.qty_available),
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
         };
+        cancelled_first = true;
     }
     // A resting crypto protective stop reserves the WHOLE position, so
     // `qty_available` reads 0 and the close below finds nothing to sell — about
@@ -1006,6 +1474,7 @@ async fn close_position(
                 )
             }
         }
+        cancelled_first = true;
         // Re-read: the whole point is that availability changes once the
         // reservation is released. Reusing the stale value would cancel the
         // protection and then still refuse to close — the worst of both, an
@@ -1032,26 +1501,114 @@ async fn close_position(
         "day"
     };
 
-    // Outside regular hours, a market order is not an exit — the broker refuses
-    // `market` with `extended_hours`, and without the flag it simply queues for
-    // the next open, which is not what anyone pressing Close after an earnings
-    // gap intends. So an equity close in the extended window becomes a limit
-    // priced THROUGH the touch, which is the only shape the venue accepts.
-    //
-    // This path is an EXIT and can never create an unguarded position: it
-    // reduces one whose broker-held protection stays in place, and that stop
-    // cannot fire out here anyway (stops trigger on regular-session prints
-    // only). Extended-hours ENTRIES exist too, and are guarded differently —
-    // by the PostFill shape rather than a bracket, since Alpaca refuses
-    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
-    // `route_entry_to_extended_session`, not through here.
-    let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
-    let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended);
+    // The extended price was read before the position and the cancel, and
+    // every broker call since is paced (`REST_MIN_INTERVAL_MS`, 300 ms by
+    // default: the list, each cancel, the re-read), so its touch can be
+    // seconds old by now, and the offset assumes one read moments before the
+    // send. Read again. A re-read
+    // that prices nothing keeps the earlier price rather than refusing: the
+    // protection is already cancelled, and a refusal now would leave the
+    // position with neither its stop nor an exit. A queued market order has
+    // no price to go stale and is not re-read.
+    let extended_px = match extended_px {
+        Some(priced) if cancelled_first => {
+            let reread =
+                extended_limit_reread(&st, &instrument_id, &alpaca_venue.symbol, asset_class, side)
+                    .await;
+            Some(limit_after_cancel(priced, reread))
+        }
+        other => other,
+    };
+
+    let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended_px);
     submit_order(&st, close_req, supplied_id).await
 }
 
-/// The limit price for an extended-hours close, or `None` to close the way
-/// this endpoint always has (a market order).
+/// The limit a close is sent at after a pre-close cancel: the re-read's when
+/// it priced one, otherwise the price read before the cancel. Never a
+/// refusal: by now the protection is cancelled.
+fn limit_after_cancel(priced: Decimal, reread: Option<Decimal>) -> Decimal {
+    reread.unwrap_or(priced)
+}
+
+/// A fresh extended-hours limit for `side`, from a new touch, or `None` when
+/// it prices nothing. Only the touch is read again: the session and the
+/// caller's entitlement were settled moments ago by
+/// [`extended_session_price`], and a re-read that finds no price is not a
+/// refusal ([`limit_after_cancel`]), so nothing is counted.
+async fn extended_limit_reread(
+    st: &SubmitState,
+    instrument_id: &str,
+    alpaca_symbol: &str,
+    asset_class: AssetClass,
+    side: &str,
+) -> Option<Decimal> {
+    let touch = extended_touch(st, instrument_id, alpaca_symbol, asset_class).await?;
+    let px = close::extended_close_limit_px(
+        side,
+        touch.bid,
+        touch.ask,
+        close::extended_close_offset_bps(),
+        close::extended_close_max_spread_bps(),
+    );
+    if px.is_none() {
+        tracing::warn!(
+            instrument_id,
+            bid = %touch.bid,
+            ask = %touch.ask,
+            "extended close re-read after the pre-close cancel priced nothing; \
+             keeping the price read before it"
+        );
+    }
+    px
+}
+
+/// What an extended-session close with no reliable price does, by principal
+/// (operator choice 2026-10-12, PLAN "No unannounced market close").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnpricedClose {
+    /// Refused with nothing sent ([`close_unpriced`]). An operator pressing
+    /// Close reads why, and chooses: close in the regular session, or place
+    /// an extended-hours limit by hand. "We don't really want market orders"
+    /// was said about this Close.
+    Refuse,
+    /// The ordinary market order, which queues for the next open, as every
+    /// unpriced close did before. A service principal's exit is not retried
+    /// when refused: a halt sends one exit per symbol
+    /// (`bot-runtime/src/driver.rs`), the interpreter stops tracking a
+    /// position once it has exited it, and a crossover exit fires only on the
+    /// bar that crosses. So a refused exit may never be asked for again, with
+    /// no one watching to press Close.
+    QueueForOpen,
+}
+
+/// Pure and separately tested, so the rule is stated in one place.
+fn unpriced_close(role: Option<&str>) -> UnpricedClose {
+    if role == Some(crate::auth::session::ROLE_SERVICE) {
+        UnpricedClose::QueueForOpen
+    } else {
+        UnpricedClose::Refuse
+    }
+}
+
+/// What an extended-hours order may be priced at ([`extended_session_price`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtendedPrice {
+    /// No extended session applies: crypto, the regular session, no session at
+    /// all, or a caller who may not act out here. The ordinary market order is
+    /// right.
+    NotApplicable,
+    /// A limit through the touch.
+    Limit(Decimal),
+    /// An extended session the caller may trade in, and no reliable price for
+    /// it. The label says why, and is the `reason` of
+    /// `extended_limit_refused_total`: `no_quote`, `no_usable_touch`, or
+    /// `spread` (a stub side, `F-31`).
+    Unpriced(&'static str),
+}
+
+/// The limit price for an extended-hours order, if this is an extended session
+/// the caller may trade in.
 ///
 /// Every condition here is a reason NOT to do something unusual, so each is
 /// stated rather than folded together:
@@ -1059,59 +1616,157 @@ async fn close_position(
 /// - crypto has no session and its market orders work at any hour;
 /// - inside regular hours the ordinary path is correct;
 /// - outside the pre/post sessions there is no extended session to trade in,
-///   and a market order correctly queues for the next open. Which session it
-///   is comes from the broker (`session_phase_now`), so a half day's 13:00
-///   close starts post-market and a holiday has none (#93);
-/// - without a usable touch there is no honest price, and an extended order
-///   has no market fallback — so decline and let the market order queue;
+///   and a market order queues for the next open. Which session it is comes
+///   from the broker (`session_phase_now`), so a half day's 13:00 close starts
+///   post-market and a holiday has none (#93);
 /// - and the caller must be allowed to act out here at all.
-async fn extended_session_limit_px(
+///
+/// Past those, the answer is a price or [`ExtendedPrice::Unpriced`]: an
+/// extended order has no market fallback, and the market order a caller would
+/// otherwise be left with waits for the next open and fills at whatever that
+/// is. An operator's close refuses on `Unpriced` (operator choice
+/// 2026-10-12: "we don't really want market orders"), and a service
+/// principal's is sent as that market order, because bot-runtime does not
+/// retry a refused exit ([`UnpricedClose`]); an entry is left a market order,
+/// which #90 refuses for a bot.
+async fn extended_session_price(
     st: &SubmitState,
     instrument_id: &str,
     asset_class: AssetClass,
     side: &str,
     user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
-) -> Option<Decimal> {
+) -> ExtendedPrice {
     if asset_class == AssetClass::Crypto {
-        return None;
+        return ExtendedPrice::NotApplicable;
     }
     match session_phase_now(st).await {
         common::session::UsSessionPhase::PreMarket
         | common::session::UsSessionPhase::AfterHours => {}
         common::session::UsSessionPhase::Regular | common::session::UsSessionPhase::Closed => {
-            return None
+            return ExtendedPrice::NotApplicable
         }
     }
     if !may_close_in_extended_session(st, instrument_id, user).await {
-        return None;
+        return ExtendedPrice::NotApplicable;
     }
-    let inst = st.registry.instrument(instrument_id)?;
-    let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
-    // A quote failure degrades to no-quote rather than refusing the order; the
-    // freshness gate downstream decides whether the absence is acceptable.
-    let rest_quote = st
-        .client
-        .latest_quote(&alpaca_symbol, asset_class)
-        .await
-        .unwrap_or_default();
-    let cached = match &st.quote_cache {
-        Some(conn) => quote_cache::read(conn, instrument_id).await,
-        None => None,
+    let Some(alpaca_symbol) = st
+        .registry
+        .instrument(instrument_id)
+        .and_then(|inst| inst.venues.get("alpaca").map(|v| v.symbol.clone()))
+    else {
+        return ExtendedPrice::NotApplicable;
     };
-    let touch = quote_cache::freshest(rest_quote, cached)?;
+    let unpriced = |reason: &'static str| {
+        metrics::counter!("extended_limit_refused_total", "reason" => reason).increment(1);
+        ExtendedPrice::Unpriced(reason)
+    };
+    let Some(touch) = extended_touch(st, instrument_id, &alpaca_symbol, asset_class).await else {
+        tracing::warn!(
+            instrument_id,
+            "extended session: no quote; no extended limit"
+        );
+        return unpriced("no_quote");
+    };
+    let max_spread = close::extended_close_max_spread_bps();
     let px = close::extended_close_limit_px(
         side,
         touch.bid,
         touch.ask,
         close::extended_close_offset_bps(),
+        max_spread,
     );
-    if px.is_none() {
-        tracing::warn!(
-            instrument_id,
-            "extended close: no usable touch; queuing a market order"
-        );
+    if let Some(px) = px {
+        return ExtendedPrice::Limit(px);
     }
-    px
+    match close::touch_spread_bps(touch.bid, touch.ask) {
+        // F-31: one side of this touch is a stub, not a market.
+        Some(spread) if spread > max_spread => {
+            tracing::warn!(
+                instrument_id,
+                bid = %touch.bid,
+                ask = %touch.ask,
+                spread_bps = %spread.round_dp(0),
+                max_spread_bps = %max_spread,
+                "extended session: the touch is not a market; no extended limit"
+            );
+            unpriced("spread")
+        }
+        _ => {
+            tracing::warn!(
+                instrument_id,
+                bid = %touch.bid,
+                ask = %touch.ask,
+                "extended session: no usable touch; no extended limit"
+            );
+            unpriced("no_usable_touch")
+        }
+    }
+}
+
+/// The touch an extended-hours price is built from: the fresher of the REST
+/// quote and the cache.
+///
+/// Not retried here: the SDK already makes up to three attempts at a failed
+/// read (a 5xx, a timeout, a 429: the first and two retries, with backoff),
+/// so a miss that reaches this function is the answer, and another round
+/// would only hold the instrument lock longer.
+async fn extended_touch(
+    st: &SubmitState,
+    instrument_id: &str,
+    alpaca_symbol: &str,
+    asset_class: AssetClass,
+) -> Option<crate::risk::context::Touch> {
+    let rest = match st.client.latest_quote(alpaca_symbol, asset_class).await {
+        Ok(touch) => touch,
+        Err(e) => {
+            tracing::warn!(instrument_id, error = %e, "extended session: quote read failed");
+            None
+        }
+    };
+    let cached = match &st.quote_cache {
+        Some(conn) => quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    quote_cache::freshest(rest, cached)
+}
+
+/// The 422 for a close in an extended session that has no reliable price.
+///
+/// Sent before anything is touched: no write-ahead row, no pre-close cancel,
+/// no order. The body has the risk engine's rejection shape so the operator's
+/// Close shows the reason, and the action's fate is known (nothing placed).
+/// With no row, it is not listed among the blotter's rejections
+/// (`rejections.rs`); the log line and `close_refused_total` are its record.
+fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::Response {
+    let why = match reason {
+        "no_quote" => "no quote could be read",
+        "spread" => "one side of the quote is not a market (a stub)",
+        _ => "the quote has no usable bid or ask",
+    };
+    tracing::warn!(
+        instrument_id,
+        reason,
+        "close refused: an extended-session close needs a reliable price"
+    );
+    metrics::counter!("close_refused_total", "reason" => reason).increment(1);
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "client_order_id": serde_json::Value::Null,
+            "status": "rejected",
+            "violations": [{
+                "code": "close_unpriced",
+                "message": format!(
+                    "No reliable price to close {instrument_id} outside the regular session: \
+                     {why}. Nothing was sent, and the position and its protective orders are \
+                     unchanged. Close in the regular session, or place an extended-hours limit \
+                     from the order ticket after cancelling any resting order that reserves the \
+                     shares, which the broker refuses until then."
+                ),
+            }],
+        })),
+    )
+        .into_response()
 }
 
 /// Who may act in an extended session — gates both the extended CLOSE and the
@@ -1157,31 +1812,126 @@ fn orphan_strategy_version(req: &OrderRequest) -> bool {
     req.strategy_version.is_some() && req.strategy_id.is_none()
 }
 
-/// Shared place path: write-ahead → context → risk → submit.
+/// F-18. Shapes of `protective_stop_px` the fill trigger would act on
+/// wrongly, refused at the boundary like an unparseable level (this field
+/// stays out of risk evaluation by design; see `risk::request`):
+///
+/// - on a CRYPTO `sell`: a post-fill row is protected as an entry, on the
+///   opposite side, and crypto cannot be short, so every crypto sell reduces
+///   a long and the "stop" would BUY back what was sold;
+/// - on the wrong side of a known entry price (a buy's stop at or above its
+///   limit, a sell's at or below): the fill trigger treats a stop through the
+///   market as a reason to CLOSE the new position at market right after it
+///   fills (`protect::plan::through_action`), so a typo is a round trip.
+///
+/// A market entry has no price to compare; the sweep and broker still bound it.
+pub(crate) fn protective_stop_refusal(
+    req: &OrderRequest,
+    stop: Decimal,
+    asset_class: Option<AssetClass>,
+) -> Option<String> {
+    if stop <= Decimal::ZERO {
+        return Some("protective_stop_px must be positive".into());
+    }
+    if req.side == "sell" && asset_class == Some(AssetClass::Crypto) {
+        return Some(
+            "protective_stop_px is refused on a crypto sell: crypto cannot be short, so the \
+             protective order would buy back what was sold"
+                .into(),
+        );
+    }
+    let price = |p: Option<&str>| {
+        p.and_then(|p| Decimal::from_str(p).ok())
+            .filter(|p| *p > Decimal::ZERO)
+    };
+    // A stop_limit can fill anywhere between its trigger and its limit, so
+    // the stop is judged against the tighter of the two: the lower for a
+    // buy, the higher for a sell (F-18 review).
+    let entry = match req.order_type.as_str() {
+        "limit" => price(req.limit_price.as_deref()),
+        "stop" => price(req.stop_price.as_deref()),
+        "stop_limit" => match (
+            price(req.stop_price.as_deref()),
+            price(req.limit_price.as_deref()),
+        ) {
+            (Some(s), Some(l)) if req.side == "buy" => Some(s.min(l)),
+            (Some(s), Some(l)) => Some(s.max(l)),
+            (one, other) => one.or(other),
+        },
+        _ => None,
+    }?;
+    let wrong_side = match req.side.as_str() {
+        "buy" => stop >= entry,
+        "sell" => stop <= entry,
+        _ => false,
+    };
+    wrong_side.then(|| {
+        format!(
+            "protective_stop_px {stop} is on the wrong side of the {} entry {entry}",
+            req.side
+        )
+    })
+}
+
+/// The refusals the shared place path makes before it writes or reads
+/// anything, as one pure function: an orphan `strategy_version`, and a
+/// `protective_stop_px` that does not parse or that `protective_stop_refusal`
+/// refuses. `place` runs it before the overnight gap gate, so a request it
+/// refuses never reaches the gate's reads or counters (`F-22`);
+/// `submit_order_with` runs it for every caller (close and flatten included),
+/// before a client_order_id is minted, so a rejected request never reserves
+/// an idempotency key it will not go on to use.
+pub(crate) fn pre_submit_refusal(
+    req: &OrderRequest,
+    registry: &Registry,
+) -> Option<(StatusCode, String)> {
+    if orphan_strategy_version(req) {
+        return Some((
+            StatusCode::BAD_REQUEST,
+            "strategy_version requires strategy_id".into(),
+        ));
+    }
+    // R-BL9. Rejected here rather than dropped later: this level becomes the
+    // position's only broker-held protection, so a caller that sends an
+    // unparseable one must be told, not silently left unprotected.
+    if let Some(raw) = req.protective_stop_px.as_deref() {
+        let Ok(stop) = Decimal::from_str(raw) else {
+            return Some((
+                StatusCode::BAD_REQUEST,
+                "protective_stop_px must be a decimal string".into(),
+            ));
+        };
+        let asset_class = registry
+            .instrument(&req.instrument_id)
+            .map(|i| i.asset_class);
+        if let Some(reason) = protective_stop_refusal(req, stop, asset_class) {
+            return Some((StatusCode::BAD_REQUEST, reason));
+        }
+    }
+    None
+}
+
+/// Shared place path: write-ahead → context → risk → submit. Close and the
+/// admin flatten come in here with no prefetched quote.
 pub(crate) async fn submit_order(
     st: &SubmitState,
     req: OrderRequest,
     supplied_id: Option<String>,
 ) -> axum::response::Response {
-    // Checked before the client_order_id is minted, so a rejected request never
-    // reserves an idempotency key it will not go on to use.
-    if orphan_strategy_version(&req) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "strategy_version requires strategy_id".into(),
-        );
-    }
+    submit_order_with(st, req, supplied_id, None).await
+}
 
-    // R-BL9. Rejected here rather than dropped later: this level becomes the
-    // position's only broker-held protection, so a caller that sends an
-    // unparseable one must be told, not silently left unprotected.
-    if let Some(raw) = req.protective_stop_px.as_deref() {
-        if Decimal::from_str(raw).is_err() {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "protective_stop_px must be a decimal string".into(),
-            );
-        }
+/// [`submit_order`], reusing the risk quote the gap gate already read for
+/// this instrument (`F-22`), so a bot's market entry pays for one paced quote
+/// read, not two.
+async fn submit_order_with(
+    st: &SubmitState,
+    req: OrderRequest,
+    supplied_id: Option<String>,
+    prefetched: Option<PrefetchedQuote>,
+) -> axum::response::Response {
+    if let Some((code, message)) = pre_submit_refusal(&req, &st.registry) {
+        return err(code, message);
     }
 
     let client_order_id = supplied_id.unwrap_or_else(order::new_client_order_id);
@@ -1261,7 +2011,7 @@ pub(crate) async fn submit_order(
         }
     }
 
-    let ctx = build_market_context(st, &req).await;
+    let ctx = build_market_context(st, &req, prefetched).await;
     let now_ns = common::time::now_unix_ns();
 
     match evaluate(&req, &ctx, &st.registry) {
@@ -1413,38 +2163,31 @@ fn duplicate_response(prior: db::SubmissionRow) -> axum::response::Response {
 
 /// Build the MarketContext from inline REST. A quote-fetch error degrades to
 /// no-quote (risk still enforces size caps); it must never block the order.
-async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketContext {
+///
+/// `prefetched` is the gap gate's own `risk_quote` read for this order
+/// (`F-22`), used when it is for the same instrument: the same read in the
+/// same order, made moments earlier, so the order path does not pay for it
+/// twice. A failed read is reused as failed, exactly as a failed read here
+/// would have been.
+async fn build_market_context(
+    st: &SubmitState,
+    req: &OrderRequest,
+    prefetched: Option<PrefetchedQuote>,
+) -> MarketContext {
     let inst_owned = st.registry.instrument(&req.instrument_id);
     let inst = inst_owned.as_deref();
     let asset_class = inst.map(|i| i.asset_class).unwrap_or(AssetClass::UsEquity);
     let alpaca_symbol = inst.and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()));
 
-    let rest_quote = match &alpaca_symbol {
-        Some(sym) => match st.client.latest_quote(sym, asset_class).await {
-            Ok(touch) => touch,
-            Err(e) => {
-                tracing::warn!(error = %e, "latest_quote failed; degrading to no-quote");
-                None
-            }
-        },
-        None => None,
+    // The same choice the ticket's quote strip shows
+    // (`GET /market/quote/{id}`): one paced REST quote, then the cache, the
+    // fresher wins.
+    let rq = match prefetched {
+        Some(p) if p.instrument_id == req.instrument_id => p.rq,
+        _ => crate::submit::quote_view::risk_quote(st, &req.instrument_id).await,
     };
-    // Alpaca's REST latest-quote publishes in bursts — measured on crypto at a
-    // 6.6s median and a 43.8s maximum, over the 30s freshness gate in 5 of 30
-    // samples — while this platform's own feed handlers keep a sub-second quote
-    // in the gateway's last-value cache. Take whichever observation is actually
-    // more recent; the cache can only improve the quote, never degrade it
-    // (see `submit::quote_cache`).
-    let cached_quote = match (&st.quote_cache, inst) {
-        (Some(conn), Some(_)) => quote_cache::read(conn, &req.instrument_id).await,
-        _ => None,
-    };
-    let used_cache = match (&rest_quote, &cached_quote) {
-        (Some(r), Some(c)) => c.ts_ns > r.ts_ns,
-        (None, Some(_)) => true,
-        _ => false,
-    };
-    let quote = quote_cache::freshest(rest_quote, cached_quote);
+    let used_cache = rq.source == Some(crate::submit::quote_view::QuoteSource::Stream);
+    let quote = rq.touch;
     if let Some(q) = quote.as_ref() {
         // Which source won, and how old it is. Without this a stale-quote
         // rejection gives the operator no way to tell a genuinely quiet market
@@ -1562,6 +2305,111 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// F-18: the protective-stop shapes the fill trigger would act on wrongly.
+    #[test]
+    fn protective_stop_refusals() {
+        use contracts::registry::AssetClass::{Crypto, UsEquity};
+        use rust_decimal::Decimal;
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let req = |side: &str, order_type: &str, limit: Option<&str>| super::OrderRequest {
+            side: side.into(),
+            order_type: order_type.into(),
+            limit_price: limit.map(Into::into),
+            ..Default::default()
+        };
+
+        // A crypto sell would make the protective order a rebuy.
+        let crypto_sell = req("sell", "market", None);
+        assert!(super::protective_stop_refusal(&crypto_sell, d("70000"), Some(Crypto)).is_some());
+        // A crypto buy (the bots' post-fill entry) passes.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("50000"),
+            Some(Crypto)
+        )
+        .is_none());
+        // An equity sell is a short entry: its buy-to-close stop protects it.
+        assert!(super::protective_stop_refusal(
+            &req("sell", "limit", Some("190")),
+            d("200"),
+            Some(UsEquity)
+        )
+        .is_none());
+
+        // Wrong side of a known entry.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "limit", Some("190")),
+            d("195"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &req("buy", "limit", Some("190")),
+            d("185"),
+            Some(UsEquity)
+        )
+        .is_none());
+        assert!(super::protective_stop_refusal(
+            &req("sell", "limit", Some("190")),
+            d("185"),
+            Some(UsEquity)
+        )
+        .is_some());
+        let stop_entry = super::OrderRequest {
+            side: "buy".into(),
+            order_type: "stop".into(),
+            stop_price: Some("200".into()),
+            ..Default::default()
+        };
+        assert!(super::protective_stop_refusal(&stop_entry, d("201"), Some(UsEquity)).is_some());
+        // stop_limit: judged against the tighter of trigger and limit.
+        let stop_limit = |side: &str, stop: &str, limit: &str| super::OrderRequest {
+            side: side.into(),
+            order_type: "stop_limit".into(),
+            stop_price: Some(stop.into()),
+            limit_price: Some(limit.into()),
+            ..Default::default()
+        };
+        assert!(super::protective_stop_refusal(
+            &stop_limit("buy", "200", "205"),
+            d("202"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("buy", "200", "205"),
+            d("199"),
+            Some(UsEquity)
+        )
+        .is_none());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("sell", "100", "99"),
+            d("99.5"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("sell", "100", "99"),
+            d("101"),
+            Some(UsEquity)
+        )
+        .is_none());
+        // A market entry has no price to compare.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("999"),
+            Some(UsEquity)
+        )
+        .is_none());
+        // Zero or negative is never a stop.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("0"),
+            Some(UsEquity)
+        )
+        .is_some());
+    }
 
     #[test]
     fn only_an_authenticated_human_may_open_an_unregistered_equity() {
@@ -1696,11 +2544,73 @@ mod tests {
             avg_entry_price: "150.25".to_string(),
             asset_class: Some("us_equity".to_string()),
         }];
-        let views = map_positions(raw, &reg);
+        let views = map_positions(unvalued(raw), &reg);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].instrument_id, "AAPL.US");
         assert_eq!(views[0].qty, "10");
         assert_eq!(views[0].avg_price, "150.25");
+    }
+
+    fn unvalued(
+        raw: Vec<crate::submit::alpaca::BrokerPosition>,
+    ) -> Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )> {
+        raw.into_iter().map(|p| (p, Default::default())).collect()
+    }
+
+    /// Gap #25: the broker's figures pass through at their wire scale, and an
+    /// omitted one is JSON null, never "0".
+    #[test]
+    fn map_positions_carries_the_broker_valuation_and_nulls_what_it_omits() {
+        let reg = Registry::load_default().unwrap();
+        let d = |s: &str| Some(s.parse::<Decimal>().unwrap());
+        let v = crate::submit::alpaca::BrokerPositionValuation {
+            side: Some("long".into()),
+            market_value: d("14.672674"),
+            cost_basis: d("14.66533"),
+            unrealized_pl: d("0.007344"),
+            unrealized_plpc: d("0.0005"),
+            current_price: None,
+        };
+        let views = map_positions(vec![(bp("BTCUSD", "0.00022948", Some("crypto")), v)], &reg);
+        let j = serde_json::to_value(&views[0]).unwrap();
+        assert_eq!(j["instrument_id"], "BTC-USD.X");
+        assert_eq!(j["market_value"], "14.672674");
+        assert_eq!(j["cost_basis"], "14.66533");
+        assert_eq!(j["unrealized_pl"], "0.007344");
+        assert_eq!(j["unrealized_plpc"], "0.0005");
+        assert_eq!(j["side"], "long");
+        assert!(j["current_price"].is_null(), "omitted is null, not \"0\"");
+
+        let bare = map_positions(unvalued(vec![bp("AAPL", "1", Some("us_equity"))]), &reg);
+        let j = serde_json::to_value(&bare[0]).unwrap();
+        for k in [
+            "side",
+            "market_value",
+            "cost_basis",
+            "unrealized_pl",
+            "unrealized_plpc",
+            "current_price",
+        ] {
+            assert!(j[k].is_null(), "{k}");
+        }
+    }
+
+    #[test]
+    fn map_positions_reports_what_it_skipped() {
+        let reg = Registry::load_default().unwrap();
+        let (views, skipped) = map_positions_reporting(
+            unvalued(vec![
+                bp("WOOFUSD", "1", Some("crypto")),
+                bp("AAPL", "not-a-number", Some("us_equity")),
+                bp("BTCUSD", "0.5", Some("crypto")),
+            ]),
+            &reg,
+        );
+        assert_eq!(views.len(), 1);
+        assert_eq!(skipped, vec!["WOOFUSD".to_string(), "AAPL".to_string()]);
     }
 
     fn bp(symbol: &str, qty: &str, class: Option<&str>) -> crate::submit::alpaca::BrokerPosition {
@@ -1719,10 +2629,10 @@ mod tests {
         // show account-wide).
         let reg = Registry::load_default().unwrap();
         let views = map_positions(
-            vec![
+            unvalued(vec![
                 bp("F", "3", Some("us_equity")),
                 bp("AAPL", "5", Some("us_equity")),
-            ],
+            ]),
             &reg,
         );
         let ids: Vec<&str> = views.iter().map(|v| v.instrument_id.as_str()).collect();
@@ -1739,7 +2649,7 @@ mod tests {
             bp("NOPE", "1", None),
             bp("AAPL", "5", Some("us_equity")),
         ];
-        let views = map_positions(raw, &reg);
+        let views = map_positions(unvalued(raw), &reg);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].instrument_id, "AAPL.US");
     }
@@ -1753,7 +2663,7 @@ mod tests {
             avg_entry_price: "100".to_string(),
             asset_class: Some("us_equity".to_string()),
         }];
-        assert!(map_positions(raw, &reg).is_empty());
+        assert!(map_positions(unvalued(raw), &reg).is_empty());
     }
 
     #[test]
@@ -1765,6 +2675,50 @@ mod tests {
         let view = map_equity(acct).unwrap();
         assert_eq!(view.equity, "103508.771929824");
         assert_eq!(view.last_equity, "100000");
+    }
+
+    fn summary() -> crate::submit::alpaca::BrokerAccountSummary {
+        crate::submit::alpaca::BrokerAccountSummary {
+            status: "ACTIVE".into(),
+            crypto_status: Some("ACTIVE".into()),
+            currency: Some("USD".into()),
+            equity: "103508.771929824".parse().unwrap(),
+            last_equity: "100000".parse().unwrap(),
+            cash: "32318.81".parse().unwrap(),
+            buying_power: "64637.62".parse().unwrap(),
+            regt_buying_power: None,
+            daytrading_buying_power: None,
+            non_marginable_buying_power: Some("32318.81".parse().unwrap()),
+            multiplier: "4".into(),
+            shorting_enabled: true,
+            pattern_day_trader: None,
+            daytrade_count: None,
+            trading_blocked: false,
+            account_blocked: false,
+            transfers_blocked: false,
+            trade_suspended_by_user: false,
+        }
+    }
+
+    #[test]
+    fn map_account_summary_keeps_decimal_scale_and_absent_fields() {
+        let v = map_account_summary(summary());
+        assert_eq!(v.equity, "103508.771929824");
+        assert_eq!(v.buying_power, "64637.62");
+        assert_eq!(v.non_marginable_buying_power.as_deref(), Some("32318.81"));
+        assert_eq!(v.regt_buying_power, None);
+        assert!(!v.trading_blocked);
+    }
+
+    #[test]
+    fn an_absent_pdt_flag_serializes_as_null_never_false() {
+        let json = serde_json::to_value(map_account_summary(summary())).unwrap();
+        assert!(json["pattern_day_trader"].is_null(), "{json}");
+        assert!(json["daytrade_count"].is_null(), "{json}");
+        assert!(
+            json["buying_power"].is_string(),
+            "money is a string: {json}"
+        );
     }
 
     #[test]
@@ -1924,6 +2878,56 @@ mod tests {
         assert_eq!(parsed.client_order_id, None);
     }
 
+    /// `F-22`: what `place` now refuses before the gap gate, and
+    /// `submit_order_with` still refuses for close and flatten. Pure, so a
+    /// refusal costs no read.
+    #[test]
+    fn pre_submit_refusals_need_no_read() {
+        let registry = Registry::load_default().unwrap();
+        let entry = |px: Option<&str>| OrderRequest {
+            instrument_id: "SOXL.US".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            qty: Some("1".into()),
+            limit_price: Some("100".into()),
+            protective_stop_px: px.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(pre_submit_refusal(&entry(None), &registry), None);
+        assert_eq!(pre_submit_refusal(&entry(Some("95")), &registry), None);
+        let orphan = OrderRequest {
+            strategy_version: Some(2),
+            ..entry(None)
+        };
+        assert_eq!(
+            pre_submit_refusal(&orphan, &registry),
+            Some((
+                StatusCode::BAD_REQUEST,
+                "strategy_version requires strategy_id".to_string()
+            ))
+        );
+        assert_eq!(
+            pre_submit_refusal(&entry(Some("ninety")), &registry),
+            Some((
+                StatusCode::BAD_REQUEST,
+                "protective_stop_px must be a decimal string".to_string()
+            ))
+        );
+        // Through the entry: refused by `protective_stop_refusal`.
+        let (code, why) = pre_submit_refusal(&entry(Some("101")), &registry).unwrap();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(why.contains("wrong side"), "{why}");
+        // A crypto sell's post-fill stop would buy back what was sold.
+        let crypto_sell = OrderRequest {
+            instrument_id: "BTC-USD.X".into(),
+            side: "sell".into(),
+            order_type: "market".into(),
+            limit_price: None,
+            ..entry(Some("60000"))
+        };
+        assert!(pre_submit_refusal(&crypto_sell, &registry).is_some());
+    }
+
     /// A `strategy_version` with no `strategy_id` is a caller bug: it would
     /// store an orphan that no attribution key can ever name. Rejected at the
     /// boundary rather than normalized — the posture `client_id::validate` also
@@ -1998,5 +3002,37 @@ mod tests {
         // guard does: with no principal we cannot establish that a human asked
         // for this, and "the operator asked" is the entire premise.
         assert!(!may_request_extended_hours(None));
+    }
+
+    /// An extended-session close with no reliable price is refused for a
+    /// person and sent as a market order for the next open for a service:
+    /// an operator can read the refusal and choose, and a bot does not retry
+    /// a refused exit. No principal fails closed, sending nothing (it never
+    /// gets this far: no principal may act in the extended session at all).
+    #[test]
+    fn only_a_service_close_without_a_price_queues_for_the_open() {
+        assert_eq!(
+            unpriced_close(Some(crate::auth::session::ROLE_SERVICE)),
+            UnpricedClose::QueueForOpen
+        );
+        assert_eq!(unpriced_close(Some("operator")), UnpricedClose::Refuse);
+        assert_eq!(
+            unpriced_close(Some(crate::auth::session::ROLE_ADMIN)),
+            UnpricedClose::Refuse
+        );
+        assert_eq!(unpriced_close(None), UnpricedClose::Refuse);
+    }
+
+    /// After a pre-close cancel the close is sent at the re-read's limit when
+    /// there is one, and otherwise at the price read before the cancel: never
+    /// refused once the protection is gone.
+    #[test]
+    fn a_close_after_a_cancel_takes_the_fresh_limit_or_keeps_its_own() {
+        let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+        assert_eq!(
+            limit_after_cancel(d("335.52"), Some(d("335.40"))),
+            d("335.40")
+        );
+        assert_eq!(limit_after_cancel(d("335.52"), None), d("335.52"));
     }
 }

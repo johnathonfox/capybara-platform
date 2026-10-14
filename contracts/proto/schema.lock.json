@@ -348,6 +348,12 @@
         "type": "TYPE_STRING",
         "type_name": ""
       },
+      "10": {
+        "label": "LABEL_OPTIONAL",
+        "name": "tape",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
       "2": {
         "label": "LABEL_OPTIONAL",
         "name": "source",
@@ -387,6 +393,12 @@
       "8": {
         "label": "LABEL_OPTIONAL",
         "name": "exchange",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "9": {
+        "label": "LABEL_REPEATED",
+        "name": "conditions",
         "type": "TYPE_STRING",
         "type_name": ""
       }

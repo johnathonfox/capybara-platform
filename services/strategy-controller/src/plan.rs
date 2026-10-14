@@ -274,6 +274,19 @@ mod tests {
         assert!(deployment_name(&just_fits).is_ok());
     }
 
+    /// core-api refuses a strategy brief whose lineage could not be deployed
+    /// (`promotion::lineage::MAX_DEPLOYABLE_LEN`, DECISIONS 22). Pinned here so
+    /// the two limits cannot drift apart.
+    #[test]
+    fn the_brief_lineage_limit_is_exactly_what_this_can_deploy() {
+        let max = promotion::lineage::MAX_DEPLOYABLE_LEN;
+        assert!(deployment_name(&"a".repeat(max)).is_ok());
+        assert!(matches!(
+            deployment_name(&"a".repeat(max + 1)),
+            Err(NameError::TooLong(_))
+        ));
+    }
+
     #[test]
     fn missing_deployments_are_created_and_present_ones_are_left_alone() {
         let active = vec!["alpha".to_string(), "beta".to_string()];

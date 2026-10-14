@@ -11,6 +11,14 @@ in how strict the gate is.
 Also requires the trade-idea worker flags and BANK_SYNC_ENABLED (MUST_EQUAL)
 to render false in every overlay but devbox (PLAN B10, DECISIONS 18).
 
+And DATA_SOURCE (BACKLOG F-15): every overlay declares one of the five labels
+feed-handlers accepts (it refuses to boot on anything else), and at most one
+overlay holds each live label. An Alpaca account allows two market-data
+sockets and refuses a third silently, so only one environment per account may
+be live; feed-handlers opens no Alpaca market-data socket under any other
+label. The public crypto venues are CRYPTO_VENUES's alone, so an overlay whose
+DATA_SOURCE is `none` (no market data at all) must leave CRYPTO_VENUES unset.
+
 Renders each overlay with `kubectl kustomize` and requires every policy key to
 be present with one identical value everywhere. A build/validation script, not a
 service -- the same standing as scripts/validate_contracts.py.
@@ -42,7 +50,57 @@ MUST_EQUAL = {
     # DECISIONS 18: bank-sync holds real bank credentials; only the paper
     # host runs it (operator decision 2026-10-04).
     "BANK_SYNC_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 22: the brief worker spends LLM money on the operator's
+    # strategy briefs; only the paper host runs it (operator decision
+    # 2026-10-09).
+    "BRIEF_WORKER_ENABLED": ("false", {"devbox"}),
 }
+# Wherever the brief worker is armed, these must be set: it registers specs
+# (so registry submission must be armed too, or every run spends for
+# nothing), and its caps are only as honest as its prices (a missing price
+# falls back to the shared LLM_* one, and a zero one is refused at start).
+BRIEF_ARMED_NEEDS = [
+    "AGENT_SUBMIT_ENABLED",
+    "BRIEF_RUN_CAP_USD",
+    "BRIEF_DAILY_COST_CAP_USD",
+    "BRIEF_LLM_PROVIDER",
+    "BRIEF_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "BRIEF_LLM_PRICE_FRONTIER_OUT_PER_1K",
+    "BRIEF_LLM_PRICE_CHEAP_IN_PER_1K",
+    "BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K",
+]
+
+# F-15: the labels feed-handlers' `DataSource::parse` accepts, and the ones
+# that open Alpaca market-data sockets.
+DATA_SOURCES = {"live", "live_paper", "replay", "golden_replay", "none"}
+LIVE_DATA_SOURCES = {"live", "live_paper"}
+
+
+def data_source_failures(configs: dict) -> list:
+    """F-15: DATA_SOURCE is valid in every overlay, each live label is held
+    by at most one (one live environment per account), and `none` sets no
+    CRYPTO_VENUES (DATA_SOURCE does not gate the public venues)."""
+    failures = []
+    holders = {}
+    for o, c in configs.items():
+        ds = c.get("DATA_SOURCE")
+        if ds not in DATA_SOURCES:
+            failures.append(
+                f"{o}: DATA_SOURCE={ds!r} is not one of {sorted(DATA_SOURCES)} "
+                "(feed-handlers refuses to boot)")
+        elif ds in LIVE_DATA_SOURCES:
+            holders.setdefault(ds, []).append(o)
+        elif ds == "none" and c.get("CRYPTO_VENUES", "").strip():
+            failures.append(
+                f"{o}: DATA_SOURCE=none but CRYPTO_VENUES={c['CRYPTO_VENUES']!r}: "
+                "`none` means no market data, and DATA_SOURCE does not gate the "
+                "public crypto venues")
+    for ds, overlays in sorted(holders.items()):
+        if len(overlays) > 1:
+            failures.append(
+                f"DATA_SOURCE={ds} in {', '.join(sorted(overlays))}: only one environment "
+                "per account may hold the live market-data socket (BACKLOG F-15)")
+    return failures
 
 
 def trading_config(overlay: str) -> dict:
@@ -71,12 +129,23 @@ def main() -> int:
                  if o not in exempt and configs[o].get(key) != want}
         if wrong:
             failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
+    failures.extend(data_source_failures(configs))
+    for o in OVERLAYS:
+        c = configs[o]
+        if c.get("BRIEF_WORKER_ENABLED") != "true":
+            continue
+        unset = [k for k in BRIEF_ARMED_NEEDS if not c.get(k)]
+        if unset:
+            failures.append(f"{o}: BRIEF_WORKER_ENABLED=true needs {', '.join(unset)}")
+        if c.get("AGENT_SUBMIT_ENABLED") not in (None, "true"):
+            failures.append(f"{o}: BRIEF_WORKER_ENABLED=true needs AGENT_SUBMIT_ENABLED=true")
     if failures:
         print("overlay policy check failed:")
         for f in failures:
             print("  - " + f)
         return 1
-    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea workers off outside devbox")
+    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea and brief workers off outside devbox; "
+          "DATA_SOURCE valid everywhere, each live label held once")
     return 0
 
 

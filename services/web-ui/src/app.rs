@@ -12,6 +12,7 @@ use crate::screens::net_worth::NetWorth;
 use crate::screens::scanner::Scanner;
 use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
+use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea};
 
 #[derive(Clone, Debug, PartialEq, Routable)]
@@ -55,6 +56,10 @@ pub enum Route {
         // sessions only and is the real gate.
         #[route("/net-worth")]
         NetWorth {},
+        // Platform health (gap #46): core-api's fan-out of every service's
+        // /readyz; human sessions only at core-api.
+        #[route("/system")]
+        SystemHealth {},
         #[route("/ideas/:id")]
         IdeaDetail { id: String },
         // Detail screen for one strategy id — Task 4. Must be declared
@@ -77,9 +82,70 @@ pub enum Route {
         AdminPanic {},
 }
 
+/// IBM Plex, served by web-ui itself (latin subset, OFL; licence beside the
+/// files). Not from Google Fonts: a third-party stylesheet on every page,
+/// login and the kill switch included, sent the operator's IP and this
+/// host's origin to Google and ran with no integrity check (security review,
+/// 2026-10-08).
+const FONTS: [(&str, u16, Asset); 8] = [
+    (
+        "IBM Plex Sans",
+        400,
+        asset!("/assets/fonts/ibm-plex-sans-latin-400-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        500,
+        asset!("/assets/fonts/ibm-plex-sans-latin-500-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        600,
+        asset!("/assets/fonts/ibm-plex-sans-latin-600-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        700,
+        asset!("/assets/fonts/ibm-plex-sans-latin-700-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        400,
+        asset!("/assets/fonts/ibm-plex-mono-latin-400-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        500,
+        asset!("/assets/fonts/ibm-plex-mono-latin-500-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        600,
+        asset!("/assets/fonts/ibm-plex-mono-latin-600-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        700,
+        asset!("/assets/fonts/ibm-plex-mono-latin-700-normal.woff2"),
+    ),
+];
+
+/// One `@font-face` per entry in [`FONTS`].
+fn font_faces() -> String {
+    FONTS
+        .iter()
+        .map(|(family, weight, file)| {
+            format!(
+                "@font-face{{font-family:\"{family}\";font-style:normal;font-weight:{weight};font-display:swap;src:url(\"{file}\") format(\"woff2\");}}"
+            )
+        })
+        .collect()
+}
+
 #[component]
 pub fn App() -> Element {
     rsx! {
+        document::Style { {font_faces()} }
         document::Stylesheet { href: asset!("/assets/tailwind.css") }
         Router::<Route> {}
     }

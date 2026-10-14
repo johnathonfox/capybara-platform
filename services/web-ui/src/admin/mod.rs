@@ -17,6 +17,7 @@
 //! because logs are not admin-gated.
 
 pub mod confirm;
+pub mod history;
 pub mod panic;
 /// B5-BL1: keeps the last sweep's report across a reload. Split out of the
 /// screen because the four questions it answers (scope, expiry, cross-tab

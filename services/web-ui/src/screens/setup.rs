@@ -88,7 +88,7 @@ pub(crate) fn confirm_message(
 
 const INPUT: &str = "mt-1 block w-full rounded-md border border-slate-300 px-3 py-2";
 const BUTTON: &str =
-    "w-full rounded-md bg-amber-100 py-2 font-semibold text-slate-700 hover:bg-amber-200";
+    "w-full min-h-10 rounded-lg bg-brand py-2 font-semibold text-on-brand hover:opacity-90 disabled:opacity-50";
 
 #[component]
 pub fn Setup() -> Element {
@@ -170,14 +170,16 @@ pub fn Setup() -> Element {
                 p { "Time-based, SHA1, 6 digits, 30 seconds." }
             }
             p { class: "text-xs text-amber-700", "This code is shown once. Finish this step before leaving the page." }
-            form { class: "space-y-4", onsubmit: on_confirm,
+            form { class: "space-y-4", method: "post", onsubmit: on_confirm,
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Password (again)" }
-                    input { r#type: "password", class: INPUT, name: "password", autocomplete: "current-password" }
+                    label { class: "block text-sm font-medium text-slate-700", "Password (again)"
+                        input { r#type: "password", class: INPUT, name: "password", autocomplete: "current-password" }
+                    }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Authenticator code" }
-                    input { class: INPUT, name: "code", autocomplete: "one-time-code", inputmode: "numeric" }
+                    label { class: "block text-sm font-medium text-slate-700", "Authenticator code"
+                        input { class: INPUT, name: "code", autocomplete: "one-time-code", inputmode: "numeric" }
+                    }
                 }
                 button { r#type: "submit", disabled: busy(), class: BUTTON, "Finish setup" }
             }
@@ -192,18 +194,21 @@ pub fn Setup() -> Element {
         (None, Step::Account) => rsx! { p { class: "text-sm text-slate-500", "Checking…" } },
         (Some(Ok(true)), Step::Account) => rsx! {
             p { class: "text-sm text-slate-700", "No account exists yet. Create the operator account for this deployment." }
-            form { class: "space-y-4", onsubmit: on_account,
+            form { class: "space-y-4", method: "post", onsubmit: on_account,
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Username" }
-                    input { class: INPUT, name: "username", autocomplete: "username" }
+                    label { class: "block text-sm font-medium text-slate-700", "Username"
+                        input { class: INPUT, name: "username", autocomplete: "username" }
+                    }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Password" }
-                    input { r#type: "password", class: INPUT, name: "password", autocomplete: "new-password" }
+                    label { class: "block text-sm font-medium text-slate-700", "Password"
+                        input { r#type: "password", class: INPUT, name: "password", autocomplete: "new-password" }
+                    }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Confirm password" }
-                    input { r#type: "password", class: INPUT, name: "confirm", autocomplete: "new-password" }
+                    label { class: "block text-sm font-medium text-slate-700", "Confirm password"
+                        input { r#type: "password", class: INPUT, name: "confirm", autocomplete: "new-password" }
+                    }
                 }
                 button { r#type: "submit", disabled: busy(), class: BUTTON, "Create account" }
             }
@@ -212,8 +217,8 @@ pub fn Setup() -> Element {
 
     rsx! {
         div { class: "min-h-screen flex items-center justify-center bg-slate-50",
-            div { class: "w-full max-w-sm space-y-4 rounded-md bg-white p-6 shadow-md",
-                h1 { class: "flex items-center gap-2 text-xl font-semibold text-slate-800",
+            div { class: "w-full max-w-sm space-y-4 rounded-xl border border-slate-200 bg-white p-6",
+                h1 { class: "flex items-center gap-2 text-2xl font-bold tracking-tight text-slate-900",
                     Icon { icon: LdKeyRound, width: 20, height: 20 }
                     "First-time setup"
                 }

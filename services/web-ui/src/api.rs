@@ -405,6 +405,145 @@ pub struct CapabilitiesView {
     /// decode the whole payload.
     #[serde(default)]
     pub mfa_bypass: bool,
+    /// Risk dependencies core-api failed to connect at boot (gap #47), as
+    /// stable codes. `#[serde(default)]` for an older core-api, which reads
+    /// as "nothing reported", not as a decode failure that would turn the
+    /// whole strip into MODE UNKNOWN.
+    #[serde(default)]
+    pub risk_degraded: Vec<String>,
+    /// The risk dependencies core-api built and probes. `None` from an older
+    /// core-api: which were checked is unknown, so "nothing degraded" may
+    /// not mean "answering".
+    #[serde(default)]
+    pub risk_checked: Option<Vec<String>>,
+    /// Whether the reconcile loop runs (gap #45). `None` from an older
+    /// core-api: unknown, never "off".
+    #[serde(default)]
+    pub reconcile_enabled: Option<bool>,
+}
+
+/// `GET /system/order-path` (gap #45). Kinds are strings so a newer
+/// core-api's kind still decodes.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct OrderPathView {
+    pub reconcile: ReconcileLiveness,
+    pub broker_updates: BrokerUpdatesLiveness,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ReconcileLiveness {
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_secs: Option<i64>,
+    #[serde(default)]
+    pub last_pass_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_fetch_ok: Option<bool>,
+    #[serde(default)]
+    pub last_protect_failed: Option<u64>,
+    #[serde(default)]
+    pub last_uncovered_instruments: Option<u64>,
+    /// The protection sweep could not read its candidates last pass.
+    #[serde(default)]
+    pub last_protect_read_failed: Option<bool>,
+    /// Recovered updates that could not be produced last pass.
+    #[serde(default)]
+    pub last_produce_errors: Option<u64>,
+    /// The stale-pending query failed last pass.
+    #[serde(default)]
+    pub last_pending_read_failed: Option<bool>,
+    /// Pending rows whose resolution could not be written last pass.
+    #[serde(default)]
+    pub last_pending_write_errors: Option<u64>,
+    pub kind: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct BrokerUpdatesLiveness {
+    pub ack_grace_secs: i64,
+    #[serde(default)]
+    pub last_stream_event_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_reconcile_event_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_submitted_age_secs: Option<i64>,
+    pub kind: String,
+}
+
+/// `GET /system/health` (gap #46): each service's own `/readyz`, fanned
+/// out by core-api. Optional fields default so a newer core-api decodes.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SystemHealthView {
+    pub checked_at_ns: i64,
+    pub probe_timeout_ms: u64,
+    /// `ok` | `warn` | `bad` | `unconfigured`.
+    pub overall: String,
+    pub clock_summary: ClockSummaryView,
+    pub services: Vec<ServiceHealthRow>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct ClockSummaryView {
+    #[serde(default)]
+    pub worst_state: Option<String>,
+    #[serde(default)]
+    pub max_abs_offset_ms: Option<i64>,
+    #[serde(default)]
+    pub threshold_ms: Option<i64>,
+    #[serde(default)]
+    pub any_skew_building: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ServiceHealthRow {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub reports_dependencies: bool,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub reported_service: Option<String>,
+    #[serde(default)]
+    pub name_mismatch: bool,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub clock: Option<ProbedClockView>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ProbedClockView {
+    pub state: String,
+    #[serde(default)]
+    pub offset_ms: Option<i64>,
+    #[serde(default)]
+    pub checked_secs_ago: Option<u64>,
+    #[serde(default)]
+    pub threshold_ms: Option<i64>,
+    #[serde(default)]
+    pub skewed_streak: Option<u32>,
+    #[serde(default)]
+    pub skew_streak_required: Option<u32>,
+}
+
+/// Proxy `GET /system/health` (human sessions only at core-api).
+#[server]
+pub async fn system_health() -> Result<SystemHealthView, ServerFnError> {
+    forward_get_json("/system/health", "/system/health", "system health", None).await
+}
+
+/// Proxy `GET /system/order-path`. An older core-api 404s: the error state,
+/// never a clean bill of health.
+#[server]
+pub async fn order_path_status() -> Result<OrderPathView, ServerFnError> {
+    forward_get_json(
+        "/system/order-path",
+        "/system/order-path",
+        "order-path status",
+        None,
+    )
+    .await
 }
 
 /// Proxy `GET /capabilities` to core-api using the forwarded session cookie.
@@ -669,7 +808,7 @@ pub async fn bars(
 /// two must collapse them through `contracts::ws::{canonical_side,
 /// canonical_status}` — see `crate::trading::blotter`. Every money field is a
 /// decimal string and renders verbatim (CLAUDE.md principle #4).
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct OrderView {
     pub order_id: String,
     pub broker_order_id: String,
@@ -683,17 +822,494 @@ pub struct OrderView {
     pub limit_px: Option<String>,
     pub reason: String,
     pub ts_ns: i64,
+    /// Attribution from the order's submission row (gap #13). Defaulted so an
+    /// older core-api decodes as "not attributed", never as a failure.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+}
+
+/// One attempt to place an order from a trade idea, from
+/// `GET /ideas/{id}/orders` (gap #13): listed whether or not the broker ever
+/// saw it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaOrderAttempt {
+    pub client_order_id: String,
+    /// `pending` | `submitted` | `rejected` | `failed`.
+    pub submission_status: String,
+    pub ts_submitted_ns: i64,
+    pub side: String,
+    pub instrument_id: String,
+    #[serde(default)]
+    pub order: Option<OrderView>,
+    #[serde(default)]
+    pub protective_legs: Vec<OrderView>,
+}
+
+/// Proxy `GET /ideas/{id}/orders`. The id is checked before it is spliced
+/// into the path; the log path is the fixed route.
+#[server]
+pub async fn idea_orders(id: String) -> Result<Vec<IdeaOrderAttempt>, ServerFnError> {
+    let id = id.trim();
+    if !crate::ideas::is_idea_id(id) {
+        return Err(ServerFnError::new("no such idea"));
+    }
+    forward_get_json(
+        &format!("/ideas/{id}/orders"),
+        "/ideas/{id}/orders",
+        "idea orders",
+        None,
+    )
+    .await
+}
+
+/// One recorded emergency sweep, from `GET /admin/actions` (gap #82).
+/// `result` is verbatim; [`crate::admin::history::classify`] reads it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AdminActionView {
+    pub id: i64,
+    pub action: String,
+    pub username: String,
+    pub ts_ns: i64,
+    #[serde(default)]
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AdminActionList {
+    pub total: i64,
+    pub actions: Vec<AdminActionView>,
+}
+
+/// Proxy `GET /admin/actions` (admin only at core-api).
+#[server]
+pub async fn admin_actions(limit: u32) -> Result<AdminActionList, ServerFnError> {
+    forward_get_json(
+        &format!("/admin/actions?limit={}", limit.clamp(1, 200)),
+        "/admin/actions",
+        "sweep history",
+        None,
+    )
+    .await
+}
+
+/// `GET /positions/protection` (gap #1): broker-held stop coverage per
+/// position, account-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct PositionProtectionResponse {
+    pub checked_at_ns: i64,
+    /// core-api reused a pass that may predate this request (a mutation or
+    /// fill since, inside its pass interval). Never shown as green.
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub tolerance_pct: String,
+    #[serde(default)]
+    pub unchecked: Vec<UncheckedView>,
+    pub positions: Vec<PositionProtectionView>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct UncheckedView {
+    pub broker_symbol: String,
+    #[serde(default)]
+    pub qty: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct PositionProtectionView {
+    pub instrument_id: String,
+    pub qty: String,
+    /// `protected` | `partial` | `unprotected` | `arming` | `pending` |
+    /// `unknown`.
+    pub status: String,
+    #[serde(default)]
+    pub covered_qty: Option<String>,
+    #[serde(default)]
+    pub uncovered_qty: Option<String>,
+    #[serde(default)]
+    pub stops: Vec<StopOrderView>,
+    #[serde(default)]
+    pub requested: Option<RequestedStopView>,
+    #[serde(default)]
+    pub alarm: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct StopOrderView {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    pub qty: String,
+    pub order_type: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RequestedStopView {
+    /// `bot` | `manual`.
+    pub by: String,
+    #[serde(default)]
+    pub strategy_ids: Vec<String>,
+    #[serde(default)]
+    pub stop_px: Option<String>,
+    pub requested_qty: String,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// Proxy `GET /positions/protection`. `fresh`: the trading screen after an
+/// order event, which skips core-api's TTL (not its pass interval).
+#[server]
+pub async fn position_protection(fresh: bool) -> Result<PositionProtectionResponse, ServerFnError> {
+    forward_get_json(
+        if fresh {
+            "/positions/protection?fresh=1"
+        } else {
+            "/positions/protection"
+        },
+        "/positions/protection",
+        "position protection",
+        None,
+    )
+    .await
+}
+
+/// Gap #59: what each market-data feed stored recently, per (stream,
+/// source, instrument). Timestamps are i64 ns; never through f64.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FeedRowView {
+    /// `trades` | `quotes` | `crypto_mid`.
+    pub stream: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub instrument_id: String,
+    pub count_in_window: i64,
+    #[serde(default)]
+    pub last_event_ns: Option<i64>,
+    #[serde(default)]
+    pub last_recv_ns: Option<i64>,
+    #[serde(default)]
+    pub last_bar_open_ns: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FeedStatusView {
+    pub as_of_ns: i64,
+    pub window_secs: u64,
+    pub bar_lookback_secs: u64,
+    #[serde(default)]
+    pub rows: Vec<FeedRowView>,
+}
+
+#[server]
+pub async fn feed_status() -> Result<FeedStatusView, ServerFnError> {
+    forward_get_json(
+        "/marketdata/feeds",
+        "/marketdata/feeds",
+        "market-data feed status",
+        None,
+    )
+    .await
+}
+
+/// Gap #56: feed-handlers' own arming report, passed through core-api.
+pub type FeedsView = contracts::feeds::FeedsReport;
+
+#[server]
+pub async fn feeds() -> Result<FeedsView, ServerFnError> {
+    forward_get_json("/feeds", "/feeds", "feed status", None).await
+}
+
+/// Gap #20 part 1: one instrument's overnight-gap statistic, by the order
+/// gate's own rules. Unknown is never a 0% gap.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatView {
+    /// `known` | `unknown` | `not_applicable`.
+    pub status: String,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapRowView {
+    pub p1_pct: String,
+    pub p5_pct: String,
+    pub p50_pct: String,
+    #[serde(default)]
+    pub p99_pct: Option<String>,
+    pub sample_count: i32,
+    pub age_secs: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapVerdictView {
+    /// `within_budget` | `breach` | `unknown` | `not_applicable`.
+    pub verdict: String,
+    #[serde(default)]
+    pub worst_case: Option<String>,
+    #[serde(default)]
+    pub budget: Option<String>,
+    /// `downside` | `upside` | `downside_stand_in_for_short`.
+    #[serde(default)]
+    pub tail: Option<String>,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapPositionRow {
+    pub instrument_id: String,
+    pub net_qty: String,
+    #[serde(default)]
+    pub price: Option<String>,
+    /// `quote` or `last_1m_bar`.
+    #[serde(default)]
+    pub price_source: Option<String>,
+    #[serde(default)]
+    pub price_age_secs: Option<i64>,
+    pub stat: GapStatView,
+    #[serde(default)]
+    pub row: Option<GapRowView>,
+    pub verdict: GapVerdictView,
+}
+
+/// `GET /risk/overnight-gap/positions`: account-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapPositionsView {
+    pub kill_pct: String,
+    #[serde(default)]
+    pub equity: Option<String>,
+    pub positions: Vec<GapPositionRow>,
+    #[serde(default)]
+    pub total_worst_case: Option<String>,
+    #[serde(default)]
+    pub rows_excluded_from_total: u32,
+    /// When core-api answered (its clock): every age in the answer is as of
+    /// then.
+    #[serde(default)]
+    pub as_of_ns: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct GapStatsSummary {
+    pub known: u32,
+    pub no_row: u32,
+    pub too_few_samples: u32,
+    pub stale: u32,
+    #[serde(default)]
+    pub oldest_age_secs: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatsInstrument {
+    pub instrument_id: String,
+    pub stat: GapStatView,
+    #[serde(default)]
+    pub row: Option<GapRowView>,
+}
+
+/// `GET /risk/overnight-gap/stats`: every registry US equity.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatsView {
+    /// `connected` | `unavailable`.
+    pub marketdata: String,
+    pub min_samples: i32,
+    pub max_age_secs: u64,
+    pub instruments: Vec<GapStatsInstrument>,
+    pub summary: GapStatsSummary,
+}
+
+#[server]
+pub async fn overnight_gap_stats() -> Result<GapStatsView, ServerFnError> {
+    forward_get_json(
+        "/risk/overnight-gap/stats",
+        "/risk/overnight-gap/stats",
+        "overnight gap stats",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn overnight_gap_positions() -> Result<GapPositionsView, ServerFnError> {
+    forward_get_json(
+        "/risk/overnight-gap/positions",
+        "/risk/overnight-gap/positions",
+        "overnight gap positions",
+        None,
+    )
+    .await
+}
+
+/// One `order_submissions` row from `GET /orders/submissions` (gap #11).
+/// Money is the request's own decimal strings, verbatim.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SubmissionView {
+    pub client_order_id: String,
+    pub instrument_id: String,
+    pub side: String,
+    /// `pending` | `failed` (or any status, from an `?ids=` read).
+    pub status: String,
+    #[serde(default)]
+    pub http_status: Option<i64>,
+    #[serde(default)]
+    pub broker_order_id: Option<String>,
+    #[serde(default)]
+    pub order_type: Option<String>,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    /// `BOT` | `MANUAL`.
+    pub origin: String,
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+    pub age_ms: i64,
+    /// When the row last changed, unix ns: a lookup answer belongs to one
+    /// version of the row (a same-key retry re-sends it).
+    #[serde(default)]
+    pub updated_ns: i64,
+    /// Old enough that it is no longer plausibly still being sent.
+    pub settled: bool,
+    /// The OMS ledger recorded this id from the broker feed: it was placed.
+    #[serde(default)]
+    pub oms_status: Option<String>,
+    #[serde(default)]
+    pub oms_filled_qty: Option<String>,
+    /// `broker_absent` | `reconcile_absent` on a failed row.
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct SubmissionList {
+    pub total: i64,
+    pub settle_ms: i64,
+    pub submissions: Vec<SubmissionView>,
+    /// `?ids=` reads only: the ids core-api has no row for.
+    #[serde(default)]
+    pub missing_ids: Option<Vec<String>>,
+}
+
+/// `GET /orders/submissions/{id}/broker`: one broker read, never a write.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct BrokerLookupView {
+    pub client_order_id: String,
+    pub submission_status: String,
+    pub at_broker: bool,
+    #[serde(default)]
+    pub broker_order_id: Option<String>,
+    #[serde(default)]
+    pub broker_status: Option<String>,
+    /// Held at the broker, or old enough that "no order" is an answer.
+    pub conclusive: bool,
+}
+
+/// The `?ids=` path for these keys: well-formed ids only, at most 20 (the
+/// server's cap), `None` when none is left. Ids are `capy-` plus a
+/// lowercase UUID, so they need no escaping.
+pub fn submissions_ids_path(ids: &[String]) -> Option<String> {
+    let valid: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| crate::order::id::is_valid_client_order_id(id))
+        .take(20)
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(format!("/orders/submissions?ids={}", valid.join(",")))
+    }
+}
+
+/// Proxy the account-wide list of pending and recently failed submissions.
+#[server]
+pub async fn unconfirmed_submissions() -> Result<SubmissionList, ServerFnError> {
+    forward_get_json(
+        "/orders/submissions?status=pending,failed&limit=50",
+        "/orders/submissions",
+        "unconfirmed submissions",
+        None,
+    )
+    .await
+}
+
+/// What core-api recorded for this browser's outstanding keys.
+#[server]
+pub async fn submissions_for_keys(ids: Vec<String>) -> Result<SubmissionList, ServerFnError> {
+    let Some(path) = submissions_ids_path(&ids) else {
+        return Ok(SubmissionList::default());
+    };
+    forward_get_json(
+        &path,
+        "/orders/submissions?ids",
+        "submissions for keys",
+        None,
+    )
+    .await
+}
+
+/// Ask the broker, once, whether it holds an order under this id.
+#[server]
+pub async fn submission_at_broker(
+    client_order_id: String,
+) -> Result<BrokerLookupView, ServerFnError> {
+    if !crate::order::id::is_valid_client_order_id(&client_order_id) {
+        return Err(ServerFnError::new("invalid client_order_id"));
+    }
+    forward_get_json(
+        &format!("/orders/submissions/{client_order_id}/broker"),
+        "/orders/submissions/{id}/broker",
+        "submission broker lookup",
+        Some("no such submission"),
+    )
+    .await
 }
 
 /// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
 /// read mapped through the instrument registry
 /// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a
 /// short. This is not the number a Close acts on; see [`LedgerPositionView`].
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+///
+/// The valuation fields (gap #25) are the broker's own figures at its own
+/// last price, as decimal strings; `None` when the broker omitted one, or
+/// from a core-api that predates them. Never recomputed here.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PositionView {
     pub instrument_id: String,
     pub qty: String,
     pub avg_price: String,
+    /// `long`, `short`, or the broker's newer token.
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub market_value: Option<String>,
+    #[serde(default)]
+    pub cost_basis: Option<String>,
+    #[serde(default)]
+    pub unrealized_pl: Option<String>,
+    /// A fraction of cost basis (`0.0005` is 0.05%).
+    #[serde(default)]
+    pub unrealized_plpc: Option<String>,
+    #[serde(default)]
+    pub current_price: Option<String>,
 }
 
 /// One row of core-api's `GET /positions/ledger` — the Postgres ledger net
@@ -769,22 +1385,284 @@ async fn forward_get_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Proxy `GET /orders` to core-api using the forwarded session cookie.
-///
-/// No query string: core-api defaults to the 100 most-recently-updated rows
-/// (`submit/orders.rs::list_orders`, hard-capped at 500). Deliberately seeded
-/// from HTTP rather than from the WS snapshot — the snapshot rebuilds an
-/// unbounded Redis set with N sequential GETs on every subscribe, and the
-/// client re-subscribes on every reconnect.
-#[server]
-pub async fn orders() -> Result<Vec<OrderView>, ServerFnError> {
-    forward_get_json("/orders", "/orders", "orders", None).await
+/// The row caps the blotter offers. core-api hard-caps `limit` at 500
+/// (`submit/orders.rs::list_orders`); anything else is clamped into range.
+pub const ORDER_LIMITS: [u32; 3] = [100, 250, 500];
+
+/// Clamp a requested blotter row cap to what core-api will honour.
+pub fn clamp_order_limit(limit: u32) -> u32 {
+    limit.clamp(1, 500)
 }
 
-/// Proxy `GET /positions` (broker truth) to core-api.
+/// Proxy `GET /orders?limit=` to core-api using the forwarded session cookie.
+///
+/// core-api returns the `limit` most-recently-updated rows (default 100, hard
+/// cap 500). Deliberately seeded from HTTP rather than from the WS snapshot —
+/// the snapshot rebuilds an unbounded Redis set with N sequential GETs on
+/// every subscribe, and the client re-subscribes on every reconnect.
 #[server]
-pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
-    forward_get_json("/positions", "/positions", "positions", None).await
+pub async fn orders(limit: u32) -> Result<Vec<OrderView>, ServerFnError> {
+    let path = format!("/orders?limit={}", clamp_order_limit(limit));
+    forward_get_json(&path, "/orders", "orders", None).await
+}
+
+/// One order the risk engine refused, from `GET /orders/rejections` (gap
+/// #10). Money fields are the request's own decimal strings, verbatim.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RiskRejectionView {
+    pub id: i64,
+    pub client_order_id: String,
+    pub instrument_id: String,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub order_type: Option<String>,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    /// `None` is a manual order (ticket, MCP, close, flatten).
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    pub violations: Vec<crate::order::state::Violation>,
+    pub ts_ns: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RiskRejectionList {
+    /// Every rejection matching the filter, not only this page.
+    pub total: i64,
+    pub rejections: Vec<RiskRejectionView>,
+}
+
+/// Proxy `GET /orders/rejections`: what the risk engine refused, newest
+/// first, account-wide or for one strategy. The log path is the fixed
+/// route, never the interpolated id.
+#[server]
+pub async fn order_rejections(
+    strategy_id: Option<String>,
+    limit: u32,
+) -> Result<RiskRejectionList, ServerFnError> {
+    let limit = clamp_order_limit(limit);
+    let path = match strategy_id.as_deref().map(str::trim) {
+        None => format!("/orders/rejections?limit={limit}"),
+        Some(id) if is_registry_shaped(id) => {
+            format!("/orders/rejections?strategy_id={id}&limit={limit}")
+        }
+        Some(_) => return Err(ServerFnError::new("invalid strategy id")),
+    };
+    forward_get_json(&path, "/orders/rejections", "risk rejections", None).await
+}
+
+/// One read of `GET /positions`: the rows, and the broker symbols core-api
+/// left out of them (gap #25).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PositionsRead {
+    pub rows: Vec<PositionView>,
+    /// From core-api's `x-positions-unmapped` header: positions the broker
+    /// holds that could not be listed (unmapped, or unreadable). `None` when
+    /// core-api did not say, which is unknown, not "none".
+    pub unmapped: Option<Vec<String>>,
+}
+
+/// Split the header value: empty means none was left out.
+pub fn parse_unmapped_header(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Proxy `GET /positions` (broker truth) to core-api, with the header naming
+/// any broker position it could not list.
+#[server]
+pub async fn positions() -> Result<PositionsRead, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/positions")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/positions",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("positions unavailable"));
+    }
+    let unmapped = resp
+        .headers()
+        .get("x-positions-unmapped")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_unmapped_header);
+    let rows = resp.json::<Vec<PositionView>>().await.map_err(|e| {
+        tracing::warn!(
+            path = "/positions",
+            kind = safe_error_kind(&e),
+            "failed to parse core-api response"
+        );
+        ServerFnError::new("positions response was not understood")
+    })?;
+    Ok(PositionsRead { rows, unmapped })
+}
+
+/// core-api's `GET /market/quote/{instrument_id}`: the touch the risk check
+/// prices an order against, cached a few seconds server-side and shared, plus
+/// the newest stored 1m close. Every field is `None` when unknown, never zero.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MarketQuoteView {
+    pub instrument_id: String,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    #[serde(default)]
+    pub bid: Option<String>,
+    #[serde(default)]
+    pub ask: Option<String>,
+    #[serde(default)]
+    pub quote_ts_ns: Option<i64>,
+    /// `broker` or `stream`.
+    #[serde(default)]
+    pub quote_source: Option<String>,
+    /// `broker_error`, `no_quote` or `no_venue`.
+    #[serde(default)]
+    pub quote_unavailable: Option<String>,
+    /// The feed a `broker` quote was asked from: `sip`, `iex` or `crypto`.
+    /// `None` for a `stream` quote, for an equity on the account's default
+    /// tape, and from a core-api that predates the field.
+    #[serde(default)]
+    pub quote_feed: Option<String>,
+    /// The pinned feed Alpaca refused (`sip`); the quote then came from the
+    /// account's default feed.
+    #[serde(default)]
+    pub quote_feed_refused: Option<String>,
+    /// A `broker` quote's exchange codes, as Alpaca sent them (`V` is IEX).
+    #[serde(default)]
+    pub bid_exchange: Option<String>,
+    #[serde(default)]
+    pub ask_exchange: Option<String>,
+    #[serde(default)]
+    pub last_close: Option<String>,
+    #[serde(default)]
+    pub last_bar_open_ns: Option<i64>,
+    /// `no_marketdata`, `none_recent` or `read_failed`.
+    #[serde(default)]
+    pub last_unavailable: Option<String>,
+    /// Which source wrote the last close: `sip`, `iex`, `alpaca_crypto`, …
+    #[serde(default)]
+    pub last_source: Option<String>,
+}
+
+/// Proxy `GET /market/quote/{instrument_id}` for the order ticket. A read:
+/// it places and changes nothing.
+#[server]
+pub async fn market_quote(instrument_id: String) -> Result<MarketQuoteView, ServerFnError> {
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+    forward_get_json(
+        &format!("/market/quote/{instrument_id}"),
+        "/market/quote/{instrument_id}",
+        "market quote",
+        None,
+    )
+    .await
+}
+
+/// core-api's `GET /market/levels/{instrument_id}`: suggested bracket levels
+/// from volatility (`submit::levels`). Every price is a decimal string and
+/// `None` when unknown, never zero; `available: false` comes with a reason.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelsView {
+    pub instrument_id: String,
+    pub side: String,
+    pub entry: String,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub atr14: Option<String>,
+    #[serde(default)]
+    pub bars_used: u32,
+    #[serde(default)]
+    pub bars_through: Option<String>,
+    #[serde(default)]
+    pub bars_feed: Option<String>,
+    #[serde(default)]
+    pub bars_feed_refused: Option<String>,
+    #[serde(default)]
+    pub atr_mult: String,
+    #[serde(default)]
+    pub reward_mult: String,
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub risk_per_unit: Option<String>,
+    #[serde(default)]
+    pub reward_per_unit: Option<String>,
+    #[serde(default)]
+    pub risk_reward: Option<String>,
+    #[serde(default)]
+    pub stop_distance_pct: Option<String>,
+    #[serde(default)]
+    pub gap: Option<LevelsGap>,
+    #[serde(default)]
+    pub gap_unknown_reason: Option<String>,
+    #[serde(default)]
+    pub gap_wider_than_stop: bool,
+}
+
+/// The instrument's overnight-gap tails, signed percentages, present only
+/// when the gate's own rules trust them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelsGap {
+    pub p1_pct: String,
+    #[serde(default)]
+    pub p99_pct: Option<String>,
+    pub sample_count: i32,
+}
+
+/// Proxy `GET /market/levels/{instrument_id}` for the ticket's "Suggest
+/// levels". A read: it places and changes nothing. The side and the entry are
+/// checked and the entry re-written from its parsed value, so nothing typed
+/// reaches the query string as typed.
+#[server]
+pub async fn market_levels(
+    instrument_id: String,
+    side: String,
+    entry: String,
+) -> Result<LevelsView, ServerFnError> {
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+    let side = match side.as_str() {
+        "buy" | "sell" => side.as_str(),
+        _ => return Err(ServerFnError::new("invalid side")),
+    };
+    let entry = match rust_decimal::Decimal::from_str_exact(entry.trim()) {
+        Ok(e) if e > rust_decimal::Decimal::ZERO => e.normalize(),
+        _ => return Err(ServerFnError::new("invalid entry price")),
+    };
+    forward_get_json(
+        &format!("/market/levels/{instrument_id}?side={side}&entry={entry}"),
+        "/market/levels/{instrument_id}",
+        "suggested levels",
+        None,
+    )
+    .await
 }
 
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close
@@ -814,6 +1692,40 @@ pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError
 pub struct EquityView {
     pub equity: String,
     pub last_equity: String,
+}
+
+/// core-api's `GET /account/summary` (gap #24): whether the broker will let
+/// this account trade, and what it can spend. Account-level broker facts
+/// (principle 9). Money stays a decimal string; optional fields are `None`
+/// when the broker omits them — `pattern_day_trader` has been omitted since
+/// the 2026 PDT-rule sunset, so `None` never means "not flagged".
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AccountSummaryView {
+    pub status: String,
+    #[serde(default)]
+    pub crypto_status: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    pub equity: String,
+    pub last_equity: String,
+    pub cash: String,
+    pub buying_power: String,
+    #[serde(default)]
+    pub regt_buying_power: Option<String>,
+    #[serde(default)]
+    pub daytrading_buying_power: Option<String>,
+    #[serde(default)]
+    pub non_marginable_buying_power: Option<String>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    #[serde(default)]
+    pub pattern_day_trader: Option<bool>,
+    #[serde(default)]
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
 }
 
 /// core-api's `GET /account/portfolio-history`, narrowed to what the account
@@ -862,6 +1774,20 @@ struct RawPortfolioHistory {
 #[server]
 pub async fn account_equity() -> Result<EquityView, ServerFnError> {
     forward_get_json("/account/equity", "/account/equity", "account equity", None).await
+}
+
+/// Proxy `GET /account/summary` (gap #24). Same armed-only mounting and the
+/// same rule as [`account_equity`]: an error is "could not ask the broker",
+/// never zeros and never "not blocked".
+#[server]
+pub async fn account_summary() -> Result<AccountSummaryView, ServerFnError> {
+    forward_get_json(
+        "/account/summary",
+        "/account/summary",
+        "account summary",
+        None,
+    )
+    .await
 }
 
 /// Proxy `GET /account/portfolio-history?period=&timeframe=`, narrowing the
@@ -1121,6 +2047,85 @@ pub struct DriftView {
     pub drifted: Vec<DriftRow>,
 }
 
+/// One activated strategy in `GET /strategy-fleet` (gap #31).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FleetRow {
+    pub strategy_id: String,
+    pub active_version: i32,
+    pub activated_by: String,
+    /// RFC 3339, as core-api serializes it.
+    pub activated_at: String,
+    pub activation_age_secs: i64,
+    #[serde(default)]
+    pub reported_version: Option<i32>,
+    #[serde(default)]
+    pub last_beat_age_secs: Option<i64>,
+    /// `running` | `starting` | `never_deployed` | `stale` | `wrong_version`.
+    pub liveness: String,
+    #[serde(default)]
+    pub halted_at_ns: Option<i64>,
+    #[serde(default)]
+    pub halt_reason: Option<String>,
+}
+
+/// A bot still reporting a version with no pointer.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct UnactivatedRow {
+    pub strategy_id: String,
+    pub reported_version: i32,
+    pub last_beat_age_secs: i64,
+    #[serde(default)]
+    pub since_pointer_change_secs: Option<i64>,
+    /// `stopping` | `running_unactivated`.
+    pub state: String,
+    #[serde(default)]
+    pub halted_at_ns: Option<i64>,
+    #[serde(default)]
+    pub halt_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FleetView {
+    pub stale_after_secs: i64,
+    pub activation_grace_secs: i64,
+    pub active: Vec<FleetRow>,
+    #[serde(default)]
+    pub unactivated_running: Vec<UnactivatedRow>,
+}
+
+/// Proxy `GET /strategy-fleet`. As with drift, an `Err` is "could not check",
+/// never "nothing is running".
+#[server]
+pub async fn strategy_fleet() -> Result<FleetView, ServerFnError> {
+    forward_get_json("/strategy-fleet", "/strategy-fleet", "strategy fleet", None).await
+}
+
+/// The drift banner's view, from the same fleet snapshot the table shows, so
+/// the two can never contradict each other on one page. The kinds are the
+/// three core-api's drift alarm reports.
+pub fn drift_view_from_fleet(f: &FleetView) -> DriftView {
+    DriftView {
+        stale_after_secs: f.stale_after_secs,
+        drifted: f
+            .active
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.liveness.as_str(),
+                    "never_deployed" | "stale" | "wrong_version"
+                )
+            })
+            .map(|r| DriftRow {
+                strategy_id: r.strategy_id.clone(),
+                active_version: r.active_version,
+                reported_version: r.reported_version,
+                last_beat_age_secs: r.last_beat_age_secs,
+                kind: r.liveness.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Proxy `GET /strategies/drift` to core-api (R-BL6).
 ///
 /// An `Err` here must NEVER be rendered as "nothing is drifting". core-api
@@ -1217,6 +2222,60 @@ pub async fn strategy_promotions(
         None,
     )
     .await
+}
+
+/// Proxy `GET /strategies/{id}/pnl` to core-api: realized P&L per version
+/// (gap #34).
+///
+/// An id with no closed lots is `Ok` with no rows, as for
+/// [`strategy_promotions`]. A failure is `Err`, never an empty view: "no closed
+/// trades" must not be claimed when nobody could look.
+#[server]
+pub async fn strategy_pnl(
+    id: String,
+) -> Result<crate::factory::types::StrategyPnlView, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+
+    let path = format!("/strategies/{id}/pnl");
+    forward_get_json(&path, "/strategies/{id}/pnl", "strategy realized P&L", None).await
+}
+
+/// `GET /market/session` (gap #23): the US equity session as core-api's
+/// order path sees it. Mirrors `core-api/src/market_session.rs`; every field
+/// but `source` and `phase` may be absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketSessionView {
+    /// `broker` (the broker's own clock) or `schedule` (fixed windows).
+    pub source: String,
+    /// `pre_market`, `regular`, `after_hours` or `closed`.
+    pub phase: String,
+    #[serde(default)]
+    pub broker_phase: Option<String>,
+    #[serde(default)]
+    pub phase_until_ns: Option<i64>,
+    #[serde(default)]
+    pub next_open_ns: Option<i64>,
+    #[serde(default)]
+    pub next_close_ns: Option<i64>,
+    /// `None` on the schedule, which cannot know a holiday.
+    #[serde(default)]
+    pub is_market_day: Option<bool>,
+    #[serde(default)]
+    pub broker_ts_ns: Option<i64>,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    /// Why the schedule answered.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Proxy `GET /market/session` to core-api.
+#[server]
+pub async fn market_session() -> Result<MarketSessionView, ServerFnError> {
+    forward_get_json("/market/session", "/market/session", "market session", None).await
 }
 
 /// The `x-csrf-token` value to send for a mutating request.
@@ -1349,8 +2408,10 @@ pub async fn place_order(
 /// detail screen answering "No such strategy" for a strategy that exists. That
 /// is the B4-BL6 shape at the id seam: "we refused to ask" rendering as "it
 /// does not exist".
-#[cfg(feature = "server")]
-fn is_registry_shaped(id: &str) -> bool {
+///
+/// Public and ungated so the WASM client applies the same rule before it
+/// builds a link (the blotter's Source column).
+pub fn is_registry_shaped(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -1358,8 +2419,11 @@ fn is_registry_shaped(id: &str) -> bool {
         && id.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
-/// `POST /positions/{instrument_id}/close` — places a real market order to
-/// flatten the instrument's ledger position.
+/// `POST /positions/{instrument_id}/close` — places a real order to flatten
+/// the instrument's ledger position: a market order in the regular session
+/// and for crypto, an extended-hours limit before and after it (refused, 422
+/// `close_unpriced`, when there is no reliable price), and a market order that
+/// waits for the next open overnight.
 ///
 /// **`client_order_id` is required here, unlike on the wire**, because this app
 /// must never let the server mint the key: without a caller-supplied key the
@@ -1550,6 +2614,193 @@ pub async fn admin_panic(
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
     tracing::info!(path = "/admin/panic", status, "panic sweep proxied");
+    Ok(crate::admin::panic::classify_panic_response(status, &body))
+}
+
+/// One strategy version's kill-switch state (gap #30), from
+/// `GET /strategies/{id}/versions/{version}/risk-state`. All `None` is the
+/// normal state of a version that has not traded or halted.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct RiskStateView {
+    /// Decimal string (principle 4). Account-wide equity peak the drawdown
+    /// is measured from, not this strategy's own P&L.
+    pub peak_equity: Option<String>,
+    /// When the halt latched. A halted strategy keeps its heartbeat, so
+    /// drift stays quiet: this is the only signal.
+    pub halted_at_ns: Option<i64>,
+    pub halt_reason: Option<String>,
+}
+
+#[server]
+pub async fn strategy_risk_state(id: String, version: i32) -> Result<RiskStateView, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) || version < 1 {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+    let path = format!("/strategies/{id}/versions/{version}/risk-state");
+    forward_get_json(
+        &path,
+        "/strategies/{id}/versions/{version}/risk-state",
+        "risk state",
+        None,
+    )
+    .await
+}
+
+/// One of a strategy's own orders the broker still holds open (gap #32),
+/// from `GET /orders/working?strategy_id=`. Bracket legs are broker-minted and
+/// never listed; the route carries no qty or price.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct WorkingOrderView {
+    pub instrument_id: String,
+    pub side: String,
+    pub client_order_id: String,
+    pub status: String,
+    pub submitted_ns: i64,
+}
+
+#[server]
+pub async fn strategy_working_orders(
+    strategy_id: String,
+) -> Result<Vec<WorkingOrderView>, ServerFnError> {
+    let id = strategy_id.trim();
+    if !is_registry_shaped(id) {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+    let path = format!("/orders/working?strategy_id={id}");
+    forward_get_json(&path, "/orders/working", "working orders", None).await
+}
+
+/// What cancelling one of a strategy's own working orders did. Fixed copy
+/// per variant; no server string reaches the screen.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum WorkingCancelOutcome {
+    /// 200 with a broker id.
+    Cancelled,
+    /// 200 with `"canceled": null`: the broker no longer held it live.
+    AlreadyGone,
+    /// 404: core-api does not attribute that order to this strategy.
+    NotThisStrategys,
+    /// Any other status, as a code this module chose.
+    Failed { status: u16 },
+    /// Could not reach core-api. The cancel may or may not have landed.
+    Unreachable,
+}
+
+/// Classify `POST /orders/working/cancel`'s answer. Pure, so it is tested.
+pub fn classify_working_cancel(status: u16, body: &str) -> WorkingCancelOutcome {
+    match status {
+        200 => {
+            let gone = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .is_some_and(|v| v.get("canceled").is_some_and(|c| c.is_null()));
+            if gone {
+                WorkingCancelOutcome::AlreadyGone
+            } else {
+                WorkingCancelOutcome::Cancelled
+            }
+        }
+        404 => WorkingCancelOutcome::NotThisStrategys,
+        other => WorkingCancelOutcome::Failed { status: other },
+    }
+}
+
+/// Cancel ONE order a strategy placed, by client order id (gap #32). Narrower
+/// than the per-instrument cancel: core-api refuses any id it does not
+/// attribute to `strategy_id`, so a manual order or another bot's is never
+/// touched. Same two guards as every other write here.
+#[server]
+pub async fn cancel_strategy_working_order(
+    strategy_id: String,
+    client_order_id: String,
+    csrf_token: Option<String>,
+) -> Result<WorkingCancelOutcome, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("cancel_strategy_working_order")?;
+    let strategy_id = strategy_id.trim().to_string();
+    if !is_registry_shaped(&strategy_id) || client_order_id.trim().is_empty() {
+        return Err(ServerFnError::new("invalid strategy or order id"));
+    }
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        "/orders/working/cancel",
+        &serde_json::json!({ "strategy_id": strategy_id, "client_order_id": client_order_id.trim() }),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/orders/working/cancel",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(WorkingCancelOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(
+        path = "/orders/working/cancel",
+        status,
+        "working-order cancel proxied"
+    );
+    Ok(classify_working_cancel(status, &body))
+}
+
+/// The two narrower emergency sweeps beside Panic (gap #6). Each maps to one
+/// fixed core-api route; the browser can never name a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum NarrowSweep {
+    /// `POST /admin/orders/cancel-all`: Alpaca's account-wide DELETE. Closes
+    /// nothing, and removes every protective stop.
+    CancelAllOrders,
+    /// `POST /admin/positions/flatten-all`: close every position at market.
+    /// Cancels nothing, so resting orders (and stops) stay where they are.
+    FlattenAllPositions,
+}
+
+impl NarrowSweep {
+    pub fn path(self) -> &'static str {
+        match self {
+            NarrowSweep::CancelAllOrders => "/admin/orders/cancel-all",
+            NarrowSweep::FlattenAllPositions => "/admin/positions/flatten-all",
+        }
+    }
+}
+
+/// Proxy one of the narrower sweeps. Same guards and the same response
+/// envelope as [`admin_panic`] (`admin::http::run_guarded_sweep` answers
+/// both), so the same classifier reads it, and a transport failure is again
+/// `Unreachable`, never "nothing happened".
+#[server]
+pub async fn admin_narrow_sweep(
+    sweep: NarrowSweep,
+    csrf_token: Option<String>,
+) -> Result<crate::admin::panic::PanicOutcome, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("admin_narrow_sweep")?;
+    let path = sweep.path();
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        &serde_json::json!({}),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path,
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(panic_transport_failure());
+        }
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(path, status, "narrow sweep proxied");
     Ok(crate::admin::panic::classify_panic_response(status, &body))
 }
 
@@ -1896,6 +3147,17 @@ mod factory_proxy_tests {
             "expected the validation guard's own message, got: {err}"
         );
     }
+
+    #[tokio::test]
+    async fn strategy_pnl_rejects_a_malformed_id_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let result = strategy_pnl("../pnl".into()).await;
+        let err = result.expect_err("a malformed id must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy id"),
+            "expected the validation guard's own message, got: {err}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1978,6 +3240,7 @@ mod place_order_tests {
             time_in_force: "day".into(),
             client_order_id: "capy-test-origin-guard-regression".into(),
             idea_id: None,
+            protective_stop_px: None,
         };
 
         let result = place_order(request, None).await;
@@ -2361,7 +3624,7 @@ pub struct IdeaDetail {
     pub runs: Vec<IdeaRunView>,
 }
 
-/// The latest post-close scan, and how its ideas stand by stored status.
+/// The latest recorded daily scan, and how its ideas stand by stored status.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct ScanSummary {
     pub session_date: String,
@@ -2376,6 +3639,11 @@ pub struct ScanSummary {
     pub inserted: i64,
     #[serde(default)]
     pub ideas: std::collections::BTreeMap<String, i64>,
+    /// Why candidates dropped, and which sources the scan failed open on
+    /// (`contracts::idea_ops::{drop_reason, degraded}`). Lenient: one odd
+    /// value must not fail the whole summary.
+    #[serde(default)]
+    pub dropped: serde_json::Value,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -2390,6 +3658,37 @@ pub async fn idea_latest_scan() -> Result<LatestScan, ServerFnError> {
         "/ideas/scans/latest",
         "/ideas/scans/latest",
         "latest scan",
+        None,
+    )
+    .await
+}
+
+/// The committee worker's own report (UI gap #74), through core-api. An
+/// `Err` is "unknown", never idle or stopped.
+#[server]
+pub async fn idea_worker() -> Result<contracts::idea_ops::IdeaWorkerReport, ServerFnError> {
+    forward_get_json("/ideas/worker", "/ideas/worker", "idea worker status", None).await
+}
+
+/// The scanner's own report (UI gap #75): its schedule, today, last attempt.
+#[server]
+pub async fn idea_scout() -> Result<contracts::idea_ops::ScoutReport, ServerFnError> {
+    forward_get_json("/ideas/scout", "/ideas/scout", "idea scout status", None).await
+}
+
+/// Committee runs across every idea (UI gap #76) over `days` New York days,
+/// today included. Only the windows the screen offers reach core-api.
+#[server]
+pub async fn idea_runs(days: u32) -> Result<contracts::idea_ops::IdeaRunsPage, ServerFnError> {
+    let days = if crate::components::idea_runs::RUN_WINDOWS.contains(&days) {
+        days
+    } else {
+        7
+    };
+    forward_get_json(
+        &format!("/ideas/runs?days={days}&limit=100"),
+        "/ideas/runs",
+        "committee runs",
         None,
     )
     .await
@@ -2538,6 +3837,186 @@ async fn post_idea_action(
         .map(str::to_string)
         .unwrap_or_else(|| "core-api refused the request".to_string());
     Ok(IdeaActionOutcome::Refused { status, message })
+}
+
+// ---------- Strategy briefs (DECISIONS 22) ----------
+//
+// An admin asks for a strategy; agent-runner's brief worker authors it; the
+// verdict shown is core-api's own promotion record. Reads are any session's.
+// Create and cancel are admin-only at core-api, and that gate is the real
+// one: these proxies add no authority.
+
+/// The newest briefs, every status.
+#[server]
+pub async fn briefs() -> Result<contracts::brief_ops::BriefList, ServerFnError> {
+    forward_get_json("/briefs?status=all&limit=50", "/briefs", "briefs", None).await
+}
+
+/// One brief with its runs and the agents' turns. A malformed id never
+/// reaches core-api (#118).
+#[server]
+pub async fn brief(id: String) -> Result<contracts::brief_ops::BriefDetail, ServerFnError> {
+    let id = id.trim();
+    if !contracts::brief_ops::is_brief_id(id) {
+        return Err(ServerFnError::new("no such brief"));
+    }
+    forward_get_json(
+        &format!("/briefs/{id}"),
+        "/briefs/{id}",
+        "brief",
+        Some("no such brief"),
+    )
+    .await
+}
+
+#[server]
+pub async fn brief_budget() -> Result<contracts::brief_ops::BriefBudget, ServerFnError> {
+    forward_get_json("/briefs/budget", "/briefs/budget", "brief budget", None).await
+}
+
+/// The brief worker's own report, through core-api. An `Err` is "unknown",
+/// never idle or stopped.
+#[server]
+pub async fn brief_worker() -> Result<contracts::brief_ops::BriefWorkerReport, ServerFnError> {
+    forward_get_json(
+        "/briefs/worker",
+        "/briefs/worker",
+        "brief worker status",
+        None,
+    )
+    .await
+}
+
+/// What a create or cancel did.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum BriefActionOutcome {
+    /// Done. `existing`: an open brief for the same request was returned.
+    Ok {
+        id: String,
+        strategy_id: String,
+        existing: bool,
+    },
+    /// core-api (or the precheck here) said no. `code` is its refusal code.
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The request may or may not have arrived. Re-read before retrying.
+    Unreachable,
+}
+
+/// Ask for a strategy. The same pure check core-api runs refuses a bad
+/// brief here first, with the same code and words; core-api runs it again
+/// with its own limits and decides.
+#[server]
+pub async fn create_brief(
+    instrument_id: String,
+    objective: String,
+    long_only: bool,
+    strategy_id: Option<String>,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("create_brief")?;
+    let req = contracts::brief_ops::NewBrief {
+        instrument_id,
+        objective,
+        long_only: Some(long_only),
+        strategy_id: strategy_id.filter(|s| !s.trim().is_empty()),
+    };
+    let registry = contracts::registry::Registry::load_default()
+        .map_err(|_| ServerFnError::new("instrument registry unavailable"))?;
+    // Wide limits: core-api holds the real ones (BRIEF_OBJECTIVE_*_CHARS).
+    let wide = contracts::brief_ops::BriefLimits {
+        objective_min_chars: 1,
+        objective_max_chars: 4000,
+    };
+    if let Err(r) = contracts::brief_ops::check_new_brief(&registry, &req, &wide) {
+        return Ok(BriefActionOutcome::Refused {
+            status: 422,
+            code: r.code.to_string(),
+            message: r.message,
+        });
+    }
+    let body = serde_json::to_value(&req).map_err(|_| ServerFnError::new("bad brief"))?;
+    post_brief_action("/briefs", &body, csrf_token).await
+}
+
+/// Cancel a queued brief. One being authored finishes within its run cap.
+#[server]
+pub async fn cancel_brief(
+    id: String,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("cancel_brief")?;
+    let id = id.trim().to_string();
+    if !contracts::brief_ops::is_brief_id(&id) {
+        return Err(ServerFnError::new("no such brief"));
+    }
+    post_brief_action(
+        &format!("/briefs/{id}/cancel"),
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+#[cfg(feature = "server")]
+async fn post_brief_action(
+    path: &str,
+    body: &serde_json::Value,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/briefs/action",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(BriefActionOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    if ok {
+        // A create answers {id, strategy_id, existing}; a cancel answers the
+        // brief itself.
+        let brief = v.get("brief").unwrap_or(&v);
+        let field = |k: &str| {
+            brief
+                .get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        return Ok(BriefActionOutcome::Ok {
+            id: field("id"),
+            strategy_id: field("strategy_id"),
+            existing: v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false),
+        });
+    }
+    Ok(BriefActionOutcome::Refused {
+        status,
+        code: text("error").unwrap_or_default(),
+        message: text("message")
+            .or_else(|| text("error"))
+            .unwrap_or_else(|| "core-api refused the request".to_string()),
+    })
 }
 
 // ---------- Net worth (bank-sync via core-api `/banking/*`) ----------
@@ -2723,4 +4202,84 @@ async fn post_bank_action(
         .map(str::to_string)
         .unwrap_or_else(|| "the server refused the request".to_string());
     Ok(BankActionOutcome::Refused { status, message })
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    /// Shaped exactly like core-api's serialization, nulls included.
+    #[test]
+    fn a_rejection_list_decodes_with_nulls() {
+        let list: RiskRejectionList = serde_json::from_str(
+            r#"{"total":3,"rejections":[{"id":9,"client_order_id":"capy-1",
+              "instrument_id":"BTC-USD.X","side":"buy","order_type":"market",
+              "qty":null,"notional":"25.00","limit_price":null,"stop_price":null,
+              "strategy_id":null,"strategy_version":null,
+              "violations":[{"code":"stale_quote","message":"quote is 9s old"}],
+              "ts_ns":42}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list.total, 3);
+        let r = &list.rejections[0];
+        assert_eq!(r.notional.as_deref(), Some("25.00"));
+        assert_eq!(r.strategy_id, None);
+        assert_eq!(r.violations[0].code, "stale_quote");
+    }
+
+    /// A strategy id that could smuggle query parameters is refused before
+    /// any request is made.
+    #[tokio::test]
+    async fn a_malformed_strategy_id_never_reaches_core_api() {
+        let _pin = UnroutableCoreApi::pin();
+        for bad in ["a&limit=9999", "", "   ", "a b"] {
+            let err = order_rejections(Some(bad.to_string()), 100)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid strategy id"), "{bad:?}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    /// An older core-api sends no attribution: that decodes as none.
+    #[test]
+    fn an_order_view_without_attribution_decodes() {
+        let v: OrderView = serde_json::from_str(
+            r#"{"order_id":"o","broker_order_id":"b","instrument_id":"AAPL.US","side":"BUY",
+               "status":"NEW","origin":"MANUAL","qty":"1","filled_qty":"0","avg_fill_px":null,
+               "limit_px":null,"reason":"","ts_ns":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (v.strategy_id, v.strategy_version, v.idea_id),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn idea_attempts_decode_with_and_without_a_broker_order() {
+        let list: Vec<IdeaOrderAttempt> = serde_json::from_str(
+            r#"[{"client_order_id":"capy-r","submission_status":"rejected","ts_submitted_ns":5,
+                 "side":"BUY","instrument_id":"NVDA.US","order":null,"protective_legs":[]}]"#,
+        )
+        .unwrap();
+        assert_eq!(list[0].order, None);
+        assert!(list[0].protective_legs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_idea_id_never_reaches_core_api() {
+        let _pin = UnroutableCoreApi::pin();
+        for bad in ["idea_../../orders", "", "idea_zz", "x"] {
+            let err = idea_orders(bad.to_string()).await.unwrap_err().to_string();
+            assert!(err.contains("no such idea"), "{bad:?}: {err}");
+        }
+    }
 }

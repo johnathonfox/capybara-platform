@@ -8,4 +8,5 @@ pub mod core_api;
 pub mod filters;
 pub mod scan;
 pub mod screener;
+pub mod status;
 pub mod universe;

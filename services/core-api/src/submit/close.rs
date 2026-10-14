@@ -57,6 +57,44 @@ const OFFSET_LEAVES_HEADROOM_UNDER_GATE: () =
     assert!(DEFAULT_EXTENDED_OFFSET_BPS < DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS);
 const _: () = OFFSET_LEAVES_HEADROOM_UNDER_GATE;
 
+/// The widest touch, as a share of its higher side, that an extended-hours limit
+/// may be priced from (BACKLOG `F-31`). Out of hours a venue's own book can
+/// carry a stub: IEX's AAPL book after the close answered a `0.01` bid against
+/// a `335.99` ask (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`), about
+/// 10,000 bps wide, and a sell priced through that bid was sent at `0.01`.
+/// Real out-of-hours books on what this platform trades are a few to tens of
+/// bps wide, so 500 (5%) still prices any thin but genuine market and refuses
+/// only a book that is not one.
+const DEFAULT_EXTENDED_MAX_SPREAD_BPS: i64 = 500;
+
+/// The configured spread bound, clamped to `[1, 2_000]` bps: a misconfiguration
+/// can neither refuse every touch nor switch the bound off. The ceiling must
+/// stay well under 10,000: a touch with both sides above zero is always
+/// narrower than that (the IEX stub measures 9,999.7), so a bound of 10,000
+/// would refuse nothing.
+pub fn extended_close_max_spread_bps() -> Decimal {
+    clamp_max_spread(common::config::env_parse(
+        "CLOSE_EXTENDED_MAX_SPREAD_BPS",
+        DEFAULT_EXTENDED_MAX_SPREAD_BPS,
+    ))
+}
+
+/// The clamp itself, pure so it is tested rather than described.
+pub fn clamp_max_spread(configured_bps: i64) -> Decimal {
+    Decimal::from(configured_bps.clamp(1, 2_000))
+}
+
+/// A touch's width in bps of its higher side, `None` unless both sides are
+/// above zero. Crossed books count by their absolute width, so a stub on
+/// either side, crossed or not, reads as wide.
+pub fn touch_spread_bps(bid: Decimal, ask: Decimal) -> Option<Decimal> {
+    if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+        return None;
+    }
+    let hi = bid.max(ask);
+    ((hi - bid.min(ask)) * Decimal::from(10_000)).checked_div(hi)
+}
+
 /// The configured offset, clamped to the friction the promotion gate charges.
 ///
 /// Clamping rather than erroring: a misconfiguration here must not stop an
@@ -101,13 +139,24 @@ pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
 /// market fallback (the broker refuses `market` outside regular hours), so a
 /// guessed price would be the only alternative and there is no honest way to
 /// guess one.
+///
+/// A touch wider than `max_spread_bps` (see [`touch_spread_bps`]) is not a
+/// usable touch either (BACKLOG `F-31`): one side of it is a stub, and pricing
+/// through a `0.01` bid sends a sell at `0.01`. With `None` an operator's
+/// close is refused with nothing sent (`close_unpriced` in `http.rs`; it used
+/// to queue a market order for the next open, as a service principal's still
+/// does), and an entry is not converted, so it stays a market order. A
+/// bot-runtime entry (it carries `protective_stop_px`) is then refused out of
+/// hours by #90; a plain service market order queues for the next open, as it
+/// does with no quote at all.
 pub fn extended_close_limit_px(
     side: &str,
     bid: Decimal,
     ask: Decimal,
     offset_bps: Decimal,
+    max_spread_bps: Decimal,
 ) -> Option<Decimal> {
-    if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+    if touch_spread_bps(bid, ask)? > max_spread_bps {
         return None;
     }
     let factor = offset_bps / Decimal::from(10_000);
@@ -116,7 +165,9 @@ pub fn extended_close_limit_px(
         "buy" => ask * (Decimal::ONE + factor),
         _ => return None,
     };
-    (px > Decimal::ZERO).then_some(px.round_dp(2))
+    // Rounded before the check: a sub-penny touch must not price `0.00`.
+    let px = px.round_dp(2);
+    (px > Decimal::ZERO).then_some(px)
 }
 
 pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
@@ -125,6 +176,19 @@ pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
         m
     } else {
         Decimal::ZERO
+    }
+}
+
+/// The side that closes a ledger position: a long SELLS, a short BUYS, a flat
+/// ledger has none. The side [`closeable_side_qty`] picks, decided from the
+/// ledger alone, so a close can be priced before the broker is read.
+pub fn close_side(ledger_qty: Decimal) -> Option<&'static str> {
+    if ledger_qty > Decimal::ZERO {
+        Some("sell")
+    } else if ledger_qty < Decimal::ZERO {
+        Some("buy")
+    } else {
+        None
     }
 }
 
@@ -561,6 +625,19 @@ mod tests {
         );
     }
 
+    /// `close_side` is the side `closeable_side_qty` picks, so a close priced
+    /// from it before the broker is read is priced for the order it sends.
+    #[test]
+    fn the_ledger_side_is_the_side_the_close_sends() {
+        assert_eq!(close_side(d("2")), Some("sell"));
+        assert_eq!(close_side(d("-3")), Some("buy"));
+        assert_eq!(close_side(Decimal::ZERO), None);
+        for (ledger, avail) in [("2", "5"), ("1.0", "0.997"), ("-3", "-3"), ("-3", "-1")] {
+            let (side, _) = closeable_side_qty(d(ledger), d(avail)).expect("closeable");
+            assert_eq!(Some(side), close_side(d(ledger)), "ledger {ledger}");
+        }
+    }
+
     /// B4-C1. This assertion previously demanded the BUG: it required a cover
     /// of the full short even when the broker held nothing, which is what
     /// flipped a real position long on 2026-08-05.
@@ -857,11 +934,13 @@ mod tests {
     fn an_extended_close_prices_through_the_touch() {
         let bid = d("100.00");
         let ask = d("100.50");
-        let sell = extended_close_limit_px("sell", bid, ask, Decimal::from(25)).unwrap();
+        let sell =
+            extended_close_limit_px("sell", bid, ask, Decimal::from(25), max_spread()).unwrap();
         assert!(sell < bid, "a sell must price BELOW the bid, got {sell}");
         assert_eq!(sell, d("99.75"));
 
-        let buy = extended_close_limit_px("buy", bid, ask, Decimal::from(25)).unwrap();
+        let buy =
+            extended_close_limit_px("buy", bid, ask, Decimal::from(25), max_spread()).unwrap();
         assert!(
             buy > ask,
             "a buy-to-cover must price ABOVE the ask, got {buy}"
@@ -872,17 +951,131 @@ mod tests {
 
     /// Without a usable touch there is no honest price, and an extended-hours
     /// order has no market fallback — the broker refuses `market` out there.
-    /// So the answer is None and the caller queues an ordinary market order
-    /// for the next open, rather than inventing a level.
+    /// So the answer is None, and no close is sent at an invented level: an
+    /// operator's is refused, and a service principal's queues a market order
+    /// for the next open.
     #[test]
     fn no_touch_means_no_extended_price() {
-        assert!(
-            extended_close_limit_px("sell", Decimal::ZERO, d("100"), Decimal::from(25)).is_none()
-        );
-        assert!(
-            extended_close_limit_px("sell", d("100"), Decimal::ZERO, Decimal::from(25)).is_none()
-        );
-        assert!(extended_close_limit_px("hold", d("100"), d("101"), Decimal::from(25)).is_none());
+        assert!(extended_close_limit_px(
+            "sell",
+            Decimal::ZERO,
+            d("100"),
+            Decimal::from(25),
+            max_spread()
+        )
+        .is_none());
+        assert!(extended_close_limit_px(
+            "sell",
+            d("100"),
+            Decimal::ZERO,
+            Decimal::from(25),
+            max_spread()
+        )
+        .is_none());
+        assert!(extended_close_limit_px(
+            "hold",
+            d("100"),
+            d("101"),
+            Decimal::from(25),
+            max_spread()
+        )
+        .is_none());
+    }
+
+    fn max_spread() -> Decimal {
+        Decimal::from(DEFAULT_EXTENDED_MAX_SPREAD_BPS)
+    }
+
+    /// F-31: a touch with a stub side is not a market. The captured IEX frame
+    /// (0.01 / 335.99) priced a sell at 0.01; it now prices nothing, on either
+    /// side, and so does a stub ask or a crossed stub.
+    #[test]
+    fn a_stub_touch_prices_no_extended_limit() {
+        let off = Decimal::from(15);
+        for (bid, ask) in [("0.01", "335.99"), ("335.00", "9999"), ("335.00", "0.02")] {
+            for side in ["sell", "buy"] {
+                assert!(
+                    extended_close_limit_px(side, d(bid), d(ask), off, max_spread()).is_none(),
+                    "{side} on {bid}/{ask}"
+                );
+            }
+        }
+    }
+
+    /// The bound is inclusive: a touch exactly at it prices, one bp wider does
+    /// not. 100 wide on a 10,000 ask is 100 bps.
+    #[test]
+    fn the_spread_bound_is_inclusive() {
+        let off = Decimal::from(15);
+        let bound = Decimal::from(100);
+        assert!(extended_close_limit_px("sell", d("9900"), d("10000"), off, bound).is_some());
+        assert!(extended_close_limit_px("sell", d("9899"), d("10000"), off, bound).is_none());
+        assert_eq!(touch_spread_bps(d("9900"), d("10000")), Some(d("100")));
+        assert_eq!(touch_spread_bps(d("0"), d("10000")), None);
+    }
+
+    #[test]
+    fn the_spread_bound_defaults_to_500_bps_and_is_clamped() {
+        assert_eq!(max_spread(), Decimal::from(500));
+        assert_eq!(clamp_max_spread(0), Decimal::ONE);
+        assert_eq!(clamp_max_spread(-5), Decimal::ONE);
+        assert_eq!(clamp_max_spread(50_000), Decimal::from(2_000));
+        assert_eq!(clamp_max_spread(250), Decimal::from(250));
+    }
+
+    /// Configuring the bound as high as it goes (an attempt to switch it off)
+    /// still refuses the stub: the ceiling sits far under the stub's width.
+    #[test]
+    fn the_highest_bound_still_refuses_a_stub() {
+        let ceiling = clamp_max_spread(i64::MAX);
+        for side in ["sell", "buy"] {
+            assert!(extended_close_limit_px(
+                side,
+                d("0.01"),
+                d("335.99"),
+                Decimal::from(15),
+                ceiling
+            )
+            .is_none());
+        }
+    }
+
+    /// A sub-penny touch rounds to `0.00`, which is not a price.
+    #[test]
+    fn a_sub_penny_touch_prices_nothing() {
+        assert!(extended_close_limit_px(
+            "sell",
+            d("0.004"),
+            d("0.004"),
+            Decimal::from(15),
+            max_spread()
+        )
+        .is_none());
+    }
+
+    proptest::proptest! {
+        // Whatever touch it is given, a price comes back only from a touch
+        // within the bound, and lands through the touch on the right side.
+        #[test]
+        fn an_extended_limit_is_priced_only_from_a_market(
+            bid_cents in 0u32..2_000_000,
+            ask_cents in 0u32..2_000_000,
+            bound in 1i64..=2_000,
+            sell in proptest::bool::ANY,
+        ) {
+            let (bid, ask) = (Decimal::new(bid_cents.into(), 2), Decimal::new(ask_cents.into(), 2));
+            let side = if sell { "sell" } else { "buy" };
+            let bound = Decimal::from(bound);
+            if let Some(px) = extended_close_limit_px(side, bid, ask, Decimal::from(15), bound) {
+                proptest::prop_assert!(touch_spread_bps(bid, ask).unwrap() <= bound);
+                proptest::prop_assert!(px > Decimal::ZERO);
+                if sell {
+                    proptest::prop_assert!(px <= bid);
+                } else {
+                    proptest::prop_assert!(px >= ask);
+                }
+            }
+        }
     }
 
     /// The invariant that keeps the backtest from being the optimistic one:

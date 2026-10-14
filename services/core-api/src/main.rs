@@ -36,6 +36,15 @@ struct BuildRoutes {
     reconcile_cfg: Option<ReconcileConfig>,
     auth_cfg: AuthConfig,
     broker_deps: Option<BrokerDeps>,
+    system: core_api::system::SystemState,
+    submission_settle: std::time::Duration,
+    feeds_state: core_api::feeds::FeedsState,
+    marketdata_feeds: core_api::marketdata_feeds::MarketdataFeedsConfig,
+    idea_status: core_api::ideas::status::IdeaStatusState,
+    brief_status: core_api::briefs::status::BriefStatusState,
+    /// The instrument registry strategy briefs are checked against, loaded
+    /// whether or not the submission arm is.
+    brief_registry: Arc<contracts::registry::Registry>,
 }
 
 #[tokio::main]
@@ -50,6 +59,22 @@ async fn main() -> anyhow::Result<()> {
     let submit_cfg = SubmitConfig::from_env()?;
     let reconcile_cfg = ReconcileConfig::from_env()?;
     let auth_cfg = AuthConfig::from_env();
+    // Gap #46: strict, like the configs above; a bad target list exits.
+    let system = core_api::system::SystemState::new(core_api::system::SystemConfig::from_env()?)?;
+    // Gap #56: the feed-handlers base URL (a bounded client).
+    let feeds_state = core_api::feeds::FeedsState::from_env()?;
+    // Gaps #74/#75: the idea worker's and scanner's own reports (bounded
+    // clients; a wrong URL is a 503 per request, never a failed boot).
+    let idea_status = core_api::ideas::status::IdeaStatusState::from_env()?;
+    // Strategy briefs (DECISIONS 22): the brief worker's own report, and the
+    // registry a brief's instrument must be in. A broken `instruments.yaml`
+    // exits here, before bind.
+    let brief_status = core_api::briefs::status::BriefStatusState::from_env()?;
+    let brief_registry = Arc::new(contracts::registry::Registry::load_default()?);
+    // Gap #59: strict too.
+    let marketdata_feeds = core_api::marketdata_feeds::MarketdataFeedsConfig::from_env()?;
+    // Gap #11: strict too; a bad SUBMISSION_SETTLE_SECS exits before bind.
+    let submission_settle = core_api::submit::submissions::settle_from_env()?;
 
     let broker_deps = if submit_cfg.is_some() || reconcile_cfg.is_some() {
         Some(BrokerDeps {
@@ -84,6 +109,13 @@ async fn main() -> anyhow::Result<()> {
             reconcile_cfg,
             auth_cfg,
             broker_deps,
+            system,
+            submission_settle,
+            feeds_state,
+            marketdata_feeds,
+            idea_status,
+            brief_status,
+            brief_registry,
         })
         .await)
     })
@@ -96,7 +128,20 @@ struct SubmitArm {
     router: Router,
     protect_deps: Option<core_api::submit::protect::ProtectDeps>,
     enabled: bool,
+    /// Whether the risk path's optional dependencies work right now, for
+    /// `GET /capabilities` (gap #47); re-probed every minute.
+    risk_health: Arc<core_api::risk_health::RiskHealth>,
+    /// The reconcile loop's beat and interval, when it runs (gap #45).
+    reconcile: core_api::order_path::ReconcileHandle,
 }
+
+/// Below this many observed gaps, a 1st percentile is a single unlucky night
+/// rather than a distribution (F-11). Shared by the risk cache and the
+/// health probe, so "usable" means the same thing to both.
+const GAP_MIN_SAMPLES: i32 = 100;
+/// Beyond this, the window predates too much market to gate orders on. The
+/// stats job silently stopping is the failure this bound exists to surface.
+const GAP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 30);
 
 /// Build the D router, and start reconciliation (E) if it is configured.
 async fn submit_arm(
@@ -117,6 +162,7 @@ async fn submit_arm(
     // One connection shared by the fill trigger, the reconcile sweep, and the
     // order path's risk gate (#165): all three judge the same touch.
     let quote_cache = connect_quote_cache().await;
+    let quote_cache_connected = quote_cache.is_some();
     let protect_deps = Some(core_api::submit::protect::ProtectDeps {
         pool: pool.clone(),
         client: client.clone(),
@@ -124,7 +170,13 @@ async fn submit_arm(
         quote_cache: quote_cache.clone(),
     });
 
-    if let Some(rc) = reconcile_cfg {
+    // Gap #45: the loop records each pass on a beat that `GET
+    // /system/order-path` reads. Built here, before the submission arm is
+    // decided, because reconcile runs in reconcile-only mode too.
+    let reconcile = reconcile_cfg.map(|rc| {
+        let beat = Arc::new(core_api::reconcile::beat::ReconcileBeat::new(
+            common::time::now_unix_ns(),
+        ));
         let deps = ReconcileDeps {
             pool: pool.clone(),
             client: client.clone(),
@@ -136,13 +188,40 @@ async fn submit_arm(
         };
         let interval = rc.interval;
         tracing::info!("reconciliation ENABLED");
-        tokio::spawn(async move { sweep::run(deps, interval).await });
-    } else {
+        let loop_beat = beat.clone();
+        tokio::spawn(async move { sweep::run(deps, interval, loop_beat).await });
+        (beat, interval)
+    });
+    if reconcile.is_none() {
         tracing::info!("reconciliation disabled");
     }
 
     match submit_cfg {
         Some(cfg) => {
+            // None when the marketdata database is unreachable or
+            // unconfigured. The gap check then degrades to Unknown, which
+            // ALLOWS the order -- deliberate: failing closed here would block
+            // every order on every instrument the moment a read-only
+            // statistics database went away. Reported on /capabilities so the
+            // operator can see it (gap #47).
+            let marketdata_pool = connect_marketdata().await;
+            let risk_health = Arc::new(
+                core_api::risk_health::RiskHealth::new(
+                    Some(quote_cache_connected),
+                    Some(marketdata_pool.is_some()),
+                )
+                .with_quote_feed(client.equity_quote_feed().is_some()),
+            );
+            core_api::risk_health::spawn_probe(
+                risk_health.clone(),
+                core_api::risk_health::ProbeDeps {
+                    quote_cache: quote_cache.clone(),
+                    marketdata: marketdata_pool.clone(),
+                    gap_min_samples: GAP_MIN_SAMPLES,
+                    gap_max_age: GAP_MAX_AGE,
+                    trading: Some(client.clone()),
+                },
+            );
             let state = SubmitState {
                 pool: pool.clone(),
                 client,
@@ -165,20 +244,10 @@ async fn submit_arm(
                 // five minutes and never serves a figure the job has replaced.
                 gap_stats: Arc::new(core_api::risk::gap_stats::GapStatsCache::new(
                     std::time::Duration::from_secs(300),
-                    // Below this many observed gaps, a 1st percentile is a
-                    // single unlucky night rather than a distribution.
-                    100,
-                    // Beyond this, the window predates too much market to gate
-                    // orders on. The stats job silently stopping is the failure
-                    // this bound exists to surface.
-                    std::time::Duration::from_secs(60 * 60 * 24 * 30),
+                    GAP_MIN_SAMPLES,
+                    GAP_MAX_AGE,
                 )),
-                // None when the marketdata database is unreachable or
-                // unconfigured. The gap check then degrades to Unknown, which
-                // ALLOWS the order -- deliberate: failing closed here would
-                // block every order on every instrument the moment a read-only
-                // statistics database went away.
-                marketdata_pool: connect_marketdata().await,
+                marketdata_pool,
                 overnight_gap_kill_pct: cfg.overnight_gap_kill_pct,
             };
             tracing::info!("submission arm ENABLED");
@@ -196,6 +265,8 @@ async fn submit_arm(
                 router: submit::router(state).merge(admin::router(admin_state)),
                 protect_deps,
                 enabled: true,
+                risk_health,
+                reconcile: reconcile.clone(),
             }
         }
         None => {
@@ -204,6 +275,26 @@ async fn submit_arm(
                 router: Router::new(),
                 protect_deps,
                 enabled: false,
+                // The fill trigger and reconcile still read the quote cache;
+                // no marketdata pool is built without the submission arm.
+                risk_health: {
+                    let h = Arc::new(
+                        core_api::risk_health::RiskHealth::new(Some(quote_cache_connected), None)
+                            .with_quote_feed(client.equity_quote_feed().is_some()),
+                    );
+                    core_api::risk_health::spawn_probe(
+                        h.clone(),
+                        core_api::risk_health::ProbeDeps {
+                            quote_cache: quote_cache.clone(),
+                            marketdata: None,
+                            gap_min_samples: GAP_MIN_SAMPLES,
+                            gap_max_age: GAP_MAX_AGE,
+                            trading: Some(client.clone()),
+                        },
+                    );
+                    h
+                },
+                reconcile: reconcile.clone(),
             }
         }
     }
@@ -219,8 +310,18 @@ async fn build_routes(d: BuildRoutes) -> Router {
         reconcile_cfg,
         auth_cfg,
         broker_deps,
+        system,
+        submission_settle,
+        feeds_state,
+        marketdata_feeds,
+        idea_status,
+        brief_status,
+        brief_registry,
     } = d;
 
+    // Gap #23: the session chip reads the order path's own client and its
+    // cached `/v3/clock`, so it is taken before the arm consumes the deps.
+    let session_client = broker_deps.as_ref().map(|d| d.client.clone());
     let arm = match broker_deps {
         Some(deps) => submit_arm(&pool, deps, submit_cfg, reconcile_cfg).await,
         None => {
@@ -229,6 +330,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
                 router: Router::new(),
                 protect_deps: None,
                 enabled: false,
+                risk_health: Arc::new(core_api::risk_health::RiskHealth::new(None, None)),
+                reconcile: None,
             }
         }
     };
@@ -270,6 +373,32 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let ideas_router = core_api::ideas::router(core_api::ideas::IdeasState {
         pool: pool.clone(),
         cfg: ideas_cfg,
+    });
+
+    // Strategy briefs (DECISIONS 22): `/briefs` routes plus their sweep. An
+    // admin asks for a strategy; agent-runner's brief worker authors it and
+    // registers it like the scheduled factory; the verdict shown is core-api's
+    // own promotion record. Pool-only and order-free: activation stays the
+    // separate admin step it always was.
+    let briefs_cfg = Arc::new(core_api::briefs::BriefsConfig::from_env());
+    tracing::info!(
+        daily_cap_usd = %briefs_cfg.daily_cost_cap_usd,
+        daily_max = briefs_cfg.daily_max,
+        max_open = briefs_cfg.max_open,
+        "strategy briefs ENABLED"
+    );
+    tokio::spawn(core_api::briefs::sweep::run(
+        pool.clone(),
+        std::time::Duration::from_secs(briefs_cfg.sweep_interval_secs.max(1)),
+        core_api::briefs::db::Retry {
+            max_attempts: briefs_cfg.max_attempts,
+            requeue_for: chrono::Duration::hours(briefs_cfg.queued_max_age_hours.max(1)),
+        },
+    ));
+    let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
+        pool: pool.clone(),
+        cfg: briefs_cfg,
+        registry: brief_registry,
     });
 
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.
@@ -330,16 +459,61 @@ async fn build_routes(d: BuildRoutes) -> Router {
             submit_enabled: arm.enabled,
             mode,
             mfa_bypass,
+            risk_health: arm.risk_health,
+            reconcile_enabled: arm.reconcile.is_some(),
         });
+    let order_path_router = core_api::order_path::router(core_api::order_path::OrderPathState {
+        pool: pool.clone(),
+        reconcile: arm.reconcile.clone(),
+        stale_after_secs: core_api::order_path::stale_after_secs(arm.reconcile.as_ref()),
+        ack_grace_secs: common::config::env_parse("BROKER_UPDATE_ACK_GRACE_SECS", 120i64),
+    });
 
     let protected_extra = arm
         .router
         .merge(strategy_registry_router)
         .merge(ideas_router)
+        .merge(briefs_router)
+        .merge(core_api::briefs::status::router(brief_status))
         .merge(leaderboard_router)
+        // Gap #10: pool-only, so the rejection history stays readable when
+        // the submission arm is disarmed.
+        .merge(core_api::submit::rejections::router(pool.clone()))
+        // Gap #11: pool-only, so unconfirmed submissions stay listed after
+        // the arm is disarmed (the rows outlive SUBMIT_ENABLED).
+        .merge(core_api::submit::submissions::router(
+            core_api::submit::submissions::SubmissionsState {
+                pool: pool.clone(),
+                settle: submission_settle,
+            },
+        ))
+        // Gap #82: admin-only and pool-only, so sweep history stays readable
+        // on a host that has just been disarmed.
+        .merge(core_api::admin::history::router(pool.clone()))
         .merge(scanner_router)
+        // Gap #56: feed-handlers' own arming report, passed through.
+        .merge(core_api::feeds::router(feeds_state))
+        // Gaps #74/#75: the idea worker's and the scanner's own reports.
+        .merge(core_api::ideas::status::router(idea_status))
+        // Gap #59: what each feed stored, from its own lazy marketdata pool
+        // (independent of the arm and of the risk path's connection).
+        .merge(core_api::marketdata_feeds::router(
+            core_api::marketdata_feeds::MarketdataFeedsState::new(
+                core_api::marketdata_feeds::MarketdataFeedsState::lazy_pool(),
+                marketdata_feeds,
+            ),
+        ))
         .merge(banking_router)
-        .merge(capabilities_router);
+        .merge(capabilities_router)
+        // Gap #23: always mounted; the schedule answers when there is no
+        // broker client.
+        .merge(core_api::market_session::router(
+            core_api::market_session::MarketSessionState {
+                client: session_client,
+            },
+        ))
+        .merge(order_path_router)
+        .merge(core_api::system::router(system));
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled. Disabled → the submit router as-is.
@@ -372,8 +546,14 @@ async fn build_routes(d: BuildRoutes) -> Router {
 /// configured its parsed creds/bases/pacing are used; otherwise reconcile-only
 /// mode reads the same env directly with matching defaults.
 fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
-    match submit_cfg {
-        Some(cfg) => Arc::new(TradingClient::new(
+    // Fails boot on a value it does not know, rather than quietly changing the
+    // tape the risk check prices against.
+    let quote_feed = submit::alpaca::equity_quote_feed_from_env().unwrap_or_else(|e| panic!("{e}"));
+    if let Some(f) = quote_feed {
+        tracing::info!(feed = ?f, "equity latest quotes pinned to a tape (ALPACA_QUOTE_FEED)");
+    }
+    let client = match submit_cfg {
+        Some(cfg) => TradingClient::new(
             cfg.trading_base.clone(),
             cfg.data_base.clone(),
             cfg.key.clone(),
@@ -381,8 +561,8 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
             cfg.min_interval,
             cfg.http_timeout,
             cfg.http_connect_timeout,
-        )),
-        None => Arc::new(TradingClient::new(
+        ),
+        None => TradingClient::new(
             common::config::env_or(
                 "ALPACA_TRADING_REST_URL",
                 "https://paper-api.alpaca.markets",
@@ -400,21 +580,11 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
                 "ALPACA_CONNECT_TIMEOUT_SECS",
                 submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS,
             )),
-        )),
-    }
+        ),
+    };
+    Arc::new(client.with_equity_quote_feed(quote_feed))
 }
 
-/// Connect the read side of the gateway's streaming last-value quote cache.
-///
-/// Fails open, always. The cache is an *improvement* to the risk engine's quote
-/// (see `submit::quote_cache`), never a prerequisite for trading: an
-/// unreachable Redis here must leave the order path exactly as it was, running
-/// on Alpaca's REST quote. Returning `None` on error rather than propagating it
-/// is what keeps a cache outage from becoming a trading outage.
-///
-/// Logged either way. A silent `None` would restore the original defect —
-/// crypto orders rejected `stale_quote` roughly one time in six — with nothing
-/// in the logs to say the cache was never connected.
 /// Redis for the pre-market scanner's published board.
 ///
 /// Separate from [`connect_quote_cache`] on purpose rather than by oversight:
@@ -471,6 +641,17 @@ async fn connect_marketdata() -> Option<sqlx::PgPool> {
     }
 }
 
+/// Connect the read side of the gateway's streaming last-value quote cache.
+///
+/// Fails open, always. The cache is an *improvement* to the risk engine's quote
+/// (see `submit::quote_cache`), never a prerequisite for trading: an
+/// unreachable Redis here must leave the order path exactly as it was, running
+/// on Alpaca's REST quote. Returning `None` on error rather than propagating it
+/// is what keeps a cache outage from becoming a trading outage.
+///
+/// Logged either way. A silent `None` would restore the original defect —
+/// crypto orders rejected `stale_quote` roughly one time in six — with nothing
+/// in the logs to say the cache was never connected.
 async fn connect_quote_cache() -> Option<redis::aio::MultiplexedConnection> {
     let url = common::config::env_or("REDIS_URL", "redis://localhost:6379");
     match redis::Client::open(url.clone()) {

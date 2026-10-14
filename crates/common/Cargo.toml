@@ -28,3 +28,4 @@ tower = { workspace = true, features = ["util"] }
 # someone would delete the tests rather than the wait. Test-only: it is NOT in
 # [dependencies], so no service binary links tokio's test clock.
 tokio = { workspace = true, features = ["test-util"] }
+proptest = { workspace = true }

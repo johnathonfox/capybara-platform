@@ -32,6 +32,10 @@ pub struct Turn {
     /// best evidence there that it was cut.
     #[serde(default)]
     pub truncated: bool,
+    /// The model stopped at its token limit, so the answer may be cut short
+    /// (recorded from 2026-10-08; older runs lack it).
+    #[serde(default)]
+    pub cut_at_token_limit: bool,
 }
 
 /// The committee's cap on stored output per step (agent-runner's
@@ -364,6 +368,17 @@ mod tests {
         assert_eq!(turn_meta(&t[0]), "frontier model");
         assert!(transcript(&None).is_empty());
         assert!(transcript(&Some(json!({"role": "x"}))).is_empty());
+    }
+
+    #[test]
+    fn a_turn_cut_at_the_token_limit_says_so_and_old_turns_do_not() {
+        let raw = Some(json!([
+            {"role": "idea_macro", "output": "Rates hi", "cut_at_token_limit": true},
+            {"role": "idea_bull", "output": "Buy it."}
+        ]));
+        let t = transcript(&raw);
+        assert!(t[0].cut_at_token_limit);
+        assert!(!t[1].cut_at_token_limit);
     }
 
     #[test]

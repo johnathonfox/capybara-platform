@@ -81,6 +81,35 @@ pub async fn spawn_registry(pool: PgPool) -> String {
     format!("http://{addr}")
 }
 
+/// The registry plus core-api's `/briefs` routes (DECISIONS 22), behind the
+/// same real auth layer, for the brief worker's end-to-end test.
+pub async fn spawn_core_api_with_briefs(pool: PgPool) -> String {
+    let briefs = core_api::briefs::router(core_api::briefs::BriefsState {
+        pool: pool.clone(),
+        cfg: std::sync::Arc::new(core_api::briefs::BriefsConfig::from_env()),
+        registry: std::sync::Arc::new(contracts::registry::Registry::load_default().unwrap()),
+    });
+    let app =
+        core_api::strategy_registry::router(core_api::strategy_registry::StrategyRegistryState {
+            pool: pool.clone(),
+        })
+        .merge(briefs)
+        .layer(axum::middleware::from_fn_with_state(
+            core_api::auth::session::AuthMwState {
+                pool,
+                csrf_exempt_prefixes: std::sync::Arc::new(vec![]),
+                bot_service_token: std::sync::Arc::new(Some(TEST_SERVICE_TOKEN.to_string())),
+            },
+            core_api::auth::session::require_auth,
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
 /// Connect to the **marketdata** database the gate reads.
 ///
 /// Deliberately `marketdata_store::PgConfig::from_env()` and not a second

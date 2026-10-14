@@ -41,6 +41,12 @@ message Trade {
   // none (crypto). Alpaca documents a trade id as "sent by the exchange", so
   // `seq` identifies a print only together with this (#113).
   string exchange = 8;
+  // Alpaca sale conditions (`c`) and tape (`z`), verbatim. Empty on crypto
+  // and on any vendor that sends none. Together they decide which bar fields
+  // a print may update (Alpaca's minute-bar rules; BACKLOG F-25): an odd lot,
+  // an average-price print or an official close moves no bar price.
+  repeated string conditions = 9;
+  string tape = 10;
 }
 
 // What a TradeCorrection does to the trade it names.

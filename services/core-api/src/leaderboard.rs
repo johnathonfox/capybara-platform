@@ -167,15 +167,26 @@ fn parse_backtest(report: Option<serde_json::Value>) -> Option<BacktestSummary> 
 /// decide real money attribution, so it needs a seam that can be tested before
 /// then rather than after.
 pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> {
-    let fill_rows = sqlx::query(
-        "SELECT o.ts_ns AS ts_ns, o.order_id AS order_id, o.instrument_id AS instrument_id, \
+    // Every order that moved shares, whatever its status (BACKLOG `F-23`): a
+    // partial fill that was then cancelled or expired, or that still works,
+    // moved them at the broker just as a `FILLED` order did, and the platform
+    // trades the position it made (`submit::db::net_position` sums every
+    // status). Left out, the open or close that later matches it was
+    // FIFO-matched against some other lot on the instrument.
+    //
+    // Each is placed at its fill time, [`FILL_TS_NS`]: `oms_orders.ts_ns` is
+    // the time of the order's LAST event, which for a cancelled one is the
+    // cancel, not the fill.
+    let fill_rows = sqlx::query(&format!(
+        "SELECT {FILL_TS_NS} AS ts_ns, o.order_id AS order_id, \
+                o.instrument_id AS instrument_id, \
                 o.side AS side, o.filled_qty AS filled_qty, o.avg_fill_px AS avg_fill_px, \
                 sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
          FROM oms_orders o \
          LEFT JOIN order_submissions sub ON o.order_id = sub.client_order_id \
-         WHERE o.status = $1 AND o.avg_fill_px IS NOT NULL AND o.filled_qty > 0 \
-         ORDER BY o.ts_ns, o.order_id",
-    )
+         WHERE o.avg_fill_px IS NOT NULL AND o.filled_qty > 0 \
+         ORDER BY 1, o.order_id"
+    ))
     .bind(Status::Filled as i16)
     .fetch_all(pool)
     .await?;
@@ -296,8 +307,10 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     // The EXISTS guard mirrors `submit::db::net_position`, and for the same
     // reason: the ingest walks a lookback WINDOW, so a fee whose fills this
     // ledger never saw would otherwise be charged to whichever strategy
-    // happened to trade that instrument next. Found live 2026-08-06.
-    let adjustment_rows = sqlx::query(
+    // happened to trade that instrument next. Found live 2026-08-06. The fill
+    // it asks for is placed at its FILL time, as above (`F-23`): a fee posted
+    // between a partial fill and that order's cancel still finds it.
+    let adjustment_rows = sqlx::query(&format!(
         "SELECT a.broker_activity_id, a.instrument_id, a.qty_delta, a.ts_ns, \
                 sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
          FROM position_adjustments a \
@@ -309,11 +322,12 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
              ORDER BY o.ts_ns DESC \
              LIMIT 1 \
          ) sub ON TRUE \
-         WHERE EXISTS (SELECT 1 FROM oms_orders o2 \
-                       WHERE o2.instrument_id = a.instrument_id \
-                         AND o2.ts_ns <= a.ts_ns AND o2.filled_qty > 0) \
-         ORDER BY a.ts_ns, a.broker_activity_id",
-    )
+         WHERE EXISTS (SELECT 1 FROM oms_orders o \
+                       WHERE o.instrument_id = a.instrument_id \
+                         AND o.filled_qty > 0 AND {FILL_TS_NS} <= a.ts_ns) \
+         ORDER BY a.ts_ns, a.broker_activity_id"
+    ))
+    .bind(Status::Filled as i16)
     .fetch_all(pool)
     .await?;
 
@@ -348,6 +362,61 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     }
 
     Ok(fills)
+}
+
+/// How many version handovers moved a position into or out of `id` (gap #34).
+///
+/// Read off the synthetic pairs [`fetch_fills`] builds rather than queried
+/// again, so it counts exactly the handovers the P&L figures include: a
+/// zero-quantity row moved nothing and has no pair. Each handover encodes to
+/// two sources, `h*2` and `h*2+1`, so a v1→v2 handover of one strategy, whose
+/// two halves both carry `id`, counts once.
+pub fn handovers_touching(fills: &[fifo::Fill], id: &str) -> usize {
+    fills
+        .iter()
+        .filter(|f| f.strategy.as_ref().is_some_and(|k| k.id == id))
+        .filter_map(|f| match f.source {
+            fifo::FillSource::Handover(h) => Some(h.div_euclid(2)),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<i64>>()
+        .len()
+}
+
+/// When an order's fills happened, as SQL over `oms_orders o` with `$1` bound
+/// to `Status::Filled` (BACKLOG `F-23`).
+///
+/// A `FILLED` order keeps `o.ts_ns`: its last advancing event is the fill
+/// that completed it, and those figures stand as they were. Any other order
+/// takes its newest `fill` or `partial_fill` event from `oms_order_events`,
+/// because its `ts_ns` is overwritten by every later event (`oms::state`): a
+/// cancelled order carries the cancel time. An order with no fill event
+/// (reconcile saw only the terminal `canceled` frame carrying a fill) falls
+/// back to `o.ts_ns`, the best time this ledger has.
+const FILL_TS_NS: &str = "CASE WHEN o.status = $1 THEN o.ts_ns \
+     ELSE COALESCE((SELECT max(e.ts_ns) FROM oms_order_events e \
+                    WHERE e.order_id = o.order_id \
+                      AND e.event IN ('fill', 'partial_fill')), o.ts_ns) END";
+
+/// Orders on this account that moved shares no realized figure can count:
+/// a fill with no fill price, or no recognisable side (BACKLOG `F-23`).
+///
+/// Before `F-23` this counted every partial fill that was not `FILLED`,
+/// because [`fetch_fills`] read `FILLED` orders only. It now reads every order
+/// with a fill, so what remains is the order whose fill it cannot price or
+/// place in the book. The damage is the same if it happens: the platform still
+/// trades the position (`net_position` sums every status), so a later open or
+/// close is FIFO-matched against some other lot on that instrument. Account-
+/// wide on purpose: such an order can be any strategy's.
+pub async fn filled_orders_not_counted(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM oms_orders \
+         WHERE filled_qty > 0 AND (avg_fill_px IS NULL OR side NOT IN ($1, $2))",
+    )
+    .bind(Side::Buy as i16)
+    .bind(Side::Sell as i16)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {
@@ -515,6 +584,40 @@ mod tests {
         let out = score_cohort(m);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|e| e.score.is_some()));
+    }
+
+    fn handover_half(h: i64, id: &str, version: i32) -> fifo::Fill {
+        fifo::Fill {
+            ts_ns: 1,
+            source: fifo::FillSource::Handover(h),
+            instrument_id: "X".into(),
+            side: fifo::Side::Sell,
+            qty: dec("1"),
+            price: dec("10"),
+            strategy: Some(fifo::StrategyKey {
+                id: id.into(),
+                version: Some(version),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_handover_counts_once_for_each_strategy_it_touches() {
+        let fills = vec![
+            // Handover 7: s v1 -> s v2. Both halves carry `s`.
+            handover_half(14, "s", 1),
+            handover_half(15, "s", 2),
+            // Handover 8: t v3 -> s v4, which touches both.
+            handover_half(16, "t", 3),
+            handover_half(17, "s", 4),
+            fifo::Fill {
+                source: fifo::FillSource::Order("o1".into()),
+                ..handover_half(0, "s", 1)
+            },
+        ];
+        assert_eq!(handovers_touching(&fills, "s"), 2);
+        assert_eq!(handovers_touching(&fills, "t"), 1);
+        assert_eq!(handovers_touching(&fills, "u"), 0);
     }
 
     #[test]

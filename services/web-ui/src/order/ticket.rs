@@ -172,10 +172,11 @@ pub fn is_unregistered_equity(choices: &[InstrumentChoice], id: &str) -> bool {
         && embedded_registry().and_then(|r| r.provenance(id)) == Some(Provenance::Synthetic)
 }
 
-/// What the operator typed in the instrument box, as an instrument id: a
-/// registry id as is (`BTC-USD.X`), or a stock symbol (`f`, `F`, `F.US`) as
-/// its `SYM.US` id. Anything else comes back trimmed and uppercased, so
-/// validation names exactly what was typed.
+/// An idea's symbol as an instrument id: a registry id as is (`BTC-USD.X`),
+/// or a stock symbol (`f`, `F`, `F.US`) as its `SYM.US` id. Anything else
+/// comes back trimmed and uppercased, so validation names exactly what was
+/// given. Stock-only on purpose: ideas are equities, so an idea for `BTC`
+/// is the `BTC.US` stock. The ticket's own box uses [`resolve_typed`].
 pub fn typed_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String {
     let t = typed.trim();
     if let Some(c) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(t)) {
@@ -186,6 +187,112 @@ pub fn typed_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String 
     {
         Some(id) => id,
         None => t.to_ascii_uppercase(),
+    }
+}
+
+/// What the operator's typed text names (operator request, 2026-10-09: "any
+/// chance we can remove the requirement for me to type TICKER.US").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedInstrument {
+    /// Exactly one instrument: a registry instrument, or a US stock outside
+    /// the registry under its synthetic `SYM.US` id.
+    Resolved {
+        choice: InstrumentChoice,
+        provenance: Provenance,
+    },
+    /// More than one instrument: a crypto pair's base that is also a US stock
+    /// ticker (`BTC`, `ETH`), or a base two pairs share. Never picked for the
+    /// operator. Every pair first, in id order, then the stock.
+    Ambiguous(Vec<InstrumentChoice>),
+    Unknown,
+}
+
+/// `BTC-USD.X` -> (`BTC`, `USD`). Derived from the canonical id, so no venue
+/// symbol table is consulted (CLAUDE.md: venue mapping lives in the feed
+/// handlers).
+fn crypto_pair_of_id(id: &str) -> Option<(&str, &str)> {
+    id.strip_suffix(".X")?.split_once('-')
+}
+
+/// What `typed` names, without a suffix:
+/// 1. a registry id in any case (`aapl.us`, `btc-usd.x`);
+/// 2. a registry crypto pair by its base or pair in any spelling (`BTC`,
+///    `btc/usd`, `BTC-USD`, `btcusd`);
+/// 3. a US stock symbol (`aapl`, `f`, `brk.b`, `btc.us`) as its `SYM.US` id,
+///    provided the strict lookup accepts it (so `BTCUSD`, a symbol a crypto
+///    pair owns, is never a stock).
+///
+/// More than one match is [`TypedInstrument::Ambiguous`]: computed, not a
+/// list, so a pair added to the registry makes its base ambiguous on its own,
+/// whether the base is also a stock (`SOL`) or another pair's (`ETH-BTC.X`
+/// beside `ETH-USD.X`). Typing the `.US` suffix is a choice of the stock, not
+/// an ambiguity.
+pub fn resolve_typed(choices: &[InstrumentChoice], typed: &str) -> TypedInstrument {
+    let t = typed.trim();
+    if t.is_empty() {
+        return TypedInstrument::Unknown;
+    }
+    if let Some(c) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(t)) {
+        return TypedInstrument::Resolved {
+            choice: c.clone(),
+            provenance: Provenance::Registry,
+        };
+    }
+    let u = t.to_ascii_uppercase();
+    let typed_suffix = u.ends_with(contracts::registry::EQUITY_ID_SUFFIX);
+    let stock = crate::ideas::normalize_symbol(t)
+        .and_then(|s| contracts::registry::synthetic_equity_id(&s))
+        .and_then(|id| resolve_choice(choices, &id));
+    if typed_suffix {
+        if let Some(s) = stock {
+            return resolved_stock(choices, s);
+        }
+    }
+    let mut candidates: Vec<InstrumentChoice> = choices
+        .iter()
+        .filter(|c| c.asset_class == AssetClass::Crypto)
+        .filter(|c| {
+            crypto_pair_of_id(&c.id).is_some_and(|(base, quote)| {
+                u == base
+                    || u == format!("{base}-{quote}")
+                    || u == format!("{base}/{quote}")
+                    || u == format!("{base}{quote}")
+            })
+        })
+        .cloned()
+        .collect();
+    let crypto_matches = candidates.len();
+    candidates.extend(stock);
+    match (candidates.len(), crypto_matches) {
+        (0, _) => TypedInstrument::Unknown,
+        (1, 1) => TypedInstrument::Resolved {
+            choice: candidates.remove(0),
+            provenance: Provenance::Registry,
+        },
+        (1, _) => resolved_stock(choices, candidates.remove(0)),
+        _ => TypedInstrument::Ambiguous(candidates),
+    }
+}
+
+fn resolved_stock(choices: &[InstrumentChoice], s: InstrumentChoice) -> TypedInstrument {
+    let provenance = if choices.iter().any(|c| c.id == s.id) {
+        Provenance::Registry
+    } else {
+        Provenance::Synthetic
+    };
+    TypedInstrument::Resolved {
+        choice: s,
+        provenance,
+    }
+}
+
+/// What the ticket's draft holds for `typed`: the resolved canonical id, or
+/// else the trimmed, uppercased text, which [`resolve_choice`] never accepts,
+/// so validation refuses it and names what was typed.
+pub fn draft_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String {
+    match resolve_typed(choices, typed) {
+        TypedInstrument::Resolved { choice, .. } => choice.id,
+        _ => typed.trim().to_ascii_uppercase(),
     }
 }
 
@@ -212,8 +319,21 @@ pub struct OrderDraft {
     pub instrument_id: String,
     pub side: String,
     pub order_type: String,
-    /// True for `order_class: "bracket"`. The ticket offers no other class.
+    /// True for `order_class: "bracket"`. At most one of `bracket`,
+    /// `stop_only` and `post_fill_stop` is set; the ticket's protection
+    /// selector owns that invariant and [`validate_draft`] enforces it.
     pub bracket: bool,
+    /// `order_class: "oto"` with a stop-loss leg only. Passes the same risk
+    /// checks as a bracket (`risk/validate.rs`'s oto stop-only test) and,
+    /// like a bracket, is refused for crypto and out of hours.
+    pub stop_only: bool,
+    /// Send `stop_loss_price` as `protective_stop_px`: core-api places a
+    /// broker-held stop once the entry fills (R-BL9). The one protection the
+    /// broker accepts for crypto and extended-hours entries (gap #2). Buy
+    /// entries only: core-api protects a sell as a short (see
+    /// [`validate_draft`]). An equity stop elects on regular-session prints
+    /// only, so it does not cover moves outside regular hours.
+    pub post_fill_stop: bool,
     pub size_mode: SizeMode,
     pub size: String,
     pub limit_price: String,
@@ -247,6 +367,8 @@ impl OrderDraft {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             // Off on every new ticket, deliberately: extended hours is asked
             // for per order, never inherited from the last one.
             extended_hours: false,
@@ -280,6 +402,22 @@ fn issue(field: &'static str, message: impl Into<String>) -> DraftIssue {
 /// A positive decimal, parsed exactly as the server parses it.
 fn positive(raw: &str) -> Option<Decimal> {
     parse_money(raw).filter(|d| *d > Decimal::ZERO)
+}
+
+/// The tail of a "the broker refuses legs here" message: a post-fill stop
+/// is what still works, except on a crypto sell, where [`validate_draft`]
+/// refuses it too, so it must not be suggested there.
+fn remedy(side: &str, crypto: bool) -> &'static str {
+    match (side, crypto) {
+        ("sell", true) => "; a crypto sell can carry no broker-held stop",
+        ("sell", false) => "; a post-fill stop still protects a short",
+        _ => "; use a post-fill stop",
+    }
+}
+
+/// A quantity that parses positive and is not a whole number.
+pub fn is_fractional(raw: &str) -> bool {
+    positive(raw).is_some_and(|q| q.fract() != Decimal::ZERO)
 }
 
 /// The effective `time_in_force` and, when they differ, the value the operator
@@ -335,6 +473,9 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
 
     let instrument_id = d.instrument_id.trim();
     let choice = resolve_choice(choices, instrument_id);
+    let crypto = choice
+        .as_ref()
+        .is_some_and(|c| c.asset_class == AssetClass::Crypto);
     if choice.is_none() {
         out.push(issue(
             "instrument_id",
@@ -413,6 +554,13 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if d.bracket {
             out.push(issue("bracket", format!("{what} can't carry a bracket")));
         }
+        // core-api refuses any order_class on an auction, `oto` included.
+        if d.stop_only {
+            out.push(issue(
+                "protection",
+                format!("{what} can't carry a stop-only leg{}", remedy(side, crypto)),
+            ));
+        }
         if d.extended_hours {
             out.push(issue(
                 "extended_hours",
@@ -471,6 +619,132 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
             ));
         } else if positive(stop_price).is_none() {
             out.push(issue("stop_price", "stop price must be a positive decimal"));
+        }
+    }
+
+    let protections = [d.bracket, d.stop_only, d.post_fill_stop]
+        .iter()
+        .filter(|on| **on)
+        .count();
+    if protections > 1 {
+        out.push(issue(
+            "protection",
+            "choose one kind of protection".to_string(),
+        ));
+    }
+    if d.bracket || d.stop_only {
+        let what = if d.bracket {
+            "a bracket"
+        } else {
+            "a stop-only leg"
+        };
+        if crypto {
+            out.push(issue(
+                "protection",
+                format!(
+                    "the broker refuses {what} on crypto{}",
+                    remedy(side, crypto)
+                ),
+            ));
+        }
+        // Only where the box applies (a limit order on an equity), matching
+        // the selector's `legs_refused`; a box left ticked on a market order
+        // is already refused on its own field, and that is the fix to show.
+        if d.extended_hours && d.order_type.trim() == "limit" && !crypto {
+            out.push(issue(
+                "protection",
+                format!(
+                    "the broker refuses {what} out of hours{}",
+                    remedy(side, crypto)
+                ),
+            ));
+        }
+        // Alpaca takes an advanced order class on whole-share orders only; a
+        // dollar amount is always fractional. Measured on paper:
+        // docs/verification/2026-08-04-r-bl8-bot-emitted-order.md. Without
+        // this the order reaches the broker and comes back a 502.
+        if d.size_mode == SizeMode::Notional {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} on a dollar amount; size in whole shares"),
+            ));
+        } else if is_fractional(d.size.trim()) {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} on a fractional quantity; use whole shares"),
+            ));
+        }
+    }
+    // core-api's fill trigger treats every post-fill row as an ENTRY and
+    // protects it on the opposite side (`submit/protect/plan.rs`): a sell is
+    // read as a short being opened, so its "stop" is a BUY. On a stock that
+    // buy carries `BuyToClose`, so it protects a real short and the broker
+    // refuses it when the sell only trims a long; it is the one broker-held
+    // stop a short can have out of hours or at an auction. Crypto cannot be
+    // short and its stops carry no intent, so on a crypto sell (always a
+    // reduction) that buy would rebuy what was just sold. Refused there only.
+    if d.post_fill_stop && side == "sell" && crypto {
+        out.push(issue(
+            "protection",
+            "a post-fill stop on a crypto sell would make core-api buy back what you sold (crypto cannot be short)".to_string(),
+        ));
+    }
+    if d.stop_only || d.post_fill_stop {
+        let sl = d.stop_loss_price.trim();
+        let sl_value = positive(sl);
+        if sl.is_empty() {
+            out.push(issue("stop_loss_price", "a stop-loss price is required"));
+        } else if sl_value.is_none() {
+            out.push(issue(
+                "stop_loss_price",
+                "stop-loss price must be a positive decimal",
+            ));
+        }
+        if d.stop_only {
+            let sl_limit = d.stop_loss_limit_price.trim();
+            if !sl_limit.is_empty() && positive(sl_limit).is_none() {
+                out.push(issue(
+                    "stop_loss_limit_price",
+                    "stop-loss limit price, when given, must be a positive decimal",
+                ));
+            }
+        }
+        // Side-aware, when the entry price is known: a stop on the wrong side
+        // of the entry is a typo, and for a post-fill stop core-api answers a
+        // stop already through the market by CLOSING the new position at
+        // market right after it fills (`plan.rs::through_action`). A market
+        // entry has no price here; the server's checks stay authoritative.
+        // A stop_limit can fill anywhere between trigger and limit, so judge
+        // against the tighter of the two, as core-api's
+        // `protective_stop_refusal` does.
+        let entry = match order_type {
+            "limit" => positive(d.limit_price.trim()),
+            "stop" => positive(d.stop_price.trim()),
+            "stop_limit" => match (
+                positive(d.stop_price.trim()),
+                positive(d.limit_price.trim()),
+            ) {
+                (Some(s), Some(l)) if side == "buy" => Some(s.min(l)),
+                (Some(s), Some(l)) => Some(s.max(l)),
+                (one, other) => one.or(other),
+            },
+            _ => None,
+        };
+        if let (Some(entry), Some(stop)) = (entry, sl_value) {
+            let wrong_side = match side {
+                "buy" => stop >= entry,
+                "sell" => stop <= entry,
+                _ => false,
+            };
+            if wrong_side {
+                let want = if side == "buy" { "below" } else { "above" };
+                out.push(issue(
+                    "stop_loss_price",
+                    format!(
+                        "a {side} stop-loss must be {want} the entry: stop {stop} vs entry {entry}"
+                    ),
+                ));
+            }
         }
     }
 
@@ -603,8 +877,22 @@ pub fn to_request(
                 limit_price: some_if_present(&d.stop_loss_limit_price),
             }),
         )
+    } else if d.stop_only {
+        (
+            "oto".to_string(),
+            None,
+            some_if_present(&d.stop_loss_price).map(|stop_price| StopLoss {
+                stop_price,
+                limit_price: some_if_present(&d.stop_loss_limit_price),
+            }),
+        )
     } else {
         (String::new(), None, None)
+    };
+    let protective_stop_px = if d.post_fill_stop {
+        some_if_present(&d.stop_loss_price)
+    } else {
+        None
     };
 
     Some(OrderRequest {
@@ -622,6 +910,7 @@ pub fn to_request(
         extended_hours,
         client_order_id,
         idea_id: None,
+        protective_stop_px,
     })
 }
 
@@ -640,6 +929,8 @@ mod tests {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: String::new(),
@@ -704,6 +995,17 @@ mod tests {
         bracket.bracket = true;
         assert!(fields(&bracket).contains(&"bracket"));
 
+        // core-api refuses every order_class on an auction, so stop-only is
+        // refused too; a post-fill stop sends no order_class and is allowed.
+        let mut oto = base();
+        oto.stop_only = true;
+        oto.stop_loss_price = "180".into();
+        assert_eq!(fields(&oto), ["protection"]);
+        let mut post_fill = base();
+        post_fill.post_fill_stop = true;
+        post_fill.stop_loss_price = "180".into();
+        assert!(fields(&post_fill).is_empty());
+
         let mut crypto = base();
         crypto.instrument_id = "BTC-USD.X".into();
         crypto.size = "1".into();
@@ -715,6 +1017,87 @@ mod tests {
             msgs.iter().any(|m| m.contains("crypto has no auction")),
             "{msgs:?}"
         );
+    }
+
+    #[test]
+    fn a_post_fill_stop_is_refused_on_a_crypto_sell_only() {
+        // core-api protects a post-fill row as an entry on the opposite side,
+        // so on a sell it places a BUY. On crypto (no shorts, no intent) that
+        // rebuys what was sold: refused.
+        let mut crypto = equity_market_buy();
+        crypto.instrument_id = "BTC-USD.X".into();
+        crypto.size = "0.01".into();
+        crypto.side = "sell".into();
+        crypto.post_fill_stop = true;
+        crypto.stop_loss_price = "70000".into();
+        assert!(fields(&crypto).contains(&"protection"));
+        crypto.side = "buy".into();
+        crypto.stop_loss_price = "50000".into();
+        assert!(fields(&crypto).is_empty());
+
+        // On a stock the BUY is buy-to-close: it protects a short, and is
+        // the only broker-held stop an extended-hours short can carry.
+        // Second-round review, 2026-10-08.
+        let mut short = equity_market_buy();
+        short.side = "sell".into();
+        short.order_type = "limit".into();
+        short.limit_price = "190".into();
+        short.extended_hours = true;
+        short.post_fill_stop = true;
+        short.stop_loss_price = "200".into();
+        assert!(fields(&short).is_empty(), "{:?}", fields(&short));
+    }
+
+    #[test]
+    fn a_single_stop_on_the_wrong_side_of_a_known_entry_is_refused() {
+        let base = || {
+            let mut d = equity_market_buy();
+            d.order_type = "limit".into();
+            d.limit_price = "190".into();
+            d.stop_loss_price = "195".into();
+            d
+        };
+        let mut post_fill = base();
+        post_fill.post_fill_stop = true;
+        assert_eq!(fields(&post_fill), ["stop_loss_price"]);
+        post_fill.stop_loss_price = "185".into();
+        assert!(fields(&post_fill).is_empty());
+
+        let mut oto_buy = base();
+        oto_buy.stop_only = true;
+        assert_eq!(fields(&oto_buy), ["stop_loss_price"]);
+
+        // A short: the stop belongs above the entry.
+        let mut oto_sell = base();
+        oto_sell.side = "sell".into();
+        oto_sell.stop_only = true;
+        assert!(fields(&oto_sell).is_empty());
+        oto_sell.stop_loss_price = "185".into();
+        assert_eq!(fields(&oto_sell), ["stop_loss_price"]);
+
+        // stop_limit: the tighter of trigger and limit.
+        let mut sl = base();
+        sl.order_type = "stop_limit".into();
+        sl.stop_price = "200".into();
+        sl.limit_price = "205".into();
+        sl.post_fill_stop = true;
+        sl.stop_loss_price = "202".into();
+        assert_eq!(fields(&sl), ["stop_loss_price"]);
+        sl.stop_loss_price = "199".into();
+        assert!(fields(&sl).is_empty(), "{:?}", fields(&sl));
+
+        // A market entry has no price to compare against here.
+        let mut market = equity_market_buy();
+        market.post_fill_stop = true;
+        market.stop_loss_price = "999".into();
+        assert!(fields(&market).is_empty());
+
+        // A stop-only leg's optional limit must be positive when given.
+        let mut oto_limit = base();
+        oto_limit.stop_only = true;
+        oto_limit.stop_loss_price = "185".into();
+        oto_limit.stop_loss_limit_price = "-1".into();
+        assert_eq!(fields(&oto_limit), ["stop_loss_limit_price"]);
     }
 
     #[test]
@@ -1219,6 +1602,142 @@ mod tests {
         assert_eq!(typed_instrument_id(&choices, "btc-usd.x"), "BTC-USD.X");
         // Not a symbol: kept as typed, so validation names it.
         assert_eq!(typed_instrument_id(&choices, "btc/usd"), "BTC/USD");
+    }
+
+    /// The ticket's box: no suffix needed, and a crypto base that is also a
+    /// stock ticker is never picked for the operator.
+    #[test]
+    fn a_bare_ticker_resolves_and_a_shared_one_is_a_choice() {
+        let choices = choices();
+        let resolved = |t: &str| match resolve_typed(&choices, t) {
+            TypedInstrument::Resolved { choice, provenance } => {
+                Some((choice.id, choice.asset_class, provenance))
+            }
+            _ => None,
+        };
+        use AssetClass::{Crypto, UsEquity};
+        use Provenance::{Registry as Reg, Synthetic as Syn};
+        for (typed, id, class, prov) in [
+            ("aapl", "AAPL.US", UsEquity, Reg),
+            (" AAPL ", "AAPL.US", UsEquity, Reg),
+            ("aapl.us", "AAPL.US", UsEquity, Reg),
+            ("spy", "SPY.US", UsEquity, Reg),
+            ("f", "F.US", UsEquity, Syn),
+            ("brk.b", "BRK.B.US", UsEquity, Syn),
+            ("btc/usd", "BTC-USD.X", Crypto, Reg),
+            ("BTC-USD", "BTC-USD.X", Crypto, Reg),
+            ("btcusd", "BTC-USD.X", Crypto, Reg),
+            ("btc-usd.x", "BTC-USD.X", Crypto, Reg),
+            ("eth/usd", "ETH-USD.X", Crypto, Reg),
+            // The suffix says which: the stock.
+            ("btc.us", "BTC.US", UsEquity, Syn),
+        ] {
+            assert_eq!(
+                resolved(typed),
+                Some((id.to_string(), class, prov)),
+                "{typed}"
+            );
+        }
+        for shared in ["btc", "BTC", "eth"] {
+            let TypedInstrument::Ambiguous(c) = resolve_typed(&choices, shared) else {
+                panic!("{shared} must be a choice");
+            };
+            let base = shared.to_ascii_uppercase();
+            assert_eq!(
+                c.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+                [format!("{base}-USD.X"), format!("{base}.US")],
+                "crypto first, then the stock"
+            );
+        }
+        // A symbol a crypto pair owns is never a stock; nonsense is unknown.
+        for unknown in ["", "  ", "btcusd.us", "BTC/US", "DOGE-USD", "b@d"] {
+            assert_eq!(
+                resolve_typed(&choices, unknown),
+                TypedInstrument::Unknown,
+                "{unknown}"
+            );
+        }
+    }
+
+    /// The draft only ever holds a canonical id or text the strict lookup
+    /// refuses, so everything downstream (validation, the quote, the
+    /// request) is unchanged.
+    #[test]
+    fn the_draft_holds_a_canonical_id_exactly_when_the_text_resolves() {
+        let choices = choices();
+        for typed in [
+            "aapl", "f", "brk.b", "btc/usd", "btcusd", "btc", "eth", "btc.us", "nope.x", "", "b@d",
+        ] {
+            let id = draft_instrument_id(&choices, typed);
+            match resolve_typed(&choices, typed) {
+                TypedInstrument::Resolved { choice, .. } => {
+                    assert_eq!(id, choice.id, "{typed}");
+                    assert!(resolve_choice(&choices, &id).is_some(), "{typed}");
+                }
+                _ => assert!(resolve_choice(&choices, &id).is_none(), "{typed} -> {id}"),
+            }
+        }
+        // And the request carries the canonical id.
+        let mut d = OrderDraft::blank(&draft_instrument_id(&choices, "btc/usd"));
+        d.size = "0.001".into();
+        d.order_type = "market".into();
+        let r = crate::order::state::review(&d, &choices).expect("reviews");
+        assert_eq!(r.request.instrument_id, "BTC-USD.X");
+    }
+
+    /// The ambiguity is computed from the registry, not listed: a new pair
+    /// makes its base a choice on its own.
+    #[test]
+    fn a_new_crypto_pair_makes_its_base_ambiguous() {
+        let mut choices = choices();
+        choices.push(InstrumentChoice {
+            id: "SOL-USD.X".into(),
+            asset_class: AssetClass::Crypto,
+        });
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&choices, "sol") else {
+            panic!("sol must be a choice");
+        };
+        assert_eq!(c[0].id, "SOL-USD.X");
+        assert_eq!(c[1].id, "SOL.US");
+    }
+
+    #[test]
+    fn every_pair_on_a_base_is_offered_and_none_is_picked() {
+        let pair = |id: &str| InstrumentChoice {
+            id: id.into(),
+            asset_class: AssetClass::Crypto,
+        };
+        // A second pair on a stock-shaped base: both pairs, then the stock.
+        let mut eth = choices();
+        eth.push(pair("ETH-BTC.X"));
+        eth.sort_by(|a, b| a.id.cmp(&b.id));
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&eth, "eth") else {
+            panic!("eth must be a choice");
+        };
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["ETH-BTC.X", "ETH-USD.X", "ETH.US"]);
+        // A pair spelled out still names exactly one instrument.
+        for typed in ["eth-usd", "ETH/USD", "ethusd"] {
+            assert!(
+                matches!(resolve_typed(&eth, typed),
+                    TypedInstrument::Resolved { ref choice, .. } if choice.id == "ETH-USD.X"),
+                "{typed}"
+            );
+        }
+        assert_eq!(draft_instrument_id(&eth, "eth"), "ETH");
+
+        // A base that is no stock symbol: two pairs are still a choice, never
+        // the first one in id order.
+        let mut inch = choices();
+        inch.push(pair("1INCH-USD.X"));
+        inch.push(pair("1INCH-USDT.X"));
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&inch, "1inch") else {
+            panic!("1inch must be a choice");
+        };
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1INCH-USD.X", "1INCH-USDT.X"]);
+        assert_eq!(draft_instrument_id(&inch, "1inch"), "1INCH");
+        assert!(resolve_choice(&inch, "1INCH").is_none());
     }
 
     #[test]

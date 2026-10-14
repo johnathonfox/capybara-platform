@@ -143,6 +143,33 @@ pub enum AnyProvider {
 }
 
 impl AnyProvider {
+    /// The provider's name alone: `mock`, `anthropic`, `deepseek`, `kimi`.
+    /// What a status report shows; [`Self::mode_label`] is the log wording.
+    pub fn provider_id(&self) -> &'static str {
+        match self {
+            AnyProvider::Mock(_) => "mock",
+            AnyProvider::Anthropic(_) => "anthropic",
+            AnyProvider::OpenAiCompat(p) => match p.vendor() {
+                Vendor::DeepSeek => "deepseek",
+                Vendor::Kimi => "kimi",
+            },
+        }
+    }
+
+    /// Whether a call spends money: every provider but the mock.
+    pub fn is_live(&self) -> bool {
+        !matches!(self, AnyProvider::Mock(_))
+    }
+
+    /// The model id a tier resolves to, as the provider will send it.
+    pub fn model_for_tier(&self, tier: crate::types::Tier) -> String {
+        match self {
+            AnyProvider::Mock(_) => MockProvider::model_for(tier).0,
+            AnyProvider::Anthropic(p) => p.model_for(tier).to_string(),
+            AnyProvider::OpenAiCompat(p) => p.model_for(tier).to_string(),
+        }
+    }
+
     pub fn mode_label(&self) -> &'static str {
         match self {
             AnyProvider::Mock(_) => "mock",
@@ -422,6 +449,33 @@ mod tests {
         });
         assert_eq!(kimi.mode_label(), "kimi (live)");
         assert!(matches!(kimi, AnyProvider::OpenAiCompat(_)));
+    }
+
+    #[test]
+    fn status_facts_name_the_provider_its_cost_and_its_models() {
+        use crate::types::Tier;
+        let mock = build(ResolvedProvider::Mock);
+        assert_eq!((mock.provider_id(), mock.is_live()), ("mock", false));
+        assert_eq!(mock.model_for_tier(Tier::Frontier), "mock-frontier");
+        assert_eq!(mock.model_for_tier(Tier::Cheap), "mock-cheap");
+
+        let anthropic = build(ResolvedProvider::Anthropic {
+            api_key: "sk-ant-test".to_string(),
+        });
+        assert_eq!(
+            (anthropic.provider_id(), anthropic.is_live()),
+            ("anthropic", true)
+        );
+        assert!(!anthropic.model_for_tier(Tier::Cheap).is_empty());
+
+        for (vendor, id) in [(Vendor::DeepSeek, "deepseek"), (Vendor::Kimi, "kimi")] {
+            let p = build(ResolvedProvider::OpenAiCompat {
+                vendor,
+                api_key: "k".to_string(),
+            });
+            assert_eq!((p.provider_id(), p.is_live()), (id, true));
+            assert!(!p.model_for_tier(Tier::Frontier).is_empty());
+        }
     }
 
     /// SECURITY gate, at the `build` seam (no env, no network): the default

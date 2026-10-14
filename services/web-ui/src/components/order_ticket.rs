@@ -260,6 +260,172 @@ pub fn violation_key(v: &Violation) -> String {
 /// `on_confirm` deliberately carries **no payload**: the request that is sent
 /// is the snapshot stored in the phase, never anything re-read from this
 /// component's live draft.
+/// The protection an order carries at the broker (gap #2). One choice, so
+/// the draft's three flags can never disagree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Protection {
+    None,
+    Bracket,
+    StopOnly,
+    PostFill,
+}
+
+impl Protection {
+    pub const ALL: [Protection; 4] = [
+        Protection::None,
+        Protection::Bracket,
+        Protection::StopOnly,
+        Protection::PostFill,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protection::None => "None",
+            Protection::Bracket => "Bracket",
+            Protection::StopOnly => "Stop only",
+            Protection::PostFill => "Post-fill stop",
+        }
+    }
+
+    /// Whether the broker must accept an advanced order class (bracket/oto),
+    /// which it refuses for crypto and out of hours.
+    pub fn needs_legs(self) -> bool {
+        matches!(self, Protection::Bracket | Protection::StopOnly)
+    }
+
+    /// Set the draft's flags for this choice, clearing the others.
+    pub fn apply(self, d: &mut OrderDraft) {
+        d.bracket = self == Protection::Bracket;
+        d.stop_only = self == Protection::StopOnly;
+        d.post_fill_stop = self == Protection::PostFill;
+    }
+}
+
+/// Read the selector's state back off a draft.
+pub fn protection_of(d: &OrderDraft) -> Protection {
+    if d.bracket {
+        Protection::Bracket
+    } else if d.stop_only {
+        Protection::StopOnly
+    } else if d.post_fill_stop {
+        Protection::PostFill
+    } else {
+        Protection::None
+    }
+}
+
+/// Why this protection is unavailable on the current ticket, or `None`.
+/// Drives the selector's disabled state and its tooltip; `validate_draft`
+/// refuses the same combinations, so a choice made before the ticket changed
+/// is still caught at review.
+pub fn protection_refusal(
+    p: Protection,
+    legs_refused: bool,
+    sell: bool,
+    crypto: bool,
+) -> Option<&'static str> {
+    match p {
+        Protection::Bracket | Protection::StopOnly if legs_refused => {
+            Some("The broker refuses this for crypto, a fractional or dollar size, out of hours and at the open or close")
+        }
+        Protection::PostFill if sell && crypto => {
+            Some("On a crypto sell, core-api would buy back what you sold: crypto cannot be short")
+        }
+        _ => None,
+    }
+}
+
+/// One sentence on what the chosen protection does.
+pub fn protection_hint(
+    p: Protection,
+    legs_refused: bool,
+    sell: bool,
+    crypto: bool,
+) -> &'static str {
+    match p {
+        Protection::None if legs_refused && sell && crypto => {
+            "No broker-held exit. The broker takes no attached stop on a crypto sell, and a post-fill stop would buy back what you sold."
+        }
+        Protection::None if legs_refused && sell => {
+            "No broker-held exit. The broker takes no attached legs on this order (a fractional or dollar size, extended hours or an auction); a post-fill stop protects it if this sell opens a short."
+        }
+        Protection::None if legs_refused => {
+            "No broker-held exit. The broker takes no attached legs on this order (crypto, a fractional or dollar size, extended hours or an auction); a post-fill stop is the protection it still accepts."
+        }
+        Protection::None => "No broker-held exit. The position will show as unprotected.",
+        Protection::Bracket => "Take-profit and stop-loss legs held at Alpaca with the entry.",
+        Protection::StopOnly => "A single stop-loss leg held at Alpaca with the entry (OTO).",
+        Protection::PostFill if crypto => {
+            "core-api places a broker-held stop as soon as the entry fills."
+        }
+        Protection::PostFill if sell => {
+            "core-api places a buy-to-close stop once the sell fills: it protects a short. If this sell only trims a long, the broker refuses that stop. It triggers in regular hours only."
+        }
+        // core-api places an equity post-fill stop as a plain stop, which
+        // elects on regular-session prints only (`protect/plan.rs`).
+        Protection::PostFill => {
+            "core-api places a broker-held stop as soon as the entry fills. A stock's stop triggers in regular hours only: pre-market and after-hours moves are not covered."
+        }
+    }
+}
+
+/// The fields whose errors render under their own input. Anything else stays
+/// in the list below the form.
+const INLINE_FIELDS: &[&str] = &[
+    "instrument_id",
+    "size",
+    "limit_price",
+    "stop_price",
+    "take_profit_price",
+    "stop_loss_price",
+    "stop_loss_limit_price",
+    "protection",
+    "bracket",
+];
+
+/// The first issue for `field`, if any.
+pub fn field_issue(issues: &[crate::order::ticket::DraftIssue], field: &str) -> Option<String> {
+    issues
+        .iter()
+        .find(|i| i.field == field)
+        .map(|i| i.message.clone())
+}
+
+/// Classes for one half of the Buy / Sell control. The selected side wears
+/// its own colour; a sell never looks like a buy.
+pub fn side_tab_class(side: &str, selected: bool) -> &'static str {
+    match (side, selected) {
+        ("sell", true) => "min-h-10 rounded-md bg-sell text-sm font-semibold text-on-fill disabled:opacity-60",
+        (_, true) => "min-h-10 rounded-md bg-buy text-sm font-semibold text-on-fill disabled:opacity-60",
+        _ => "min-h-10 rounded-md text-sm font-semibold text-slate-600 hover:text-slate-900 disabled:opacity-60",
+    }
+}
+
+/// The confirm button's words: the order restated, plus the mode, so the last
+/// click before money moves says what it does (UI review P0).
+pub fn submit_label(
+    phase: &TicketPhase,
+    r: &crate::order::request::OrderRequest,
+    mode_word: &str,
+) -> String {
+    let base = confirm_label(phase);
+    if base != "Place order" {
+        return base.to_string();
+    }
+    let size = match (r.qty.as_deref(), r.notional.as_deref()) {
+        (Some(q), _) => q.to_string(),
+        (None, Some(n)) => format!("${n} of"),
+        (None, None) => String::new(),
+    };
+    format!(
+        "Place {} {} {} · {}",
+        r.side, size, r.instrument_id, mode_word
+    )
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 #[component]
 pub fn OrderTicket(
     phase: ReadSignal<TicketPhase>,
@@ -284,15 +450,83 @@ pub fn OrderTicket(
         .unwrap_or_else(|| "AAPL.US".to_string());
     let first_for_draft = first.clone();
     let mut draft = use_signal(move || OrderDraft::blank(&first_for_draft));
+    // What the instrument box shows while the operator is typing in it
+    // (operator request, 2026-10-09: no `.US` to type). `None`: it shows the
+    // draft's canonical id. The draft itself holds the resolved id on every
+    // keystroke (`draft_instrument_id`), so validation, the quote and the
+    // request never see the raw text.
+    let mut instrument_text = use_signal(|| None::<String>);
     let mut applied_seed = use_signal(|| 0u64);
+    let mut levels_answer = use_signal(|| {
+        None::<(
+            crate::order::levels::LevelsAsk,
+            Result<crate::api::LevelsView, String>,
+        )>
+    });
+    let mut levels_pending = use_signal(|| false);
     use_effect(use_reactive!(|(seed,)| {
         if let Some((n, d)) = seed {
             if n != *applied_seed.peek() && matches!(*phase.peek(), TicketPhase::Editing) {
                 applied_seed.set(n);
+                instrument_text.set(None);
                 draft.set(d);
             }
         }
     }));
+
+    // The quote strip (operator request, 2026-10-09): the touch the risk
+    // check will price this order against, for the instrument the ticket has
+    // resolved. A half-typed symbol resolves to nothing and costs no call.
+    let choices_for_quote = choices.clone();
+    let quote_id = use_memo(move || {
+        crate::order::ticket::resolve_choice(&choices_for_quote, &draft().instrument_id)
+            .map(|c| c.id)
+    });
+    // Asked only once the id has held still: typing "AAPL" passes through
+    // A.US, AA.US and AAP.US, each a paced broker read on the order path's
+    // gate.
+    let settled_quote_id =
+        crate::components::ui::use_settled(quote_id, crate::order::quote::QUOTE_SETTLE_MS);
+    let quote_tick = crate::components::ui::use_tick(crate::order::quote::QUOTE_REFRESH_MS);
+    // Each tick asks again only once the previous read has landed. A tick
+    // never cancels a read in flight: a slow read (a hung data host, a busy
+    // broker gate) still completes and fills core-api's shared cache, instead
+    // of being dropped and re-sent every 5 s.
+    let mut quote_gen = use_signal(|| 0u64);
+    let quote_res = use_resource(move || async move {
+        let _ = quote_gen();
+        match settled_quote_id() {
+            Some(id) => {
+                let read = crate::api::market_quote(id.clone())
+                    .await
+                    .map_err(|e| e.to_string());
+                Some((id, read))
+            }
+            None => None,
+        }
+    });
+    use_effect(move || {
+        let _ = quote_tick();
+        if *quote_res.state().peek() != UseResourceState::Pending {
+            *quote_gen.write() += 1;
+        }
+    });
+    // Read the tick here too, so the quote's age and the stale flag keep
+    // counting while a read is slow, rather than freezing at the last answer.
+    let _ = quote_tick();
+    let quote_clock = crate::components::ui::now_ns();
+    // A restarted resource keeps its previous value, so an answer, quote or
+    // failure, is used only for the instrument it was asked about.
+    let quote_now: Option<Result<crate::api::MarketQuoteView, String>> =
+        crate::order::quote::answer_for(quote_id().as_deref(), quote_res().flatten().as_ref());
+    let quote_strip = match quote_id() {
+        None => crate::order::quote::QuoteStrip::NoInstrument,
+        // Still settling on a new id: never the previous instrument's quote.
+        Some(id) if settled_quote_id().as_deref() != Some(id.as_str()) => {
+            crate::order::quote::QuoteStrip::Loading
+        }
+        Some(_) => crate::order::quote::quote_strip(quote_now.as_ref(), quote_clock),
+    };
 
     let phase_now = phase();
     let frozen = inputs_disabled(&phase_now);
@@ -321,42 +555,135 @@ pub fn OrderTicket(
     let first_for_dismiss = first.clone();
     let on_dismiss_from_outcome = move |_: ()| {
         if should_clear_draft_on_dismiss(&phase()) {
+            instrument_text.set(None);
             draft.set(OrderDraft::blank(&first_for_dismiss));
         }
         on_dismiss.call(());
     };
 
+    let mode = crate::components::capabilities::use_capabilities()()
+        .and_then(|r| r.ok())
+        .map(|v| v.mode);
+    let mode_word = crate::components::shell::mode_word(mode.as_deref());
+    let is_crypto = crate::order::ticket::resolve_choice(&choices, &draft().instrument_id)
+        .is_some_and(|c| c.asset_class == AssetClass::Crypto);
+    // Bracket and stop-only are refused by the broker for crypto and out of
+    // hours; the selector disables them there and says why (gap #2).
+    // Crypto, extended hours and auction orders take no attached legs at
+    // the broker; a post-fill stop is what they can still get.
+    // Whole-share sizes only: the broker takes no advanced order class on a
+    // fractional (or dollar-sized) order. Extended hours counts only where it
+    // can apply, so a box left ticked from an earlier limit order does not
+    // grey the choices out for the market order now on the ticket.
+    let legs_refused = is_crypto
+        || (draft().extended_hours && extended_hours_applies)
+        || matches!(draft().requested_tif.trim(), "opg" | "cls")
+        || draft().size_mode == SizeMode::Notional
+        || crate::order::ticket::is_fractional(draft().size.trim());
+    let protection_now = protection_of(&draft());
+    // Suggested bracket levels (`order::levels`): asked on a click, answered
+    // with the ask it was for, used only while that ask still fits.
+    let levels_ask =
+        crate::order::levels::ask_from(&draft(), &choices).map_err(|e| e.hint().to_string());
+    let levels_limit_conflict = match levels_answer() {
+        Some((asked, Ok(v))) => v
+            .stop
+            .as_deref()
+            .is_some_and(|stop| crate::order::levels::limit_conflicts(&draft(), &asked.side, stop)),
+        _ => false,
+    };
+    let choices_for_ask = choices.clone();
+    let choices_for_use = choices.clone();
+    let side_now = draft().side.clone();
+    let is_sell = side_now == "sell";
+    let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
+    let input_mono = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900";
+    let issue_of = |field: &str| -> Option<String> {
+        if frozen {
+            None
+        } else {
+            field_issue(&issues, field)
+        }
+    };
+    let protection_issues: Vec<String> = if frozen {
+        Vec::new()
+    } else {
+        issues
+            .iter()
+            .filter(|i| matches!(i.field, "protection" | "bracket"))
+            .map(|i| i.message.clone())
+            .collect()
+    };
+    let other_issues: Vec<_> = issues
+        .iter()
+        .filter(|i| !INLINE_FIELDS.contains(&i.field))
+        .cloned()
+        .collect();
+
     rsx! {
         // A div, never a form: see the module doc.
-        div { class: "rounded-md bg-white p-4 shadow-sm",
-            h2 { class: "mb-3 text-sm font-semibold text-slate-600", "Order ticket" }
+        section { class: "rounded-xl border border-slate-200 bg-white p-4", "aria-labelledby": "ticket-h",
+            div { class: "mb-3 flex items-center justify-between gap-2",
+                h2 { id: "ticket-h", class: "text-base font-semibold text-slate-900", "Order ticket" }
+                span { class: crate::components::capabilities::mode_badge_class(mode.as_deref()),
+                    "{crate::components::capabilities::mode_badge_label(mode.as_deref())}"
+                }
+            }
 
             if let Some(warning) = csrf_warning(csrf_available) {
-                p { class: "mb-3 rounded bg-amber-50 p-2 text-xs text-amber-900", role: "status",
+                p { class: "mb-3 rounded-lg bg-amber-50 p-2 text-xs text-amber-900", role: "status",
                     "{warning}"
                 }
             }
 
-            div { class: "grid grid-cols-2 gap-3 sm:grid-cols-3",
-                label { class: "text-xs font-medium text-slate-700",
+            div { role: "group", "aria-label": "Side", class: "mb-3 grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
+                for s in SIDES.iter() {
+                    button {
+                        key: "{s}",
+                        r#type: "button",
+                        disabled: frozen,
+                        "aria-pressed": if side_now == *s { "true" } else { "false" },
+                        class: side_tab_class(s, side_now == *s),
+                        onclick: move |_| draft.write().side = s.to_string(),
+                        "{crate::components::ui::humanize(s)}"
+                    }
+                }
+            }
+
+            div { class: "grid grid-cols-2 gap-3",
+                label { class: "col-span-2 text-[13px] text-slate-600",
                     "Instrument"
-                    // A4: pick a registry instrument, or type any US stock
-                    // symbol. Typing is left raw; the value is resolved when
-                    // the field is committed (blur or Enter), so "AA" does not
-                    // become "AA.US" halfway through typing "AAPL".
+                    // A4, and no suffix to type (2026-10-09): `aapl`, `f`,
+                    // `btc/usd`. The box keeps what was typed; the draft holds
+                    // the canonical id it resolves to, live, and the line
+                    // below names it. The box shows that id once committed.
                     input {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_mono,
                         r#type: "text",
                         list: "instrument-choices",
                         autocomplete: "off",
                         spellcheck: "false",
+                        placeholder: "AAPL, F, BTC/USD",
                         disabled: frozen,
-                        value: "{draft().instrument_id}",
-                        oninput: move |e| draft.write().instrument_id = e.value(),
+                        value: "{instrument_text().unwrap_or_else(|| draft().instrument_id)}",
+                        oninput: {
+                            let choices = choices.clone();
+                            move |e: Event<FormData>| {
+                                let typed = e.value();
+                                draft.write().instrument_id =
+                                    crate::order::ticket::draft_instrument_id(&choices, &typed);
+                                instrument_text.set(Some(typed));
+                            }
+                        },
                         onchange: {
                             let choices = choices.clone();
                             move |e: Event<FormData>| {
-                                draft.write().instrument_id = crate::order::ticket::typed_instrument_id(&choices, &e.value());
+                                if matches!(
+                                    crate::order::ticket::resolve_typed(&choices, &e.value()),
+                                    crate::order::ticket::TypedInstrument::Resolved { .. }
+                                ) {
+                                    instrument_text.set(None);
+                                }
                             }
                         },
                     }
@@ -365,40 +692,51 @@ pub fn OrderTicket(
                             option { key: "{choice.id}", value: "{choice.id}" }
                         }
                     }
-                    if unregistered {
-                        span { class: "mt-1 block text-[11px] font-normal text-amber-700",
-                            "Not in the registry: opening it needs core-api's operator gate."
-                        }
+                    InstrumentResolution {
+                        resolution: instrument_text().map(|t| crate::order::ticket::resolve_typed(&choices, &t)),
+                        frozen,
+                        unregistered,
+                        issue: issue_of("instrument_id"),
+                        on_pick: move |id: String| {
+                            draft.write().instrument_id = id;
+                            instrument_text.set(None);
+                        },
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Side"
-                    select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
-                        disabled: frozen,
-                        value: "{draft().side}",
-                        onchange: move |e| draft.write().side = e.value(),
-                        for s in SIDES.iter() {
-                            option { key: "{s}", value: "{s}", "{s}" }
-                        }
-                    }
+                div { class: "col-span-2",
+                    QuoteLine { strip: quote_strip.clone() }
                 }
-                label { class: "text-xs font-medium text-slate-700",
+                label { class: "text-[13px] text-slate-600",
                     "Order type"
                     select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_class,
                         disabled: frozen,
                         value: "{draft().order_type}",
                         onchange: move |e| draft.write().order_type = e.value(),
                         for t in ORDER_TYPES.iter() {
-                            option { key: "{t}", value: "{t}", "{t}" }
+                            option { key: "{t}", value: "{t}", "{crate::components::ui::humanize(t)}" }
                         }
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
+                label { class: "text-[13px] text-slate-600",
+                    "Time in force"
+                    select {
+                        class: input_class,
+                        disabled: frozen,
+                        value: "{draft().requested_tif}",
+                        onchange: move |e| draft.write().requested_tif = e.value(),
+                        for t in TIME_IN_FORCES.iter() {
+                            option { key: "{t}", value: "{t}", "{tif_label(t)}" }
+                        }
+                    }
+                    if let Some(hint) = auction_hint(&draft().requested_tif) {
+                        p { class: "mt-1 text-xs text-slate-500", "{hint}" }
+                    }
+                }
+                label { class: "text-[13px] text-slate-600",
                     "Size is"
                     select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_class,
                         disabled: frozen,
                         value: match draft().size_mode { SizeMode::Qty => "qty", SizeMode::Notional => "notional" },
                         onchange: move |e| {
@@ -408,137 +746,132 @@ pub fn OrderTicket(
                                 SizeMode::Qty
                             };
                         },
-                        option { key: "qty", value: "qty", "quantity" }
-                        option { key: "notional", value: "notional", "notional ($)" }
+                        option { key: "qty", value: "qty", "Quantity" }
+                        option { key: "notional", value: "notional", "Dollars" }
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Size"
-                    input {
-                        r#type: "text",
-                        inputmode: "decimal",
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                        disabled: frozen,
-                        value: "{draft().size}",
-                        oninput: move |e| draft.write().size = e.value(),
-                    }
-                }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Time in force"
-                    select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
-                        disabled: frozen,
-                        value: "{draft().requested_tif}",
-                        onchange: move |e| draft.write().requested_tif = e.value(),
-                        for t in TIME_IN_FORCES.iter() {
-                            option { key: "{t}", value: "{t}", "{tif_label(t)}" }
-                        }
-                    }
-                    if let Some(hint) = auction_hint(&draft().requested_tif) {
-                        p { class: "mt-1 text-xs font-normal text-slate-500", "{hint}" }
-                    }
-                }
+                PriceField { label: "Size", field: "size", value: draft().size, frozen, issue: issue_of("size"), on_input: move |v| draft.write().size = v }
                 if wants_limit {
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Limit price"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().limit_price}",
-                            oninput: move |e| draft.write().limit_price = e.value(),
-                        }
-                    }
+                    PriceField { label: "Limit price", field: "limit_price", value: draft().limit_price, frozen, issue: issue_of("limit_price"), on_input: move |v| draft.write().limit_price = v }
                 }
                 if wants_stop {
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop price"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_price}",
-                            oninput: move |e| draft.write().stop_price = e.value(),
-                        }
-                    }
+                    PriceField { label: "Stop price", field: "stop_price", value: draft().stop_price, frozen, issue: issue_of("stop_price"), on_input: move |v| draft.write().stop_price = v }
                 }
             }
 
-            label { class: "mt-3 flex items-center gap-2 text-xs font-medium text-slate-700",
-                input {
-                    r#type: "checkbox",
-                    disabled: frozen,
-                    checked: draft().bracket,
-                    onchange: move |e| draft.write().bracket = e.checked(),
+            div { class: "mt-4 flex flex-col gap-1.5", role: "group", "aria-labelledby": "prot-label",
+                span { id: "prot-label", class: "text-[13px] text-slate-600", "Protection held at the broker" }
+                div { class: "grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
+                    for p in Protection::ALL {
+                        {
+                            let refusal = protection_refusal(p, legs_refused, is_sell, is_crypto);
+                            rsx! {
+                                button {
+                                    key: "{p.label()}",
+                                    r#type: "button",
+                                    disabled: frozen || refusal.is_some(),
+                                    title: refusal.unwrap_or(""),
+                                    "aria-pressed": if protection_now == p { "true" } else { "false" },
+                                    class: if protection_now == p { "min-h-9 rounded-md bg-white text-[13px] font-medium text-slate-900 shadow-sm disabled:opacity-50" } else { "min-h-9 rounded-md text-[13px] text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40" },
+                                    onclick: move |_| p.apply(&mut draft.write()),
+                                    "{p.label()}"
+                                }
+                            }
+                        }
+                    }
                 }
-                "Bracket (broker-held take-profit and stop-loss)"
+                if protection_refusal(protection_now, legs_refused, is_sell, is_crypto).is_none() {
+                    p { class: "text-xs text-slate-500", "{protection_hint(protection_now, legs_refused, is_sell, is_crypto)}" }
+                }
+                // A choice made before the ticket changed (Bracket, then crypto
+                // or "At the open") stays selected and is refused at review;
+                // say so here, next to the control, not in the list below.
+                // Every one of them: validate_draft reports all problems, never
+                // just the first, and a dollar-sized bracket "At the open" has
+                // two independent refusals.
+                if !protection_issues.is_empty() {
+                    for (i , msg) in protection_issues.iter().enumerate() {
+                        p { key: "{i}", class: "text-xs text-red-700", role: "alert", "{msg}" }
+                    }
+                } else if let Some(why) = protection_refusal(protection_now, legs_refused, is_sell, is_crypto) {
+                    p { class: "text-xs text-red-700", role: "alert", "{why}" }
+                }
+            }
+
+            if protection_now != Protection::None {
+                div { class: "mt-2 grid grid-cols-2 gap-3",
+                    if protection_now == Protection::Bracket {
+                        PriceField { label: "Take profit", field: "take_profit_price", value: draft().take_profit_price, frozen, issue: issue_of("take_profit_price"), on_input: move |v| draft.write().take_profit_price = v }
+                    }
+                    PriceField { label: "Stop loss", field: "stop_loss_price", value: draft().stop_loss_price, frozen, issue: issue_of("stop_loss_price"), on_input: move |v| draft.write().stop_loss_price = v }
+                    if protection_now.needs_legs() {
+                        PriceField { label: "Stop-loss limit (optional)", field: "stop_loss_limit_price", value: draft().stop_loss_limit_price, frozen, issue: issue_of("stop_loss_limit_price"), on_input: move |v| draft.write().stop_loss_limit_price = v }
+                    }
+                }
+                if protection_now == Protection::Bracket {
+                    BracketAdvice {
+                        ask: levels_ask.clone(),
+                        answer: levels_answer(),
+                        pending: levels_pending(),
+                        frozen,
+                        limit_conflict: levels_limit_conflict,
+                        on_ask: move |_| {
+                            let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices_for_ask) else {
+                                return;
+                            };
+                            levels_pending.set(true);
+                            spawn(async move {
+                                let read = crate::api::market_levels(
+                                    asked.instrument_id.clone(),
+                                    asked.side.clone(),
+                                    asked.entry.to_string(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string());
+                                levels_answer.set(Some((asked, read)));
+                                levels_pending.set(false);
+                            });
+                        },
+                        on_use: move |_| {
+                            let current = draft.peek().clone();
+                            let Some((asked, Ok(v))) = levels_answer.peek().clone() else {
+                                return;
+                            };
+                            if let Some(next) = crate::order::levels::apply(&current, &choices_for_use, &asked, &v) {
+                                draft.set(next);
+                            }
+                        },
+                    }
+                }
+                if protection_now.needs_legs() {
+                    p { class: "mt-1 text-xs text-slate-500", "Leave the stop-loss limit empty for a plain stop." }
+                }
             }
 
             // Off on every new ticket and never remembered (operator decision,
             // 2026-08-16: "only if I request"). Bots cannot set this at all —
             // core-api refuses it from a service principal.
-            label { class: "mt-2 flex items-center gap-2 text-xs font-medium text-slate-700",
+            label { class: "mt-3 flex items-start gap-2 rounded-lg border border-slate-200 p-2.5 text-[13px] text-slate-800",
                 input {
                     r#type: "checkbox",
-                    disabled: frozen || !extended_hours_applies,
+                    class: "mt-0.5 h-4 w-4 accent-brand",
+                    // Always clearable once ticked, even after the order stops
+                    // qualifying; otherwise it locks checked.
+                    disabled: frozen || (!extended_hours_applies && !draft().extended_hours),
                     checked: draft().extended_hours,
                     onchange: move |e| draft.write().extended_hours = e.checked(),
                 }
-                "Allow extended hours (pre-market 04:00–09:30, after-hours 16:00–20:00 ET)"
-            }
-            if !extended_hours_applies {
-                p { class: "mt-1 text-xs text-slate-500",
-                    "Extended hours needs a limit order on an equity — the broker rejects anything else."
-                }
-            }
-
-            if draft().bracket {
-                div { class: "mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3",
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Take-profit limit"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().take_profit_price}",
-                            oninput: move |e| draft.write().take_profit_price = e.value(),
-                        }
+                span { class: "flex flex-col gap-0.5",
+                    "Allow extended hours"
+                    span { class: "text-xs text-slate-500",
+                        if extended_hours_applies { "Pre-market 04:00–09:30 and after-hours 16:00–20:00 ET." } else { "Needs a limit order on an equity. The broker rejects anything else." }
                     }
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop-loss stop"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_loss_price}",
-                            oninput: move |e| draft.write().stop_loss_price = e.value(),
-                        }
-                    }
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop-loss limit (optional)"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_loss_limit_price}",
-                            oninput: move |e| draft.write().stop_loss_limit_price = e.value(),
-                        }
-                    }
-                }
-                p { class: "mt-1 text-xs text-slate-500",
-                    "Leave the stop-loss limit empty for a plain stop. That is a \
-                     valid exit and is sent as an absent field, never as a null."
                 }
             }
 
-            if !issues.is_empty() && !frozen {
+            if !other_issues.is_empty() && !frozen {
                 ul { class: "mt-3 space-y-1",
-                    for i in issues.iter() {
+                    for i in other_issues.iter() {
                         li { key: "{i.field}:{i.message}", class: "text-xs text-amber-800",
                             // A text node, never dangerous_inner_html.
                             "{i.message}"
@@ -547,22 +880,25 @@ pub fn OrderTicket(
                 }
             }
 
-            div { class: "mt-4 flex gap-2",
+            div { class: "mt-4 flex flex-col gap-2",
                 button {
                     // Never type="submit": Enter twice in a text field must not
                     // be able to place a live order.
                     r#type: "button",
                     disabled: !can_review,
-                    class: "rounded-md bg-amber-100 px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-amber-200 disabled:opacity-50",
+                    class: crate::components::ui::btn_side(&side_now),
                     onclick: move |_| on_review.call(draft()),
-                    "Review order"
+                    "Review {side_now} · {mode_word}"
                 }
             }
 
             if let Some(reviewed) = reviewed_of(&phase_now) {
                 ReviewPanel {
                     reviewed: reviewed.clone(),
+                    quote: quote_now.clone().and_then(|r| r.ok()),
+                    now_ns: quote_clock,
                     phase: phase_now.clone(),
+                    mode_word: mode_word.to_string(),
                     on_back_to_edit,
                     on_confirm,
                 }
@@ -570,6 +906,40 @@ pub fn OrderTicket(
 
             if let TicketPhase::Settled { outcome, .. } = &phase_now {
                 OutcomePanel { outcome: outcome.clone(), on_dismiss: on_dismiss_from_outcome }
+            }
+        }
+    }
+}
+
+/// A labelled decimal input with its own error line (UI review: validation
+/// is attached to the field it is about, with `aria-invalid` and
+/// `aria-describedby`, instead of a detached list).
+#[component]
+fn PriceField(
+    label: &'static str,
+    field: &'static str,
+    value: String,
+    frozen: bool,
+    issue: Option<String>,
+    on_input: EventHandler<String>,
+) -> Element {
+    let err_id = format!("{field}-err");
+    let has_issue = issue.is_some();
+    rsx! {
+        label { class: if has_issue { "text-[13px] text-red-700" } else { "text-[13px] text-slate-600" },
+            "{label}"
+            input {
+                r#type: "text",
+                inputmode: "decimal",
+                class: if has_issue { "mt-1 block w-full rounded-lg border border-red-700 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900" } else { "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900" },
+                disabled: frozen,
+                "aria-invalid": if has_issue { "true" } else { "false" },
+                "aria-describedby": if has_issue { err_id.clone() } else { String::new() },
+                value: "{value}",
+                oninput: move |e| on_input.call(e.value()),
+            }
+            if let Some(msg) = issue.clone() {
+                span { id: "{err_id}", class: "mt-1 block text-xs", "{msg}" }
             }
         }
     }
@@ -586,18 +956,180 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 
 /// What will actually be sent, plus the numbers recomputed from it. An inline
 /// expanding panel, never an overlay modal — Dioxus 0.7.9 has no focus trap.
+/// The review step's estimated-notional line, true to how the server sizes
+/// the order: its size cap (`risk/validate.rs::reference_price`) prices a buy
+/// limit or stop-limit at the limit price, the same figure shown here; a sell
+/// one at the higher of the limit and the live quote's sides, since a sell
+/// below the market trades at the market (BACKLOG `F-32`); and a plain stop
+/// at the higher of the live quote's sides and the stop price when the quote
+/// is two-sided (BACKLOG `F-30`).
+pub fn notional_note(order_type: &str, side: &str, n: Decimal) -> String {
+    match order_type {
+        "limit" | "stop_limit" if side == "sell" => format!(
+            "estimated notional {n} = quantity × your limit price; the server's size cap uses the live quote's higher side instead when the market is above your limit"
+        ),
+        "limit" | "stop_limit" => format!(
+            "estimated notional {n} = quantity × your limit price, the figure the server's size cap uses"
+        ),
+        "stop" => format!(
+            "estimated notional {n} at your stop price; the server's size cap uses the higher of your stop and the live quote's sides, which may be more"
+        ),
+        _ => format!("estimated notional {n}"),
+    }
+}
+
+/// The ticket's quote strip: bid, ask, spread, mid, the quote's age and
+/// source, and the last 1m close. Read-only; nothing here feeds the order.
+#[component]
+fn QuoteLine(strip: crate::order::quote::QuoteStrip) -> Element {
+    use crate::order::quote::QuoteStrip;
+    match strip {
+        QuoteStrip::NoInstrument => rsx! {},
+        QuoteStrip::Loading => rsx! {
+            p { class: "text-xs text-slate-400", "Quote …" }
+        },
+        QuoteStrip::Unavailable(why) => rsx! {
+            p { class: "rounded bg-amber-50 px-2 py-1 text-xs text-amber-900", role: "status", "{why}" }
+        },
+        QuoteStrip::Quoted {
+            bid,
+            ask,
+            spread,
+            spread_bps,
+            mid,
+            age,
+            stale,
+            crossed,
+            source,
+            exchanges,
+            last,
+        } => rsx! {
+            div {
+                class: "rounded border border-slate-200 bg-slate-50 px-2 py-1.5",
+                "aria-label": "Quote",
+                div { class: "flex flex-wrap items-baseline gap-x-4 gap-y-1 font-mono text-sm",
+                    span { span { class: "text-xs text-slate-500", "Bid " } span { class: "font-semibold text-sell", "{bid}" } }
+                    span { span { class: "text-xs text-slate-500", "Ask " } span { class: "font-semibold text-buy", "{ask}" } }
+                    span { span { class: "text-xs text-slate-500", "Spread " } "{spread} ({spread_bps})" }
+                    span { span { class: "text-xs text-slate-500", "Mid " } "{mid}" }
+                }
+                p {
+                    class: if stale || crossed { "mt-0.5 text-xs text-amber-800" } else { "mt-0.5 text-xs text-slate-500" },
+                    title: "The same quote the risk check prices this order against. {exchanges}",
+                    "Quote {age} · {source}"
+                    if stale {
+                        " · stale: while the market is open, the risk check refuses a new order on a quote older than 30s"
+                    }
+                    if crossed {
+                        " · crossed or locked book"
+                    }
+                    " · {last}"
+                }
+            }
+        },
+    }
+}
+
+/// The line under the instrument box: which instrument the typed text names,
+/// or the two it could name. `resolution` is `None` while the box shows the
+/// draft's own id (nothing was typed since).
+#[component]
+fn InstrumentResolution(
+    resolution: Option<crate::order::ticket::TypedInstrument>,
+    frozen: bool,
+    unregistered: bool,
+    issue: Option<String>,
+    on_pick: EventHandler<String>,
+) -> Element {
+    use crate::order::ticket::TypedInstrument;
+    let kind = |c: &crate::order::ticket::InstrumentChoice| match c.asset_class {
+        AssetClass::Crypto => "crypto",
+        _ => "US stock",
+    };
+    match resolution {
+        Some(TypedInstrument::Ambiguous(options)) => {
+            let typed = options
+                .first()
+                .map(|c| {
+                    c.id.split(['-', '.'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let crypto = options
+                .iter()
+                .filter(|c| c.asset_class == AssetClass::Crypto)
+                .count();
+            let prompt = if crypto == 1 && options.len() == 2 {
+                format!("{typed} is both a crypto pair and a US stock. Pick one:")
+            } else {
+                format!("{typed} matches more than one instrument. Pick one:")
+            };
+            rsx! {
+                div { class: "mt-1 text-xs text-slate-700", role: "group",
+                    "aria-label": "Which instrument",
+                    span { class: "mr-2", "{prompt}" }
+                    for c in options {
+                        button {
+                            key: "{c.id}",
+                            r#type: "button",
+                            class: "mr-2 rounded border border-slate-300 px-2 py-0.5 font-mono hover:bg-slate-100",
+                            disabled: frozen,
+                            onclick: {
+                                let id = c.id.clone();
+                                move |_| on_pick.call(id.clone())
+                            },
+                            "{c.id} · {kind(&c)}"
+                        }
+                    }
+                }
+            }
+        }
+        Some(TypedInstrument::Resolved { choice, .. }) => rsx! {
+            span { class: "mt-1 block text-xs text-slate-500",
+                "→ "
+                span { class: "font-mono", "{choice.id}" }
+                " · {kind(&choice)}"
+            }
+            if unregistered {
+                span { class: "mt-1 block text-xs text-amber-800",
+                    "Not in the registry. Opening it needs the operator gate in core-api to be on."
+                }
+            }
+        },
+        _ => rsx! {
+            if unregistered {
+                span { class: "mt-1 block text-xs text-amber-800",
+                    "Not in the registry. Opening it needs the operator gate in core-api to be on."
+                }
+            }
+            if let Some(msg) = issue {
+                span { class: "mt-1 block text-xs text-red-700", role: "alert", "{msg}" }
+            }
+        },
+    }
+}
+
 #[component]
 fn ReviewPanel(
     reviewed: ReviewedOrder,
+    /// The ticket's current quote for this instrument, for the indicative
+    /// market-order cost. Display only: never part of the request.
+    quote: Option<crate::api::MarketQuoteView>,
+    /// The ticket's clock, re-read on its quote tick, so the indicative
+    /// line's quote age keeps counting (this panel is memoized on its props).
+    now_ns: i64,
     phase: TicketPhase,
+    mode_word: String,
     on_back_to_edit: EventHandler<()>,
     on_confirm: EventHandler<()>,
 ) -> Element {
     let r = &reviewed.request;
     rsx! {
-        div { class: "mt-4 rounded-md border border-slate-300 bg-slate-50 p-3",
-            h3 { class: "mb-2 text-sm font-semibold text-slate-700",
-                "This is exactly what will be sent"
+        div { class: "mt-4 rounded-lg border border-slate-300 bg-slate-50 p-3",
+            h3 { class: "mb-2 text-sm font-semibold text-slate-800",
+                "This is exactly what will be sent · {mode_word}"
             }
             dl { class: "grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-3",
                 dt { class: "text-slate-500", "Instrument" }
@@ -618,6 +1150,8 @@ fn ReviewPanel(
                 dd { class: "font-mono",
                     if r.order_class.is_empty() { "simple" } else { "{r.order_class}" }
                 }
+                dt { class: "text-slate-500", "Post-fill stop" }
+                dd { class: "font-mono", "{r.protective_stop_px.clone().unwrap_or_else(|| String::from(\"—\"))}" }
                 dt { class: "text-slate-500", "Order id" }
                 dd { class: "font-mono text-slate-500", "{r.client_order_id}" }
             }
@@ -667,7 +1201,7 @@ fn ReviewPanel(
                             }
                             if let Some(n) = reviewed.estimated_notional {
                                 p { class: "font-mono text-slate-500",
-                                    "estimated notional {n} (the server uses a live quote and may differ)"
+                                    "{notional_note(&r.order_type, &r.side, n)}"
                                 }
                             }
                             if let Some(w) = geometry_warning(g) {
@@ -679,6 +1213,31 @@ fn ReviewPanel(
                         }
                     }
                 }
+            } else if let Some(loss) = reviewed.max_loss {
+                // A lone stop (stop-only or post-fill): no bracket geometry,
+                // but the loss to the stop is still recomputed, not typed.
+                div { class: "mt-2 rounded bg-white p-2 text-xs",
+                    p { class: "mb-1 font-semibold text-slate-600",
+                        "Recomputed from the prices above — not copied from the form"
+                    }
+                    p { class: "font-mono", "{max_loss_line(loss)}" }
+                }
+            }
+            // A plain limit or stop: the notional was computed but, outside a
+            // bracket, never shown.
+            if reviewed.geometry.is_none() {
+                if let Some(n) = reviewed.estimated_notional {
+                    p { class: "mt-2 font-mono text-xs text-slate-500",
+                        "{notional_note(&r.order_type, &r.side, n)}"
+                    }
+                }
+            }
+            if let Some(line) = crate::order::quote::indicative_market_cost(
+                r,
+                quote.as_ref().filter(|q| q.instrument_id == r.instrument_id),
+                now_ns,
+            ) {
+                p { class: "mt-2 rounded bg-white p-2 font-mono text-xs text-slate-700", "{line}" }
             }
 
             div { class: "mt-3 flex gap-2",
@@ -687,7 +1246,7 @@ fn ReviewPanel(
                     // #81: also while the order's fate is unknown -- editing
                     // would mint a fresh key over an order that may be live.
                     disabled: matches!(phase, TicketPhase::Submitting(_)) || fate_unknown(&phase),
-                    class: "rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50",
+                    class: crate::components::ui::BTN_SECONDARY,
                     onclick: move |_| on_back_to_edit.call(()),
                     "Back to edit"
                 }
@@ -695,9 +1254,9 @@ fn ReviewPanel(
                     // Never type="submit".
                     r#type: "button",
                     disabled: confirm_disabled(&phase),
-                    class: "rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50",
+                    class: crate::components::ui::btn_side(&r.side),
                     onclick: move |_| on_confirm.call(()),
-                    "{confirm_label(&phase)}"
+                    "{submit_label(&phase, r, &mode_word)}"
                 }
             }
         }
@@ -762,6 +1321,111 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
     }
 }
 
+/// "Suggest levels" under a bracket's take-profit and stop-loss
+/// (`order::levels`). `ask` is what the ticket would ask now, or why it
+/// cannot; `answer` is the last answer, tagged with what it was asked for, so
+/// an answer for another entry, side or instrument is shown as stale and
+/// never used. Using one fills the take-profit and stop-loss only, and is
+/// refused while the ticket's stop-loss limit is on the wrong side of the
+/// suggested stop (`limit_conflict`).
+#[component]
+fn BracketAdvice(
+    ask: Result<crate::order::levels::LevelsAsk, String>,
+    answer: Option<(
+        crate::order::levels::LevelsAsk,
+        Result<crate::api::LevelsView, String>,
+    )>,
+    pending: bool,
+    frozen: bool,
+    #[props(default)] limit_conflict: bool,
+    on_ask: EventHandler<()>,
+    on_use: EventHandler<()>,
+) -> Element {
+    let hint = ask.as_ref().err().cloned();
+    let cannot_ask = hint.is_some();
+    let stale = match (&answer, &ask) {
+        (Some((asked, _)), Ok(now)) => asked != now,
+        (Some(_), Err(_)) => true,
+        _ => false,
+    };
+    rsx! {
+        div { class: "mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700",
+            "aria-label": "Suggested levels",
+            div { class: "flex flex-wrap items-center gap-2",
+                button {
+                    r#type: "button",
+                    class: "rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                    disabled: frozen || pending || cannot_ask,
+                    onclick: move |_| on_ask.call(()),
+                    if pending { "Asking…" } else { "Suggest levels" }
+                }
+                span { class: "text-slate-500", "From recent volatility (ATR). Nothing is sent until you submit." }
+            }
+            if let Some(h) = hint {
+                p { class: "mt-1 text-slate-500", "{h}" }
+            }
+            match answer {
+                None => rsx! {},
+                // A failure or a "no suggestion" for another ask is not this
+                // ask's answer either.
+                Some((_, Err(_))) if stale => rsx! {
+                    p { class: "mt-1 text-amber-800",
+                        "The entry, side or instrument changed since: suggest again."
+                    }
+                },
+                Some((_, Ok(v))) if !v.available && stale => rsx! {
+                    p { class: "mt-1 text-amber-800",
+                        "The entry, side or instrument changed since: suggest again."
+                    }
+                },
+                Some((_, Err(e))) => rsx! {
+                    p { class: "mt-1 text-red-700", role: "alert", "Suggested levels unavailable: {e}" }
+                },
+                Some((_, Ok(v))) if !v.available => rsx! {
+                    p { class: "mt-1 text-slate-600",
+                        "No suggestion: {v.unavailable_reason.clone().unwrap_or_default()}"
+                    }
+                },
+                Some((_, Ok(v))) => {
+                    let lines = crate::order::levels::summary(&v);
+                    let warning = crate::order::levels::gap_warning(&v);
+                    let stop = v.stop.clone().unwrap_or_default();
+                    let target = v.target.clone().unwrap_or_default();
+                    let rr = v.risk_reward.clone().unwrap_or_default();
+                    rsx! {
+                        p { class: "mt-1 font-mono text-slate-900",
+                            "Stop {stop} · Target {target} · R:R {rr} (rechecked)"
+                        }
+                        for line in lines {
+                            p { class: "text-slate-600", "{line}" }
+                        }
+                        if let Some(w) = warning {
+                            p { class: "mt-1 text-amber-800", "{w}" }
+                        }
+                        if stale {
+                            p { class: "mt-1 text-amber-800",
+                                "The entry, side or instrument changed since: suggest again."
+                            }
+                        }
+                        if limit_conflict && !stale {
+                            p { class: "mt-1 text-amber-800",
+                                "Your stop-loss limit is on the wrong side of this stop, so the leg could not fill: clear it or move it first."
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "mt-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                            disabled: frozen || stale || limit_conflict,
+                            onclick: move |_| on_use.call(()),
+                            "Use these levels"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +1435,500 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).expect("a decimal")
+    }
+
+    // -- the quote strip and the review step's quote lines (2026-10-09) ----
+
+    fn quote_view(bid: &str, ask: &str, instrument_id: &str) -> crate::api::MarketQuoteView {
+        crate::api::MarketQuoteView {
+            instrument_id: instrument_id.into(),
+            checked_at_ns: 0,
+            bid: Some(bid.into()),
+            ask: Some(ask.into()),
+            quote_ts_ns: Some(crate::components::ui::now_ns() - 2_000_000_000),
+            quote_source: Some("broker".into()),
+            quote_unavailable: None,
+            quote_feed: Some("sip".into()),
+            quote_feed_refused: None,
+            bid_exchange: None,
+            ask_exchange: None,
+            last_close: None,
+            last_bar_open_ns: None,
+            last_unavailable: Some("none_recent".into()),
+            last_source: None,
+        }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct LineHarnessProps {
+        resolution: Option<crate::order::ticket::TypedInstrument>,
+        frozen: bool,
+        unregistered: bool,
+        issue: Option<String>,
+    }
+
+    #[allow(non_snake_case)]
+    fn LineHarness(p: LineHarnessProps) -> Element {
+        rsx! {
+            InstrumentResolution {
+                resolution: p.resolution.clone(),
+                frozen: p.frozen,
+                unregistered: p.unregistered,
+                issue: p.issue.clone(),
+                on_pick: move |_: String| {},
+            }
+        }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct AdviceHarnessProps {
+        ask: Result<crate::order::levels::LevelsAsk, String>,
+        answer: Option<(
+            crate::order::levels::LevelsAsk,
+            Result<crate::api::LevelsView, String>,
+        )>,
+        pending: bool,
+        frozen: bool,
+        limit_conflict: bool,
+    }
+
+    #[allow(non_snake_case)]
+    fn AdviceHarness(p: AdviceHarnessProps) -> Element {
+        rsx! {
+            BracketAdvice {
+                ask: p.ask.clone(),
+                answer: p.answer.clone(),
+                pending: p.pending,
+                frozen: p.frozen,
+                limit_conflict: p.limit_conflict,
+                on_ask: move |_| {},
+                on_use: move |_| {},
+            }
+        }
+    }
+
+    /// The suggestion panel: why it cannot ask, what an answer says, and an
+    /// answer for an older ask shown as stale with nothing to use.
+    #[test]
+    fn the_levels_panel_shows_the_answer_for_its_own_ask_only() {
+        use crate::order::levels::LevelsAsk;
+        use crate::testing::render;
+        let ask = LevelsAsk {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: Decimal::from_str("338.2").unwrap(),
+        };
+        let view = crate::api::LevelsView {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: "338.2".into(),
+            available: true,
+            atr14: Some("4.123".into()),
+            bars_used: 80,
+            bars_through: Some("2026-10-08".into()),
+            bars_feed: Some("sip".into()),
+            atr_mult: "1".into(),
+            reward_mult: "2".into(),
+            stop: Some("334.07".into()),
+            target: Some("346.46".into()),
+            risk_reward: Some("2".into()),
+            stop_distance_pct: Some("1.22".into()),
+            gap: Some(crate::api::LevelsGap {
+                p1_pct: "-3.1".into(),
+                p99_pct: Some("2.8".into()),
+                sample_count: 752,
+            }),
+            gap_wider_than_stop: true,
+            ..Default::default()
+        };
+        let panel = |ask: Result<LevelsAsk, String>,
+                     answer: Option<(LevelsAsk, Result<crate::api::LevelsView, String>)>,
+                     frozen: bool| {
+            render(
+                AdviceHarness,
+                AdviceHarnessProps {
+                    ask,
+                    answer,
+                    pending: false,
+                    frozen,
+                    limit_conflict: false,
+                },
+            )
+        };
+
+        // A market order: the hint, and nothing to click.
+        let hint = crate::order::levels::NoAsk::NoEntry.hint().to_string();
+        let market = panel(Err(hint.clone()), None, false);
+        assert!(market.contains("a market order names no entry"), "{market}");
+        assert_eq!(market.matches("disabled=true").count(), 1, "{market}");
+
+        // An answer for this ask: the levels, the bars, the gap warning, and
+        // a Use button.
+        let fresh = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Ok(view.clone()))),
+            false,
+        );
+        assert!(
+            fresh.contains("Stop 334.07 · Target 346.46 · R:R 2 (rechecked)"),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("80 SIP daily bars through 2026-10-08"),
+            "{fresh}"
+        );
+        assert!(fresh.contains("752 nights"), "{fresh}");
+        assert!(fresh.contains("1.22% from the entry"), "{fresh}");
+        assert!(fresh.contains("Use these levels"), "{fresh}");
+        assert!(!fresh.contains("disabled=true"), "{fresh}");
+        assert!(!fresh.contains("changed since"), "{fresh}");
+
+        // The entry moved after asking: stale, and Use is disabled.
+        let moved = LevelsAsk {
+            entry: Decimal::from_str("338.1").unwrap(),
+            ..ask.clone()
+        };
+        let stale = panel(Ok(moved), Some((ask.clone(), Ok(view.clone()))), false);
+        assert!(stale.contains("changed since: suggest again"), "{stale}");
+        assert_eq!(stale.matches("disabled=true").count(), 1, "{stale}");
+
+        // Frozen (reviewing, submitting): both buttons disabled.
+        let frozen = panel(Ok(ask.clone()), Some((ask.clone(), Ok(view.clone()))), true);
+        assert_eq!(frozen.matches("disabled=true").count(), 2, "{frozen}");
+
+        // A failed read, and an answer without levels.
+        let failed = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Err("suggested levels unavailable".into()))),
+            false,
+        );
+        assert!(failed.contains("role=\"alert\""), "{failed}");
+        let thin = crate::api::LevelsView {
+            available: false,
+            unavailable_reason: Some("only 9 completed daily bars (15 needed)".into()),
+            stop: None,
+            target: None,
+            ..view.clone()
+        };
+        let none = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Ok(thin.clone()))),
+            false,
+        );
+        assert!(
+            none.contains("No suggestion: only 9 completed daily bars"),
+            "{none}"
+        );
+        assert!(!none.contains("Use these levels"), "{none}");
+
+        // A failure or a "no suggestion" for an older ask is stale too, not
+        // shown as this ask's answer.
+        let moved = LevelsAsk {
+            entry: Decimal::from_str("338.1").unwrap(),
+            ..ask.clone()
+        };
+        for old in [Err("suggested levels unavailable".to_string()), Ok(thin)] {
+            let out = panel(Ok(moved.clone()), Some((ask.clone(), old)), false);
+            assert!(out.contains("changed since: suggest again"), "{out}");
+            assert!(
+                !out.contains("Suggested levels unavailable") && !out.contains("No suggestion"),
+                "{out}"
+            );
+        }
+
+        // The ticket's stop-loss limit sits on the wrong side of the new
+        // stop: said, and Use is disabled.
+        let conflict = render(
+            AdviceHarness,
+            AdviceHarnessProps {
+                ask: Ok(ask.clone()),
+                answer: Some((ask, Ok(view))),
+                pending: false,
+                frozen: false,
+                limit_conflict: true,
+            },
+        );
+        assert!(
+            conflict.contains("stop-loss limit is on the wrong side"),
+            "{conflict}"
+        );
+        assert_eq!(conflict.matches("disabled=true").count(), 1, "{conflict}");
+    }
+
+    /// The line under the instrument box: the instrument a bare ticker
+    /// names, or a choice where it names two, never an error for a choice.
+    #[test]
+    fn the_instrument_line_names_the_resolution_or_offers_the_choice() {
+        use crate::order::ticket::{instrument_choices, resolve_typed};
+        use crate::testing::render;
+        let choices = instrument_choices();
+        let line = |typed: &str, unregistered: bool, frozen: bool| {
+            render(
+                LineHarness,
+                LineHarnessProps {
+                    resolution: Some(resolve_typed(&choices, typed)),
+                    frozen,
+                    unregistered,
+                    issue: None,
+                },
+            )
+        };
+        let aapl = line("aapl", false, false);
+        assert!(
+            aapl.contains("AAPL.US") && aapl.contains("US stock"),
+            "{aapl}"
+        );
+        let f = line("f", true, false);
+        assert!(
+            f.contains("F.US") && f.contains("Not in the registry"),
+            "{f}"
+        );
+        let btc_pair = line("btc/usd", false, false);
+        assert!(
+            btc_pair.contains("BTC-USD.X") && btc_pair.contains("crypto"),
+            "{btc_pair}"
+        );
+        let btc = line("btc", false, false);
+        assert!(
+            btc.contains("BTC is both a crypto pair and a US stock"),
+            "{btc}"
+        );
+        assert_eq!(btc.matches("type=\"button\"").count(), 2, "{btc}");
+        assert!(
+            btc.contains("BTC-USD.X · crypto") && btc.contains("BTC.US · US stock"),
+            "{btc}"
+        );
+        assert!(
+            !btc.contains("role=\"alert\""),
+            "a choice is not an error: {btc}"
+        );
+        let frozen = line("btc", false, true);
+        assert_eq!(frozen.matches("disabled").count(), 2, "{frozen}");
+        // Two pairs on one base and the stock: every option, a generic prompt.
+        let mut eth_choices = instrument_choices();
+        eth_choices.push(crate::order::ticket::InstrumentChoice {
+            id: "ETH-BTC.X".into(),
+            asset_class: AssetClass::Crypto,
+        });
+        let eth = render(
+            LineHarness,
+            LineHarnessProps {
+                resolution: Some(resolve_typed(&eth_choices, "eth")),
+                frozen: false,
+                unregistered: false,
+                issue: None,
+            },
+        );
+        assert!(
+            eth.contains("ETH matches more than one instrument"),
+            "{eth}"
+        );
+        assert_eq!(eth.matches("type=\"button\"").count(), 3, "{eth}");
+        // Nothing typed since: only the existing issue, if any.
+        let none = render(
+            LineHarness,
+            LineHarnessProps {
+                resolution: None,
+                frozen: false,
+                unregistered: false,
+                issue: Some("unknown instrument \"NOPE\"".into()),
+            },
+        );
+        assert!(
+            none.contains("role=\"alert\"") && none.contains("NOPE"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn the_quote_strip_renders_each_state() {
+        use crate::order::quote::QuoteStrip;
+        use crate::testing::render;
+        let quoted = QuoteStrip::Quoted {
+            bid: "334.60".into(),
+            ask: "334.64".into(),
+            spread: "0.04".into(),
+            spread_bps: "1.2 bps".into(),
+            mid: "334.62".into(),
+            age: "3s old".into(),
+            stale: false,
+            crossed: false,
+            source: "SIP NBBO, broker latest quote".into(),
+            exchanges: "Bid on exchange Q, ask on P (Alpaca codes; V is IEX).".into(),
+            last: "Last 1m close 334.58 (IEX, 40s old)".into(),
+        };
+        let out = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: quoted.clone(),
+            },
+        );
+        for want in [
+            "334.60",
+            "334.64",
+            "0.04 (1.2 bps)",
+            "334.62",
+            "Quote 3s old · SIP NBBO, broker latest quote",
+            "Last 1m close 334.58 (IEX, 40s old)",
+            "Bid on exchange Q, ask on P",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert!(!out.contains("stale"), "{out}");
+        let QuoteStrip::Quoted {
+            bid,
+            ask,
+            spread,
+            spread_bps,
+            mid,
+            age,
+            source,
+            exchanges,
+            last,
+            ..
+        } = quoted
+        else {
+            unreachable!()
+        };
+        let stale = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: QuoteStrip::Quoted {
+                    bid,
+                    ask,
+                    spread,
+                    spread_bps,
+                    mid,
+                    age,
+                    stale: true,
+                    crossed: false,
+                    source,
+                    exchanges,
+                    last,
+                },
+            },
+        );
+        assert!(
+            stale.contains("refuses a new order on a quote older than 30s"),
+            "{stale}"
+        );
+        let none = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: QuoteStrip::Unavailable("No quote: the broker could not be read.".into()),
+            },
+        );
+        assert!(
+            none.contains("role=\"status\"") && none.contains("the broker could not be read"),
+            "{none}"
+        );
+        assert_eq!(
+            render(
+                QuoteLine,
+                QuoteLineProps {
+                    strip: QuoteStrip::NoInstrument
+                }
+            )
+            .trim(),
+            ""
+        );
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct ReviewHarnessProps {
+        reviewed: ReviewedOrder,
+        quote: Option<crate::api::MarketQuoteView>,
+    }
+
+    #[allow(non_snake_case)]
+    fn ReviewHarness(p: ReviewHarnessProps) -> Element {
+        rsx! {
+            ReviewPanel {
+                reviewed: p.reviewed.clone(),
+                quote: p.quote.clone(),
+                now_ns: crate::components::ui::now_ns(),
+                phase: TicketPhase::Reviewing(p.reviewed.clone()),
+                mode_word: "Paper".to_string(),
+                on_back_to_edit: move |_| {},
+                on_confirm: move |_| {},
+            }
+        }
+    }
+
+    #[test]
+    fn a_market_review_shows_an_indicative_cost_from_the_quote() {
+        let mut r = reviewed();
+        r.request.instrument_id = "AAPL.US".into();
+        r.request.qty = Some("2".into());
+        let out = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r.clone(),
+                quote: Some(quote_view("334.60", "334.64", "AAPL.US")),
+            },
+        );
+        assert!(out.contains("≈ $669.28 at the ask 334.64"), "{out}");
+        assert!(out.contains("not sent"), "{out}");
+        // Another instrument's quote is never used, and no quote means no line.
+        let other = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r.clone(),
+                quote: Some(quote_view("1", "2", "BTC-USD.X")),
+            },
+        );
+        assert!(!other.contains("≈"), "{other}");
+        let none = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r,
+                quote: None,
+            },
+        );
+        assert!(!none.contains("≈"), "{none}");
+    }
+
+    #[test]
+    fn the_notional_note_says_how_the_server_sizes_each_order_type() {
+        let n = d("3345.00");
+        assert!(notional_note("limit", "buy", n).contains("the figure the server's size cap uses"));
+        assert!(notional_note("stop_limit", "buy", n).contains("your limit price"));
+        let sell = notional_note("limit", "sell", n);
+        assert!(
+            sell.contains("your limit price") && sell.contains("the market is above your limit"),
+            "{sell}"
+        );
+        assert!(
+            !sell.contains("the figure the server's size cap uses"),
+            "{sell}"
+        );
+        let stop = notional_note("stop", "buy", n);
+        assert!(
+            stop.contains("at your stop price") && stop.contains("the live quote's sides"),
+            "{stop}"
+        );
+        assert!(!notional_note("limit", "buy", n).contains("may differ"));
+    }
+
+    /// A plain limit's notional was computed but, outside a bracket, never
+    /// shown.
+    #[test]
+    fn a_plain_limit_review_shows_its_estimated_notional() {
+        let mut r = reviewed();
+        r.request.order_type = "limit".into();
+        r.request.limit_price = Some("334.50".into());
+        r.estimated_notional = Some(d("0.3345"));
+        let out = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r,
+                quote: None,
+            },
+        );
+        assert!(
+            out.contains("estimated notional 0.3345 = quantity × your limit price"),
+            "{out}"
+        );
     }
 
     fn reviewed() -> ReviewedOrder {
@@ -790,6 +1948,7 @@ mod tests {
                 time_in_force: "gtc".into(),
                 client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
                 idea_id: None,
+                protective_stop_px: None,
             },
             tif: DerivedTif {
                 effective: "gtc".into(),

@@ -59,6 +59,25 @@ struct Book {
     /// Orders that exist (answer by id) but are left out of the symbol's list,
     /// forcing the sweep's per-row `order_status_by_id` fallback.
     unlisted: Vec<String>,
+    /// Orders listed on the FIRST orders read only: serving it moves them to
+    /// `unlisted`, as newer orders on a busy symbol push an old one past the
+    /// newest-500 page between two read epochs (`F-20`).
+    unlist_after_first_read: Vec<String>,
+    /// By-id lookups of these ids answer 500, like a broker error on that
+    /// one call (`F-20`).
+    fail_by_id: Vec<String>,
+    /// Orders reads served so far (`F-20`).
+    orders_reads: usize,
+    /// Per order id: whether the Nth orders read lists it (the last value
+    /// repeats), as newer orders push an old one past the newest-500 page and
+    /// back (`F-20`).
+    listing_by_read: HashMap<String, Vec<bool>>,
+    /// `(id, n, status)`: after serving the Nth orders read, the order takes
+    /// that status, as a stop canceled between two read epochs (`F-20`).
+    status_after_read: Vec<(String, usize, &'static str)>,
+    /// `(id, status)`: after answering a by-id lookup of the id, the order
+    /// takes that status (`F-20`).
+    status_after_by_id: Vec<(String, &'static str)>,
     /// A test contender holds the instrument lock right now; any call that
     /// arrives meanwhile is logged as `OVERLAP`.
     contender_holds: bool,
@@ -73,8 +92,15 @@ struct Book {
     /// control for the case above. A refusal with the position still free is a
     /// genuine failure and must keep alarming.
     fail_places_leaving_balance: bool,
+    /// `POST /v2/orders` answers Alpaca's wash-trade refusal (`403 40310000`,
+    /// measured 2026-08-04 when an entry met a resting opposite-side order)
+    /// and the balance does not move: a protective stop placed beside a
+    /// resting bracket entry can meet it (`F-20`).
+    place_403_wash_trade: bool,
     /// Every order body the sweep POSTed, in order.
     placed: Vec<Value>,
+    /// When each accepted placement was answered, in order.
+    placed_at: Vec<tokio::time::Instant>,
     /// The latest quote the data API answers with, `(bid, ask, age_secs)`;
     /// `None` answers 404, like a symbol with no quote (#165).
     quote: Option<(&'static str, &'static str, i64)>,
@@ -89,20 +115,37 @@ struct Book {
 
 type Shared = Arc<Mutex<Book>>;
 
+/// An order as Alpaca lists it: every field the book holds passes through
+/// (a captured frame verbatim), and the rest take the stub's defaults. By
+/// default `order_class` is `""` (the captured wire value for a plain order)
+/// and `created_at` is unique to the order, so no two orders pair as one
+/// bracket (`F-20`) unless a test gives them the captured shared value.
 fn order_json(o: &Value) -> Value {
-    json!({
-        "id": o["id"], "client_order_id": o["client_order_id"],
-        "created_at": "2026-09-16T00:00:00Z", "updated_at": "2026-09-16T00:00:00Z",
+    let id = o["id"].as_str().unwrap_or_default();
+    let created_at = format!(
+        "2026-09-16T00:00:00.{:09}Z",
+        id.bytes().fold(0u64, |h, b| h
+            .wrapping_mul(1_099_511_628_211)
+            .wrapping_add(b.into()))
+            % 1_000_000_000
+    );
+    let mut out = json!({
+        "id": null, "client_order_id": null,
+        "created_at": created_at, "updated_at": "2026-09-16T00:00:00Z",
         "submitted_at": "2026-09-16T00:00:00Z", "filled_at": null, "expired_at": null,
         "canceled_at": null, "failed_at": null, "replaced_at": null, "replaced_by": null,
-        "replaces": null, "asset_id": "stub-asset", "symbol": o["symbol"],
-        "asset_class": "crypto", "notional": null, "qty": o["qty"],
-        "filled_qty": o["filled_qty"], "filled_avg_price": null, "order_class": "simple",
-        "type": o["type"], "side": o["side"], "time_in_force": "gtc",
-        "limit_price": null, "stop_price": null, "status": o["status"],
+        "replaces": null, "asset_id": "stub-asset", "symbol": null,
+        "asset_class": "crypto", "notional": null, "qty": null,
+        "filled_qty": null, "filled_avg_price": null, "order_class": "",
+        "type": null, "side": null, "time_in_force": "gtc",
+        "limit_price": null, "stop_price": null, "status": null,
         "extended_hours": false, "legs": null, "trail_percent": null,
         "trail_price": null, "hwm": null
-    })
+    });
+    for (k, v) in o.as_object().expect("an order is an object") {
+        out[k] = v.clone();
+    }
+    out
 }
 
 fn query_param(req: &Request, key: &str) -> Option<String> {
@@ -185,13 +228,34 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         if b.fail_order_reads {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+        let n = b.orders_reads;
         let list: Vec<Value> = b
             .orders
             .iter()
             .filter(|o| o["symbol"] == symbol.as_str())
             .filter(|o| !b.unlisted.iter().any(|id| o["id"] == id.as_str()))
+            .filter(|o| {
+                let id = o["id"].as_str().unwrap_or_default();
+                b.listing_by_read
+                    .get(id)
+                    .is_none_or(|v| *v.get(n).or(v.last()).unwrap_or(&true))
+            })
             .map(order_json)
             .collect();
+        let later = std::mem::take(&mut b.unlist_after_first_read);
+        b.unlisted.extend(later);
+        let changes: Vec<(String, &'static str)> = b
+            .status_after_read
+            .iter()
+            .filter(|(_, at, _)| *at == n)
+            .map(|(id, _, st)| (id.clone(), *st))
+            .collect();
+        for (id, st) in changes {
+            if let Some(o) = b.orders.iter_mut().find(|o| o["id"] == id.as_str()) {
+                o["status"] = json!(st);
+            }
+        }
+        b.orders_reads += 1;
         return axum::Json(list).into_response();
     }
     if method == Method::GET && path == "/v2/orders:by_client_order_id" {
@@ -241,6 +305,18 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         if b.fail_places_leaving_balance {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
+        if b.place_403_wash_trade {
+            // As `docs/verification/2026-08-04-r-bl9-protective-stop.md`
+            // quotes it (elided there). Nothing downstream reads the text.
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "code": 40310000,
+                    "message": "potential wash trade detected … opposite side limit order exists"
+                })),
+            )
+                .into_response();
+        }
         if b.place_403_insufficient_balance {
             // The balance went while this placement was in flight. Alpaca's own
             // words, code included -- but note that nothing downstream reads
@@ -275,6 +351,7 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         }
         b.orders.push(order.clone());
         b.placed.push(body);
+        b.placed_at.push(tokio::time::Instant::now());
         return axum::Json(order_json(&order)).into_response();
     }
     if let Some(id) = path.strip_prefix("/v2/orders/") {
@@ -288,12 +365,26 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
             return StatusCode::NO_CONTENT.into_response();
         }
         b.log.push(format!("by_id:{id}"));
-        return match b.orders.iter().find(|o| o["id"] == id.as_str()) {
-            Some(o) => axum::Json(json!({"id": o["id"], "status": o["status"],
-                                         "filled_qty": o["filled_qty"]}))
-            .into_response(),
+        if b.fail_by_id.contains(&id) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let answer = match b.orders.iter().find(|o| o["id"] == id.as_str()) {
+            // The whole order, as Alpaca answers `GET /v2/orders/{id}`.
+            Some(o) => axum::Json(order_json(o)).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+        let after: Vec<&'static str> = b
+            .status_after_by_id
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, st)| *st)
+            .collect();
+        for st in after {
+            if let Some(o) = b.orders.iter_mut().find(|o| o["id"] == id.as_str()) {
+                o["status"] = json!(st);
+            }
+        }
+        return answer;
     }
     (
         StatusCode::NOT_IMPLEMENTED,
@@ -420,6 +511,62 @@ fn side_stop(book: &Shared, id: &str, coid: &str, symbol: &str, side: &str, qty:
     }));
 }
 
+/// The `created_at` of each captured bracket group in
+/// `fixtures/alpaca_orders.json`: its parent and both legs share it byte for
+/// byte, which is what pairs them (`F-20`).
+const TQQQ_GROUP: &str = "2026-06-25T02:39:12.423592Z";
+const AAPL_GROUP: &str = "2026-06-25T01:16:24.76502Z";
+
+/// Rest a captured bracket group at the stub broker: its parent and both legs,
+/// re-keyed only in status, quantity, filled quantity and symbol -- and, for
+/// a `short`, mirrored (side and position intent flipped; no short bracket
+/// has been captured). `parent` is `(status, qty, filled_qty)`; the legs carry
+/// the parent's quantity, unfilled.
+fn captured_bracket(
+    book: &Shared,
+    created_at: &str,
+    symbol: &str,
+    parent: (&str, &str, &str),
+    tp_status: &str,
+    sl_status: &str,
+    short: bool,
+) {
+    let all: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_orders.json")).unwrap();
+    let group: Vec<Value> = all
+        .into_iter()
+        .filter(|o| o["created_at"] == created_at)
+        .collect();
+    assert_eq!(group.len(), 3, "{created_at}: parent and both legs");
+    let (p_status, qty, p_filled) = parent;
+    let flip = |v: &Value| {
+        json!(match v.as_str().unwrap_or_default() {
+            "buy" => "sell",
+            "sell" => "buy",
+            "buy_to_open" => "sell_to_open",
+            "sell_to_close" => "buy_to_close",
+            other => other,
+        })
+    };
+    let mut b = book.lock().unwrap();
+    for mut o in group {
+        let (status, filled) = match (o["side"].as_str(), o["type"].as_str()) {
+            (Some("buy"), _) => (p_status, p_filled),
+            (_, Some("stop")) => (sl_status, "0"),
+            _ => (tp_status, "0"),
+        };
+        o["status"] = json!(status);
+        o["qty"] = json!(qty);
+        o["filled_qty"] = json!(filled);
+        o["symbol"] = json!(symbol);
+        if short {
+            o["side"] = flip(&o["side"]);
+            o["position_intent"] = flip(&o["position_intent"]);
+        }
+        b.orders.push(o);
+    }
+}
+
 /// Give one entry its own stop level.
 async fn stop_px(pool: &sqlx::PgPool, coid: &str, px: &str) {
     sqlx::query("UPDATE order_submissions SET protective_stop_px = $1 WHERE client_order_id = $2")
@@ -485,6 +632,46 @@ fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
 }
 
 // ------------------------------------------------------------------ tests --
+
+/// F-18. A SELL entry that only trimmed a long (every crypto sell, and an
+/// equity sell that was not a short) must not get a post-fill "stop": the
+/// protective order takes the opposite side of the entry, so it would be a
+/// BUY that rebuys what was just sold. The fill trigger skips it.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_never_places_against_the_position_it_faces() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-trim", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "0.02", "0.02"); // still long after the trim
+    quote(&s.book, "60000", "60010", 0);
+
+    let out = protect::ensure_protected(&s.deps, "capy-trim").await;
+
+    assert_eq!(out, protect::Protected::NotSettled);
+    assert_eq!(s.count("place:"), 0, "nothing placed: {:?}", s.log());
+}
+
+/// The mirror: a SELL entry over a short position is a real short entry, and
+/// the fill trigger protects it with a buy above the market.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_still_protects_a_sell_entry_over_a_short() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-short", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "-0.01", "-0.01");
+    quote(&s.book, "60000", "60010", 0);
+
+    protect::ensure_protected(&s.deps, "capy-short").await;
+
+    let placed = placements(&s);
+    assert_eq!(placed.len(), 1, "one protective order: {:?}", s.log());
+    assert_eq!(
+        placed[0].1, "buy",
+        "a short is protected by a buy: {placed:?}"
+    );
+}
 
 /// #125. Three rows on one instrument, each guarded by its own live stop: the
 /// state the sweep finds on nearly every pass. It used to read the symbol's
@@ -651,9 +838,9 @@ async fn no_sweep_broker_call_starts_while_a_contender_holds_the_lock() {
     )
     .await
     .unwrap();
-    sweep.await.unwrap();
+    let stats = sweep.await.unwrap();
 
-    assert!(got.is_some(), "the contender never got the lock");
+    assert!(got.is_some(), "the contender never got the lock: {stats:?}");
     assert_eq!(
         s.count("OVERLAP"),
         0,
@@ -699,8 +886,9 @@ async fn a_bounded_emergency_waiter_gets_the_lock_during_a_long_slow_group() {
     )
     .await
     .unwrap();
-    sweep.await.unwrap();
+    let stats = sweep.await.unwrap();
 
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
     let (asked, got) = got.expect("the 3s emergency waiter never got the lock");
     assert!(
         got - asked < Duration::from_secs(3),
@@ -1549,6 +1737,689 @@ async fn a_short_s_stop_through_the_ask_closes_with_a_buy() {
     );
 }
 
+/// `F-33`: the captured IEX stub (bid 0.01, ask 335.99) in the regular
+/// session. A long's sell stop at 330 read as 329.99 through, inside the
+/// 1,007.94 band the stub's own spread made, and the sweep CLOSED the
+/// position at market. Too wide a book to judge, the stop is now placed as
+/// before; the short's mirror (a stub ask over its buy stop) likewise.
+#[tokio::test]
+#[ignore]
+async fn a_stub_side_places_the_stop_instead_of_closing_at_market() {
+    for (side, qty, stop, bid, ask, want_side, intent) in [
+        ("buy", "6", "330", "0.01", "335.99", "sell", "sell_to_close"),
+        ("sell", "-6", "340", "335.98", "9999", "buy", "buy_to_close"),
+    ] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "AAPL.US", side, "6").await;
+        stop_px(&pool, "capy-1", stop).await;
+        position(&s.book, "AAPL", qty, qty);
+        quote(&s.book, bid, ask, 1);
+        s.book.lock().unwrap().clock_phase = Some("core");
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placed_orders(&s),
+            vec![sent("capy-1-prot-0", "stop", want_side, "6", "gtc", intent)],
+            "{side}: {stats:?} {:?}",
+            s.log()
+        );
+        assert_eq!(stats.placed, 1, "{side}: {stats:?}");
+    }
+}
+
+// ------------------------------------------- F-20: dormant bracket legs --
+
+/// A dead stop recorded against `coid`, still listed (cancelled at the broker
+/// by something other than Close).
+fn dead_stop(book: &Shared, id: &str, coid: &str, side: &str, qty: &str) {
+    book.lock().unwrap().orders.push(json!({
+        "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": "AAPL",
+        "qty": qty, "filled_qty": "0", "side": side, "type": "stop", "status": "canceled"
+    }));
+}
+
+/// `F-20`, the bug. X filled 2 and its stop was cancelled at the broker; a
+/// bracket BUY LIMIT for 2 (Y) rests on the same symbol, its legs `held`. Y's
+/// full-size stop leg is dormant until Y fills, so nothing guards X. Before
+/// the fix the sweep read Y's leg as covering X (`broker_holds`, nothing
+/// placed); now it clears X's dead stop and re-arms it for X's whole fill.
+#[tokio::test]
+#[ignore]
+async fn a_resting_bracket_no_longer_masks_a_dead_recorded_stop() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-x", "AAPL.US", "buy", "2").await;
+    protect::db::record_placed(&pool, "capy-x", "x-stop")
+        .await
+        .unwrap();
+    dead_stop(&s.book, "x-stop", "capy-x", "sell", "2");
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("new", "2", "0"),
+        "held",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "2");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s)
+            .iter()
+            .map(|p| (p.0.as_str(), p.1.as_str(), p.2.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("capy-x-prot-1", "sell", "2")],
+        "{stats:?} {:?}",
+        s.log()
+    );
+    assert_eq!((stats.placed, stats.broker_holds), (1, 0), "{stats:?}");
+}
+
+/// The control: a FILLED bracket, as captured live (take-profit `new`, stop
+/// leg `held`). Its leg is active and guards the position: nothing placed.
+#[tokio::test]
+#[ignore]
+async fn a_filled_bracket_s_held_leg_still_holds() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-y", "AAPL.US", "buy", "2").await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("filled", "2", "2"),
+        "new",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "0");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+    assert_eq!(stats.broker_holds, 1, "{stats:?}");
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+/// The manual-reduce partial, long and short. X filled 2 and lost its stop;
+/// a 4-share bracket entry has filled 1, its legs dormant; a manual reduce
+/// left the position at 2. When the entry completes its leg covers 4 and the
+/// position grows by 3 to 5 -- so X may arm 1, not 2: two would leave 6 of
+/// stop on 5 shares, and on a short flip it long when they trigger.
+#[tokio::test]
+#[ignore]
+async fn the_manual_reduce_partial_arms_only_what_the_leg_will_not_cover() {
+    for short in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        let (side, reducing, qty) = if short {
+            ("sell", "buy", "-2")
+        } else {
+            ("buy", "sell", "2")
+        };
+        entry(&pool, "capy-x", "AAPL.US", side, "2").await;
+        protect::db::record_placed(&pool, "capy-x", "x-stop")
+            .await
+            .unwrap();
+        dead_stop(&s.book, "x-stop", "capy-x", reducing, "2");
+        captured_bracket(
+            &s.book,
+            TQQQ_GROUP,
+            "AAPL",
+            ("partially_filled", "4", "1"),
+            "held",
+            "held",
+            short,
+        );
+        position(&s.book, "AAPL", qty, qty);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placements(&s)
+                .iter()
+                .map(|p| (p.0.as_str(), p.1.as_str(), p.2.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("capy-x-prot-1", reducing, "1")],
+            "short={short} {stats:?} {:?}",
+            s.log()
+        );
+    }
+}
+
+/// Recorded stops that have fallen off the symbol's newest-orders page and
+/// together cover the position, found live by id in DIFFERENT read epochs:
+/// every call outlasts the epoch budget, so the first row's lookup spends the
+/// first epoch and the second row's is made on a re-read whose page holds
+/// neither stop. The end-of-pass report judges that re-read, so it credits
+/// the first stop only because each new epoch carries in what earlier ones
+/// found (`F-20`); judged on the page alone it named the covered position
+/// uncovered. Each stop is looked up once. The control: the same stops at
+/// half size leave half the position uncovered, and that IS reported.
+#[tokio::test]
+#[ignore]
+async fn an_off_page_recorded_stop_is_credited_by_the_uncovered_report() {
+    for (stop_qty, available, uncovered) in [("1", "0", 0), ("0.5", "1", 1)] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        s.book.lock().unwrap().delay =
+            Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+        for coid in ["capy-1", "capy-2"] {
+            entry(&pool, coid, "AAPL.US", "buy", "1").await;
+            let id = format!("{coid}-stop");
+            protect::db::record_placed(&pool, coid, &id).await.unwrap();
+            side_stop(&s.book, &id, coid, "AAPL", "sell", stop_qty);
+            s.book.lock().unwrap().unlisted.push(id);
+        }
+        position(&s.book, "AAPL", "2", available);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(stats.broker_holds, 2, "{stats:?}");
+        assert_eq!(s.count("by_id:"), 2, "each looked up once: {:?}", s.log());
+        assert!(
+            s.count("orders:") >= 2,
+            "the lookups span read epochs: {:?}",
+            s.log()
+        );
+        assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+        assert_eq!(
+            stats.uncovered_instruments,
+            uncovered,
+            "stops {stop_qty}: {stats:?} {:?}",
+            s.log()
+        );
+    }
+}
+
+/// The ORDER half of the off-page credit (`F-20`). A SHORT of 2 on a busy
+/// symbol: the OLDER, superseded entry owns a live buy stop for 2 that has
+/// fallen off the page; the newest entry has no stop, or one found dead by id.
+/// The newest row runs first (#162) and may arm, so it is judged only after
+/// every remaining row's off-page stop has been looked up: it finds the
+/// position covered. Judged on the page alone it armed a buy stop for 2 beside
+/// the live 2 -- 4 of buy stops on a 2-share short, which a run-up flips long.
+#[tokio::test]
+#[ignore]
+async fn a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm() {
+    for newest_has_dead_stop in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1-old", "AAPL.US", "sell", "2").await;
+        entry(&pool, "capy-2-new", "AAPL.US", "sell", "2").await;
+        protect::db::record_placed(&pool, "capy-1-old", "stop-old")
+            .await
+            .unwrap();
+        side_stop(&s.book, "stop-old", "capy-1-old", "AAPL", "buy", "2");
+        s.book.lock().unwrap().unlisted.push("stop-old".to_string());
+        if newest_has_dead_stop {
+            protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+                .await
+                .unwrap();
+            dead_stop(&s.book, "stop-new", "capy-2-new", "buy", "2");
+            s.book.lock().unwrap().unlisted.push("stop-new".to_string());
+        }
+        position(&s.book, "AAPL", "-2", "-2");
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert!(
+            placements(&s).is_empty(),
+            "dead={newest_has_dead_stop} {stats:?} {:?}",
+            s.log()
+        );
+        assert_eq!(stats.broker_holds, 2, "{stats:?}");
+        assert_eq!(
+            s.count("by_id:"),
+            1 + usize::from(newest_has_dead_stop),
+            "each looked up once: {:?}",
+            s.log()
+        );
+        assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+    }
+}
+
+/// The EPOCH half of the off-page credit (`F-20`). A SHORT of 3 from four
+/// 1-share sells (one share bought back by hand). The newest row and the two
+/// oldest each own a live 1-share buy stop that has fallen off the page; the
+/// third row, which has none, runs last. The by-id lookups outlast the epoch
+/// budget, so it is judged on a re-read whose page holds none of the three.
+/// It finds the position covered only because every new epoch carries in what
+/// earlier ones found; judged on the re-read alone it armed a fourth buy stop
+/// on a 3-share short.
+#[tokio::test]
+#[ignore]
+async fn a_short_does_not_over_arm_after_an_epoch_boundary_beside_off_page_stops() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay = Duration::from_millis(200);
+    // Processing order (#162): capy-4 (newest), then capy-1, capy-2, capy-3.
+    for coid in ["capy-1", "capy-2", "capy-3", "capy-4"] {
+        entry(&pool, coid, "AAPL.US", "sell", "1").await;
+        if coid != "capy-3" {
+            let id = format!("{coid}-stop");
+            protect::db::record_placed(&pool, coid, &id).await.unwrap();
+            side_stop(&s.book, &id, coid, "AAPL", "buy", "1");
+            s.book.lock().unwrap().unlisted.push(id);
+        }
+    }
+    position(&s.book, "AAPL", "-3", "-3");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
+    assert_eq!(stats.broker_holds, 4, "{stats:?}");
+    assert_eq!(s.count("by_id:"), 3, "each looked up once: {:?}", s.log());
+    assert!(
+        s.count("orders:") >= 2,
+        "the stopless row was judged on a re-read: {:?}",
+        s.log()
+    );
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+/// The in-epoch append. A SHORT of 2: the newest entry's recorded buy stop
+/// for 2 has fallen off the page, the older entry has no stop. The newest row
+/// finds its stop live by id; the older row, judged in the same epoch, must
+/// count it. Judged on the page alone it armed a buy stop for 1 beside the 2
+/// -- a buy stop reserves no shares, so `qty_available` never stopped it.
+#[tokio::test]
+#[ignore]
+async fn a_short_does_not_over_arm_beside_a_stop_found_off_the_page() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "AAPL.US", "sell", "1").await;
+    entry(&pool, "capy-2-new", "AAPL.US", "sell", "2").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-new", "capy-2-new", "AAPL", "buy", "2");
+    s.book.lock().unwrap().unlisted.push("stop-new".to_string());
+    position(&s.book, "AAPL", "-2", "-2");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
+    assert_eq!(stats.broker_holds, 2, "{stats:?}");
+    assert_eq!(s.count("by_id:"), 1, "{:?}", s.log());
+    assert_eq!(s.count("orders:"), 1, "one read epoch: {:?}", s.log());
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+/// A by-id lookup that FAILS (`F-20`). One row owns a live stop that has
+/// fallen off the page, and its lookup answers 500; the other row has no
+/// stop. On a SHORT that stop may be live and nothing else caps a buy stop:
+/// the stopless row must not arm (it would put 3 of buy stops on a 2-share
+/// short). It fails loudly instead and stays for the next pass, whether the
+/// owner runs after it (its stop looked up for it, #162 order) or before it
+/// (decided already, failed on its own lookup). The control, a LONG: the
+/// owner's live sell stop reserves its 2 shares, `qty_available` reads the 1
+/// left and caps the arm, so the stopless row still arms its 1.
+#[tokio::test]
+#[ignore]
+async fn a_short_row_does_not_arm_while_another_row_s_stop_lookup_fails() {
+    // (short, the owner is the newest row and so runs first)
+    for (short, owner_first) in [(true, false), (true, true), (false, true)] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        let (side, stop_side) = if short {
+            ("sell", "buy")
+        } else {
+            ("buy", "sell")
+        };
+        let (owner, stopless) = if owner_first {
+            ("capy-2-new", "capy-1-old")
+        } else {
+            ("capy-1-old", "capy-2-new")
+        };
+        // Written oldest first: the newest runs first (#162).
+        for coid in ["capy-1-old", "capy-2-new"] {
+            let fill = if coid == owner { "2" } else { "1" };
+            entry(&pool, coid, "AAPL.US", side, fill).await;
+        }
+        protect::db::record_placed(&pool, owner, "stop-own")
+            .await
+            .unwrap();
+        side_stop(&s.book, "stop-own", owner, "AAPL", stop_side, "2");
+        {
+            let mut b = s.book.lock().unwrap();
+            b.unlisted.push("stop-own".to_string());
+            b.fail_by_id.push("stop-own".to_string());
+        }
+        if short {
+            // One share bought back by hand: the live 2 already covers it.
+            position(&s.book, "AAPL", "-2", "-2");
+        } else {
+            position(&s.book, "AAPL", "3", "1");
+        }
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        let want: Vec<(String, String, String)> = if short {
+            vec![]
+        } else {
+            vec![(format!("{stopless}-prot-0"), "sell".into(), "1".into())]
+        };
+        assert_eq!(
+            placements(&s)
+                .into_iter()
+                .map(|p| (p.0, p.1, p.2))
+                .collect::<Vec<_>>(),
+            want,
+            "short={short} owner_first={owner_first} {stats:?} {:?}",
+            s.log()
+        );
+        // The owner fails on its own lookup either way; on a short the
+        // stopless row fails too, and stays wanted.
+        assert_eq!(
+            (stats.failed, stats.placed),
+            if short { (2, 0) } else { (1, 1) },
+            "short={short} owner_first={owner_first} {stats:?}"
+        );
+        assert_eq!(s.count("by_id:"), 1, "looked up once: {:?}", s.log());
+        if short {
+            assert_eq!(protective_order_id(&pool, stopless).await, None);
+        }
+    }
+}
+
+/// A LONG's new fill is not held back by the other rows' lookups (`F-20`).
+/// Twenty older entries each own a live stop that has fallen off the page;
+/// the newest fill has none. A long's arm is capped by `qty_available` (the
+/// resting sells reserve their shares), so the newest row decides on the
+/// first read and arms at once -- as before `F-20` -- rather than after
+/// twenty paced lookups: its stop rests before a Close contending 1s in even
+/// asks for the lock. Resolving them first spread the pass over several
+/// epochs, and that Close ended the group before the new fill was ever
+/// protected.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_new_fill_arms_on_the_first_read_beside_older_off_page_stops() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay = Duration::from_millis(150);
+    for i in 0..20 {
+        let coid = format!("capy-{i:02}");
+        entry(&pool, &coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+        live_stop(&s.book, &id, &coid, "BTC/USD", "0.01");
+        s.book.lock().unwrap().unlisted.push(id);
+    }
+    entry(&pool, "capy-20", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.21", "0.01");
+
+    let sweep = {
+        let deps = s.deps.clone();
+        tokio::spawn(async move { protect::sweep_unprotected(&deps).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let got = contend(
+        pool.clone(),
+        s.book.clone(),
+        Duration::from_secs(3),
+        Duration::from_millis(1000),
+    )
+    .await
+    .unwrap();
+    let stats = sweep.await.unwrap();
+
+    let log = s.log();
+    assert_eq!(
+        log.get(..3),
+        Some(
+            &[
+                "orders:BTC/USD".to_string(),
+                "position:BTCUSD".to_string(),
+                "place:capy-20-prot-0".to_string(),
+            ][..]
+        ),
+        "the new fill arms on the first read: {stats:?} {log:?}"
+    );
+    assert_eq!(
+        placements(&s)
+            .into_iter()
+            .map(|p| (p.0, p.1, p.2))
+            .collect::<Vec<_>>(),
+        vec![("capy-20-prot-0".into(), "sell".into(), "0.01".into())],
+        "{log:?}"
+    );
+    let (asked, _) = got.expect("the contender never got the lock");
+    let placed_at = s.book.lock().unwrap().placed_at[0];
+    assert!(
+        placed_at < asked,
+        "placed {:?} after the Close asked for the lock",
+        placed_at - asked
+    );
+    assert_eq!(s.count("OVERLAP"), 0, "{log:?}");
+}
+
+/// A fully covered group whose own by-id lookups spend the epoch budget costs
+/// what it did when a row's lookup ran inside its decision (`F-20`). Four
+/// rows, long and short, each owning a live stop that has fallen off the page;
+/// each paced call takes 300ms against the 500ms budget. A row's own lookup is
+/// a step under the budget, but its DECISION, once that lookup finds the stop
+/// live, makes no broker call, so the epoch is not ended in between: two rows
+/// per epoch, 2 read pairs + 4 lookups, that same count. Checking the budget
+/// before such a decision too ended an epoch after every second lookup and
+/// paid a third read pair.
+#[tokio::test]
+#[ignore]
+async fn a_covered_group_s_lookups_cost_no_extra_read_pair() {
+    for short in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        s.book.lock().unwrap().delay = Duration::from_millis(300);
+        let (side, stop_side) = if short {
+            ("sell", "buy")
+        } else {
+            ("buy", "sell")
+        };
+        for i in 0..4 {
+            let coid = format!("capy-{i:02}");
+            entry(&pool, &coid, "AAPL.US", side, "1").await;
+            let id = format!("stop-{i}");
+            protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+            side_stop(&s.book, &id, &coid, "AAPL", stop_side, "1");
+            s.book.lock().unwrap().unlisted.push(id);
+        }
+        if short {
+            position(&s.book, "AAPL", "-4", "-4");
+        } else {
+            position(&s.book, "AAPL", "4", "0");
+        }
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(stats.broker_holds, 4, "short={short} {stats:?}");
+        assert_eq!(
+            (
+                s.count("orders:"),
+                s.count("position:"),
+                s.count("by_id:"),
+                s.log().len()
+            ),
+            (2, 2, 4, 8),
+            "short={short}: {:?}",
+            s.log()
+        );
+    }
+}
+
+/// The same group, but the LAST row's own lookup fails (`F-20` review): its
+/// decision is a call-free failure, so like a row whose own stop rests it is
+/// decided without the budget check. Checked first, the spent budget would
+/// start a third read pair only to fail the row.
+#[tokio::test]
+#[ignore]
+async fn a_failed_own_lookup_costs_no_extra_read_pair() {
+    for short in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        s.book.lock().unwrap().delay = Duration::from_millis(300);
+        let (side, stop_side) = if short {
+            ("sell", "buy")
+        } else {
+            ("buy", "sell")
+        };
+        for i in 0..4 {
+            let coid = format!("capy-{i:02}");
+            entry(&pool, &coid, "AAPL.US", side, "1").await;
+            let id = format!("stop-{i}");
+            protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+            side_stop(&s.book, &id, &coid, "AAPL", stop_side, "1");
+            s.book.lock().unwrap().unlisted.push(id);
+        }
+        // Processing order: capy-03 (newest), then capy-00, -01, -02.
+        s.book.lock().unwrap().fail_by_id.push("stop-2".to_string());
+        if short {
+            position(&s.book, "AAPL", "-4", "-4");
+        } else {
+            position(&s.book, "AAPL", "4", "0");
+        }
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            (stats.broker_holds, stats.failed),
+            (3, 1),
+            "short={short} {stats:?}"
+        );
+        assert!(placements(&s).is_empty(), "short={short} {:?}", s.log());
+        assert_eq!(
+            (
+                s.count("orders:"),
+                s.count("position:"),
+                s.count("by_id:"),
+                s.log().len()
+            ),
+            (2, 2, 4, 8),
+            "short={short}: {:?}",
+            s.log()
+        );
+    }
+}
+
+/// A recorded stop LISTED live on the first epoch's page, whose owner row is
+/// decided in that epoch, falls off the page before the next one (newer
+/// orders on a busy symbol push it past the newest 500). A SHORT of 2 from
+/// three 1-share sells (one bought back by hand): the newest row owns that
+/// stop, the oldest owns one off the page from the start, whose lookup spends
+/// the first epoch, and the middle row has none and is judged on a re-read
+/// that lists neither. It counts both only because every new epoch carries in
+/// what earlier pages listed live (`F-20`), with no paced call; judged on the
+/// re-read it armed a third buy stop on a 2-share short. The control: the
+/// stop stays on the page, the short is 3, and the middle row arms exactly
+/// its 1 -- the stop both listed and carried is counted once.
+#[tokio::test]
+#[ignore]
+async fn a_short_does_not_over_arm_after_a_listed_stop_falls_off_the_page() {
+    for (falls_off, short_qty, armed) in [(true, "-2", None), (false, "-3", Some("1"))] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        s.book.lock().unwrap().delay =
+            Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+        // Processing order (#162): capy-3 (newest), then capy-1, capy-2.
+        for coid in ["capy-1", "capy-2", "capy-3"] {
+            entry(&pool, coid, "AAPL.US", "sell", "1").await;
+        }
+        protect::db::record_placed(&pool, "capy-3", "stop-a")
+            .await
+            .unwrap();
+        side_stop(&s.book, "stop-a", "capy-3", "AAPL", "buy", "1");
+        if falls_off {
+            s.book
+                .lock()
+                .unwrap()
+                .unlist_after_first_read
+                .push("stop-a".to_string());
+        }
+        protect::db::record_placed(&pool, "capy-1", "stop-c")
+            .await
+            .unwrap();
+        side_stop(&s.book, "stop-c", "capy-1", "AAPL", "buy", "1");
+        s.book.lock().unwrap().unlisted.push("stop-c".to_string());
+        position(&s.book, "AAPL", short_qty, short_qty);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placements(&s)
+                .into_iter()
+                .map(|p| (p.0, p.1, p.2))
+                .collect::<Vec<_>>(),
+            armed
+                .map(|q| (
+                    "capy-2-prot-0".to_string(),
+                    "buy".to_string(),
+                    q.to_string()
+                ))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "falls_off={falls_off} {stats:?} {:?}",
+            s.log()
+        );
+        assert_eq!(
+            s.log().get(..2),
+            Some(&["orders:AAPL".to_string(), "position:AAPL".to_string()][..])
+        );
+        assert_eq!(
+            s.count("orders:"),
+            2,
+            "the middle row is judged on a re-read: {:?}",
+            s.log()
+        );
+        assert_eq!(
+            s.count("by_id:"),
+            1,
+            "the carried stop costs no lookup: {:?}",
+            s.log()
+        );
+    }
+}
+
+/// A stop placed beside a resting bracket BUY can meet Alpaca's wash-trade
+/// refusal (`403 40310000`, measured 2026-08-04 against an opposite-side
+/// resting order). The balance is still free, so it is a loud `Failed` --
+/// never `Blocked`, which would read as a non-event.
+#[tokio::test]
+#[ignore]
+async fn a_wash_trade_refusal_beside_a_resting_bracket_is_a_failure() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-x", "AAPL.US", "buy", "2").await;
+    protect::db::record_placed(&pool, "capy-x", "x-stop")
+        .await
+        .unwrap();
+    dead_stop(&s.book, "x-stop", "capy-x", "sell", "2");
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("new", "2", "0"),
+        "held",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "2");
+    s.book.lock().unwrap().place_403_wash_trade = true;
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(s.count("place:capy-x-prot-1"), 1, "{:?}", s.log());
+    assert_eq!((stats.failed, stats.blocked), (1, 0), "{stats:?}");
+    assert_eq!(
+        protective_order_id(&pool, "capy-x").await,
+        None,
+        "the row stays flagged so the next sweep retries"
+    );
+}
+
 // -------------------------------------------------------------- property --
 
 mod property {
@@ -1645,15 +2516,26 @@ mod property {
         ///
         /// A SHORT is where the cap is the only guard: a buy stop reserves no
         /// shares, so its `qty_available` stays the whole position.
+        ///
+        /// `F-20`: optionally a captured bracket entry on the same side rests
+        /// (`new`) or has partly filled, its legs dormant, the position holding
+        /// its fill F, and (long) its held legs reserving the balance or not.
+        /// Its leg activates for the parent's quantity Q when it completes,
+        /// when the position grows by Q - F, so the sweep must leave F to it:
+        /// `active after the sweep + Q <= |pos| + (Q - F)`, i.e. the placed
+        /// total stays within what the pre-existing stops AND the pending fill
+        /// leave uncovered. Coverage still reaches what rows can, short of F.
         #[test]
         #[ignore]
         fn stops_never_exceed_the_position_and_cover_it_where_rows_can(
             fills in proptest::collection::vec((1u32..=4, 0u8..3, 1u32..=4), 1..6),
             long in any::<bool>(),
             position_pick in 0u32..100,
+            // Appended last, so the saved seeds draw the cases above unchanged.
+            bracket in proptest::option::of((1u32..=4, 0u32..4, any::<bool>())),
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let (covered_before, stopless_fill, position_mag, placed_total) = rt.block_on(async {
+            let (covered_before, stopless_fill, position_mag, available, pending, placed_total) = rt.block_on(async {
                 let pool = pool().await;
                 let s = stub(pool.clone()).await;
                 let (side, stop_side) = if long { ("buy", "sell") } else { ("sell", "buy") };
@@ -1684,11 +2566,33 @@ mod property {
                         _ => stopless_fill += fill,
                     }
                 }
-                // Anywhere from one share to the rows' whole fill: a position
-                // can be smaller than its rows (reduced by something else).
-                let position_mag = Decimal::from(1 + position_pick % total_fill.try_into().unwrap_or(1u32));
+                // A still-filling bracket entry: Q ordered, F < Q filled.
+                let (dormant_qty, pending, legs_reserve) = match bracket {
+                    Some((q, f, reserve)) => {
+                        let f = f.min(q - 1);
+                        let status = if f > 0 { "partially_filled" } else { "new" };
+                        captured_bracket(
+                            &s.book,
+                            TQQQ_GROUP,
+                            "AAPL",
+                            (status, &q.to_string(), &f.to_string()),
+                            "held",
+                            "held",
+                            !long,
+                        );
+                        (Decimal::from(q), Decimal::from(f), reserve)
+                    }
+                    None => (Decimal::ZERO, Decimal::ZERO, false),
+                };
+                // Anywhere from one share to the rows' whole fill (plus the
+                // bracket's): a position can be smaller than its rows (reduced
+                // by something else).
+                let position_mag = Decimal::from(
+                    1 + position_pick % (total_fill + pending).try_into().unwrap_or(1u32),
+                );
+                let reserved = if legs_reserve { dormant_qty } else { Decimal::ZERO };
                 let (qty, avail) = if long {
-                    (position_mag, (position_mag - covered_before).max(Decimal::ZERO))
+                    (position_mag, (position_mag - covered_before - reserved).max(Decimal::ZERO))
                 } else {
                     (-position_mag, -position_mag)
                 };
@@ -1700,19 +2604,22 @@ mod property {
                     .iter()
                     .map(|p| p.2.parse::<Decimal>().unwrap())
                     .sum();
-                (covered_before, stopless_fill, position_mag, placed_total)
+                (covered_before, stopless_fill, position_mag, avail.abs(), pending, placed_total)
             });
 
-            let room = (position_mag - covered_before).max(Decimal::ZERO);
+            let room = (position_mag - covered_before - pending).max(Decimal::ZERO);
             prop_assert!(
                 placed_total <= room,
-                "placed {placed_total} past the {room} left uncovered (position {position_mag}, pre-existing {covered_before})"
+                "placed {placed_total} past the {room} left uncovered (position {position_mag}, pre-existing {covered_before}, pending fill {pending})"
             );
             let needed = position_mag * Decimal::from(99) / Decimal::ONE_HUNDRED;
-            let floor = needed.min(covered_before + stopless_fill);
+            let floor = needed
+                .min(position_mag - pending)
+                .min(covered_before + stopless_fill)
+                .min(covered_before + available);
             prop_assert!(
                 covered_before + placed_total >= floor,
-                "covered {} below {floor} (position {position_mag}, pre-existing {covered_before}, stopless fills {stopless_fill})",
+                "covered {} below {floor} (position {position_mag}, pre-existing {covered_before}, stopless fills {stopless_fill}, available {available}, pending fill {pending})",
                 covered_before + placed_total
             );
         }
@@ -1774,4 +2681,98 @@ async fn a_refusal_with_the_balance_still_free_is_a_failure() {
 
     assert_eq!(stats.failed, 1, "{stats:?}");
     assert_eq!(stats.blocked, 0, "{stats:?}");
+}
+
+/// `F-20` review: a newer read wins for every order it lists, in any status.
+/// A stop listed live on the first read, canceled after it, listed canceled on
+/// the second and missing from the third (newer orders pushed it off) must not
+/// be carried back as live. Short 3 from four 1-share sells; capy-4 owns
+/// stop-x (that one), capy-1 owns stop-y (live, never listed). Each call ends
+/// a read epoch. Only stop-y covers, so the two stopless rows arm 1 each.
+/// Carried stale, stop-x would count and capy-3 would arm nothing.
+#[tokio::test]
+#[ignore]
+async fn a_stop_a_later_read_lists_dead_is_not_carried_back_as_live() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay =
+        Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+    // Order: capy-4 (newest), capy-1, capy-2, capy-3.
+    for coid in ["capy-1", "capy-2", "capy-3", "capy-4"] {
+        entry(&pool, coid, "AAPL.US", "sell", "1").await;
+    }
+    protect::db::record_placed(&pool, "capy-4", "stop-x")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-x", "capy-4", "AAPL", "buy", "1");
+    protect::db::record_placed(&pool, "capy-1", "stop-y")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-y", "capy-1", "AAPL", "buy", "1");
+    {
+        let mut b = s.book.lock().unwrap();
+        b.listing_by_read
+            .insert("stop-x".into(), vec![true, true, false]);
+        b.status_after_read.push(("stop-x".into(), 0, "canceled"));
+        b.unlisted.push("stop-y".into());
+    }
+    position(&s.book, "AAPL", "-3", "-3");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s)
+            .into_iter()
+            .map(|p| (p.0, p.2))
+            .collect::<Vec<_>>(),
+        vec![
+            ("capy-2-prot-0".to_string(), "1".to_string()),
+            ("capy-3-prot-0".to_string(), "1".to_string())
+        ],
+        "{stats:?} {:?}",
+        s.log()
+    );
+}
+
+/// The same for a stop found live BY ID: off the first read, found live by
+/// id, canceled right after, listed canceled on the second read and missing
+/// from the third. It must not be carried back as live either.
+#[tokio::test]
+#[ignore]
+async fn a_stop_found_by_id_then_listed_dead_is_not_carried_back_as_live() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay =
+        Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+    for coid in ["capy-1", "capy-2", "capy-3", "capy-4"] {
+        entry(&pool, coid, "AAPL.US", "sell", "1").await;
+    }
+    protect::db::record_placed(&pool, "capy-4", "stop-x")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-x", "capy-4", "AAPL", "buy", "1");
+    protect::db::record_placed(&pool, "capy-1", "stop-y")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-y", "capy-1", "AAPL", "buy", "1");
+    {
+        let mut b = s.book.lock().unwrap();
+        b.listing_by_read
+            .insert("stop-x".into(), vec![false, true, false]);
+        b.status_after_by_id.push(("stop-x".into(), "canceled"));
+        b.unlisted.push("stop-y".into());
+    }
+    position(&s.book, "AAPL", "-3", "-3");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    let placed: Vec<(String, String)> = placements(&s).into_iter().map(|p| (p.0, p.2)).collect();
+    let total: Decimal = placed.iter().map(|p| p.1.parse::<Decimal>().unwrap()).sum();
+    // stop-y covers 1 of 3: whatever rows arm, they arm the 2 left, no less.
+    assert_eq!(
+        total,
+        Decimal::from(2),
+        "{placed:?} {stats:?} {:?}",
+        s.log()
+    );
 }

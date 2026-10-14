@@ -160,6 +160,15 @@ impl<P: Provider> BudgetedProvider<P> {
     }
 }
 
+/// An error after the provider answered 200: the call was billed even
+/// though nothing usable came back. A transport or status error was not.
+fn billed_failure(e: &LlmError) -> bool {
+    matches!(
+        e,
+        LlmError::EmptyResponse | LlmError::ReasoningOnly { .. } | LlmError::Parse(_)
+    )
+}
+
 impl<P: Provider> Provider for BudgetedProvider<P> {
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
         let worst = self.worst_case_cost(req);
@@ -181,7 +190,21 @@ impl<P: Provider> Provider for BudgetedProvider<P> {
 
         let result = self.inner.complete(req).await;
         self.release(worst);
-        let resp = result?;
+        let resp = match result {
+            Ok(r) => r,
+            Err(e) => {
+                if billed_failure(&e) {
+                    // The provider answered and billed the call; only its
+                    // body was unusable, and its usage went with it. Charge
+                    // the worst case: an estimate high is a cap that holds,
+                    // an estimate of zero is spend nobody sees.
+                    let mut l = self.lock();
+                    l.spent += worst;
+                    l.calls += 1;
+                }
+                return Err(e);
+            }
+        };
 
         let cost = compute_cost(&resp.usage, &self.config.price(req.tier));
         let mut l = self.lock();
@@ -218,6 +241,7 @@ mod tests {
                 return Err(LlmError::Status(500, "down".into()));
             }
             Ok(CompletionResponse {
+                stop: crate::types::StopReason::Complete,
                 text: "ok".into(),
                 model: ModelId("m".into()),
                 usage: self.usage,
@@ -275,6 +299,45 @@ mod tests {
         assert_eq!(b.worst_case_cost(&req(Tier::Cheap, 1000)), d("0.21"));
     }
 
+    /// Billed but answered with a refusal (Haiku 5.5 safety classifiers).
+    struct Refusing;
+
+    impl Provider for Refusing {
+        async fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                stop: crate::types::StopReason::Refusal {
+                    category: Some("cyber".into()),
+                },
+                text: String::new(),
+                model: ModelId("m".into()),
+                usage: Usage {
+                    input_tokens: 500,
+                    output_tokens: 250,
+                },
+            })
+        }
+    }
+
+    /// The router names a refusal as an error, but the call was billed: the
+    /// run ledger still charges it, so the caps stay honest.
+    #[tokio::test]
+    async fn a_refused_call_is_still_charged() {
+        let b = BudgetedProvider::new(Refusing, cfg("10")).unwrap();
+        let router = crate::router::Router::new(
+            b,
+            crate::router::RouterConfig::from_env_scoped("BUDGET_TEST_UNSET_"),
+            crate::sleeper::NoopSleeper,
+        );
+        let err = router
+            .complete(req(Tier::Frontier, 1000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Refused { .. }), "{err:?}");
+        let l = router.provider().snapshot();
+        assert_eq!(l.spent, d("1.0"));
+        assert_eq!(l.calls, 1);
+    }
+
     #[tokio::test]
     async fn charges_actual_usage_not_the_reservation() {
         let b = BudgetedProvider::new(fixed(500, 250), cfg("10")).unwrap();
@@ -317,6 +380,28 @@ mod tests {
         assert_eq!(l.calls, 0);
     }
 
+    /// A 200 whose body could not be used was still billed: it is charged
+    /// at its worst case rather than at nothing.
+    #[tokio::test]
+    async fn a_billed_answer_that_could_not_be_used_is_charged_its_worst_case() {
+        struct Empty;
+        impl Provider for Empty {
+            async fn complete(
+                &self,
+                _r: &CompletionRequest,
+            ) -> Result<CompletionResponse, LlmError> {
+                Err(LlmError::EmptyResponse)
+            }
+        }
+        let b = BudgetedProvider::new(Empty, cfg("10")).unwrap();
+        let r = req(Tier::Frontier, 1000);
+        let worst = b.worst_case_cost(&r);
+        assert!(worst > Decimal::ZERO);
+        assert!(b.complete(&r).await.is_err());
+        let l = b.snapshot();
+        assert_eq!((l.spent, l.reserved, l.calls), (worst, Decimal::ZERO, 1));
+    }
+
     #[tokio::test]
     async fn reset_starts_a_new_run() {
         let b = BudgetedProvider::new(fixed(500, 250), cfg("3.0")).unwrap();
@@ -344,6 +429,7 @@ mod tests {
                 // call starts waiting is still seen.
                 let _p = self.open.acquire().await.expect("semaphore open");
                 Ok(CompletionResponse {
+                    stop: crate::types::StopReason::Complete,
                     text: "ok".into(),
                     model: ModelId("m".into()),
                     usage: Usage {

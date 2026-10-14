@@ -44,3 +44,40 @@ pub async fn fetch_bars(
         .await
         .map_err(|error| FactoryError::Bars(error.to_string()))
 }
+
+/// The bars core-api's promotion gate will judge a spec for `instrument_id`
+/// on: `[now_ns - lookback, now_ns)`, equities restricted to regular hours.
+/// Shared by the scheduled factory and the brief worker, so both pre-gate
+/// on the window the gate uses.
+///
+/// Bars are fetched BEFORE a spec exists, so the session comes from the
+/// registry's asset class rather than the spec's. The factory only authors
+/// regular-session specs (an extended one cannot be activated, backlog
+/// `F-3`), so the regular session is what the gate will later judge on. An
+/// instrument missing from the registry falls through to unrestricted; it
+/// cannot produce a tradeable spec anyway.
+pub async fn fetch_gate_window(
+    pool: &PgPool,
+    instrument_id: &str,
+    span: &str,
+    source: Option<i16>,
+    lookback: std::time::Duration,
+    now_ns: i64,
+) -> Result<Vec<spec_engine::Bar>, FactoryError> {
+    // An embedded constant (`include_str!`): a failure means the binary is
+    // broken. Falling back to an empty registry would silently give every
+    // equity the unrestricted session, the defect the filter exists to close.
+    static REGISTRY: std::sync::OnceLock<contracts::registry::Registry> =
+        std::sync::OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
+        contracts::registry::Registry::load_default().expect("embedded instruments.yaml parses")
+    });
+    let session = match registry.get(instrument_id).map(|i| i.asset_class) {
+        Some(contracts::registry::AssetClass::UsEquity) => {
+            common::session::Session::for_equity(false)
+        }
+        _ => common::session::Session::Any,
+    };
+    let from_ns = now_ns - lookback.as_nanos() as i64;
+    fetch_bars(pool, instrument_id, span, source, session, from_ns, now_ns).await
+}

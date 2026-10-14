@@ -132,18 +132,30 @@ What to check:
 kubectl -n trading set env deploy/agent-runner \
   IDEA_WORKER_ENABLED=true \
   IDEA_LLM_PROVIDER=anthropic IDEA_LLM_LIVE_ENABLED=true \
-  ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5 ANTHROPIC_MODEL_CHEAP=claude-haiku-4-5 \
+  ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5 ANTHROPIC_MODEL_CHEAP=claude-haiku-5-5 \
   IDEA_LLM_PRICE_FRONTIER_IN_PER_1K=0.004 IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02 \
-  IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.001 IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.005 \
+  IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.0001 IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005 \
+  IDEA_LLM_TOKEN_FLOOR_CHEAP=2048 \
   IDEA_RUN_CAP_USD=2
 kubectl -n trading rollout status deploy/agent-runner
 kubectl -n trading logs deploy/agent-runner | grep 'idea worker'
 ```
 
-**About the prices.** They are what the 2026-10-02 B6 run used ($4/$20 per
-MTok frontier, $1/$5 cheap). Check current pricing before relying on them.
-The per-run cap is only as honest as these numbers. The budget layer refuses
-to boot with zero prices, so a forgotten price fails loudly.
+**About the prices.** Frontier is Claude Opus 5.5 at $4/$20 per MTok. Cheap
+is Claude Haiku 5.5 at $0.10/$0.50 per MTok for prompts of 100K tokens or
+fewer, and $0.50/$2.50 above that; no committee prompt comes near 100K. The
+2026-10-02 B6 run used Claude Haiku 4.5 at $1/$5. Check current pricing
+before relying on them. The per-run cap is only as honest as these numbers.
+The budget layer refuses to boot with zero prices, so a forgotten price
+fails loudly.
+
+**About Haiku 5.5.** It thinks by default (effort `medium`), and thinking
+counts toward `max_tokens`, hence the cheap floor of 2048. It accepts only
+the default temperature: the provider learns that from the first 400 and
+omits the field from then on (one log line, "model rejects temperature").
+A safety refusal fails the run as `model refused (<category>)` and is not
+retried; a `max_tokens (N) spent before any text` failure means the floor
+is too low.
 
 **Turning down the daily cap** for one session, on core-api:
 
@@ -203,7 +215,7 @@ kubectl -n trading set env deploy/idea-scout IDEA_SCOUT_ENABLED- IDEA_SCAN_AT_ET
 kubectl -n trading set env deploy/agent-runner IDEA_WORKER_ENABLED- \
   IDEA_LLM_PROVIDER- IDEA_LLM_LIVE_ENABLED- ANTHROPIC_MODEL_FRONTIER- ANTHROPIC_MODEL_CHEAP- \
   IDEA_LLM_PRICE_FRONTIER_IN_PER_1K- IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K- \
-  IDEA_LLM_PRICE_CHEAP_IN_PER_1K- IDEA_LLM_PRICE_CHEAP_OUT_PER_1K- IDEA_RUN_CAP_USD-
+  IDEA_LLM_PRICE_CHEAP_IN_PER_1K- IDEA_LLM_PRICE_CHEAP_OUT_PER_1K- IDEA_LLM_TOKEN_FLOOR_CHEAP- IDEA_RUN_CAP_USD-
 kubectl -n trading set env deploy/core-api IDEA_DAILY_COST_CAP_USD- SUBMIT_DYNAMIC_EQUITIES-
 ```
 

@@ -81,6 +81,8 @@ jobs:
       - run: python3 -m unittest scripts/test_assert_disarmed.py
       # #117: bootstrap.sh keeps stored credentials on a re-run (stub kubectl).
       - run: python3 -m unittest scripts/test_bootstrap_secrets.py
+      # F-15: DATA_SOURCE is valid in every overlay; each live label in one.
+      - run: python3 -m unittest scripts/test_check_overlay_policy.py
 
   # The Postgres-gated integration suite. These ~40 tests are `#[ignore]`d, so
   # `cargo test --workspace` — the gate the `rust` job runs, and the one every
@@ -109,11 +111,19 @@ jobs:
   # fetch) checks for `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and skips itself when
   # they are absent. Adding them would turn every PR into a live paper session.
   # `services/scanner`'s live scan is excluded by package for the same reason.
+  #
+  # The service images come through mirror.gcr.io, Google's public pull-through
+  # cache of Docker Hub, not from Docker Hub itself. On 2026-10-09 three runs
+  # in a row died at "Starting postgres service container" before any test
+  # ran: twice `toomanyrequests` (GitHub-hosted runners share an IP, and with
+  # it the anonymous pull quota), once auth.docker.io timing out. The mirror
+  # needs no account and serves the same images (same names under
+  # `library/` for official ones).
   integration:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
@@ -123,7 +133,7 @@ jobs:
           --health-cmd "pg_isready -U trading"
           --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
-        image: redis:7
+        image: mirror.gcr.io/library/redis:7
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -133,7 +143,7 @@ jobs:
       # sets collide, and consolidator's tests assert real hypertables — plain
       # postgres:16 cannot create one, so they need the Timescale image.
       timescale:
-        image: timescale/timescaledb:latest-pg16
+        image: mirror.gcr.io/timescale/timescaledb:latest-pg16
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
@@ -369,6 +379,27 @@ jobs:
         id: guard
         run: deploy/runners/deploy-guard.sh "${{ github.sha }}"
 
+      # BACKLOG F-24. This host is also the CI runner and the image builder,
+      # on the one disk Postgres writes to; a full disk stops Postgres, and the
+      # order path's ledger with it. Nothing else alerts on it here (only the
+      # live host's job checks free space), so the deploy refuses to land on a
+      # disk that could not hold the next build, and warns well before that.
+      - name: Disk has room
+        env:
+          MIN_FREE_GB: "5"
+          WARN_FREE_GB: "15"
+        run: |
+          set -eu
+          free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          df -h / | tail -1
+          if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+            echo "::error::only ${free_gb}G free on / (need ${MIN_FREE_GB}G); free space before deploying (docs/runbooks/devbox-deploy.md)"
+            exit 1
+          fi
+          if [ "$free_gb" -lt "$WARN_FREE_GB" ]; then
+            echo "::warning::${free_gb}G free on /, under ${WARN_FREE_GB}G (docs/runbooks/devbox-deploy.md)"
+          fi
+
       # k3s pulls from ghcr.io, so it needs a registry credential that OUTLIVES
       # this job.
       #
@@ -522,6 +553,9 @@ jobs:
           if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
             need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
           fi
+          if grep -q 'BRIEF_WORKER_ENABLED: "true"' <<<"$rendered"; then
+            need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
+          fi
           if grep -qE '(SUBMIT|BROKER_STREAM|RECONCILE)_ENABLED: "true"' <<<"$rendered"; then
             need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY"
           fi
@@ -599,6 +633,21 @@ jobs:
           if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
           echo "banking credentials in place"
 
+      # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
+      # risk check, the protective sweep and the ticket read; ALPACA_DATA_FEED
+      # picks the equity trade stream. Before the overlay is applied the
+      # script asks Alpaca once per named feed with this host's keys
+      # (read-only; only the two Alpaca keys reach its pod) and stops the
+      # deploy unless each answers with a current quote, so a pin is never
+      # armed unseen (a later refusal falls back to the account default,
+      # loudly). It also reads today's session from Alpaca's calendar for the
+      # stream check. It does nothing while the overlay names no feed. A SIP
+      # stream itself is checked after the rollout ("Equity trade stream
+      # accepted").
+      - name: Equity feeds are readable with this host's keys
+        if: steps.guard.outputs.deploy == 'true'
+        run: deploy/runners/probe-quote-feed.sh
+
       - name: Apply the devbox overlay, pinned to this commit's images
         if: steps.guard.outputs.deploy == 'true'
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
@@ -652,6 +701,46 @@ jobs:
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
 
+      # F-21: a host whose overlay turns the gap-stats CronJob on, but where it
+      # has never succeeded, would stay "Risk checks degraded" until its next
+      # 20:40 ET weekday slot -- possibly a weekend away. Start a run now, at
+      # most one per deployed commit, and only while none is running. A failed
+      # earlier run does not block it, so a deploy carrying the fix retries.
+      # Not waited on: the first backfill takes minutes and nothing here
+      # depends on it. Its logs: devbox-diagnostics with service=gap-stats.
+      - name: Run gap-stats once where it never has
+        if: steps.guard.outputs.deploy == 'true'
+        run: |
+          set -eu
+          cj() { kubectl -n trading get cronjob gap-stats -o "jsonpath=$1"; }
+          if [ "$(cj '{.spec.suspend}')" = "true" ]; then
+            echo "gap-stats is suspended by this overlay; nothing to start"; exit 0
+          fi
+          last="$(cj '{.status.lastSuccessfulTime}')"
+          if [ -n "$last" ]; then
+            echo "gap-stats last succeeded at $last; the schedule keeps it current"; exit 0
+          fi
+          # A run started here (`create job --from`) never sets
+          # lastSuccessfulTime: the controller only tracks runs it scheduled
+          # (it logs UnexpectedJob for this one). So a succeeded run of any
+          # origin counts too.
+          succeeded="$(kubectl -n trading get job -l app=gap-stats \
+            -o jsonpath='{range .items[?(@.status.succeeded)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$succeeded" ]; then
+            echo "gap-stats has succeeded before ($succeeded); the schedule keeps it current"; exit 0
+          fi
+          running="$(kubectl -n trading get job -l app=gap-stats \
+            -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$running" ]; then
+            echo "gap-stats is already running ($running); not starting another"; exit 0
+          fi
+          name="gap-stats-first-run-$(printf '%s' "${{ github.sha }}" | cut -c1-7)"
+          if kubectl -n trading get job "$name" >/dev/null 2>&1; then
+            echo "$name already ran for this commit"; exit 0
+          fi
+          kubectl -n trading create job "$name" --from=cronjob/gap-stats
+          echo "started $name"
+
       - name: Restart bank-sync if its credentials changed
         if: steps.guard.outputs.deploy == 'true' && steps.banking.outputs.changed == 'true'
         run: |
@@ -693,6 +782,16 @@ jobs:
       # literal env, and any other flag, still fails the deploy (#116).
       - name: Assert arming matches the overlay
         run: python3 scripts/assert_disarmed.py trading --armed-by-overlay SUBMIT_ENABLED,BROKER_STREAM_ENABLED,RECONCILE_ENABLED,AGENT_SUBMIT_ENABLED
+
+      # ALPACA_DATA_FEED=sip: a refused SIP stream never shows in the rollout.
+      # feed-handlers retries forever and stays ready, so this reads the new
+      # pod's own log (and, in the extended session, its trade counter) and
+      # turns the deploy red if Alpaca did not accept the stream. Last on
+      # purpose: the overlay is already applied, so every step above still
+      # runs, and the fix is a commit that unpins it. Read-only; no-op on IEX.
+      - name: Equity trade stream accepted
+        if: steps.guard.outputs.deploy == 'true'
+        run: deploy/runners/check-trade-stream.sh
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
@@ -780,6 +879,11 @@ jobs:
           # same reason. Both are now covered.
           - service: web-ui
             dockerfile: services/web-ui/Dockerfile
+          # Adds a key to the existing consolidator entry (no new image): its
+          # image also carries the `gap-stats` CronJob's tools (F-21). Mirrors
+          # TOOLS/TOOLS_IMAGE in deploy/build/Dockerfile.services.
+          - service: consolidator
+            tools: gap-stats backfill
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -794,7 +898,11 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile || 'Dockerfile' }}
-          build-args: ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
+          # One arg per line; an empty line is dropped, so web-ui gets none
+          # and only the consolidator gets TOOLS.
+          build-args: |
+            ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
+            ${{ matrix.tools && format('TOOLS={0}', matrix.tools) || '' }}
           platforms: linux/amd64   # arm64 (QEMU emulation) disabled until live/Graviton deploy
           # Build ONCE here; every environment pulls this exact artifact.
           # `push: false` used to mean this job proved the code compiled and then

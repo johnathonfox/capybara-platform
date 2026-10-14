@@ -9,6 +9,7 @@
 //! failure is logged, metered and retried next tick, never fatal. Off unless
 //! `IDEA_SCOUT_ENABLED=true` (base overlay leaves it off).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, NaiveTime, Utc, Weekday};
@@ -17,8 +18,10 @@ use context_sources::alpaca::Alpaca;
 use context_sources::finnhub::Finnhub;
 use context_sources::fred::Fred;
 use context_sources::massive::Massive;
+use contracts::idea_ops::{scan_note, scan_outcome, scan_window, ScanAttempt};
 use idea_scout::config::ScoutConfig;
 use idea_scout::core_api::CoreApi;
+use idea_scout::status::{self, DayState, ScoutBoard};
 use idea_scout::{context, scan};
 
 fn describe_metrics() {
@@ -55,6 +58,31 @@ struct Scout {
     /// The last session this process posted. A run that resolves to the same
     /// session again (a premarket run after a holiday) posts nothing.
     scanned_session: Option<NaiveDate>,
+    /// Why a date did not scan, kept for the rest of that date (today: only
+    /// "already ran before this restart").
+    day_note: Option<(NaiveDate, &'static str)>,
+    /// What `GET /ideas/scout` reports.
+    board: Arc<ScoutBoard>,
+}
+
+fn unix_ns(t: chrono::DateTime<Utc>) -> i64 {
+    t.timestamp_nanos_opt().unwrap_or(i64::MAX)
+}
+
+/// An attempt that did not fail, before its counts are known.
+fn attempt(at: chrono::DateTime<Utc>, outcome: &str, as_of: NaiveDate) -> ScanAttempt {
+    ScanAttempt {
+        at_ns: unix_ns(at),
+        outcome: outcome.into(),
+        as_of: Some(as_of.to_string()),
+        session_date: None,
+        universe: None,
+        ranked: None,
+        posted: None,
+        inserted: None,
+        macro_stored: None,
+        failure: None,
+    }
 }
 
 /// The regular-session close. A market fact, not configuration: a scan at or
@@ -91,13 +119,23 @@ const MAX_SCAN_ATTEMPTS: u32 = 3;
 impl Scout {
     async fn tick(&mut self) -> anyhow::Result<()> {
         let now = Utc::now();
+        self.board.tick_started(unix_ns(now));
+        let mut note: Option<&'static str> = None;
+        let mut deferred_at_ns = None;
         let et = now.with_timezone(&New_York);
         let today = et.date_naive();
         let (attempts, done) = match self.scan_day {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        let mut due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
+        // A weekend never scans, so it never asks core-api either (a failed
+        // check there would read as "waiting for core-api" on a day with no
+        // scan at all).
+        let scan_date = scan_as_of(today, et.time());
+        let mut due = scan_date.is_some()
+            && et.time() >= self.cfg.scan.run_at_et
+            && !done
+            && attempts < MAX_SCAN_ATTEMPTS;
         // First due tick of the day in this process: ask core-api whether
         // today's scan already happened (before a restart). If core-api
         // can't answer, wait for the next tick rather than scan: a scan
@@ -111,27 +149,65 @@ impl Scout {
                         "today's scan already ran before this restart; not repeating it"
                     );
                     self.scan_day = Some((today, 0, true));
+                    self.day_note = Some((today, scan_note::ALREADY_RAN_TODAY));
                     due = false;
                 }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "could not check for today's scan; retrying next tick");
+                    note = Some(scan_note::CORE_API_UNREACHABLE);
+                    deferred_at_ns = Some(unix_ns(now));
                     due = false;
                 }
             }
         }
-        if let Some(as_of) = scan_as_of(today, et.time()).filter(|_| due) {
+        if let Some(as_of) = scan_date.filter(|_| due) {
             let result = self.scan(as_of, now).await;
             self.scan_day = Some((today, attempts + 1, result.is_ok()));
-            if let Err(e) = result {
-                tracing::error!(error = %e, attempt = attempts + 1, "scan failed");
-                metrics::counter!("idea_scout_errors_total").increment(1);
+            match result {
+                Ok(a) => self.board.attempt(a),
+                Err(e) => {
+                    self.board.attempt(status::failed_attempt(now, &e));
+                    tracing::error!(error = %e, attempt = attempts + 1, "scan failed");
+                    metrics::counter!("idea_scout_errors_total").increment(1);
+                }
             }
         }
+        let (attempts, done) = match self.scan_day {
+            Some((d, a, done)) if d == today => (a, done),
+            _ => (0, false),
+        };
+        let note = note
+            .or(self.day_note.filter(|(d, _)| *d == today).map(|(_, n)| n))
+            .or_else(|| {
+                if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) {
+                    Some(scan_note::WEEKEND)
+                } else if !done && attempts >= MAX_SCAN_ATTEMPTS {
+                    Some(scan_note::GAVE_UP)
+                } else {
+                    None
+                }
+            });
+        self.board.day(
+            DayState {
+                date: today,
+                attempts,
+                done,
+            },
+            note,
+            deferred_at_ns,
+        );
         self.contexts(today, now).await
     }
 
-    async fn scan(&mut self, as_of: NaiveDate, now: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+    /// One scan attempt. `Ok` is what it did (posted, nothing to scan, or a
+    /// session already posted); `Err` is a failure, classified for the report
+    /// by `status::failure_of`.
+    async fn scan(
+        &mut self,
+        as_of: NaiveDate,
+        now: chrono::DateTime<Utc>,
+    ) -> anyhow::Result<ScanAttempt> {
         let held = self.core.held_symbols().await.unwrap_or_else(|e| {
             // core-api re-checks held names on insert; this is a pre-filter.
             tracing::warn!(error = %e, "held-symbol prefilter unavailable");
@@ -154,14 +230,16 @@ impl Scout {
             Ok(r) => r,
             Err(scan::ScanError::NoSession(d)) => {
                 tracing::info!(date = %d, "no session to scan");
-                return Ok(());
+                return Ok(attempt(now, scan_outcome::NO_SESSION, as_of));
             }
             Err(e) => return Err(e.into()),
         };
         let session = req.scan_date;
         if self.scanned_session == Some(session) {
             tracing::info!(session = %session, "session already scanned; nothing new");
-            return Ok(());
+            let mut a = attempt(now, scan_outcome::SESSION_ALREADY_POSTED, as_of);
+            a.session_date = Some(session.to_string());
+            return Ok(a);
         }
         let resp = self.core.post_candidates(&req).await?;
         metrics::counter!("idea_scout_scans_total").increment(1);
@@ -182,10 +260,21 @@ impl Scout {
         // `as_of_session`; keyed by the run date, a premarket scan's macro
         // would never be found.
         let (payload, status) = context::gather_macro(&self.fred, &self.cfg.context).await;
-        if let Err(e) = self.core.put_macro(session, &payload, &status).await {
-            tracing::warn!(error = %e, "macro snapshot not stored");
-        }
-        Ok(())
+        let macro_stored = match self.core.put_macro(session, &payload, &status).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "macro snapshot not stored");
+                false
+            }
+        };
+        let mut a = attempt(now, scan_outcome::POSTED, as_of);
+        a.session_date = Some(session.to_string());
+        a.universe = Some(i64::from(req.universe));
+        a.ranked = Some(i64::from(req.ranked));
+        a.posted = Some(req.candidates.len() as i64);
+        a.inserted = Some(resp.inserted.len() as i64);
+        a.macro_stored = Some(macro_stored);
+        Ok(a)
     }
 
     async fn contexts(&self, today: NaiveDate, now: chrono::DateTime<Utc>) -> anyhow::Result<()> {
@@ -230,8 +319,30 @@ async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
     describe_metrics();
 
-    match ScoutConfig::from_env()? {
+    let started_at_ns = common::time::now_unix_ns();
+    let board = match ScoutConfig::from_env()? {
         Some(cfg) => {
+            let poll = cfg.context.poll;
+            // A tick can include a whole scan (vendor calls, paced), so the
+            // bound allows two polls plus ten minutes before "not ticking".
+            let stale_after: u64 =
+                common::config::env_parse("IDEA_SCOUT_STALE_AFTER_SECS", 2 * poll.as_secs() + 600);
+            let window = if cfg.scan.run_at_et >= us_close() {
+                scan_window::SAME_SESSION
+            } else {
+                scan_window::PREVIOUS_SESSION
+            };
+            let board = ScoutBoard::running(
+                started_at_ns,
+                status::Schedule {
+                    run_at_et: cfg.scan.run_at_et,
+                    window,
+                    top_n: u32::try_from(cfg.scan.top_n).unwrap_or(u32::MAX),
+                    max_attempts: MAX_SCAN_ATTEMPTS,
+                },
+                poll.as_secs(),
+                stale_after,
+            );
             let mut scout = Scout {
                 core: CoreApi::new(
                     &cfg.core_api_url,
@@ -244,28 +355,37 @@ async fn main() -> anyhow::Result<()> {
                 fred: Fred::new(&cfg.fred)?,
                 scan_day: None,
                 scanned_session: None,
+                day_note: None,
+                board: board.clone(),
                 cfg,
             };
-            let poll = scout.cfg.context.poll;
             tracing::info!(
                 scan_at_et = %scout.cfg.scan.run_at_et,
                 top_n = scout.cfg.scan.top_n,
                 ?poll,
                 "idea-scout armed"
             );
+            let guard_board = board.clone();
             tokio::spawn(async move {
+                // Marks the report stopped if this loop ever ends (a panic).
+                let _guard = status::ExitGuard::new(guard_board);
                 loop {
                     if let Err(e) = scout.tick().await {
+                        scout.board.tick_failed(common::time::now_unix_ns());
                         tracing::error!(error = %e, "idea-scout tick failed; retrying next tick");
                         metrics::counter!("idea_scout_errors_total").increment(1);
                     }
                     tokio::time::sleep(poll).await;
                 }
             });
+            board
         }
-        None => tracing::info!("idea-scout disabled (IDEA_SCOUT_ENABLED is not true)"),
-    }
-    common::run("idea-scout").await
+        None => {
+            tracing::info!("idea-scout disabled (IDEA_SCOUT_ENABLED is not true)");
+            ScoutBoard::disabled("IDEA_SCOUT_ENABLED", started_at_ns)
+        }
+    };
+    common::run_service("idea-scout", status::router(board)).await
 }
 
 #[cfg(test)]

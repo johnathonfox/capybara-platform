@@ -11,6 +11,15 @@
 //!   `proto` these are not generated — they are the *only* definition, so a
 //!   change here is a change to the wire and follows the same additive-only
 //!   rule (CLAUDE.md principle #3).
+//! - `feeds`: hand-written `GET /feeds` report (gap #56): what feed-handlers
+//!   armed at boot, shared by core-api's pass-through and web-ui. Same
+//!   additive-only rule as `ws`.
+//! - `idea_ops`: hand-written status of the trade-idea pipeline (UI gaps #69,
+//!   #74–#77): the committee worker's and the scanner's own reports, and
+//!   core-api's cross-idea run log. Same additive-only rule.
+//! - `brief_ops`: hand-written strategy briefs (DECISIONS 22): the operator's
+//!   request to author a strategy, the brief worker's report, core-api's
+//!   verdict views. Same additive-only rule.
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -25,7 +34,10 @@ pub mod proto {
     }
 }
 
+pub mod brief_ops;
+pub mod feeds;
 pub mod idea;
+pub mod idea_ops;
 pub mod registry;
 pub mod spec;
 pub mod ws;
@@ -46,6 +58,8 @@ mod proto_tests {
             size: "10".into(),
             seq: 7,
             exchange: "V".into(),
+            conditions: vec!["@".into(), "I".into()],
+            tape: "C".into(),
         };
         let back = Trade::decode(t.encode_to_vec().as_slice()).unwrap();
         assert_eq!(t, back);

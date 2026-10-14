@@ -15,7 +15,6 @@ use serde::Deserialize;
 use crate::api::{
     self, BankAccountView, BankActionOutcome, BankHistory, BankItemView, BankSummary,
 };
-use crate::components::NavHeader;
 
 /// Display order and labels for asset classes (liabilities last).
 pub const CLASSES: &[(&str, &str)] = &[
@@ -222,12 +221,11 @@ pub fn NetWorth() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex flex-wrap items-end justify-between gap-3",
                     div {
-                        h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Net worth" }
+                        h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Net worth" }
                         p { class: "text-sm text-slate-500",
                             "Bank, investment and loan balances from Plaid. Read-only: nothing here moves money. The trading account is not included."
                         }
@@ -236,7 +234,7 @@ pub fn NetWorth() -> Element {
                         button {
                             r#type: "button",
                             disabled: !ready,
-                            class: "rounded bg-slate-800 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50",
+                            class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                             onclick: connect,
                             "Connect a bank"
                         }
@@ -262,7 +260,7 @@ pub fn NetWorth() -> Element {
                         }
                     },
                     Some(Ok(s)) if s.items.is_empty() => rsx! {
-                        div { class: "rounded-md bg-white p-6 text-sm text-slate-600 shadow-sm",
+                        div { class: "rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600",
                             "No banks connected yet. Use Connect a bank to link one through Plaid."
                         }
                     },
@@ -334,15 +332,15 @@ fn Totals(summary: BankSummary) -> Element {
     let excluded: u32 = t.excluded.values().sum();
     rsx! {
         div { class: "mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3",
-            div { class: "rounded-md bg-white p-4 shadow-sm",
+            div { class: "rounded-xl border border-slate-200 bg-white p-4",
                 div { class: "text-xs text-slate-500", "Net worth" }
                 div { class: "font-mono text-2xl font-semibold text-slate-900", "{money(&t.net_worth)}" }
             }
-            div { class: "rounded-md bg-white p-4 shadow-sm",
+            div { class: "rounded-xl border border-slate-200 bg-white p-4",
                 div { class: "text-xs text-slate-500", "Assets" }
                 div { class: "font-mono text-xl text-slate-800", "{money(&t.assets)}" }
             }
-            div { class: "rounded-md bg-white p-4 shadow-sm",
+            div { class: "rounded-xl border border-slate-200 bg-white p-4",
                 div { class: "text-xs text-slate-500", "Owed" }
                 div { class: "font-mono text-xl text-slate-800", "{money(&t.liabilities)}" }
             }
@@ -382,10 +380,12 @@ fn History(history: Option<Result<BankHistory, ServerFnError>>) -> Element {
                 .map(|s| s.day.clone())
                 .unwrap_or_default();
             rsx! {
-                div { class: "mb-4 rounded-md bg-white p-4 shadow-sm",
+                div { class: "mb-4 rounded-xl border border-slate-200 bg-white p-4",
                     div { class: "mb-2 text-xs text-slate-500", "Net worth, {first} to {last}" }
-                    svg { view_box: "0 0 600 80", class: "h-20 w-full", preserve_aspect_ratio: "none",
-                        polyline { points: "{points}", fill: "none", stroke: "#334155", stroke_width: "2" }
+                    svg { view_box: "0 0 600 80", class: "h-20 w-full text-brand", preserve_aspect_ratio: "none",
+                        role: "img",
+                        "aria-label": "Net worth history, one point per day",
+                        polyline { points: "{points}", fill: "none", stroke: "currentColor", stroke_width: "2", vector_effect: "non-scaling-stroke" }
                     }
                 }
             }
@@ -409,7 +409,7 @@ fn Banks(
     let mut confirming = use_signal(|| Option::<String>::None);
     let mut busy = use_signal(|| false);
     rsx! {
-        div { class: "mb-4 rounded-md bg-white shadow-sm",
+        div { class: "mb-4 rounded-xl border border-slate-200 bg-white",
             div { class: "border-b border-slate-100 px-4 py-2 text-sm font-medium text-slate-700", "Connected banks" }
             for item in items {
                 {
@@ -484,7 +484,7 @@ fn Accounts(accounts: Vec<BankAccountView>, items: Vec<BankItemView>) -> Element
             .unwrap_or_default()
     };
     rsx! {
-        div { class: "rounded-md bg-white shadow-sm",
+        div { class: "rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
                 thead {
                     tr { class: "border-b border-slate-100 text-left text-xs text-slate-500",

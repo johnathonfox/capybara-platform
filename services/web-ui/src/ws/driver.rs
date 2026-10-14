@@ -116,7 +116,13 @@ where
             exit: Exit::SubscribeFailed,
         };
     }
-    on_status(Status::Open);
+    // `Status::Open` waits for the server's first text frame (the gateway
+    // answers every subscribe with a snapshot). A successful send proves
+    // nothing in the browser: a refused upgrade (401, no session) leaves the
+    // socket CLOSED, and `send` on a CLOSED socket does not throw. Reporting
+    // Open there showed "Feed connected" on a dead socket and reset the
+    // caller's backoff, so the signed-out recheck (gap #52) could never run.
+    let mut opened = false;
 
     enum Event {
         In(Incoming),
@@ -137,6 +143,10 @@ where
         };
         match event {
             Event::In(Incoming::Text(text)) => {
+                if !opened {
+                    opened = true;
+                    on_status(Status::Open);
+                }
                 if let Ok(parsed) = serde_json::from_str(&text) {
                     market = fold(market, parsed);
                     on_market(market.clone());
@@ -160,7 +170,7 @@ where
     };
 
     Outcome {
-        reached_open: true,
+        reached_open: opened,
         exit,
     }
 }
@@ -278,7 +288,7 @@ mod tests {
     #[test]
     fn subscribe_is_sent_before_open_is_reported() {
         let mut sink = RecordingSink::default();
-        let (outcome, statuses, _) = run(vec![], &mut sink, 0);
+        let (outcome, statuses, _) = run(vec![Incoming::Text("{}".into())], &mut sink, 0);
 
         let sent = sink.sent();
         assert_eq!(sent.len(), 1, "exactly one subscribe, no more: {sent:?}");
@@ -354,7 +364,7 @@ mod tests {
         let outcome = block_on(drive(
             &instruments(),
             &mut sink,
-            stream::pending::<Incoming>(),
+            stream::iter(vec![Incoming::Text("{}".into())]).chain(stream::pending::<Incoming>()),
             stream::iter(std::iter::repeat_n((), 3)),
             MarketState::default(),
             &mut |_| {},
@@ -362,6 +372,20 @@ mod tests {
         ));
         assert_eq!(outcome.exit, Exit::PingFailed);
         assert!(outcome.reached_open);
+    }
+
+    /// Bug review, 2026-10-08: a gateway that refuses the upgrade (401, no
+    /// session) leaves the browser socket CLOSED; the subscribe "send"
+    /// succeeds anyway and the read side yields an error. That is not an
+    /// open connection: no `Status::Open`, and `reached_open` stays false so
+    /// the caller backs off and runs the signed-out recheck.
+    #[test]
+    fn a_refused_upgrade_never_reports_open() {
+        let mut sink = RecordingSink::default();
+        let (outcome, statuses, _) = run(vec![Incoming::Error], &mut sink, 0);
+        assert_eq!(outcome.exit, Exit::FrameError);
+        assert!(!outcome.reached_open);
+        assert!(statuses.is_empty(), "{statuses:?}");
     }
 
     /// The keepalive is actually written, and it is the frame the gateway

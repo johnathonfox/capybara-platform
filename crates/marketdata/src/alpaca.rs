@@ -2,9 +2,11 @@
 //! wire types. Only trades are handled in phase 1 (equities IEX feed → the
 //! `Trade` type on `md.trades.v1`).
 //!
-//! Vendor frames are parsed leniently: Alpaca adds fields (exchange, conditions,
-//! tape) we don't need, and serde ignores unknown keys by default. Strictness is
-//! reserved for the strategy spec (CLAUDE.md).
+//! Vendor frames are parsed leniently: Alpaca adds fields we don't need, and
+//! serde ignores unknown keys by default. Strictness is reserved for the
+//! strategy spec (CLAUDE.md). Conditions (`c`) and tape (`z`) are carried
+//! through since `F-25`: they decide which bar fields a print may update
+//! (`crate::eligibility`).
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -37,6 +39,12 @@ pub struct AlpacaTrade<'a> {
     /// Exchange code. Absent on crypto frames.
     #[serde(rename = "x", default)]
     pub exchange: Option<String>,
+    /// Sale conditions. Absent on crypto frames.
+    #[serde(rename = "c", default)]
+    pub conditions: Vec<String>,
+    /// Tape (`A`, `B`: NYSE; `C`: Nasdaq). Absent on crypto frames.
+    #[serde(rename = "z", default)]
+    pub tape: Option<String>,
 }
 
 /// A trade frame was structurally valid but a field could not be normalized.
@@ -91,6 +99,8 @@ pub fn normalize_rest_trade(
         size: trade.size.to_string(),
         seq: trade_seq(trade.id.as_ref()),
         exchange: trade.exchange.clone().unwrap_or_default(),
+        conditions: trade.conditions.clone(),
+        tape: trade.tape.clone().unwrap_or_default(),
     })
 }
 
@@ -309,6 +319,8 @@ pub fn normalize_trade(
         size: money_string(frame.size)?,
         seq: frame.trade_id,
         exchange: frame.exchange.clone().unwrap_or_default(),
+        conditions: frame.conditions.clone(),
+        tape: frame.tape.clone().unwrap_or_default(),
     }))
 }
 
@@ -326,7 +338,7 @@ mod tests {
     }
 
     // A real-shape Alpaca v2 trade frame: price is a JSON number, size a number,
-    // plus fields (x/c/z) we deliberately ignore.
+    // with exchange, conditions and tape.
     const AAPL_TRADE: &str = r#"{"T":"t","S":"AAPL","i":52983525029461,"x":"V","p":140.5,"s":10,"t":"2024-01-02T09:30:00.123456789Z","c":["@","I"],"z":"C"}"#;
 
     #[test]
@@ -348,6 +360,9 @@ mod tests {
         assert_eq!(trade.size, "10");
         assert_eq!(trade.seq, 52983525029461);
         assert_eq!(trade.exchange, "V");
+        // F-25: conditions and tape are carried verbatim.
+        assert_eq!(trade.conditions, vec!["@".to_string(), "I".to_string()]);
+        assert_eq!(trade.tape, "C");
     }
 
     /// A trade id is "sent by the exchange" (Alpaca), so a cancel that does not

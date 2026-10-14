@@ -4,4 +4,5 @@ pub mod corrections;
 pub mod db;
 pub mod insert;
 pub mod persist;
+pub mod retention;
 pub mod rows;

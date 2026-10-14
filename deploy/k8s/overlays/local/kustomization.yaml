@@ -21,6 +21,12 @@ configMapGenerator:
     behavior: merge
     literals:
       - APP_ENV=paper
+      # BACKLOG F-15: feed-handlers reads this, and under `replay` it opens
+      # no Alpaca market-data socket (equities or ALPACA_CRYPTO_ENABLED's
+      # trades), whatever the flags below say. One environment holds the live
+      # socket (operator decision 2026-09-30) and it is devbox's
+      # `live_paper`; CI refuses a second overlay on the same live label. The
+      # broker order stream and the public crypto venues below still connect.
       - DATA_SOURCE=replay
       # Real crypto mids on md.crypto_mid.v1, with NO credentials: the crypto
       # feed is a public venue WebSocket and is gated solely by this variable
@@ -64,7 +70,8 @@ configMapGenerator:
       # below has been reading SIP since 2026-08-18.
       #
       # This also re-points the live WebSocket, because ws_url derives from
-      # the feed (services/feed-handlers/src/config.rs). That is the intent —
+      # the feed (services/feed-handlers/src/config.rs), when DATA_SOURCE is
+      # live; under this overlay's `replay` there is none. That is the intent —
       # nothing overrides it with ALPACA_STREAM_URL, and an override that
       # named a different tape than this would mislabel every bar produced.
       # Provenance stays honest either way since #89: IEX trades are stamped

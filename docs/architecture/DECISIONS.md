@@ -59,7 +59,22 @@ allowed but requires updating this file and CLAUDE.md in the same change.
 12. **Alpaca SIP via Algo Trader Plus is the planned equities tape; free
     IEX feed for the build phase.** Massive websocket as the independent
     second source + news. Dashboards get snapshot-then-stream with ~4–10 Hz
-    conflation; bots get full rate.
+    conflation; bots get full rate. *(2026-10-09: the local stack streams SIP
+    since 2026-09-30. The paper host pins its equity quotes to SIP behind a
+    deploy-time entitlement check, and its trade stream stays IEX until
+    live SIP bars apply sale conditions (BACKLOG F-25); see
+    docs/runbooks/devbox-deploy.md. Unset, the trade stream is IEX and
+    quotes are the account's default tape.)* *(2026-10-14: F-25 fixed; live
+    bars apply Alpaca's minute-bar condition rules, and the paper host's
+    trade stream is SIP. `DATA_SOURCE` now decides which environment holds
+    the Alpaca market-data socket (F-15): the paper host, `live_paper`; the
+    local stack replays.)* *(2026-10-09, operator: core-api
+    also reads an equity's split-adjusted Alpaca daily bars, on the same
+    pinned feed, for the ticket's suggested bracket levels
+    (`submit::levels`): one paced read per symbol per session phase, display
+    only, never read by the order path. Chosen over the stored 1m bars so
+    any US stock gets levels, bare tickers included, from the bars
+    idea-scout's ATR reads.)*
 
 13. **LLM router, direct-first: Anthropic API + DeepSeek V4 on a US host
     (Fireworks or Bedrock) primary; Bedrock = Claude failover; Gemini
@@ -114,3 +129,23 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     fills in a form, it does not send it. Runs alongside the automated
     strategy factory, not instead of it. Rationale: the legacy edge came from
     this human-approved flow (see the 2026-10-01 audit). (2026-10-01)
+
+22. **Strategy briefs: the operator asks, agents author, the gate decides, an
+    admin activates.** An admin writes a brief in the web UI: a registry
+    instrument, an objective, long-only or not. core-api validates and queues
+    it. agent-runner's brief worker claims it and runs the existing factory
+    pipeline on demand: the deterministic gate inline, then registration and
+    promotion. Each run is capped per run and per New York day. core-api's
+    own promotion gate (it recomputes the spec's geometry and runs its own
+    backtest) records approve or reject, and the brief shows core-api's
+    verdict, never the worker's. Activation stays a separate admin step on
+    `/factory/:id`.
+    - What it revisits: SP4's "zero mutation on `/factory`" and the scheduler
+      design's "a factory UI is separate scope". The browser gains a request
+      to author. It does not gain a registry write, a promotion or an
+      activation.
+    - What stands: principle 1, principle 2 and decision 7. Live LLM spend for
+      briefs is armed on the paper host only (`check_overlay_policy.py`).
+    - Rationale: the operator could not create a strategy at all; briefs
+      lived in a repo YAML read once at boot (operator, 2026-10-09: "there
+      isn't really a workflow to create strategies"). (2026-10-09)

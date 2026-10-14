@@ -45,7 +45,7 @@ Source roles:
 
 | Source | Role | Mode |
 |---|---|---|
-| Alpaca | Broker; equities tape (IEX now, SIP via Algo Trader Plus later); crypto venue quotes; trade_updates | websocket |
+| Alpaca | Broker; equities tape (the paper host quotes and streams SIP since 2026-10-14, BACKLOG F-25, and is the account's one live market-data environment, F-15; the local stack replays; IEX is the stream default when unset); crypto venue quotes; trade_updates | websocket |
 | Massive (Polygon) | Independent second equities tape + news; failover + cross-check | websocket |
 | Coinbase / Binance / Kraken | Global crypto tape → consolidator computes size-weighted global mid + venue deviation (2-of-3 quorum; Binance quotes USDT, folded via USDT/USD) | websocket |
 | Coinglass | Funding rates, open interest, liquidations | ~1-min poll |

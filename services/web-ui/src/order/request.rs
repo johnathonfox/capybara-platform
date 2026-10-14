@@ -91,6 +91,11 @@ pub struct OrderRequest {
     /// absent, so an ordinary order's body is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idea_id: Option<String>,
+    /// R-BL9 post-fill protective stop level. Metadata to core-api: it never
+    /// reaches the broker body; core-api places a broker-held stop at this
+    /// level once the entry fills. Omitted, never `null`, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protective_stop_px: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -117,6 +122,7 @@ mod tests {
             time_in_force: "day".into(),
             client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
             idea_id: None,
+            protective_stop_px: None,
         }
     }
 

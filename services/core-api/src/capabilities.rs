@@ -1,7 +1,8 @@
 //! `GET /capabilities` — what this deployment can actually do.
 //!
 //! Exists because `SUBMIT_ENABLED=false` unmounts the entire submission arm
-//! (`main.rs`), so `GET /orders`, `GET /positions`, `GET /account/equity` and
+//! (`main.rs`), so `GET /orders`, `GET /positions`, `GET /account/equity`,
+//! `GET /account/summary` and
 //! every `/admin/*` route return 404 — indistinguishable, from a client, from
 //! a broken deployment. This route is mounted independently of the submission
 //! arm so a client can tell "disarmed on purpose" from "something is wrong",
@@ -10,8 +11,9 @@
 //! never a code branch). It still lives on the protected surface, so it is
 //! unavailable when auth is enabled and the database is down.
 //!
-//! Reports no hostnames, URLs, credentials, or counts — only three facts a
-//! logged-in operator is entitled to.
+//! Reports no hostnames, URLs, credentials, or counts — only facts a
+//! logged-in operator is entitled to: arming, mode, the MFA bypass, and which
+//! risk dependencies are degraded right now (gap #47, `risk_health`).
 
 use axum::{extract::State, response::IntoResponse, routing::get, Extension, Json, Router};
 
@@ -59,6 +61,12 @@ pub struct CapabilitiesState {
     /// Reported so an operator can SEE that the TOTP factor is being skipped.
     /// A bypass nobody can observe is one that gets left on.
     pub mfa_bypass: bool,
+    /// The risk path's optional dependencies, re-probed every minute
+    /// (`crate::risk_health`). Read per request: no I/O in this handler.
+    pub risk_health: std::sync::Arc<crate::risk_health::RiskHealth>,
+    /// Whether the reconcile loop runs in this process (gap #45). From the
+    /// real wiring, like `submit_enabled`.
+    pub reconcile_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -68,6 +76,14 @@ pub struct Capabilities {
     pub mode: &'static str,
     #[serde(default)]
     pub mfa_bypass: bool,
+    /// Always present; `[]` when every risk dependency built here works.
+    /// Codes: `crate::risk_health::RISK_DEP_*`.
+    pub risk_degraded: Vec<&'static str>,
+    /// The risk dependencies this deployment built and probes. One missing
+    /// here was not checked, so its absence from `risk_degraded` says
+    /// nothing about it.
+    pub risk_checked: Vec<&'static str>,
+    pub reconcile_enabled: bool,
 }
 
 pub fn router(state: CapabilitiesState) -> Router {
@@ -100,6 +116,9 @@ async fn capabilities(
         admin_available: admin_available(st.submit_enabled, role),
         mode: st.mode,
         mfa_bypass: st.mfa_bypass,
+        risk_degraded: st.risk_health.degraded(),
+        risk_checked: st.risk_health.checked(),
+        reconcile_enabled: st.reconcile_enabled,
     })
 }
 
@@ -196,5 +215,61 @@ mod tests {
         // even when submission is armed.
         assert!(!admin_available(true, None));
         assert!(!admin_available(false, None));
+    }
+
+    #[tokio::test]
+    async fn the_route_reports_risk_degraded_and_an_empty_list_is_present() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        async fn read(health: crate::risk_health::RiskHealth) -> serde_json::Value {
+            let app = router(CapabilitiesState {
+                submit_enabled: true,
+                mode: MODE_PAPER,
+                mfa_bypass: false,
+                risk_health: std::sync::Arc::new(health),
+                reconcile_enabled: true,
+            });
+            let req = Request::builder()
+                .uri("/capabilities")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        use crate::risk_health::RiskHealth;
+        let json = read(RiskHealth::new(Some(true), Some(false))).await;
+        assert_eq!(
+            json["risk_degraded"],
+            serde_json::json!(["gap_stats_unconnected"])
+        );
+        let lost = RiskHealth::new(Some(true), Some(true));
+        lost.set_gap_stats(Err(()));
+        let json = read(lost).await;
+        assert_eq!(json["risk_degraded"], serde_json::json!(["gap_stats"]));
+        // Disarmed: gap statistics are never built, so never checked.
+        let json = read(RiskHealth::new(Some(true), None)).await;
+        assert_eq!(json["risk_checked"], serde_json::json!(["quote_cache"]));
+        let stale = RiskHealth::new(Some(true), Some(true));
+        stale.set_gap_stats(Ok(0));
+        let json = read(stale).await;
+        assert_eq!(
+            json["risk_degraded"],
+            serde_json::json!(["gap_stats_stale"])
+        );
+        // Healthy is `[]`, present: an absent field would read as "this
+        // core-api predates the check", not "nothing is degraded".
+        let json = read(RiskHealth::new(Some(true), Some(true))).await;
+        assert_eq!(json["reconcile_enabled"], true, "{json}");
+        assert_eq!(json["risk_degraded"], serde_json::json!([]));
+        assert_eq!(
+            json["risk_checked"],
+            serde_json::json!(["quote_cache", "gap_stats"])
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use llm::{Provider, Router, Sleeper};
 
-use crate::factory::bars::fetch_bars;
+use crate::factory::bars::fetch_gate_window;
 use crate::factory::brief_schedule::ScheduledBrief;
 use crate::factory::metrics;
 use crate::factory::run_once::run_one_brief;
@@ -89,7 +89,7 @@ impl FactoryScheduleConfig {
     /// The last-resort 30 days matches `VerifyConfig::default().lookback_ns`,
     /// which is what core-api falls back to under the same absence — the two
     /// agree even when neither is configured.
-    fn default_lookback_secs() -> u64 {
+    pub fn default_lookback_secs() -> u64 {
         Self::gate_lookback_secs(
             std::env::var("PROMOTION_BACKTEST_LOOKBACK_NS")
                 .ok()
@@ -251,46 +251,14 @@ where
     S: Sleeper,
     C: RegistryClient,
 {
-    let from_ns = now_ns - deps.cfg.lookback.as_nanos() as i64;
     let mut bars_by_instrument = HashMap::new();
-    // Loaded once per cycle rather than per brief: it is an embedded constant
-    // (`include_str!`), so a failure here means the binary itself is broken,
-    // not this cycle. Falling back to an empty registry would silently give
-    // every equity the unrestricted session, which is the exact defect the
-    // session filter exists to close.
-    let registry =
-        contracts::registry::Registry::load_default().expect("embedded instruments.yaml parses");
-
     for scheduled in &deps.schedule {
-        // The factory's own pre-gate backtest must use the SAME bars core-api
-        // will judge on, so equities are restricted to regular hours here too.
-        // The class comes from the registry because no spec exists yet at this
-        // point — bars are fetched before the pipeline authors one. An
-        // unknown instrument falls through to unrestricted, which only affects
-        // a brief whose instrument is not registered and which cannot produce
-        // a tradeable spec anyway.
-        // Bars are fetched BEFORE a spec exists, so this reads the registry's
-        // asset class rather than the spec's. The brief cannot ask for extended
-        // hours — the factory only authors regular-session specs, because an
-        // extended one cannot be activated (backlog `F-3`) — so the regular
-        // session is the honest choice here and matches what the gate will
-        // later judge the spec on.
-        let session = match registry
-            .get(&scheduled.instrument_id)
-            .map(|i| i.asset_class)
-        {
-            Some(contracts::registry::AssetClass::UsEquity) => {
-                common::session::Session::for_equity(false)
-            }
-            _ => common::session::Session::Any,
-        };
-        let outcome = match fetch_bars(
+        let outcome = match fetch_gate_window(
             &deps.pool,
             &scheduled.instrument_id,
             &deps.cfg.span,
             None,
-            session,
-            from_ns,
+            deps.cfg.lookback,
             now_ns,
         )
         .await

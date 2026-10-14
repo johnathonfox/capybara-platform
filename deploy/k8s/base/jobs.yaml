@@ -1,0 +1,99 @@
+# Batch jobs: things that run to completion on a schedule, not services.
+#
+# gap-stats (F-21). core-api's overnight-gap check reads `instrument_gap_stats`
+# (marketdata DB) and counts a row only when it was computed in the last 30
+# days from 100+ overnight gaps. Nothing used to write that table in-cluster,
+# so on any host it decayed to "Unknown for every equity": the check fails
+# open, bot entries over the gap budget are not refused, and the UI shows
+# "Risk checks degraded" (`gap_stats_stale` in GET /capabilities).
+#
+# Two steps, in order, in one pod:
+#   1. backfill (init container): SIP 1m bars for every registry equity over
+#      the same 3 years gap-stats measures (`--days 1095`, its LOOKBACK_NS).
+#      `--resume` skips what is loaded: once the stored SIP minutes reach back
+#      to the window's start, a run begins a day before the newest of them.
+#      So the FIRST run loads the 3 years (about 350 paced pages for 5
+#      equities) and every later run fetches about a day. A 100-gap sample
+#      needs ~5 months of sessions; a host with only a live tape never has
+#      them without this. `--resume` anchors on the rows backfill itself
+#      wrote, never on the consolidator's live bars (BACKLOG F-25). For SIP
+#      equities each page is also compared, read-only, with the live bars
+#      already stored for those minutes; the log line "backfill: live bars vs
+#      Alpaca REST bars (F-25)" gives the tally and the first differences.
+#   2. gap-stats: recompute one row per registry equity. Crypto is skipped by
+#      design (continuous trading has no overnight gap).
+#
+# SUSPENDED here. An overlay turns it on (devbox: yes). It calls a vendor with
+# the host's ALPACA_KEY_ID/ALPACA_SECRET_KEY (trading-secrets) and writes the
+# marketdata DB, so each host opts in. Runs after the 20:00 ET extended close
+# on weekdays, so a day's session is in the next morning's statistics.
+#
+# Re-run by hand:   kubectl -n trading create job --from=cronjob/gap-stats gap-stats-manual-$(date +%s)
+# Logs:             the devbox-diagnostics workflow with service=gap-stats
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gap-stats
+  labels: { app: gap-stats }
+spec:
+  suspend: true
+  schedule: "40 20 * * 1-5"
+  timeZone: America/New_York
+  # Scheduled runs one at a time. Forbid only sees the runs this CronJob
+  # scheduled, not one started by `kubectl create job --from=cronjob/...` (the
+  # deploy step, or by hand), so backfill also holds a Postgres advisory lock
+  # for its whole run: a second one waits, then resumes from what the first
+  # loaded instead of fetching the same history again.
+  concurrencyPolicy: Forbid
+  # A host that was down at 20:40 still runs it if it is back within 2h;
+  # later than that, the next night's run covers it (rows stay usable 30 days).
+  startingDeadlineSeconds: 7200
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: { app: gap-stats }
+    spec:
+      # One retry. Both steps are idempotent and the backfill resumes where it
+      # stopped, so a retry re-does nothing it already did.
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels: { app: gap-stats }
+        spec:
+          restartPolicy: Never
+          # No Kubernetes API access: it reads and writes Postgres and calls
+          # Alpaca's data API, nothing else.
+          automountServiceAccountToken: false
+          initContainers:
+            - name: backfill
+              image: capybara/consolidator:dev
+              command: ["/usr/local/bin/backfill"]
+              args: ["--equities", "--crypto", "--resume", "--days", "1095"]
+              envFrom:
+                - configMapRef: { name: trading-config }
+                - secretRef: { name: trading-secrets, optional: true }
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { cpu: "1", memory: 512Mi }
+          containers:
+            - name: gap-stats
+              image: capybara/consolidator:dev
+              command: ["/usr/local/bin/gap-stats"]
+              envFrom:
+                - configMapRef: { name: trading-config }
+                - secretRef: { name: trading-secrets, optional: true }
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+              # It loads one instrument's 3 years of 1m bars at a time (about
+              # 750k rows) before reducing them to sessions.
+              resources:
+                requests: { cpu: 25m, memory: 128Mi }
+                limits: { cpu: "1", memory: 1Gi }

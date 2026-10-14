@@ -23,57 +23,137 @@ mod config;
 mod crypto;
 mod crypto_trades;
 mod liveness;
+mod status;
 mod stream;
 
 use std::sync::Arc;
 
 use bus::Producer;
-use contracts::registry::Registry;
+use contracts::feeds::{flag, kind, name, reason, FeedStatus};
+use contracts::registry::{AssetClass, Registry};
+use status::{Board, ExitGuard};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
 
     let registry = Arc::new(Registry::load_default()?);
+    // Gap #56: every boot decision below is recorded here, before the
+    // server binds, and served as `GET /feeds`.
+    let board = Board::new(common::time::now_unix_ns());
 
-    match config::FeedConfig::from_env() {
-        Ok(config) => {
-            let registry = registry.clone();
-            tokio::spawn(async move {
-                if let Err(err) = stream::run(config, registry).await {
-                    tracing::error!(error = %err, "feed task exited");
-                }
-            });
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
+    // `F-15`: the one place DATA_SOURCE is read. Unset or unknown stops the
+    // service here. A label that is not live opens no Alpaca market-data
+    // socket below, whatever flags or credentials are present.
+    let data_source = config::DataSource::from_env()?;
+    let alpaca_market_data = data_source.opens_alpaca_market_data();
+    tracing::info!(?data_source, alpaca_market_data, "DATA_SOURCE");
+    if !alpaca_market_data {
+        for (feed, feed_kind) in ALPACA_MARKET_DATA_FEEDS {
+            board.record(FeedStatus::disarmed(
+                feed,
+                feed_kind,
+                reason::DATA_SOURCE,
+                Some(flag::DATA_SOURCE),
+            ));
         }
     }
 
-    spawn_broker_stream(&registry);
-    spawn_crypto_venues(&registry);
-    spawn_crypto_trades(&registry);
+    if alpaca_market_data {
+        match config::FeedConfig::from_env() {
+            Ok(config) => {
+                let row = board.record(FeedStatus {
+                    tape: Some(config.feed.path().to_string()),
+                    ..FeedStatus::armed(
+                        name::ALPACA_EQUITIES,
+                        kind::EQUITY_TRADES,
+                        config::instruments_for(&registry, AssetClass::UsEquity, "alpaca"),
+                    )
+                });
+                let guard = ExitGuard::new(board.clone(), row);
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    let mut guard = guard;
+                    if let Err(err) = stream::run(config, registry).await {
+                        guard.failed();
+                        tracing::error!(error = %err, "feed task exited");
+                    }
+                });
+            }
+            Err(disarm) => {
+                board.record(FeedStatus::disarmed(
+                    name::ALPACA_EQUITIES,
+                    kind::EQUITY_TRADES,
+                    disarm.reason,
+                    Some(disarm.flag),
+                ));
+                tracing::warn!(%disarm, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
+            }
+        }
+    }
 
-    common::run("feed-handlers").await
+    spawn_broker_stream(&registry, &board);
+    // Public venue sockets with no credentials and no documented connection
+    // limit: CRYPTO_VENUES alone governs them, not DATA_SOURCE (the F-15
+    // design leaves crypto untouched). CI keeps it unset where DATA_SOURCE is
+    // `none`.
+    spawn_crypto_venues(&registry, &board, config::CryptoConfig::from_env());
+    if alpaca_market_data {
+        spawn_crypto_trades(&registry, &board);
+    }
+
+    common::run_service("feed-handlers", status::router(board)).await
 }
+
+/// The Alpaca market-data sockets `DATA_SOURCE` governs (`F-15`), as recorded
+/// on the board when it forbids them: the ones that spend the account's
+/// connection slots. Not the broker's order-update stream, which is the order
+/// path and which any environment that trades needs. Not the public crypto
+/// venues, which hold no Alpaca slot.
+const ALPACA_MARKET_DATA_FEEDS: [(&str, &str); 2] = [
+    (name::ALPACA_EQUITIES, kind::EQUITY_TRADES),
+    (name::ALPACA_CRYPTO_TRADES, kind::CRYPTO_TRADES),
+];
 
 /// Spawn the Alpaca trading `/stream` order-update feed (sub-project A) when it
 /// is both enabled (`BROKER_STREAM_ENABLED`) and credentialed. Disabled by
 /// default so an operator stop survives a restart (LESSONS §2); enabled-but-
 /// uncredentialed is a misconfiguration we log and skip rather than crash on.
-fn spawn_broker_stream(registry: &Arc<Registry>) {
+fn spawn_broker_stream(registry: &Arc<Registry>, board: &Arc<Board>) {
     match config::BrokerStreamConfig::from_env() {
         Ok(Some(config)) => {
+            let row = board.record(FeedStatus::armed(
+                name::ALPACA_TRADE_UPDATES,
+                kind::BROKER_ORDER_UPDATES,
+                Vec::new(),
+            ));
+            let guard = ExitGuard::new(board.clone(), row);
             let registry = registry.clone();
             tokio::spawn(async move {
+                let mut guard = guard;
                 if let Err(err) = broker_stream::run(config, registry).await {
+                    guard.failed();
                     tracing::error!(error = %err, "broker stream task exited");
                 }
             });
         }
-        Ok(None) => tracing::info!("BROKER_STREAM_ENABLED off; broker order feed disabled"),
-        Err(err) => {
-            tracing::warn!(error = %err, "broker stream enabled but credentials absent; disabled")
+        Ok(None) => {
+            board.record(FeedStatus::disarmed(
+                name::ALPACA_TRADE_UPDATES,
+                kind::BROKER_ORDER_UPDATES,
+                reason::FLAG_OFF,
+                Some(flag::BROKER_STREAM_ENABLED),
+            ));
+            tracing::info!("BROKER_STREAM_ENABLED off; broker order feed disabled")
+        }
+        Err(disarm) => {
+            board.record(FeedStatus::disarmed(
+                name::ALPACA_TRADE_UPDATES,
+                kind::BROKER_ORDER_UPDATES,
+                disarm.reason,
+                Some(disarm.flag),
+            ));
+            tracing::warn!(%disarm, "broker stream enabled but credentials absent; disabled")
         }
     }
 }
@@ -81,50 +161,192 @@ fn spawn_broker_stream(registry: &Arc<Registry>) {
 /// Spawn one reconnect-with-backoff task per enabled crypto venue
 /// (`CRYPTO_VENUES`). Unset/empty = crypto disabled, so equities-only
 /// deployments (today's default) are unaffected.
-fn spawn_crypto_venues(registry: &Arc<Registry>) {
-    let crypto_config = config::CryptoConfig::from_env();
+fn spawn_crypto_venues(
+    registry: &Arc<Registry>,
+    board: &Arc<Board>,
+    crypto_config: config::CryptoConfig,
+) {
     if crypto_config.venues.is_empty() {
+        board.record(FeedStatus::disarmed(
+            name::CRYPTO_VENUES,
+            kind::CRYPTO_QUOTES,
+            reason::FLAG_OFF,
+            Some(flag::CRYPTO_VENUES),
+        ));
         tracing::info!("CRYPTO_VENUES unset/empty; crypto feed disabled");
         return;
     }
 
     for venue in crypto_config.venues {
         let Some((spec, _default_url)) = crypto::lookup(&venue.name) else {
+            // The raw entry is never reported: it could be a URL.
+            board.record(FeedStatus::disarmed(
+                name::UNKNOWN_VENUE,
+                kind::CRYPTO_QUOTES,
+                reason::UNKNOWN_VENUE,
+                Some(flag::CRYPTO_VENUES),
+            ));
             tracing::warn!(venue = %venue.name, "unrecognized CRYPTO_VENUES entry; skipping");
             continue;
         };
+        // A recognised venue's name is one of the fixed vocabulary.
+        let venue_name = spec_name(&venue.name);
+        let ids = config::instruments_for(registry, AssetClass::Crypto, &venue.name);
+        if ids.is_empty() {
+            board.record(FeedStatus::disarmed(
+                venue_name,
+                kind::CRYPTO_QUOTES,
+                reason::NO_INSTRUMENTS,
+                Some(flag::CRYPTO_VENUES),
+            ));
+            tracing::warn!(venue = %venue.name, "no registry instruments for this venue; not started");
+            continue;
+        }
         let symbols = config::crypto_symbols(registry, &venue.name);
         let producer = match Producer::connect(&crypto_config.brokers) {
             Ok(p) => p,
             Err(err) => {
+                board.record(FeedStatus::disarmed(
+                    venue_name,
+                    kind::CRYPTO_QUOTES,
+                    reason::BUS_CLIENT_INVALID,
+                    Some(flag::KAFKA_BROKERS),
+                ));
                 tracing::error!(venue = %venue.name, error = %err, "connect kafka producer failed; crypto venue skipped");
                 continue;
             }
         };
+        let row = board.record(FeedStatus::armed(venue_name, kind::CRYPTO_QUOTES, ids));
+        let guard = ExitGuard::new(board.clone(), row);
         let registry = registry.clone();
         let ws_url = venue.ws_url;
         tokio::spawn(async move {
+            let _guard = guard;
             crypto::run_venue(spec, ws_url, symbols, registry, producer).await;
         });
+    }
+}
+
+/// The report's name for a venue `crypto::lookup` recognised.
+fn spec_name(venue: &str) -> &'static str {
+    match venue {
+        "coinbase" => name::COINBASE,
+        "kraken" => name::KRAKEN,
+        "binance" => name::BINANCE,
+        _ => name::UNKNOWN_VENUE,
     }
 }
 
 /// Spawn the Alpaca crypto market-data feed when enabled (`ALPACA_CRYPTO_ENABLED`)
 /// and credentialed. Disabled by default so an operator stop survives a restart
 /// (LESSONS §2); enabled-but-uncredentialed is logged and skipped, not a crash.
-fn spawn_crypto_trades(registry: &Arc<Registry>) {
+fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
     match config::CryptoTradesConfig::from_env() {
         Ok(Some(config)) => {
+            let row = board.record(FeedStatus::armed(
+                name::ALPACA_CRYPTO_TRADES,
+                kind::CRYPTO_TRADES,
+                config::instruments_for(registry, AssetClass::Crypto, "alpaca"),
+            ));
+            let guard = ExitGuard::new(board.clone(), row);
             let registry = registry.clone();
             tokio::spawn(async move {
+                let mut guard = guard;
                 if let Err(err) = crypto_trades::run(config, registry).await {
+                    guard.failed();
                     tracing::error!(error = %err, "crypto trades feed task exited");
                 }
             });
         }
-        Ok(None) => tracing::info!("ALPACA_CRYPTO_ENABLED off; crypto trades feed disabled"),
-        Err(err) => {
-            tracing::warn!(error = %err, "crypto trades feed enabled but credentials absent; disabled")
+        Ok(None) => {
+            board.record(FeedStatus::disarmed(
+                name::ALPACA_CRYPTO_TRADES,
+                kind::CRYPTO_TRADES,
+                reason::FLAG_OFF,
+                Some(flag::ALPACA_CRYPTO_ENABLED),
+            ));
+            tracing::info!("ALPACA_CRYPTO_ENABLED off; crypto trades feed disabled")
         }
+        Err(disarm) => {
+            board.record(FeedStatus::disarmed(
+                name::ALPACA_CRYPTO_TRADES,
+                kind::CRYPTO_TRADES,
+                disarm.reason,
+                Some(disarm.flag),
+            ));
+            tracing::warn!(%disarm, "crypto trades feed enabled but credentials absent; disabled")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `F-15`: DATA_SOURCE governs the Alpaca market-data sockets, not the
+    /// broker's order-update stream (the order path needs it) and not the
+    /// public crypto venues.
+    #[test]
+    fn data_source_governs_alpaca_market_data_and_not_the_order_stream() {
+        let names: Vec<&str> = ALPACA_MARKET_DATA_FEEDS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, [name::ALPACA_EQUITIES, name::ALPACA_CRYPTO_TRADES]);
+        assert!(!names.contains(&name::ALPACA_TRADE_UPDATES));
+        assert!(!names.contains(&name::CRYPTO_VENUES));
+    }
+
+    fn venues(names: &[&str]) -> config::CryptoConfig {
+        config::CryptoConfig {
+            brokers: "localhost:9092".into(),
+            venues: names
+                .iter()
+                .map(|n| config::CryptoVenueConfig {
+                    name: n.to_string(),
+                    ws_url: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn no_venues_is_one_flag_off_row() {
+        let board = Board::new(1);
+        let registry = Arc::new(Registry::load_default().unwrap());
+        spawn_crypto_venues(&registry, &board, venues(&[]));
+        let feeds = board.snapshot(2).feeds;
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].name, name::CRYPTO_VENUES);
+        assert_eq!(feeds[0].disarmed_reason.as_deref(), Some(reason::FLAG_OFF));
+        assert_eq!(feeds[0].flag.as_deref(), Some(flag::CRYPTO_VENUES));
+    }
+
+    /// A URL typed where a venue name belongs is reported by role, never
+    /// echoed.
+    #[test]
+    fn an_unknown_venue_is_reported_without_its_text() {
+        let board = Board::new(1);
+        let registry = Arc::new(Registry::load_default().unwrap());
+        spawn_crypto_venues(&registry, &board, venues(&["wss://x.example/feed"]));
+        let json = serde_json::to_string(&board.snapshot(2)).unwrap();
+        assert!(json.contains("\"unknown_venue\""), "{json}");
+        assert!(
+            !json.contains("wss://") && !json.contains("example"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_venue_with_no_registry_instruments_is_not_started() {
+        let board = Board::new(1);
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "instruments:\n  - id: AAPL.US\n    asset_class: us_equity\n    venues:\n      alpaca: { symbol: AAPL }\n",
+            )
+            .unwrap(),
+        );
+        spawn_crypto_venues(&registry, &board, venues(&["coinbase"]));
+        let f = &board.snapshot(2).feeds[0];
+        assert_eq!(f.name, name::COINBASE);
+        assert!(!f.armed && !f.running);
+        assert_eq!(f.disarmed_reason.as_deref(), Some(reason::NO_INSTRUMENTS));
     }
 }

@@ -23,6 +23,17 @@ pub enum UnknownReason {
     Stale,
 }
 
+impl UnknownReason {
+    /// The stable wire name, for read routes.
+    pub fn wire(self) -> &'static str {
+        match self {
+            UnknownReason::NoRow => "no_row",
+            UnknownReason::TooFewSamples => "too_few_samples",
+            UnknownReason::Stale => "stale",
+        }
+    }
+}
+
 /// Three-valued by design.
 ///
 /// `Unknown` must never behave as `Known { p1_pct: 0 }`. "We could not judge
@@ -72,6 +83,32 @@ impl GapStatsCache {
             min_samples,
             max_age,
             entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn min_samples(&self) -> i32 {
+        self.min_samples
+    }
+
+    pub fn max_age(&self) -> Duration {
+        self.max_age
+    }
+
+    /// The statistic a row yields, by the same rules and in the same order
+    /// as [`Self::get_or_fetch`] (a proptest pins the two together), without
+    /// the cache: for display, never for the order gate.
+    pub fn classify(&self, row: Option<&GapRow>) -> GapStat {
+        match row {
+            None => GapStat::Unknown(UnknownReason::NoRow),
+            Some(row) if row.sample_count < self.min_samples => {
+                GapStat::Unknown(UnknownReason::TooFewSamples)
+            }
+            Some(row) if row.age > self.max_age => GapStat::Unknown(UnknownReason::Stale),
+            Some(row) => GapStat::Known {
+                p1_pct: row.p1_gap_pct,
+                p99_pct: row.p99_gap_pct,
+                sample_count: row.sample_count,
+            },
         }
     }
 
@@ -129,6 +166,63 @@ impl GapStatsCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display_row(samples: i32, age_days: u64) -> GapRow {
+        GapRow {
+            p1_gap_pct: Decimal::new(-1444, 2),
+            p99_gap_pct: Some(Decimal::new(1120, 2)),
+            sample_count: samples,
+            age: Duration::from_secs(age_days * 86_400),
+        }
+    }
+
+    #[test]
+    fn classify_boundaries_match_the_gate() {
+        let c = cache();
+        assert_eq!(c.classify(None), GapStat::Unknown(UnknownReason::NoRow));
+        assert!(matches!(
+            c.classify(Some(&display_row(100, 30))),
+            GapStat::Known { .. }
+        ));
+        assert_eq!(
+            c.classify(Some(&display_row(99, 1))),
+            GapStat::Unknown(UnknownReason::TooFewSamples)
+        );
+        // Too few outranks stale, as in get_or_fetch.
+        assert_eq!(
+            c.classify(Some(&display_row(99, 40))),
+            GapStat::Unknown(UnknownReason::TooFewSamples)
+        );
+        let mut stale = display_row(100, 30);
+        stale.age += Duration::from_secs(1);
+        assert_eq!(
+            c.classify(Some(&stale)),
+            GapStat::Unknown(UnknownReason::Stale)
+        );
+        assert_eq!(UnknownReason::TooFewSamples.wire(), "too_few_samples");
+    }
+
+    proptest::proptest! {
+        /// The display classifier never disagrees with the order gate.
+        #[test]
+        fn classify_agrees_with_get_or_fetch(
+            present in proptest::bool::ANY,
+            samples in 0i32..300,
+            age_secs in 0u64..(60 * 86_400),
+        ) {
+            let r = present.then(|| GapRow {
+                p1_gap_pct: Decimal::new(-500, 2),
+                p99_gap_pct: None,
+                sample_count: samples,
+                age: Duration::from_secs(age_secs),
+            });
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let fresh = cache();
+            let r2 = r.clone();
+            let gated = rt.block_on(fresh.get_or_fetch("X.US", false, || async move { r2 }));
+            proptest::prop_assert_eq!(cache().classify(r.as_ref()), gated);
+        }
+    }
 
     fn cache() -> GapStatsCache {
         GapStatsCache::new(

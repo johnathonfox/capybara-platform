@@ -4,7 +4,8 @@
 //! **This screen can move money, in three ways.** The ticket
 //! (`crate::components::order_ticket`) places real orders through
 //! `POST /orders`; the positions panel's per-row **Close** places a real
-//! market order through `POST /positions/{id}/close`; its
+//! order through `POST /positions/{id}/close` (a market order in the regular
+//! session; outside it, what `positions_panel::CloseShape` names); its
 //! **Cancel-open-orders** cancels resting orders through
 //! `POST /positions/{id}/cancel-orders`. All three start here, in this
 //! component, and nowhere else. The admin panic screen is still Branch 5.
@@ -81,8 +82,8 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::components::order_ticket::OrderTicket;
 use crate::components::positions_panel::PositionsPanel;
+use crate::components::unconfirmed_submissions::UnconfirmedSubmissions;
 use crate::components::unresolved_keys::UnresolvedKeys;
-use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
@@ -170,6 +171,9 @@ fn resume_in_flight(_choices: &[InstrumentChoice], _username: Option<&str>) -> O
 /// says flat"). Collapsing the two would hide exactly the disagreement the
 /// panel exists to surface. The value renders verbatim; money is never
 /// reformatted here (CLAUDE.md principle #4).
+/// How often broker positions are re-read for the valuation columns.
+pub const POSITIONS_REFRESH_MS: u32 = 60_000;
+
 pub(crate) fn qty_cell(value: Option<&str>) -> &str {
     value.unwrap_or("—")
 }
@@ -605,6 +609,28 @@ fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
     }
 }
 
+/// The session a Close's confirm may describe, from the `GET /market/session`
+/// resource's state and value: only a read that has landed and succeeded.
+///
+/// A resource being re-read keeps its previous value while it is `Pending`,
+/// and every Close arm restarts this one, so reading the value alone would
+/// describe the session as it was at the last arm, possibly hours ago. While
+/// the read is in flight the confirm says the session is unknown instead
+/// (`CloseShape::Unknown`); the read is one quick call, so that is brief.
+pub(crate) fn settled_session<E>(
+    state: UseResourceState,
+    value: Option<&Result<api::MarketSessionView, E>>,
+) -> Option<crate::components::positions_panel::CloseSession> {
+    if state != UseResourceState::Ready {
+        return None;
+    }
+    let view = value?.as_ref().ok()?;
+    Some(crate::components::positions_panel::CloseSession {
+        phase: view.phase.clone(),
+        phase_until_ns: view.phase_until_ns,
+    })
+}
+
 #[component]
 pub fn Trading() -> Element {
     rsx! { TradingScreen { idea_id: None } }
@@ -684,14 +710,105 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         }
     };
 
-    let orders_res = use_resource(api::orders);
+    // Blotter row cap (gap #14): the operator can widen past core-api's
+    // default 100 up to its 500 hard cap.
+    let order_limit = use_signal(|| api::ORDER_LIMITS[0]);
+    let mut orders_res = use_resource(move || async move { api::orders(order_limit()).await });
     // `mut`: both are restarted whenever something that can move the
     // server-side position lands -- see the refetch effect below. Before that
     // existed, `ledger_res` was fetched exactly once per page mount, which is
     // what made the panel's ledger column (and the confirm copy quoting it)
     // permanently stale.
-    let mut positions_res = use_resource(api::positions);
+    // Gap #25: the broker's valuation moves with its mark, so broker truth is
+    // also re-read every minute (one paced broker call per tab per minute).
+    let positions_tick = crate::components::ui::use_tick(POSITIONS_REFRESH_MS);
+    let mut positions_res = use_resource(move || async move {
+        let _ = positions_tick();
+        api::positions().await
+    });
+    // When the broker's figures on screen were read.
+    let positions_at = use_memo(move || {
+        let _ = positions_res();
+        crate::components::ui::now_ns()
+    });
+    // Gap #1: broker-held stop coverage, re-read every minute and whenever
+    // positions are (a fill, a cancel, a close all move it).
+    let protection_tick = crate::components::ui::use_tick(60_000);
+    let mut protection_res = use_resource(move || async move {
+        let _ = protection_tick();
+        api::position_protection(true).await
+    });
+    let protection_fetch = use_memo(move || {
+        let fetch =
+            crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref());
+        // Re-reading after an order event: the answer on screen may predate
+        // it, so it is not green until the new one lands.
+        let rereading = *protection_res.state().read() == UseResourceState::Pending;
+        fetch.marked_stale(rereading)
+    });
+    // A stale answer (core-api reused a pass inside its interval) is asked
+    // again after the interval: one re-ask at a time, never over a newer
+    // answer, and at most twice in a row.
+    #[allow(unused_mut)]
+    let mut protection_recheck = use_signal(|| (false, 0u8));
+    use_effect(move || {
+        let stale_at = match &*protection_res.read() {
+            Some(Ok(r)) if r.stale => Some(r.checked_at_ns),
+            Some(Ok(_)) => {
+                protection_recheck.set((false, 0));
+                None
+            }
+            _ => None,
+        };
+        let (pending, asked) = *protection_recheck.peek();
+        if let Some(_at) = stale_at.filter(|_| !pending && asked < 2) {
+            protection_recheck.set((true, asked + 1));
+            #[cfg(feature = "web")]
+            spawn(async move {
+                gloo_timers::future::TimeoutFuture::new(PROTECTION_RECHECK_MS).await;
+                let (_, asked) = *protection_recheck.peek();
+                protection_recheck.set((false, asked));
+                // Only if nothing newer arrived meanwhile.
+                let current = match &*protection_res.peek() {
+                    Some(Ok(r)) => Some(r.checked_at_ns),
+                    _ => None,
+                };
+                if current == Some(_at) {
+                    protection_res.restart();
+                }
+            });
+        }
+    });
+    // Gap #11: account-wide unconfirmed submissions, re-read every 30s and
+    // whenever positions or the blotter move.
+    let submissions_tick = crate::components::ui::use_tick(30_000);
+    let mut submissions_res = use_resource(move || async move {
+        let _ = submissions_tick();
+        api::unconfirmed_submissions().await
+    });
+    let submissions_fetch = use_memo(move || submissions_res().map(|r| r.map_err(|_| ())));
+    // Gap #20 part 1. Not restarted per order event: each read is a paced
+    // account call on the order path's budget. Re-read when the ledger's
+    // held quantities differ from the ones the answer was for (the effect
+    // below the ledger re-seed), and every 5 minutes, well inside the 30
+    // minutes of regular trading a bar price may miss, so a verdict never
+    // outlives the price it was judged on by long.
+    let gap_tick = crate::components::ui::use_tick(300_000);
+    let mut gap_res = use_resource(move || async move {
+        let _ = gap_tick();
+        api::overnight_gap_positions().await
+    });
+    let gap_col = use_memo(move || crate::trading::gap::GapColumn::from_result(gap_res().as_ref()));
+    let gap_stats_res = use_resource(api::overnight_gap_stats);
     let mut ledger_res = use_resource(api::ledger_positions);
+    // The session a Close's confirm describes (`close_shape`): re-read on every
+    // arm, so the confirm names the order this session will send. Nothing
+    // while that read is in flight (`settled_session`), and the panel drops a
+    // phase the server says has ended when it builds the confirm
+    // (`current_phase`).
+    let mut session_res = use_resource(api::market_session);
+    let close_session =
+        use_memo(move || settled_session(*session_res.state().read(), session_res.read().as_ref()));
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
     // would fire an independent fetch alongside NavHeader's, as it used to.
@@ -747,7 +864,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
 
     let position_rows = use_memo(move || {
         let ledger = ledger_res().and_then(|r| r.ok()).unwrap_or_default();
-        let broker = positions_res().and_then(|r| r.ok()).unwrap_or_default();
+        let broker = positions_res()
+            .and_then(|r| r.ok())
+            .map(|r| r.rows)
+            .unwrap_or_default();
         merge_positions(&ledger, &broker, &market().positions)
     });
 
@@ -785,6 +905,105 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         // vanishes from the table underneath the operator.
         ledger_res.restart();
         positions_res.restart();
+        protection_res.restart();
+        submissions_res.restart();
+    });
+    // The gap answer follows the ledger, not order events: one re-read per
+    // ledger state it disagrees with (or per ledger state after a failed
+    // read), so a race that leaves them apart is asked about once, never in
+    // a loop. Either side may be the stale one (the 5-minute tick can see a
+    // fee adjustment the ledger has not), so both are re-read. Agreement
+    // clears the guard, so returning to a state asked about before is asked
+    // about again.
+    let ledger_held = use_memo(move || {
+        ledger_res().and_then(|r| r.ok()).map(|rows| {
+            crate::trading::gap::held_quantities(
+                rows.iter()
+                    .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+            )
+        })
+    });
+    // Keyed on the pair: a gap answer that moves under an unchanged ledger
+    // (a fee adjustment, a failed read recovering) is a new disagreement and
+    // re-reads both, while the same pair is asked about only once.
+    #[allow(clippy::type_complexity)]
+    let mut gap_asked_for = use_signal(|| {
+        None::<(
+            std::collections::BTreeMap<String, rust_decimal::Decimal>,
+            Option<std::collections::BTreeMap<String, rust_decimal::Decimal>>,
+        )>
+    });
+    use_effect(move || {
+        let Some(want) = ledger_held() else {
+            return;
+        };
+        // `None` while the first read is in flight; `Some(None)` for a
+        // failed read, which no ledger state matches.
+        let have = match gap_res() {
+            None => return,
+            Some(Ok(v)) => Some(crate::trading::gap::held_quantities(
+                v.positions
+                    .iter()
+                    .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+            )),
+            Some(Err(_)) => None,
+        };
+        if have.as_ref() == Some(&want) {
+            if gap_asked_for.peek().is_some() {
+                gap_asked_for.set(None);
+            }
+            return;
+        }
+        let pair = (want, have);
+        if gap_asked_for.peek().as_ref() == Some(&pair) {
+            return;
+        }
+        gap_asked_for.set(Some(pair));
+        gap_res.restart();
+        ledger_res.restart();
+    });
+
+    // Gap #14: the websocket frame carries no reason, limit price or origin,
+    // so an order that went terminal while the page was open showed its
+    // cancel/reject reason only after a reload. Re-seed `GET /orders` when a
+    // LIVE frame reports a terminal status. Keyed on the live map alone, so
+    // the re-seed (which only changes `orders_res`) cannot retrigger itself.
+    let terminal_live = use_memo(move || {
+        market()
+            .orders
+            .values()
+            .filter(|u| {
+                crate::trading::blotter::is_terminal(&contracts::ws::canonical_status(&u.status))
+            })
+            .map(|u| (u.order_id.clone(), u.status.clone()))
+            .collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        if terminal_live().is_empty() {
+            return;
+        }
+        orders_res.restart();
+        submissions_res.restart();
+    });
+
+    // Gap #13: an order placed while the page is open arrives as a live-only
+    // row with no origin or attribution. Re-seed once per such order, and
+    // only for orders inside the seed's window (`reseed_candidates`), so the
+    // gateway's older snapshot rows never re-trigger it.
+    let mut reseed_asked = use_signal(std::collections::BTreeSet::<String>::new);
+    let reseed_now = use_memo(move || match orders_res() {
+        Some(Ok(seed)) => {
+            crate::trading::blotter::reseed_candidates(&seed, &market().orders, &reseed_asked())
+        }
+        _ => Vec::new(),
+    });
+    use_effect(move || {
+        let ids = reseed_now();
+        if ids.is_empty() {
+            return;
+        }
+        reseed_asked.with_mut(|a| a.extend(ids));
+        orders_res.restart();
     });
 
     // "The broker said nothing" and "we could not ask the broker" must not
@@ -795,6 +1014,27 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // from the merge result, is what lets the render gate the per-row flag
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
+    let exposure_note = use_memo(move || {
+        use crate::trading::positions::{exposure_totals, totals_note, LedgerRead};
+        let read = positions_res()?;
+        let (broker, unmapped) = match read.as_ref() {
+            Ok(r) => (r.rows.as_slice(), r.unmapped.as_deref()),
+            Err(_) => (&[][..], None),
+        };
+        let ledger = match ledger_res() {
+            None => LedgerRead::Pending,
+            Some(Err(_)) => LedgerRead::Failed,
+            Some(Ok(_)) => LedgerRead::Read,
+        };
+        let totals = exposure_totals(
+            broker,
+            broker_unavailable(),
+            unmapped,
+            ledger,
+            &position_rows(),
+        );
+        totals_note(&totals, Some(positions_at()))
+    });
 
     // B4-BL6. The same distinction, for the ledger — and it matters more here,
     // because `ledger_qty` is the number a Close acts on. `merge_positions`
@@ -855,6 +1095,29 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // previously recorded here (the panel had no equivalent of the ticket's
     // `order::persist`) is closed; see `crate::trading::live_keys`.
     let mut action_state = use_signal(ActionState::default);
+    // Gap #11: core-api's record of this browser's outstanding keys. Keyed
+    // on the ids, so it re-reads when a key is recorded or cleared.
+    let key_ids = use_memo(move || {
+        action_state
+            .read()
+            .keys
+            .iter()
+            .map(|k| k.client_order_id.clone())
+            .collect::<Vec<_>>()
+    });
+    let mut keys_res = use_resource(move || {
+        let ids = key_ids();
+        // Re-read whenever the account-wide list is (its 30s tick and every
+        // order event): a note about a row in flight must not outlive it.
+        let _ = submissions_res.read();
+        async move {
+            if ids.is_empty() {
+                return Ok(api::SubmissionList::default());
+            }
+            api::submissions_for_keys(ids).await
+        }
+    });
+    let keys_fetch = use_memo(move || keys_res().map(|r| r.map_err(|_| ())));
 
     // The session the persisted key store is scoped to.
     //
@@ -1086,6 +1349,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             // on the websocket round trip (live rung 8).
             ledger_res.restart();
             positions_res.restart();
+            protection_res.restart();
+            submissions_res.restart();
+            keys_res.restart();
+            gap_res.restart();
         });
     };
 
@@ -1098,6 +1365,9 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // matched exhaustively below -- no `let _ =`, no ignored refusal.
     let on_action_arm =
         move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
+            if row_action == RowAction::Close {
+                session_res.restart();
+            }
             // #83: fold in keys other tabs recorded since this one mounted, so
             // an ambiguous close from another tab is reused rather than minted
             // over.
@@ -1265,17 +1535,20 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             // (and the figure the next confirm is checked against) reflects it.
             ledger_res.restart();
             positions_res.restart();
+            protection_res.restart();
+            submissions_res.restart();
+            keys_res.restart();
+            gap_res.restart();
         });
     };
 
     let (label, badge_class) = status_label(status());
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex items-center gap-3",
-                    h1 { class: "text-xl font-semibold text-slate-800", "Trading" }
+                    h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "Trading" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
                 }
                 if seed_failed() {
@@ -1350,9 +1623,36 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                 // ABOVE the table on purpose (B4-BL4): the whole point is that
                 // it does not depend on a row existing, and a close whose fate
                 // is unknown is the most urgent thing on this screen.
+                // Gap #11: account-wide and server-backed, so it outlives
+                // this tab; above this browser's own keys.
+                UnconfirmedSubmissions {
+                    list: ReadSignal::from(submissions_fetch),
+                    can_lookup: ReadSignal::from(can_act),
+                    on_definite: move |_| {
+                        submissions_res.restart();
+                        keys_res.restart();
+                        orders_res.restart();
+                    },
+                }
                 UnresolvedKeys {
                     action: ReadSignal::from(action_state),
+                    server: ReadSignal::from(keys_fetch),
                     on_resolve: on_resolve_key,
+                }
+                {
+                    let strip = match gap_stats_res() {
+                        Some(Ok(v)) => crate::trading::gap::stats_strip(&v),
+                        _ => None,
+                    };
+                    rsx! {
+                        if let Some((tone, text)) = strip {
+                            p {
+                                class: if tone == crate::components::ui::Tone::Warn { "mb-2 text-xs text-amber-800" } else { "mb-2 text-xs text-slate-500" },
+                                role: "status",
+                                "{text}"
+                            }
+                        }
+                    }
                 }
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
@@ -1361,6 +1661,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     loading: ReadSignal::from(positions_loading),
                     action: ReadSignal::from(action_state),
                     can_act: ReadSignal::from(can_act),
+                    protection: ReadSignal::from(protection_fetch),
+                    gap: ReadSignal::from(gap_col),
+                    exposure_note: ReadSignal::from(exposure_note),
+                    close_session: ReadSignal::from(close_session),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,
@@ -1369,6 +1673,17 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     OrdersBlotter {
                         rows: ReadSignal::from(blotter_rows),
                         loading: ReadSignal::from(orders_loading),
+                        limit: order_limit,
+                        can_act: ReadSignal::from(can_act),
+                        on_cancelled: move |_| {
+                            orders_res.restart();
+                            ledger_res.restart();
+                            positions_res.restart();
+                            protection_res.restart();
+                            submissions_res.restart();
+                            keys_res.restart();
+                            gap_res.restart();
+                        },
                     }
                 }
             }
@@ -1376,65 +1691,422 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     }
 }
 
+/// After a stale protection answer: core-api's pass interval (5s by
+/// default) plus slack.
+pub const PROTECTION_RECHECK_MS: u32 = 6_000;
+
+/// Which slice of the blotter is showing (gap #14). Working is the default:
+/// the orders an operator can still act on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlotterTab {
+    Working,
+    Done,
+    /// Broker rejections: `oms_orders` rows the broker refused.
+    Rejected,
+    /// Risk rejections (gap #10): refused by core-api's risk engine, so they
+    /// never reached the broker and are not `oms_orders` rows at all.
+    RiskRejected,
+    All,
+}
+
+impl BlotterTab {
+    pub const ALL: [BlotterTab; 5] = [
+        BlotterTab::Working,
+        BlotterTab::Done,
+        BlotterTab::Rejected,
+        BlotterTab::RiskRejected,
+        BlotterTab::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlotterTab::Working => "Working",
+            BlotterTab::Done => "Done",
+            BlotterTab::Rejected => "Broker rejected",
+            BlotterTab::RiskRejected => "Rejected by risk",
+            BlotterTab::All => "All",
+        }
+    }
+
+    /// Whether a row with this canonical status belongs on this tab.
+    pub fn keeps(self, status: &str) -> bool {
+        let terminal = crate::trading::blotter::is_terminal(status);
+        match self {
+            BlotterTab::Working => !terminal,
+            BlotterTab::Done => terminal && status != "rejected",
+            BlotterTab::Rejected => status == "rejected",
+            // Never a broker order row: these come from their own read.
+            BlotterTab::RiskRejected => false,
+            BlotterTab::All => true,
+        }
+    }
+}
+
+/// Which strategy a risk-rejected order named. Caller-supplied metadata, so
+/// "Strategy", never "Bot"; and no strategy is not "Manual", because a bot's
+/// exits go through the close route, which carries none.
+pub fn rejection_origin_label(strategy_id: Option<&str>, version: Option<i32>) -> String {
+    match (strategy_id, version) {
+        (Some(id), Some(v)) => format!("Strategy · {id} v{v}"),
+        (Some(id), None) => format!("Strategy · {id} (version unrecorded)"),
+        (None, _) => "No strategy".to_string(),
+    }
+}
+
+/// Hover text for [`rejection_origin_label`]'s "No strategy".
+pub const NO_STRATEGY_TITLE: &str =
+    "No strategy on the order: the ticket, MCP, a close or flatten, or a bot's exit (closes carry no strategy).";
+
+/// The size a rejected order asked for: a quantity, a dollar amount, or `—`.
+pub fn rejection_size_cell(qty: Option<&str>, notional: Option<&str>) -> String {
+    match (qty, notional) {
+        (Some(q), _) if !q.is_empty() => q.to_string(),
+        (_, Some(n)) if !n.is_empty() => format!("${n} notional"),
+        _ => "—".to_string(),
+    }
+}
+
+/// The price levels a rejected order carried.
+pub fn rejection_price_cell(limit: Option<&str>, stop: Option<&str>) -> String {
+    match (limit, stop) {
+        (Some(l), Some(s)) => format!("stop {s} · limit {l}"),
+        (Some(l), None) => l.to_string(),
+        (None, Some(s)) => format!("stop {s}"),
+        (None, None) => "—".to_string(),
+    }
+}
+
+/// The blotter's Source cell (gap #13), from the row's submission record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceCell {
+    /// Named a strategy: "{id} · v{n}". Linked only when the id can be put
+    /// in a route safely (`api::is_registry_shaped`).
+    Strategy {
+        id: String,
+        label: String,
+        linkable: bool,
+    },
+    /// A manual order loaded from a trade idea, linked to the idea.
+    Idea { id: String },
+    /// No attribution: the origin label, as before.
+    Plain {
+        label: &'static str,
+        class: &'static str,
+    },
+}
+
+pub fn source_cell(row: &BlotterRow) -> SourceCell {
+    if let Some(id) = row.strategy_id.as_deref() {
+        let label = match row.strategy_version {
+            Some(v) => format!("{id} · v{v}"),
+            None => format!("{id} · version unrecorded"),
+        };
+        return SourceCell::Strategy {
+            id: id.to_string(),
+            label,
+            linkable: api::is_registry_shaped(id),
+        };
+    }
+    if let Some(id) = row.idea_id.as_deref() {
+        if crate::ideas::is_idea_id(id) {
+            return SourceCell::Idea { id: id.to_string() };
+        }
+    }
+    let (label, class) = origin_label(&row.origin);
+    SourceCell::Plain { label, class }
+}
+
+/// Who placed an order, in words. `bot`, `manual` and `external` come from
+/// core-api's `Origin`; a live-only row has no origin yet (`—`). External is
+/// an order placed outside this platform, which is worth noticing.
+pub fn origin_label(origin: &str) -> (&'static str, &'static str) {
+    match origin {
+        "manual" => ("Manual", "text-slate-500"),
+        "bot" => ("Bot", "text-brand-strong"),
+        "external" => ("External", "font-semibold text-red-700"),
+        "" => ("—", "text-slate-400"),
+        _ => ("Other", "text-slate-500"),
+    }
+}
+
+/// One line for a blotter-row cancel result. Fixed copy only: no server
+/// string reaches the screen (`crate::trading::cancel`'s rule).
+pub fn blotter_cancel_line(outcome: &Result<CancelOutcome, ServerFnError>) -> (bool, String) {
+    match outcome {
+        Err(_) => (
+            true,
+            "The cancel may not have been sent. Orders may still be resting.".to_string(),
+        ),
+        Ok(o) => {
+            let text = match o {
+                CancelOutcome::Cancelled { canceled, .. } => format!("{canceled} order(s) cancelled."),
+                CancelOutcome::NothingToCancel => "Nothing was resting on that instrument.".to_string(),
+                CancelOutcome::PartiallyFailed { canceled, failed } => format!(
+                    "{canceled} cancelled, {failed} refused by the broker: those orders are still resting."
+                ),
+                CancelOutcome::SessionExpired => "Your session expired. Sign in again.".to_string(),
+                CancelOutcome::Forbidden => "Refused: reload the page for a fresh token.".to_string(),
+                CancelOutcome::Unavailable => "Cancelling is unavailable on this deployment.".to_string(),
+                CancelOutcome::Failed { code } => format!("The cancel failed ({code})."),
+                CancelOutcome::Unreachable => {
+                    "Could not reach the server. The cancel may or may not have landed.".to_string()
+                }
+            };
+            (
+                o.is_error() || matches!(o, CancelOutcome::Unreachable),
+                text,
+            )
+        }
+    }
+}
+
 /// The orders blotter. Rows are keyed on `order_id`, never an index.
+///
+/// UI review (2026-10) quick wins #5, #12 and #14:
+/// - Time and Origin columns. `GET /orders` already returned both.
+/// - Side and status as labelled chips, numbers right-aligned in mono.
+/// - Working / Done / Rejected / All tabs and a row-cap selector.
+/// - Cancel on working rows, through the same per-instrument
+///   `POST /positions/{id}/cancel-orders` the positions panel uses. That route
+///   needs no position to exist, so an unfilled entry no longer needs Panic
+///   to clear it. It cancels EVERY resting order on the instrument, and the
+///   button says so.
 #[component]
-fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -> Element {
-    let rows = rows();
-    let state = panel_state(loading(), rows.is_empty());
+fn OrdersBlotter(
+    rows: ReadSignal<Vec<BlotterRow>>,
+    loading: ReadSignal<bool>,
+    limit: Signal<u32>,
+    can_act: ReadSignal<bool>,
+    on_cancelled: EventHandler<()>,
+) -> Element {
+    let mut tab = use_signal(|| BlotterTab::Working);
+    // Armed on an instrument AND the working orders that were on screen when
+    // the operator armed it. A refetch that changes that set (the entry
+    // filled, core-api placed its post-fill stop) disarms the row rather than
+    // carrying the confirm over to orders the operator never saw.
+    let mut armed = use_signal(|| Option::<(String, Vec<String>)>::None);
+    let mut busy = use_signal(|| false);
+    let mut result = use_signal(|| Option::<(bool, String)>::None);
+    let csrf = crate::csrf::use_csrf_state();
+    let mut limit = limit;
+    // Risk rejections are their own read (gap #10), polled like the bot
+    // panels. Fetched whatever tab is open so its count shows beforehand.
+    let rej_tick = crate::components::ui::use_tick(RISK_REJECTIONS_REFRESH_MS);
+    let rejections = use_resource(move || async move {
+        let _ = rej_tick();
+        api::order_rejections(None, limit()).await
+    });
+    let rejections_now = rejections();
+    // Loaded rows, like every other tab's count; the table states the total.
+    let rej_count = match &rejections_now {
+        Some(Ok(l)) => l.rejections.len().to_string(),
+        _ => "—".to_string(),
+    };
+
+    let all = rows();
+    let shown: Vec<BlotterRow> = all
+        .iter()
+        .filter(|r| tab().keeps(&r.status))
+        .cloned()
+        .collect();
+    let state = panel_state(loading(), shown.is_empty());
+    let count = |t: BlotterTab| all.iter().filter(|r| t.keeps(&r.status)).count();
+    let working_ids = |inst: &str| -> Vec<String> {
+        let mut ids: Vec<String> = all
+            .iter()
+            .filter(|r| r.instrument_id == inst && !crate::trading::blotter::is_terminal(&r.status))
+            .map(|r| r.order_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let token = csrf.token().map(str::to_string);
+    let confirm = move |instrument: String| {
+        // Synchronous guard: a second click in the same frame, before the
+        // button re-renders disabled, must not send a second cancel.
+        if busy() {
+            return;
+        }
+        let token = token.clone();
+        busy.set(true);
+        result.set(None);
+        spawn(async move {
+            let outcome = api::cancel_orders_for_instrument(instrument, token).await;
+            result.set(Some(blotter_cancel_line(&outcome)));
+            busy.set(false);
+            armed.set(None);
+            on_cancelled.call(());
+        });
+    };
+
     rsx! {
-        div {
-            h2 { class: "mb-2 text-sm font-semibold text-slate-600",
-                "Orders — account-wide, most recent first"
-            }
-            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
-                table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
-                        tr {
-                            th { class: "px-4 py-2", "Instrument" }
-                            th { class: "px-4 py-2", "Side" }
-                            th { class: "px-4 py-2", "Status" }
-                            th { class: "px-4 py-2", "Qty" }
-                            th { class: "px-4 py-2", "Filled" }
-                            th { class: "px-4 py-2", "Avg fill" }
-                            th { class: "px-4 py-2", "Order id" }
+        section { class: "overflow-hidden rounded-xl border border-slate-200 bg-white",
+            div { class: "flex flex-wrap items-center gap-3 border-b border-slate-200 px-4 py-2.5",
+                h2 { class: "text-base font-semibold text-slate-900", "Orders" }
+                span { class: crate::components::ui::MICRO_LABEL, "Account-wide · newest first" }
+                div { class: "ml-auto flex flex-wrap items-center gap-1", role: "tablist", "aria-label": "Order filter",
+                    for t in BlotterTab::ALL {
+                        button {
+                            key: "{t.label()}",
+                            r#type: "button",
+                            role: "tab",
+                            "aria-selected": if tab() == t { "true" } else { "false" },
+                            class: if tab() == t { "min-h-8 rounded-md border border-slate-300 bg-slate-100 px-3 text-[13px] font-medium text-slate-900" } else { "min-h-8 rounded-md px-3 text-[13px] text-slate-600 hover:text-slate-900" },
+                            onclick: move |_| tab.set(t),
+                            "{t.label()} "
+                            span { class: "font-mono text-xs text-slate-500",
+                                if t == BlotterTab::RiskRejected { "{rej_count}" } else { "{count(t)}" }
+                            }
                         }
                     }
-                    tbody { class: "divide-y divide-slate-100",
-                        match state {
-                            PanelState::Loading => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                        "Loading orders…"
-                                    }
+                    label { class: "ml-2 flex items-center gap-1.5 text-xs text-slate-500",
+                        "Rows"
+                        select {
+                            class: "rounded-md border border-slate-300 bg-white px-1.5 py-1 font-mono text-xs text-slate-800",
+                            value: "{limit()}",
+                            onchange: move |e| {
+                                if let Ok(n) = e.value().parse::<u32>() {
+                                    limit.set(api::clamp_order_limit(n));
                                 }
                             },
+                            for n in api::ORDER_LIMITS {
+                                option { key: "{n}", value: "{n}", "{n}" }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((is_error, line)) = result() {
+                div {
+                    class: if is_error { "border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800" } else { "border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800" },
+                    role: if is_error { "alert" } else { "status" },
+                    "{line}"
+                }
+            }
+            if tab() == BlotterTab::RiskRejected {
+                RiskRejectionsTable { list: rejections_now.clone().map(|r| r.map_err(|_| ())) }
+            } else {
+            div { class: "overflow-x-auto",
+                table { class: "min-w-full text-left text-[13px]",
+                    thead { class: "bg-slate-100 text-xs text-slate-500",
+                        tr {
+                            th { class: "px-4 py-2 font-medium", scope: "col", "Time" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Instrument" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", title: "Who placed it, from its submission record", "Source" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Side" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Qty" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Limit" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Filled" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Avg fill" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Status" }
+                            th { class: "px-4 py-2 font-medium", scope: "col",
+                                span { class: "sr-only", "Actions" }
+                            }
+                        }
+                    }
+                    tbody { class: "divide-y divide-slate-200",
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "10", "Loading orders…" } }
+                            },
                             PanelState::Empty => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                        "No orders."
-                                    }
-                                }
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "10",
+                                    if tab() == BlotterTab::Working { "No working orders." } else { "No orders." }
+                                } }
                             },
                             PanelState::HasRows => rsx! {},
                         }
-                        for row in rows.iter() {
+                        for row in shown.iter() {
                             {
-                                let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px));
+                                let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px)).to_string();
+                                let limit_px = row.limit_px.clone().unwrap_or_else(|| "—".to_string());
+                                let source = source_cell(row);
+                                let working = !crate::trading::blotter::is_terminal(&row.status);
+                                let inst = row.instrument_id.clone();
+                                let inst_arm = inst.clone();
+                                let inst_go = inst.clone();
+                                let ids_now = working_ids(&inst);
+                                let is_armed = armed()
+                                    .is_some_and(|(a, ids)| a == inst && ids == ids_now);
+                                let mut go = confirm.clone();
                                 rsx! {
-                                    tr { key: "{row.order_id}",
-                                        td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
-                                        td { class: "px-4 py-2", "{row.side}" }
-                                        td { class: "px-4 py-2", "{row.status}" }
-                                        td { class: "px-4 py-2 font-mono", "{row.qty}" }
-                                        td { class: "px-4 py-2 font-mono", "{row.filled_qty}" }
-                                        td { class: "px-4 py-2 font-mono", "{avg_fill_px}" }
-                                        td { class: "px-4 py-2 font-mono text-xs text-slate-500", "{row.order_id}" }
-                                    }
-                                    if !row.reason.is_empty() {
-                                        tr { key: "{row.order_id}-reason",
-                                            td { class: "px-4 pb-2 text-xs text-red-700", colspan: "7",
+                                    tr { key: "{row.order_id}", class: "align-top",
+                                        td { class: "whitespace-nowrap px-4 py-2.5 font-mono text-xs text-slate-500",
+                                            title: "Order {row.order_id}",
+                                            "{crate::components::ui::format_et(row.ts_ns)}"
+                                        }
+                                        th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
+                                            "{row.instrument_id}"
+                                        }
+                                        td { class: "px-3 py-2.5 text-[12.5px] whitespace-nowrap",
+                                            match source {
+                                                SourceCell::Strategy { id, label, linkable: true } => rsx! {
+                                                    Link { class: "text-brand-strong hover:underline", to: crate::app::Route::StrategyDetail { id }, "{label}" }
+                                                },
+                                                SourceCell::Strategy { label, .. } => rsx! {
+                                                    span { class: "text-brand-strong", "{label}" }
+                                                },
+                                                SourceCell::Idea { id } => rsx! {
+                                                    span { class: "text-slate-500", "Manual · " }
+                                                    Link { class: "text-emerald-800 hover:underline", to: crate::app::Route::IdeaDetail { id }, "from idea" }
+                                                },
+                                                SourceCell::Plain { label, class } => rsx! {
+                                                    span { class: "{class}", "{label}" }
+                                                },
+                                            }
+                                        }
+                                        td { class: "px-3 py-2.5",
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&row.side)), "{row.side}" }
+                                        }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{row.qty}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono text-slate-600", "{limit_px}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{row.filled_qty}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{avg_fill_px}" }
+                                        td { class: "px-3 py-2.5",
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::order_status_tone(&row.status)),
+                                                "{crate::components::ui::humanize(&row.status)}"
+                                            }
+                                            if !row.reason.is_empty() {
                                                 // A text node, never dangerous_inner_html.
-                                                "{row.reason}"
+                                                div { class: "mt-1 max-w-xs text-xs text-red-700", "{row.reason}" }
+                                            }
+                                        }
+                                        td { class: "whitespace-nowrap px-4 py-2 text-right",
+                                            if working && can_act() {
+                                                if is_armed {
+                                                    span { class: "inline-flex items-center gap-2",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_DANGER_OUTLINE,
+                                                            disabled: busy() || csrf.is_pending(),
+                                                            "aria-label": "Confirm: cancel every resting order on {inst}",
+                                                            onclick: move |_| go(inst_go.clone()),
+                                                            // No count: the route cancels every order the
+                                                            // BROKER holds on the symbol, including legs
+                                                            // older than this capped list.
+                                                            if busy() { "Cancelling…" } else { "Cancel all on {inst}" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_ROW,
+                                                            disabled: busy(),
+                                                            onclick: move |_| armed.set(None),
+                                                            "Keep"
+                                                        }
+                                                    }
+                                                } else {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: crate::components::ui::BTN_ROW,
+                                                        "aria-label": "Cancel resting orders on {inst}",
+                                                        onclick: move |_| {
+                                                            result.set(None);
+                                                            armed.set(Some((inst_arm.clone(), ids_now.clone())));
+                                                        },
+                                                        "Cancel…"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1444,6 +2116,107 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -
                     }
                 }
             }
+            p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+                "Cancel acts on every resting order for that instrument, including protective legs. A single-order cancel needs a new core-api route."
+            }
+            }
+        }
+    }
+}
+
+/// How often the risk-rejection log is re-read.
+pub const RISK_REJECTIONS_REFRESH_MS: u32 = 30_000;
+
+/// The "Rejected by risk" tab (gap #10). `None` is loading; `Err` is a
+/// failed read, shown as fixed copy (no server string reaches the screen).
+#[component]
+fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Element {
+    rsx! {
+        div { class: "border-b border-slate-200 px-4 py-2",
+            span { class: crate::components::ui::MICRO_LABEL,
+                "Account-wide · every caller (ticket, bots, MCP, closes) · newest first"
+            }
+        }
+        div { class: "overflow-x-auto",
+            table { class: "min-w-full text-left text-[13px]",
+                thead { class: "bg-slate-100 text-xs text-slate-500",
+                    tr {
+                        th { class: "px-4 py-2 font-medium", scope: "col", "Time" }
+                        th { class: "px-3 py-2 font-medium", scope: "col", "Instrument" }
+                        th { class: "px-3 py-2 font-medium", scope: "col", "Side" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Limit / stop" }
+                        th { class: "px-4 py-2 font-medium", scope: "col", "Why risk refused it" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-200",
+                    match &list {
+                        None => rsx! {
+                            tr { td { class: "px-4 py-3 text-slate-500", colspan: "6", "Loading rejections…" } }
+                        },
+                        Some(Err(())) => rsx! {
+                            tr { td { class: "px-4 py-3 text-red-700", colspan: "6", role: "alert",
+                                "Could not read the risk-rejection log."
+                            } }
+                        },
+                        Some(Ok(l)) if l.rejections.is_empty() => rsx! {
+                            tr { td { class: "px-4 py-3 text-slate-500", colspan: "6", "Nothing has been rejected by risk." } }
+                        },
+                        Some(Ok(l)) => rsx! {
+                            for r in l.rejections.iter() {
+                                tr { key: "{r.id}", class: "align-top",
+                                    td { class: "whitespace-nowrap px-4 py-2.5 font-mono text-xs text-slate-500",
+                                        title: "Order {r.client_order_id}",
+                                        "{crate::components::ui::format_et(r.ts_ns)}"
+                                    }
+                                    th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
+                                        "{r.instrument_id}"
+                                        div {
+                                            class: "font-sans text-[11.5px] font-normal text-slate-500",
+                                            title: if r.strategy_id.is_none() { NO_STRATEGY_TITLE } else { "" },
+                                            "{rejection_origin_label(r.strategy_id.as_deref(), r.strategy_version)}"
+                                        }
+                                    }
+                                    td { class: "px-3 py-2.5",
+                                        if let Some(side) = r.side.as_deref() {
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(side)), "{side}" }
+                                        } else {
+                                            "—"
+                                        }
+                                    }
+                                    td { class: "px-3 py-2.5 text-right font-mono",
+                                        "{rejection_size_cell(r.qty.as_deref(), r.notional.as_deref())}"
+                                    }
+                                    td { class: "px-3 py-2.5 text-right font-mono text-slate-600",
+                                        "{rejection_price_cell(r.limit_price.as_deref(), r.stop_price.as_deref())}"
+                                    }
+                                    td { class: "px-4 py-2.5",
+                                        for (i, v) in r.violations.iter().enumerate() {
+                                            div { key: "{i}", class: "mb-1",
+                                                span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Bad),
+                                                    "{crate::components::ui::humanize(&v.code)}"
+                                                }
+                                                // A text node, never dangerous_inner_html.
+                                                span { class: "ml-2 text-xs text-slate-600", "{v.message}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        if let Some(Ok(l)) = &list {
+            if (l.rejections.len() as i64) < l.total {
+                p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+                    "Showing the newest {l.rejections.len()} of {l.total}. Raise Rows to see more."
+                }
+            }
+        }
+        p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+            "Orders the risk engine refused; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, a Close outside the regular session with no reliable price, malformed requests) and orders the broker rejected (Broker rejected tab)."
         }
     }
 }
@@ -1451,6 +2224,158 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Close's confirm describes a session only once its read has landed,
+    /// and only until the phase it reported ends: not the previous answer
+    /// while an arm's re-read is in flight, not a failed read, and not a
+    /// phase that has ended since.
+    #[test]
+    fn a_close_describes_only_a_landed_unexpired_session() {
+        use crate::components::positions_panel::current_phase;
+        let view: api::MarketSessionView = serde_json::from_value(serde_json::json!({
+            "source": "broker",
+            "phase": "regular",
+            "phase_until_ns": 2_000,
+        }))
+        .unwrap();
+        let answer: Option<Result<api::MarketSessionView, ()>> = Some(Ok(view));
+        let phase = |state, value: Option<&Result<api::MarketSessionView, ()>>, now| {
+            current_phase(settled_session(state, value).as_ref(), now).map(str::to_string)
+        };
+
+        assert_eq!(
+            phase(UseResourceState::Ready, answer.as_ref(), 1_000).as_deref(),
+            Some("regular")
+        );
+        // Re-reading keeps the old value; it is not described meanwhile.
+        for state in [
+            UseResourceState::Pending,
+            UseResourceState::Paused,
+            UseResourceState::Stopped,
+        ] {
+            assert_eq!(phase(state, answer.as_ref(), 1_000), None, "{state:?}");
+        }
+        assert_eq!(phase(UseResourceState::Ready, answer.as_ref(), 2_000), None);
+        assert_eq!(phase(UseResourceState::Ready, Some(&Err(())), 1_000), None);
+        assert_eq!(phase(UseResourceState::Ready, None, 1_000), None);
+    }
+
+    fn blotter_row(
+        strategy: Option<(&str, Option<i32>)>,
+        idea: Option<&str>,
+        origin: &str,
+    ) -> BlotterRow {
+        BlotterRow {
+            order_id: "capy-1".into(),
+            broker_order_id: String::new(),
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            status: "new".into(),
+            origin: origin.into(),
+            qty: "1".into(),
+            filled_qty: "0".into(),
+            avg_fill_px: String::new(),
+            limit_px: None,
+            reason: String::new(),
+            ts_ns: 1,
+            live: false,
+            strategy_id: strategy.map(|(s, _)| s.to_string()),
+            strategy_version: strategy.and_then(|(_, v)| v),
+            idea_id: idea.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn the_source_cell_names_the_strategy_idea_or_origin() {
+        assert_eq!(
+            source_cell(&blotter_row(Some(("mom-1", Some(3))), None, "bot")),
+            SourceCell::Strategy {
+                id: "mom-1".into(),
+                label: "mom-1 · v3".into(),
+                linkable: true
+            }
+        );
+        assert_eq!(
+            source_cell(&blotter_row(Some(("mom-1", None)), None, "bot")),
+            SourceCell::Strategy {
+                id: "mom-1".into(),
+                label: "mom-1 · version unrecorded".into(),
+                linkable: true
+            }
+        );
+        // Shown, never linked, when it cannot be put in a route safely.
+        assert!(matches!(
+            source_cell(&blotter_row(Some(("../x", Some(1))), None, "bot")),
+            SourceCell::Strategy {
+                linkable: false,
+                ..
+            }
+        ));
+        let idea = "idea_0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            source_cell(&blotter_row(None, Some(idea), "manual")),
+            SourceCell::Idea { id: idea.into() }
+        );
+        // A malformed idea id is not linked: the origin shows instead.
+        assert_eq!(
+            source_cell(&blotter_row(None, Some("idea_nope"), "manual")),
+            SourceCell::Plain {
+                label: "Manual",
+                class: "text-slate-500"
+            }
+        );
+        assert!(matches!(
+            source_cell(&blotter_row(None, None, "external")),
+            SourceCell::Plain {
+                label: "External",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_risk_rejected_tab_never_keeps_a_broker_row() {
+        for status in [
+            "new", "accepted", "filled", "canceled", "rejected", "expired", "",
+        ] {
+            assert!(!BlotterTab::RiskRejected.keeps(status), "{status}");
+        }
+        // Two different facts, two different labels.
+        assert_ne!(
+            BlotterTab::Rejected.label(),
+            BlotterTab::RiskRejected.label()
+        );
+        assert_eq!(BlotterTab::Rejected.label(), "Broker rejected");
+        assert!(BlotterTab::ALL.contains(&BlotterTab::RiskRejected));
+    }
+
+    #[test]
+    fn a_rejection_names_its_strategy_never_bot_or_manual() {
+        assert_eq!(
+            rejection_origin_label(Some("mom-1"), Some(3)),
+            "Strategy · mom-1 v3"
+        );
+        assert_eq!(
+            rejection_origin_label(Some("mom-1"), None),
+            "Strategy · mom-1 (version unrecorded)"
+        );
+        assert_eq!(rejection_origin_label(None, Some(3)), "No strategy");
+    }
+
+    #[test]
+    fn a_rejection_shows_the_size_and_levels_it_asked_for() {
+        assert_eq!(rejection_size_cell(Some("0.0001"), None), "0.0001");
+        assert_eq!(rejection_size_cell(None, Some("25.00")), "$25.00 notional");
+        assert_eq!(rejection_size_cell(Some(""), Some("25")), "$25 notional");
+        assert_eq!(rejection_size_cell(None, None), "—");
+        assert_eq!(rejection_price_cell(Some("190.5"), None), "190.5");
+        assert_eq!(rejection_price_cell(None, Some("180")), "stop 180");
+        assert_eq!(
+            rejection_price_cell(Some("181"), Some("180")),
+            "stop 180 · limit 181"
+        );
+        assert_eq!(rejection_price_cell(None, None), "—");
+    }
 
     #[test]
     fn a_disarmed_deployment_replaces_the_ticket_with_an_explanation() {
@@ -2173,7 +3098,7 @@ fn IdeaLoadPanel(
                                 }
                             }
                             button {
-                                class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50",
+                                class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                                 disabled: shares_ok.is_none(),
                                 onclick: move |_| {
                                     let draft = load::seed_draft(&fill_idea, &fill_levels, &fill_choices, shares_ok);

@@ -50,9 +50,10 @@ configMapGenerator:
       # No vendor connection at all. `live-readiness` asserts that NO ALPACA_*
       # credentials are reachable in a job on this host, so `live_paper` (what
       # `devbox` uses) would name a feed this host is specifically not
-      # permitted to authenticate against. Nothing in Rust reads DATA_SOURCE —
-      # it is a descriptive label — so this states the posture rather than
-      # selecting a code path.
+      # permitted to authenticate against. feed-handlers reads DATA_SOURCE
+      # (BACKLOG F-15): under `none` it opens no Alpaca market-data socket even
+      # if credentials appeared, and CI requires CRYPTO_VENUES to stay unset
+      # here, so the label and the behaviour agree.
       - DATA_SOURCE=none
       # Deliberately NOT set: CRYPTO_VENUES. Enabling an outbound vendor socket
       # is a per-environment decision (see `local`), and a host meant to be

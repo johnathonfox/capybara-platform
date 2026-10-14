@@ -1653,8 +1653,12 @@ mod crypto_tests {
         );
     }
 
-    /// A SHORT crypto entry inverts the stop, and the level must survive into
-    /// the metadata unchanged — core-api derives the protective BUY from it.
+    /// A SHORT crypto entry inverts the stop, and the level survives into the
+    /// metadata unchanged. This pins the BODY bot-runtime builds, not an
+    /// accepted order: crypto cannot be short, and core-api refuses
+    /// `protective_stop_px` on any crypto sell with a 400 (F-18), so this
+    /// entry never reaches the broker. agent-runner (#101) keeps crypto
+    /// short specs from being authored in the first place.
     #[test]
     fn a_short_crypto_entry_carries_the_inverted_stop() {
         let intent = Intent::Enter {

@@ -21,9 +21,18 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
-| `F-15` | **An Alpaca account gets 2 concurrent market-data connections** (measured 2026-09-30: a third gets `406 connection limit exceeded`). `feed-handlers` is deployed in all five overlays, and PR #170 spent the second slot by moving `local` to SIP, so `local` + `devbox` now hold both. A third live environment does not fail loudly — Alpaca refuses the NEWCOMER and leaves the incumbent untouched, so the only symptom is a feed that is silently empty. Compounding it: `DATA_SOURCE` is set in every overlay and **nothing in Rust reads it**, so `local` declares `replay` while holding a live SIP socket. Design, with the decision and the rejected alternatives: `docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`. | Arm a vendor socket in a third environment, or read `DATA_SOURCE` and believe it. |
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 | `F-17` | **FIXED 2026-10-01** (PR #173) — `t_window!()`/`b_window!()` bound `t.ts_event` and `b.ts_open` from Rust-computed `$3`/`$4`, so both hypertables get chunk exclusion. Measured on the same cluster: **WAL 309 MB/s → 2 MB/s**, device **508 → 37.5 MiB/s**, `md_trades` dead tuples **237M rising → 0**. Two near-misses are recorded in the code: mirroring `window!()` with `date_trunc` excludes nothing (it is STABLE, not IMMUTABLE, so Postgres cannot fold it), and fixing only `md_trades` moves the churn to `md_bars_1m`'s 164 chunks. Guarded by `every_md_trades_statement_excludes_chunks_outside_the_window`, a test about the PLAN — the correctness suite passes with and without the predicates. ~~**The corrections UPDATE rewrites a 41 GB hypertable continuously to touch at most 7 rows.**~~ `consolidator`'s `MARK_AMENDED` / `MARK_SUPERSEDED` (`services/consolidator/src/corrections.rs:112,121`) bound the window on the **corrections** side (`c.ts_event >= $1 …`) and reach `md_trades` only through the join `t.ts_event = c.ts_event`. TimescaleDB cannot exclude chunks from a join condition, so `EXPLAIN` plans **64 chunk nodes** — `Update on` every one of the 32 chunks, **30 of them compressed**, cost 6,553,984 — against a `md_trade_corrections` table holding **7 rows**. Measured consequence: **182,103,219 dead tuples vs 433 live** and growing, ten autovacuum workers unable to keep up, 309 MB/s of WAL, and a full checkpoint every 2.2 s. This is the source of the 1,975 GiB/day that made the machine unusable; the btrfs-CoW and `max_wal_size` fixes applied 2026-10-01 removed two *multipliers*, not the cause. Evidence: `docs/verification/2026-10-01-write-amplification-root-cause.md`. **The fix is small and the correct pattern is already in the same file** — `corrections.rs:99` bounds `t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute'`; these two statements just omit it. Needs a test that asserts chunk exclusion (count plan nodes), because a missing predicate is invisible to a correctness test — the UPDATE returns the right answer either way. | Run the stack for an hour and read `sum(n_dead_tup)` over `_hyper_1_%`, or `EXPLAIN` the statement and count `Update on` nodes. |
+| `F-18` | **FIXED in code 2026-10-08 (`ce4226e` + review fixes); verified on paper 2026-10-12** (`docs/verification/2026-10-12-f18-core-api-refusals.md`) — the PR #217 ticket run cannot reach these paths (the ticket refuses all of them first), so they are verified by direct `POST /orders` calls listed in PLAN.md's UI-review live-paper item. core-api now refuses each shape itself: `submit::http::protective_stop_refusal` answers 400 for `protective_stop_px` on a crypto sell, on the wrong side of a known entry (a `stop_limit` judged against the tighter of trigger and limit), or non-positive (at the boundary, because that field stays out of risk evaluation by design); `risk::validate` refuses an advanced `order_class` (bracket/oto/oco/otoco; never `simple`) on crypto as `crypto_order_class` and on a fractional or notional size as `fractional_order_class`; and the fill trigger (`protect_filled`) no longer places a protective order whose side faces the broker position (`plan::opposite_side`, shared with the sweep). Original entry: **core-api trusts the manual ticket's protection shape** (found by the PR #217 review, 2026-10-08; the web-ui now refuses (1) on crypto and (2) and (3) everywhere, the server refuses none). (1) `protective_stop_px` on a **sell** is accepted and recorded as a post-fill row; the fill trigger protects it as a short entry and places a **BUY** (`submit/protect/plan.rs::plan`), sized by `abs(qty_available)` without checking which way the broker position faces (`protect/mod.rs::protect_filled`). On a crypto sell, which always reduces a long, that rebuys what was just sold (a market BUY when the level is inside the through-band). On an equity the BUY carries `BuyToClose`, so it protects a genuine short and the broker refuses it when the sell only trims a long (a Failed protection row and a false unprotected alarm, not a rebuy). The sweep's opposite-side retire check (`sweep_verdict`) is never reached on this path. (2) `order_class` `bracket`/`oto` on a notional or fractional size passes `risk/validate.rs` and comes back from Alpaca as a 502 "nothing placed" (measured: `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`), so the ticket offers a same-key retry that can never succeed. (3) A post-fill level on the wrong side of a known entry is only parsed at submit, then answered after the fill by a market close (`through_action`). Before PR #217 no manual order could carry `protective_stop_px` (`risk/request.rs`: "`None` for every manual order"), so (1) and (3) were bot-only and bots derive the level from spec geometry. Fix: refuse each in `risk/validate.rs` as a violation, and make `protect_filled` refuse a protective order whose side would add to the broker position. Order-path change: needs its own live paper run. | Send `side: sell` with `protective_stop_px` for a crypto instrument straight to `POST /orders`. |
+| `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
+| `F-21` | **FIXED on the paper host 2026-10-09** (`94c083f`, `df860e8`; `docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`). The `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill --equities --resume --days 1095` and then `gap-stats`, weeknights at 20:40 ET. It ships in the consolidator image. Base keeps it suspended; the devbox overlay enables it, and the deploy starts its first run. That first run loaded 3,114,773 SIP minutes and wrote 5 of 5 equities with 751 gaps each. core-api logged `risk dependencies healthy again` at 01:40Z. Still open: livebox enables it at promotion (it needs its own data keys); synthetic `SYM.US` equities stay unchecked by design; bot market entries were not limited until `F-22` (fixed in code 2026-10-10, its paper run owed). Original entry: **Nothing schedules `tools/gap-stats` in-cluster, so the overnight-gap check decays to Unknown everywhere.** The statistics are only as fresh as the last manual run; past `GAP_MAX_AGE` (30 days) every equity reads `stale`, the gate fails open (allows) and bots' equity entries are no longer gap-limited. Visible now: `/capabilities.risk_degraded` reports `gap_stats_stale`, and the trading screen's gap strip and Overnight gap column (gap #20 part 1) say which instruments are unchecked. Also unchecked: synthetic `SYM.US` equities (DECISIONS 20), which the stats job never computes (human-only orders, always allowed with a warning). Fix: a CronJob in `deploy/k8s/base` running `tools/gap-stats` nightly against the marketdata DB (the devbox and livebox overlays). | `GET /risk/overnight-gap/stats` on the devbox: `summary.known` against the registry's equity count. |
+| `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
+| `F-27` | **A limit order's gap verdict prices the whole resulting position at the order's limit.** *(The size cap's version of this for sells, a sell limit below the market sized at its limit, is fixed as `F-32`; a converted extended entry can no longer carry a stub-derived limit to the gate, `F-31`; the gate's limit preference itself is unchanged.)* `gap_gate::gap_price` prefers the limit (`F-11`'s rule, kept by `F-22`), and `overnight_gap::evaluate` multiplies the resulting net position by that one price, so shares already held are valued at the new order's limit, not the market. A buy limit far below the market under-states the risk of what is held (holding 100 SOXL at 106 and adding 10 at a limit of 50 is judged as 110 × 50); a sell limit far above it over-states it. bot-runtime sends market entries (`sink.rs`) and an extended-session conversion is limited near the touch, so the reach today is a service caller's deep limit beside a held position (the MCP server forwards orders with the service token); an operator's order is only warned. Found by the `F-22` design (2026-10-10). Fix: price the held part at the market (the gate's quote or bar) and only the order's own quantity at its limit, or take the larger of the two. | A service-principal buy limit far under the bid while SOXL is held: the worst case uses the limit for every share. |
+| `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
+| `F-34` | **A close's extended-hours limit can be priced from a stale quote, and an operator's unpriced Close leaves no row, only a log line and a counter.** (1) `extended_touch` (`submit/http.rs`) takes `quote_cache::freshest(rest, cached)`, the later of the REST touch and the cache's, with no bound on its age, and nothing downstream bounds it either: a close is reduce-only, so `risk::validate` skips the freshness gate for it (`is_reduce_only_close`), and outside the regular session the gate is skipped for every order anyway (`ctx.market_open`). The REST read answers the last quote whenever it was made, so on a quiet after-hours book, or with a cache nothing is writing, the limit is priced 15 bps through a level the market may have left long ago: a sell rests unfilled once the bid has fallen below it, and once the bid has risen it is a looser limit than the 15 bps intended, free to sweep a thin book that much further down. The converted extended entry (`route_entry_to_extended_session`) reads the same touch. Pre-existing: the extended close priced from this touch before 2026-10-12. Fix: bound the touch's age in `extended_touch` (its own env, like `max_quote_age_ns`) and treat an older touch as `no_quote`, which refuses an operator's close and queues a service principal's as a market order for the open. (2) `close_unpriced` answers before `write_ahead`, so it writes no `order_submissions` or `order_rejections` row: it is a WARN line and `close_refused_total{reason}`, and the blotter's Rejected tab does not list it (its "Not listed" note says so, as does `submit/rejections.rs`). The operator reads the reason in the Close row when it happens; afterwards no stored record shows it was refused. Found by the review of `177f273` (2026-10-12). | (1) An extended-session Close, or a bot's extended exit or entry, while the freshest touch available is old: a thin after-hours book, or a stopped quote cache. (2) Any operator Close refused `close_unpriced`. |
+| `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
+| `SB-2` | **A brief can ask for shorts on an equity the broker will not short.** `long_only` defaults true and crypto forces it, but an operator who unticks it on SOXL (Alpaca `shortable: false`) can get a short spec that core-api's gate approves and the pre-trade gate then refuses on every live entry. The registry has no shortable field; equity shortability is per asset and can change at the broker. Fix (S17 C10, optional): read Alpaca's asset `shortable` at create (a paced core-api call) and force long only with reason `not_shortable`. | Untick Long only on a SOXL brief. |
+| `SB-3` | **The brief worker and the idea committee share their model ids.** `ANTHROPIC_MODEL_FRONTIER/CHEAP` are read unscoped by the Anthropic provider, so both workers on a host run the same two models; only provider, liveness, prices and token floors are scoped (`BRIEF_LLM_*`, `IDEA_LLM_*`). Fix: scope the model keys like the rest when a worker needs its own. | Try to run briefs on a different frontier model than the committee. |
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -571,6 +580,395 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-23` — FIXED 2026-10-14, verified on paper — a partial fill that was then cancelled was left out of realized P&L
+
+**Fixed** (`6201335`), as the entry proposed. `leaderboard::fetch_fills` reads every order that moved shares (`filled_qty > 0` with a fill price), whatever its final status, so a cancel-after-partial or an expiry-after-partial is in the FIFO book. Its time is when it filled, not when it was cancelled: a `FILLED` row's own `ts_ns` (its last event is its fill), any other row's newest `fill` / `partial_fill` event in `oms_order_events`, falling back to the row's time only when no fill event was recorded. The adjustments join uses the same time. That feeds the leaderboard (`W_PNL`), a strategy's per-version figures (gap #34) and the account P&L breakdown, which all read `fetch_fills`; the leaderboard ranking can move where such orders exist. What is still not countable is named instead: `/strategies/{id}/pnl` returns `filled_orders_not_counted` (an order with shares filled but no fill price or no side; it replaces `partial_fill_orders_not_counted`), and the strategy page says how many. Tests: `strategy_pnl_db_it::a_cancel_after_a_partial_fill_is_counted_at_its_fill_time`. A v1 buy of 0.5 at 100 partly fills at t=100 and is cancelled at t=300, around an untagged sell of 0.5 at 110 at t=200: v1 is credited +5. A second instrument with no fill event falls back to the row's time and still matches. A fill with no fill price is counted as uncountable. The test fails with the old `FILLED`-only filter, with the cancel time, and with no fallback. On paper (`docs/verification/2026-10-14-f23-cancel-after-partial.md`): a strategy-tagged buy of 5 AAPL filled 4 at 344.5 and was cancelled, then closed untagged at 344.44, and `/strategies/{id}/pnl` credited version 1 exactly the broker's −0.24.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-23` | **A partly filled order that is then cancelled or expires is left out of every realized figure.** `leaderboard::fetch_fills` reads `oms_orders` rows with `status = FILLED` only. A cancel-after-partial (`CANCELED` or `EXPIRED` with `filled_qty > 0`) moved shares at the broker that the FIFO book never sees. The damage is not limited to that order. The platform still trades the position those fills made (`submit::db::net_position` sums every status), so the matching open or close IS counted and FIFO-matches some other lot on the instrument. Later trades by any version or strategy there can be credited to the wrong opener, or to none, and a version can show no closed trades when it had some (S14 review, 2026-10-09). It feeds the leaderboard (`W_PNL`), a strategy's per-version figures (gap #34) and the account P&L breakdown (`account_pnl::fetch`). A naive fix (any status with `filled_qty > 0`) would misorder the book: `oms_orders.ts_ns` is overwritten by every event (`oms/state.rs`, `next.ts_ns = u.ts_event_ns`), so a cancelled row carries the cancel time, not its fill time. Until then `GET /strategies/{id}/pnl` counts such orders account-wide (`partial_fill_orders_not_counted`), and the strategy page says how many. Found by the S14 design check (2026-10-09). Fix: include them, ordered by the last fill event's time from `oms_order_events`. It moves the leaderboard ranking and needs a live cancel-after-partial on paper. Until then, `/pnl` could also name the instruments those orders are on, so a strategy page can say whether it is affected. | A limit order that fills in part and is then cancelled: the fill is in the broker's activities and absent from `/leaderboard`. |
+
+## `F-25` — FIXED in code 2026-10-14 — live SIP bars were not Alpaca's bars
+
+**Fixed**, all three parts, and the paper host's trade stream is SIP (`ALPACA_DATA_FEED=sip` in the devbox overlay).
+1. **Sale conditions.** `Trade` carries Alpaca's conditions (`c`) and tape (`z`), additively (`market.proto` fields 9 and 10; stream and REST normalizers both fill them). `marketdata::eligibility` is Alpaca's own minute-bar table, read 2026-10-14 from its market-data FAQ ("How are bars aggregated?"): per condition and tape, whether a print may move the bar's prices and whether it adds to volume and trade count; several conditions take the strictest rule, an unlisted one restricts nothing. The aggregator applies it: an odd lot (`I`), average-price, out-of-sequence or derivatively priced print adds volume and moves no price; an official open or close (`Q`, `M`, `9`) adds nothing; a minute with no price-setting print, or no volume, has no bar. md_trades stores the conditions and both flags (migration 0005), and a correction re-derives a bar by the same rules (a NULL flag is a row from before 0005, read as eligible, so older bars re-derive as they were built). A correction's replacement keeps the original's conditions: `TradeCorrection` does not carry Alpaca's restated `cc` yet.
+2. **Rolling deploys.** Each open bar remembers the `(exchange, seq)` of every identified print it folded and refuses a repeat (`AggError::Duplicate`, counted as `consolidator_trades_duplicate_total`); `seq` 0 means no id and is never deduped. A minute closed without a bar releases the restart checkpoint like an emitted one.
+3. **`backfill --resume`** anchors on backfill-written rows (`emitted_trade_count IS NULL`), so live SIP bars under the same source cannot hide a missed night.
+
+Also: the feeds panel words a stored but unarmed group (the retired IEX rows after the switch) as "not armed in this deployment", never "stalled". The golden replay's expected bars were regenerated from the unchanged capture: 109 of its 289 prints are odd lots, and four bars' prices moved. Tests: the eligibility table row by row plus Alpaca's worked example and a proptest (adding a condition never widens); aggregator units (eligibility, no-bar minutes, duplicates, a minute's first print deduped); checkpoint; trade rows; `corrections_it` (re-derivation by the rules, the backing count, a bar left with volume-only prints dropped), each failing with its filter removed; backfill's resume query against Postgres, failing without the new predicate. Live comparison on the paper host: PLAN's `F-25` block.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-25` | **Live SIP bars are not Alpaca's bars, which blocks moving the paper host's trade stream to SIP.** Found by the S18b deploy review (2026-10-09); the operator chose "quotes only for now". Three parts. (1) Sale conditions: the normalizer drops Alpaca's trade conditions (`AlpacaTrade` has no `c`; `crates/marketdata/src/alpaca.rs`), and `Aggregator::observe` (`crates/marketdata/src/bars.rs`) folds every print. SIP carries off-exchange and late prints that Alpaca's own minute bars exclude (average price W/B, derivatively priced 4, prior reference P, out of sequence Z/U, contingent 7/V, official open/close Q/M, odd lot I). Live-built bars are written first, and the nightly `backfill --resume` cannot replace them (`ON CONFLICT DO NOTHING`, same source 1), so gap-stats would read them instead of Alpaca's REST bars, and a 15:59 bar closing on an ineligible print moves that session's close. The local stack has streamed SIP this way since 2026-09-30. (2) Rolling deploys: feed-handlers' default RollingUpdate runs two pods for a few seconds, both produce the same prints, and the aggregator has no dedup, so that minute's bar double-counts volume and trade_count and its correction is skipped for good (`emitted_trade_count` above stored prints). (3) `backfill --resume` starts a day before the newest stored source-1 minute; with a live SIP writer under the same source, a night the job missed is never fetched, and gap-stats pairs the sessions either side of it as one "overnight" gap. Also: the market-data feeds panel words the retired IEX rows "stalled" for 4 days after a switch. Fix: carry conditions into `Trade` (additive) and apply the eligibility table in the aggregator; dedupe per open bar on (source, seq), or `strategy: Recreate` for feed-handlers; anchor `--resume` on backfill-written rows (`emitted_trade_count IS NULL`); neutral wording for stored-but-unexpected groups. Then set `ALPACA_DATA_FEED=sip` on devbox (the deploy probe and `check-trade-stream.sh` are ready). | Setting `ALPACA_DATA_FEED=sip` on the paper host today. |
+
+## `F-15` — FIXED 2026-10-14, checked on the paper host — `DATA_SOURCE` was set everywhere and read by nothing
+
+**Fixed** (slices 1 and 2 of the design; slice 3, capture distribution, stays open in the design doc). feed-handlers reads `DATA_SOURCE` once at boot (`config::DataSource`). Unset or anything but `live`, `live_paper`, `replay`, `golden_replay`, `none` stops the service. Under a label that is not live it opens no **Alpaca** market-data socket, whatever flags or credentials are present: the equities stream (and its REST backfill) and `ALPACA_CRYPTO_ENABLED`'s crypto trades are recorded on `/feeds` as disarmed with reason `data_source`, and the Feeds page says why. Two things are deliberately not gated. The broker order-update stream is the order path, not market data. The public crypto venues hold no Alpaca slot, and the design leaves them to `CRYPTO_VENUES`. An Alpaca `406 connection limit exceeded` is now an ERROR naming this entry and counted (`feed_connection_limit_refused_total`) instead of one more reconnect warning. CI (`scripts/check_overlay_policy.py`, unit-tested by `scripts/test_check_overlay_policy.py`): every overlay has a valid label, each live label is held by one overlay at most, and a `none` overlay sets no `CRYPTO_VENUES`.
+
+**Checked on the paper host** (`docs/verification/2026-10-14-f15-data-source.md`): under `live_paper` the equity stream is armed on SIP and subscribed, nothing is disarmed by `DATA_SOURCE`, and no 406 was counted. The refusing half is proven offline: no running environment carries a non-live label with credentials.
+
+**What changes for `local`.** It declares `replay`, so it no longer holds a live SIP socket: the account's live slot is `devbox`'s (`live_paper`), per the operator's 2026-09-30 decision. Its broker stream and public crypto venues still connect. Nothing replays into it yet; that is slice 3.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-15` | **An Alpaca account gets 2 concurrent market-data connections** (measured 2026-09-30: a third gets `406 connection limit exceeded`). `feed-handlers` is deployed in all five overlays, and PR #170 spent the second slot by moving `local` to SIP, so `local` + `devbox` now hold both. A third live environment does not fail loudly — Alpaca refuses the NEWCOMER and leaves the incumbent untouched, so the only symptom is a feed that is silently empty. Compounding it: `DATA_SOURCE` is set in every overlay and **nothing in Rust reads it**, so `local` declares `replay` while holding a live SIP socket. Design, with the decision and the rejected alternatives: `docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`. | Arm a vendor socket in a third environment, or read `DATA_SOURCE` and believe it. |
+
+## `F-33` — FIXED 2026-10-14, verified on paper — a stub-sided quote closed a protected position at market
+
+**Fixed** (`dbc0f25`), as the entry proposed. `plan::ThroughBand` gains `max_spread_bps` (`PROTECTIVE_MAX_SPREAD_BPS`, default 500, clamped to 1–2,000 by `F-31`'s `close::clamp_max_spread`, so no setting can switch it off). `stop_marketability` returns `Unchecked(WideQuote)` for a touch wider than that (`close::touch_spread_bps`): the stop is placed as for a missing or stale quote and counted (`protective_stop_marketability_unchecked_total{reason="wide_quote"}`). Its own setting rather than `CLOSE_EXTENDED_MAX_SPREAD_BPS`: the two bounds guard different actions. Tests: units on the captured IEX stub frame and its short mirror, a wide real book judged up to and including 500 bps and not past it, the band proptest requiring a too-wide touch to be `WideQuote`; `protect_sweep_it` (the stub in the regular session places a stop for a long and a short instead of a market close; without the bound it sends the close). **Verified on paper** (`docs/verification/2026-10-14-f33-stub-quote-protective-close.md`): a stub cannot be produced on the SIP feed, so the run proves real books are still judged — a post-fill stop under the bid placed as a stop with nothing unchecked, and one over the ask judged through and closed by the protective path, as before.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-33` | **A stub side makes a protective stop read as through the market, and the sweep closes the position at market.** `protect::plan::stop_marketability` (`submit/protect/plan.rs`) asks only that both sides be positive, uncrossed and fresh; the through band it then applies is `max(PROTECTIVE_THROUGH_BAND_SPREAD_MULT × (ask − bid), pct × reference)`, and a stub widens the spread term with it. On the captured IEX frame (`0.01` / `335.99`) a long's sell stop at 330 reads as through by 329.99 against a band of 3 × 335.98 = 1,007.94, so it is within the band; `through_action` returns `Close` for an equity in the regular session, and the sweep sends a market close in place of the stop. A short's buy stop under a stub ask is the mirror. Out of the regular session an equity is deferred, so nothing is sent. The spread multiplier exists to tolerate a wide but real book; nothing bounds how wide a book may be and still count as one, the hole `F-31` closed for extended limits. Reached only when the sweep's touch (REST or the quote cache, `quote_cache::freshest`) is an IEX read with a stub side during the regular session (see `F-30` for when an IEX read happens); devbox pins SIP. Found by the `F-31` review (2026-10-12). Fix: treat a touch wider than a bound (`F-31`'s `touch_spread_bps`, its own env) as `Unchecked(UnusableQuote)`, so the stop is placed as before and the gap is counted, rather than closing on it. | A long protected by a sell stop near the market while the sweep's equity quote is an IEX read with a `0.01` bid, in regular hours. |
+
+## `F-28` — FIXED 2026-10-14, verified on paper — a reducing order was refused by the gap gate
+
+**Fixed** (`8652eb7`). Policy taken: allow, and count, an order that REDUCES the position. `submit::gap_gate::reduces` says whether it does: the position ends smaller, on the same side or flat. A flip is not a reduction, even to a smaller position: it opens the other side, priced on the other tail, and stays judged like any entry; nor is an order from flat. The verdict carries it, computed from the ledger position the gate already reads. `place` allows a reducing `Breach` from every principal, logs a WARN, and counts `overnight_gap_breach_allowed_total{reason="reduces_position"}`; a non-reducing breach is refused or warned exactly as before. The verdict itself is unchanged: it is about the remainder, which can still breach. Tests: units and a proptest for `reduces`; `gap_gate_it` (an over-budget long of 150: a bot's trim placed and counted, a buy of 1 and a flip to a 140 short refused, the operator's trim counted), each failing with its guard removed. **Verified on paper** (`docs/verification/2026-10-14-f28-reducing-orders.md`): with 404.67 SOXL over budget on `dba74bd`, a service market sell of 5 got 422; on `8652eb7`, with 405.12 over budget, the same sell was placed and filled, counted and warned, while a buy of 1 was still refused. Noted there: the refusal text names the order's quantity beside the resulting position's risk.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-28` | **A reducing order can breach the gap budget, and a service caller's is refused.** `overnight_gap::evaluate` judges the position the order leaves behind, so a sell that trims an over-budget long to a smaller over-budget long is a `Breach`, and `place` refuses it from a service principal (or no principal) like an entry. Its doc said "a reducing order can never breach" until `F-22` corrected the doc; the behaviour is unchanged, but since `F-22` a MARKET reduce is priced (it used to read Unknown and pass), so it now meets the refusal too. bot-runtime's exits go through `POST /positions/{id}/close`, which the gate does not run on; the reach is a partial reduce through `POST /orders` with the service token, which the MCP server forwards verbatim. Refusing a reduction keeps the larger position, so this is a policy question, not only a defect. Found by the `F-22` design (2026-10-10). Fix: allow, and count, an order whose resulting position is no larger in magnitude than the current one; or decide to keep refusing and say so here. | A service-principal market SELL of part of an over-budget SOXL long through `POST /orders`: 422 `overnight_gap_exceeds_daily_kill`. |
+
+## `F-24` — FIXED 2026-10-14, verified on the paper host — raw market data was never deleted
+
+**Fixed** (`services/consolidator/src/retention.rs`): the consolidator applies a TimescaleDB retention policy to the RAW hypertables on every start, from `MD_RETENTION_TRADES_DAYS`, `MD_RETENTION_QUOTES_DAYS` and `MD_RETENTION_CRYPTO_MID_DAYS` (base ConfigMap: 30 each; `0` or unset keeps everything; a week or less is refused, because a correction or a Kafka replay must still find the original prints). It is idempotent (a matching policy is left alone, so a restart does not churn the job) and runs in its own task after the migrations, so a failure is retried without holding up ingest. **`md_bars_1m` has no retention and no knob:** the promotion gate, the agent-runner factory and brief worker, gap-stats and the backfill's `--resume` check all read 1095 days of bars, and a shorter retention would have the nightly backfill re-fetch three years only for retention to drop them again. The deploy now refuses to land on the paper host with under 5 GB free on `/` (warns under 15), and `devbox-diagnostics` prints each hypertable's size and its retention and compression jobs. This reverses the timescale-writer design's "no retention" line (`docs/superpowers/specs/2026-07-08-timescale-writer-design.md`), which deferred it until disk pressure appeared. Tests: units for the setting and its floor; `tests/retention_it.rs` in a throwaway TimescaleDB 2.17.2 database (a 60-day-old trade is dropped and a recent one kept, a 60-day-old bar kept; re-applying does not churn the job; a new interval replaces it; `0` removes it; a refused value changes nothing), each failing with its guard removed. **Verified on the paper host 2026-10-14** (`docs/verification/2026-10-14-f24-retention.md`): the consolidator logged the three policies at 30 days on its first start, Timescale lists three retention jobs, each already run successfully, and none on `md_bars_1m`; the baseline is bars 382 MB, trades 82 MB, quotes and crypto mids empty (no crypto venue is armed there), with 27G free on `/`. Market data is not what is filling this disk today; the retention matters once SIP streams into `md_trades` (`F-25`).
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-24` | **Market data is never deleted, and a SIP stream would multiply how fast it grows.** The consolidator's hypertables (`md_trades`, `md_quotes`, `md_bars_1m`, `md_crypto_mid`) have a compression policy after 7 days and no retention policy anywhere (`services/consolidator/migrations/0001_market_hypertables.sql`; no `add_retention_policy` or `drop_chunks` in services/, crates/ or tools/). The paper host streams IEX, which grows slowly. A SIP stream (every exchange's prints, 04:00-20:00 ET; see `F-25`) would grow it by roughly 0.4-3.3 GiB a day before compression, by in-repo measurements (low confidence; regular hours never measured). The paper host is also the CI runner and keeps the cargo cache on the same disk, which had 34 GB free on 2026-10-09 (devbox-diagnostics, `df`). Nothing alerts on free space there; only the live host's job checks it. Fix: a retention policy on `md_trades` (bars are what bots, gap-stats and the strip read; raw trades older than the backfill and correction windows have no reader), plus a free-disk check in `devbox-diagnostics` or the deploy. Needed before the paper host streams SIP. | The paper host's disk filling over weeks of SIP; Postgres then stops accepting writes, which stops the order path's ledger too. |
+
+## `F-31` — FIXED in code 2026-10-12 — an extended-hours limit was priced from a stub touch
+
+**Fixed** (`submit::close::extended_close_limit_px`): a touch wider than `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped to 1..2,000; the ceiling stays far under the stub's 9,999.7 so no setting can switch the bound off) of its higher side is not a usable touch, so no extended-hours limit is derived from it. The captured IEX frame (`0.01` / `335.99`) is about 10,000 bps wide and now prices nothing on either side, as does a stub ask or a crossed stub; real out-of-hours books on what this platform trades are a few to tens of bps wide. Both callers handle "no usable touch" without a stub-derived price: the Close route now refuses an operator's close, `422 close_unpriced` with nothing touched (operator choice 2026-10-12, PLAN "No unannounced market close"; it used to queue a market order for the next open), while a service principal's close still queues that market order, because bot-runtime does not retry a refused exit (a halt sends one exit per symbol, and the interpreter stops tracking a position it has exited), and an extended entry is left a market order, which `#90` refuses (`market_closed_for_entry`) when it carries a protective stop, as every bot-runtime entry does; a plain service market order without one queues for the next open like any out-of-hours market order. A touch so close to zero that the price rounds to 0.00 also prices nothing (it is rounded before the positivity check). So nothing reaches the broker at a stub-derived price, and the gap gate never sees one (its general limit preference is `F-27`). A refusal for width is logged at WARN with the touch and counted as `extended_limit_refused_total{reason="spread"}`. Tests: units and a proptest in `close.rs` (a price only from a touch within the bound, through the touch on the right side) and `market_data_golden` (the IEX frame prices nothing, the SIP frame prices 335.52 / 336.59), each failing with the bound removed, plus the ceiling refusing the stub at the highest setting. **Owed: its paper run** (PLAN, "No extended limit from a stub quote"); the stub itself cannot be forced on the SIP tape, so the live check shows normal books are unaffected.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-31` | **An extended-hours limit built from a quote with a stub side is sent at the stub.** `submit::close::extended_close_limit_px` prices an extended-session limit at `bid × (1 − 15 bps)` for a sell and `ask × (1 + 15 bps)` for a buy, and only asks that both sides be above zero. On the captured IEX frame (`0.01` bid, `335.99` ask) a sell gets a limit of about 0.01. Two paths use it: `route_entry_to_extended_session` converts an extended spec's market entry to that limit, and the size cap then judges it at the limit (the limit wins, `F-30` does not reach it), so a converted short-open is checked at 0.01 a share; and an extended-hours close is sent at that limit, which is reduce-only and uncapped but is in effect a market order into a thin book. The `F-22` overnight-gap gate prefers the limit too (`gap_gate::gap_price`), so a converted short-open's gap check is also judged at 0.01: both money gates were bypassed, not only the size cap. **Size-cap half closed by `F-32` (2026-10-11)**, whenever the size check's own quote read is two-sided: a sell's limit is now raised to the two-sided quote's higher side, so the converted entry above is sized at 335.99. Still open: the gap gate's half, and the order itself, which is still sent at the stub-derived limit. Reached only by an extended-hours spec or close on an equity quote read on IEX (see `F-30` for when that happens); devbox pins SIP. Found by the `F-30` design (2026-10-11). Fix needs a policy: refuse a quote whose spread exceeds a bound for these limits (fall back to the existing no-quote path), or price from the other side less a bound. | An extended spec's sell entry, or an extended close, on an IEX-read quote with a stub bid. |
+
+## `F-32` — FIXED in code 2026-10-11 — a sell limit below the market was sized at its limit
+
+**Fixed** (`risk::validate::reference_price`): a sell's limit is raised to the two-sided quote's higher side, `max(limit, max(bid, ask))`. A limit bounds what a buy pays, so buys keep their limit; a sell limit below the market fills at or above its limit, up to the market. A sell limit above the market is unchanged (the limit is the higher), and with no two-sided quote the limit stands alone as before, because refusing there would refuse every resting sell limit whenever the quote read fails. The same review found a pre-existing sibling, fixed with it: a stray `limit_price` on a `market` or `stop` order (not refused upstream, and forwarded to the broker) was taken as the price, so a market buy carrying `limit_price: 0.01` was sized at 0.01. Only a `limit` or `stop_limit` order's limit is a price now.
+
+What changes outcome: a sell limit or sell stop-limit (or `opg`/`cls` auction limit, which `marketability` also skips) below the quote's higher side whose `qty × market` is over the cap; a stop-limit sell is judged at the market even before its trigger, which is conservative. That includes reducing sells sent through `POST /orders`, such as an operator's protective sell stop-limit on a long; the Close button and flatten skip the size cap. A stub ask can make a sell limit above the real market read as over the cap: that fails closed, as `F-30` does for a market order on the same quote. It closes the size-cap half of `F-31` whenever the size check's own quote read is two-sided (the conversion and the check read the quote separately; if the second read is not two-sided, the limit stands). The gap gate still prefers the limit (`F-27`).
+
+Tests in `validate.rs`: the raise (a sell limit below the market, a deep sell limit after the close) and the stray limit price each fail with their fix removed; two more guard the raise's reach (a buy limit, and a sell limit with no two-sided quote, keep their limit); a proptest draws independent stop prices and quotes with a zero side. `market_data_golden`: a sell limit of 100 AAPL at 0.01 on the captured IEX frame, refused at 335.99. **Verified on paper 2026-10-12** (`docs/verification/2026-10-12-f30-size-cap-higher-side.md`): a sell stop-limit of 100 at a 1.00 limit was refused at "(100 at 340.04)".
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-32` | **A sell limit far below the market is sized at its limit while the market is closed.** `reference_price` prefers the limit, and a limit is the right bound for a buy (it pays at most its limit) but not for a sell: a sell limit below the market fills at or above the limit, up to the market. During the session `marketability` refuses such a plain limit as `marketable`; when the market is closed it is skipped (LESSONS §2), so a short-open sell of 1,000,000 AAPL at a limit of 0.01 is estimated at 10,000 and passes the 25,000 cap, then trades at the open. The `F-22` gap gate prices it at the limit too (`F-27`). Reached by a human or a service caller that types such a limit; bots send market orders. Found by the `F-30` review (2026-10-11). Fix: size a sell at `max(limit, the two-sided quote's higher side)` when a quote exists, which leaves a sell limit above the market at its limit. | A sell limit at 0.01 for a large quantity, sent after the close. |
+
+## `F-30` — FIXED in code 2026-10-11 — the size cap priced a market order at the quote mid
+
+**Fixed** (`risk::validate::reference_price`): the limit price; else, for a two-sided quote (both sides above zero), its higher side `max(bid, ask)`, raised to the stop price for a `stop` order; else the stop price; else no price, so `UnpricedSize` fails closed. A one-sided quote is no price, because its only side may itself be the stub: a `0.01` bid with no ask priced a buy of a million shares at 10,000 (found by the review of the first cut, which accepted one-sided quotes). Two more fail-opens in the same function went with it: a quote with both sides zero estimated 0 and passed as enforced, and a plain `stop` order was priced at the mid with its stop ignored. The `exceeds_notional` message now names the quantity and price it judged (`estimated notional 33599.00 (100 at 335.99) exceeds max 25000`).
+
+What changes outcome: on a two-sided quote, an order within half a spread of the cap (the mid moved to the higher side); a buy `stop` above the market, now judged at its stop; and a market or stop-less order on a quote that is not two-sided, now refused as `UnpricedSize`, because `SUBMIT_MAX_QTY` is unset in every overlay. That last includes a ticket market sell sent through `POST /orders`; the Close button and flatten skip the size cap and are unaffected, as are limit and notional orders. Nothing in the repo sizes orders up to `max_notional` today: bot-runtime sizes from the bar close at no more than 25% of equity (the schema's cap), which reaches the 25,000 default only at about $100k of equity (the paper account holds about $32k); DCA and the ticket's dollar mode send a notional; idea loads are limits.
+
+Tests: units and a proptest in `validate.rs` (the proptest draws zero sides 1 in 8 and checks both branches), each failing with the mid restored, and the not-two-sided test also failing with one-sided quotes accepted; `market_data_golden::the_size_cap_judges_each_frame_at_its_higher_side` on the captured IEX and SIP frames. **Verified on paper 2026-10-12** (`docs/verification/2026-10-12-f30-size-cap-higher-side.md`): a market buy of 80 AAPL was refused at "(80 at 340.04)", the ask. Adjacent holes filed as `F-31` and `F-32`.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-30` | **The risk engine sizes a market order at the quote's midpoint, so a quote with a stub side halves the notional it checks.** `risk::validate::reference_price` estimates an order with no limit at `(bid + ask) / 2`, and `size_limits` checks `max_notional` against that estimate. Nothing asks whether the quote is a market: any positive bid and ask pass. The deploy probe captured one that is not (2026-10-10, `fixtures/alpaca_latest_quote_aapl_iex.json`): IEX's own AAPL book after the close, a `0.01` bid on IEX against a `335.99` ask. Its mid is 168.00, so a market buy is checked at half its price and passes `max_notional` up to twice the cap. The `F-22` gap gate is not affected: it prices at the higher side. Not reached on the paper host today: `ALPACA_QUOTE_FEED=sip` there, and the account default also answers SIP (the probe's default and `sip` bodies are byte-identical). It is reached by any equity quote read on IEX. The likeliest way: `ALPACA_QUOTE_FEED` is unset on an account without a SIP subscription, whose default tape is IEX (Alpaca's market-data FAQ). Only the devbox overlay sets the pin; `livebox`, `prod`, `local` and `ci` leave it unset. Two other ways: `ALPACA_QUOTE_FEED=iex`, or the account default after a refused SIP pin. Thin SIP books can be wide too, which is unmeasured. Found by the probe-frame golden test (2026-10-10). Fix: estimate a market order at the higher side, `max(bid, ask)`, like the gate, for buys and sells alike. Pricing an order at the side it takes would make sells far worse: this frame's sell, a short-open included, would be checked at the 0.01 bid, about 33,600 times under. Also consider treating a quote whose spread exceeds a bound as no quote, so `UnpricedSize` fails closed. It is a risk-engine change, so it needs a proptest and a paper run. | A market buy of AAPL sized at about 1.9 × `max_notional` / ask, with the equity quote read from IEX after the close. |
+
+## `F-20` — FIXED 2026-10-10, verified on paper 2026-10-14 — a still-filling bracket's stop leg read as protection
+
+**Verified on paper 2026-10-14**
+(`docs/verification/2026-10-14-f20-dormant-bracket-legs.md`): beside a 2-share
+long with no stop and a resting bracket buy of 2 whose stop leg was `held`,
+the sweep logged the dormant-leg WARN (`active_qty` 0, `dormant_qty` 2),
+re-armed the long's stop for 2, and moved
+`protective_stop_dormant_leg_discounted_total` 0 -> 1; `GET
+/positions/protection` read `covered_qty` 0, then 2, never 4. A filled
+bracket's `held` stop counted as protection (`broker_holds`). The captured
+frames (`tests/fixtures/alpaca_orders_f20_*.json`, read by
+`tests/f20_frames_golden.rs`) settle what the entry below left open: an OTO
+is `order_class` `oto` on parent and leg, and every group shares
+`created_at`. They also carry a `group_id`/`group_role` per member, new since
+the July capture and unread by core-api: a sturdier pairing key, should
+`created_at` ever disagree within one read (it never has).
+
+**What was wrong.** Alpaca keeps a bracket or OTO entry's legs inactive until
+the parent fills completely, and the `status=all` list the sweep reads carries
+parents and legs as unlinked top-level orders. `plan::live_stops` counted every
+live stop-shaped order on the reducing side, so a resting entry's full-size
+stop leg read as covering the position: a settled row on the same symbol read
+`BrokerHolds` and was not re-armed, or was re-armed undersized. The display
+route (gap #1) already discounted dormant legs; the sweep did not.
+
+**One coverage definition, shared** (`plan::coverage`). Live reducing stops
+split into `active` and `dormant`, plus `pending_fill` (what a still-filling
+entry has already filled) and `unpaired_parents`. `covered_qty` returns the
+active quantity, which carries the fix into `protection_state`,
+`uncovered_qty` and `sweep_verdict` with no signature change, and
+`protection_view::classify` uses the same function (its own
+`dormant_leg_qty` is gone).
+- **Pairing.** Advanced orders (`order_class` `bracket`, `oto`, `otoco`) are
+  grouped by `created_at`: all four captured bracket groups in
+  `tests/fixtures/alpaca_orders.json` share one byte-identical value across
+  parent and legs. In a group with members on both sides, a live entry-side
+  parent makes every live reducing stop-shaped leg dormant, **whatever the
+  leg's own status**: Alpaca reads `held` both before and after a fill, and no
+  OTO frame has been captured. A filled or cancelled parent leaves its legs
+  active.
+- **Fallback.** Any other advanced order (no readable `created_at`, no mate on
+  the other side) keeps the display route's earlier bound: the held stop legs,
+  at most the live parents' quantity. The sweep warns and counts
+  `protective_stop_multileg_unpaired_total` when it applies.
+- **Arming.** The sweep arms `min(fill, qty_available, armable_qty)`, where
+  `armable_qty` is the uncovered quantity less `pending_fill`: the parent's
+  legs activate for its full quantity on completion, so arming those shares
+  too would leave more stop than position. A row held back only by that logs
+  "the rest is a still-filling bracket entry's" (the residual is `F-26`).
+  Protection is judged on active coverage only: a pending fill never reads as
+  protected.
+
+**By-id stops are credited, across read epochs; a short arms only on stops it
+can see.** A recorded stop missing from the symbol's page is looked up by id
+(`TradingClient::order_by_id`, the same single paced GET, now keeping the
+body), at most once per pass. A live recorded stop is coverage for EVERY row
+on its side, not only its owner's: judged without it, a SHORT row on a busy
+symbol armed beside it, past the position (a buy stop reserves no shares, so
+`qty_available` never stopped it). On a LONG, `qty_available` caps that arm:
+a resting sell stop reserves its shares. `sweep_instrument` therefore:
+- appends a stop found live to the epoch's read, so the rows after it in that
+  epoch count it;
+- carries into each NEW epoch's read every recorded stop of the group the
+  pass has seen live: found by id, or listed live on an earlier epoch's page
+  (`begin_epoch`, no paced call). The re-read page can miss either: the first
+  is off it already, and the second falls off when newer orders push it past
+  the newest 500. Before this a row judged after an epoch boundary armed
+  beside them: on paper each lookup is a ~300ms paced call against a 500ms
+  budget, so a busy symbol's lookups span epochs. The merge is by id
+  (`plan::with_found_live`): a stop the new page lists is taken from the page
+  and never counted twice;
+- on a SHORT, before a row without a live stop of its own is decided (the
+  only kind that can arm), looks up every remaining row's off-page stop
+  (`next_lookup`). Before this the newest row, which runs first (#162), was
+  judged before an older superseded row's lookup had found that row's stop;
+- on a SHORT, refuses to arm while any other settled row on its side has a
+  recorded stop the pass could not resolve: its by-id lookup failed (a 5xx,
+  a 429, a timeout), whether that row was decided before or is still to run,
+  or (defensively) a remaining row's stop is neither listed nor looked up
+  (`unresolved_stop`). That stop may be live. The row is a loud `Failed`
+  (WARN, `protective_stop_failures_total`), keeps wanting a stop, and the next
+  pass looks again;
+- on a LONG, looks up only a row's own recorded stop, as before `F-20`.
+  Resolving the others' first would only delay a new fill's stop, and under
+  lock contention past the pass: a Close taking the lock between epochs ends
+  the group before the new fill is reached;
+- decides a row whose own stop is live without checking the budget first: the
+  decision makes no broker call (`BrokerHolds`, or a ledger-only retirement),
+  so ending the epoch there would only pay another read pair.
+
+So, within the rows of one pass's window: a short row never arms beside a
+recorded stop of the group the pass has seen live (listed on any of its pages,
+or found by id), and arms nothing while another row's recorded stop on its
+side is known only by a by-id lookup that failed this pass; a long row arms
+at most `qty_available`, as before. Live stops nobody recorded, and recorded stops of rows outside the
+window, are judged from the page alone.
+
+Each lookup is a step of its own, checked against `SWEEP_LOCK_EPOCH_MS` before
+it starts exactly as a row's decision is, so the panic-wait arithmetic in
+`DEFAULT_SWEEP_LOCK_EPOCH_MS` holds (about 2000ms of the 3000ms wait at worst;
+before, a row's own lookup ran inside the row, 2300ms). The one decision taken
+without that check makes no broker call. No id is looked up twice in a pass,
+and every id looked up is a recorded stop of the group that the read missed.
+A carried stop may have died since it was seen: at worst a row under-arms for
+one pass, and the next pass's read and lookups correct it.
+
+`report_uncovered` judges the final epoch's read, which by then holds every
+stop carried or found live, so it credits them with no paced call of its own.
+It labels its counter `reason=entry_still_filling|no_row_can_arm`, its WARN
+carrying `dormant_qty` and `pending_fill`. A discount that turns Protected
+into Unprotected warns and counts
+`protective_stop_dormant_leg_discounted_total`.
+
+**Unchanged:** the `status=all` read (no `nested`), the verdict order,
+`protect_filled`, close, panic, flatten-all, the extended-hours expiry and
+reclaim, crypto (it never carries an advanced `order_class`), and a wash-trade
+refusal of a re-armed stop stays a loud `Failed`.
+
+**Tests.** `plan.rs` units on the captured groups re-keyed in status, quantity,
+fill and symbol (the short cases mirror side and position intent: no short
+bracket has been captured) and a proptest, 1024 cases (active + dormant is
+every live stop; dormant within the live parents; whenever anything is
+armable, active + armable + dormant <= |pos| + Σ(parent qty - parent filled),
+i.e. no more stop than position once the live parents complete;
+order-independent). That bound fails if either `pending_fill` accumulation in
+`plan::coverage` (paired or unpaired) is dropped; the bound it replaced held
+for any `pending_fill` and could not.
+`protect_sweep_it`: a resting bracket no longer masks a dead recorded stop, a
+filled bracket's held leg still holds, the manual-reduce partial arms 1 not 2
+(long and short), a wash-trade 403 is `Failed`; the #162 proptest gains a
+resting or partial group. Each was checked to fail on the behaviour it guards
+against.
+
+The by-id credit, by mechanism, each test checked to fail with only that
+mechanism removed:
+- **in-epoch append:** `a_short_does_not_over_arm_beside_a_stop_found_off_the_page`
+  and `a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm`;
+- **resolved before a short row may arm:**
+  `a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm`
+  (short -2, the older superseded row owns the off-page live stop, the newest
+  row has none or one found dead). Without the lookups it no longer
+  over-arms: the defensive half of `unresolved_stop` fails the stopless row
+  instead, and the test fails on that `Failed`;
+- **stops found by id, carried across epochs:**
+  `a_short_does_not_over_arm_after_an_epoch_boundary_beside_off_page_stops`
+  (short -3 from four 1-share sells, three off-page live stops, the stopless
+  row judged on a re-read), `an_off_page_recorded_stop_is_credited_by_the_uncovered_report`
+  (two stops found in different epochs, the report judging the second read;
+  with a half-size control that IS reported), and the 30-stop
+  `a_bounded_emergency_waiter_gets_the_lock_during_a_long_slow_group`, which
+  asserts nothing uncovered;
+- **stops listed on an earlier page, carried across epochs:**
+  `a_short_does_not_over_arm_after_a_listed_stop_falls_off_the_page` (short -2
+  from three 1-share sells; the newest row's stop is listed on the first page
+  only, the stopless row is judged on a re-read; no placement, no lookup of
+  the carried stop). Its control keeps the stop on the page at short -3: the
+  stopless row arms exactly 1, and fails if a stop both listed and carried is
+  counted twice;
+- **a failed lookup on a short:**
+  `a_short_row_does_not_arm_while_another_row_s_stop_lookup_fails` (short -2;
+  the owner of a live off-page buy stop for 2, whose lookup answers 500, runs
+  after the stopless row, then before it: no placement, both rows `Failed`,
+  one lookup). Its long control (3 shares, 1 available) still arms the 1;
+- **a long row looks up only its own stop:**
+  `a_long_s_new_fill_arms_on_the_first_read_beside_older_off_page_stops`
+  (20 older rows' live stops off the page, 150ms per call, a Close contending
+  1s in: the new fill's stop is the third broker call, inside the first
+  epoch, ahead of the Close);
+- **no budget check before a decision that makes no broker call** (a row
+  whose own stop is live, or whose own lookup failed):
+  `a_covered_group_s_lookups_cost_no_extra_read_pair` (four rows, long and
+  short, each with a live stop off the page, 300ms per call: 2 read pairs and
+  4 lookups, the count at `f5f55c8`, where the same test passes; with the
+  check, 3 read pairs) and `a_failed_own_lookup_costs_no_extra_read_pair`.
+  A row whose own stop is dead may arm, so it keeps the check: when its
+  lookup is the group's last step past the budget, that costs one read pair.
+
+The 16-stop `no_sweep_broker_call_starts_while_a_contender_holds_the_lock`
+asserts nothing about the report: its group always ends on a busy lock, so the
+report never runs there.
+
+**If the paper capture disagrees.** Should a live group not share `created_at`,
+or an OTO leg carry another `order_class`, the pairing degrades to the
+fallback (the display route's behaviour before this fix) and the unpaired
+counter says so; reading with `nested=true` is then the follow-up.
+
+Original entry: **The protective sweep counts a dormant bracket stop leg as
+broker-held protection.** Alpaca keeps both legs of a bracket/OTO entry `held`
+until the parent fills completely, and the `status=all` list carries legs and
+parents as unlinked top-level orders. `plan::live_stops` counts any live
+(`held` included) stop-shaped order on the reducing side, so while a bracket
+entry is new or partially filled, its full-size leg reads as covering the
+position: `protection_state` returns `BrokerHolds` and a settled row on that
+instrument is not re-armed (a partial fill's shares have no active stop until
+the entry completes). `GET /positions/protection` (gap #1) discounts it
+(`protection_view::dormant_leg_qty`: the `held` multi-leg stops, at most the
+unfilled multi-leg parents' quantity); the sweep does not, because changing its
+predicate is an order-path change that needs its own paper run. Found by the
+gap #1 review (2026-10-08). Fix: apply the same discount in
+`plan::covered_qty`, or read with `nested=true` and count a leg only under a
+filled parent; the sweep's `report_uncovered` should also look a recorded stop
+up by id when the page misses it, as `sweep_instrument` does. Reached by:
+paper, a bracket BUY LIMIT on an equity that fills partly, then compare the
+sweep's `broker_holds` with the Stop column.
+
+## `F-22` — FIXED in code 2026-10-10 — the gap gate could not price a bot's market entry
+
+**The paper run is owed** (PLAN.md, "Dormant bracket legs and market-entry gap
+pricing"): this is an order-path change, and until it runs on the paper
+account the fix is code and tests only.
+
+**What was wrong.** `submit::http::overnight_gap_verdict` priced an order at its
+limit, else at the quote cache's mid (`lvc:quote:<id>`). Only the crypto venues
+write that key, and bot-runtime sends market entries, so every bot equity entry
+read `Unknown` and was allowed: `F-11`'s refusal held only for limit orders.
+
+**The gate now prices a market entry** (`submit::gap_gate`, pure, with its
+tests; `http::overnight_gap_gate`, its reads):
+- the order's limit, when above zero, wins as before; a converted
+  extended-session entry is priced at the limit it is sent with;
+- else the order path's own risk quote (`quote_view::risk_quote`) when it is
+  two-sided and current by `gap_check::bar_price_is_current` (the display
+  route's rule). The price is `max(bid, ask)`, never the mid, because the gap
+  loss grows with the price; a stop order is raised to its trigger;
+- else the newest stored 1m close (`quote_view::last_bar`) when current, under
+  `OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS` (default 500, read at use);
+- else `StalePrice` (a quote or bar existed but was old) or `NoPrice`.
+
+Crypto is `NotApplicable` before any read (it used to cost an account read),
+and an equity whose statistic is not Known stops there, with no account or
+quote read. The quote is read once: `build_market_context` reuses it
+(`PrefetchedQuote`), so a bot market entry with a Known statistic makes the
+same paced calls as before (account, quote, clock, place), and crypto or an
+equity without a Known statistic one fewer.
+
+**Policy kept (operator, 2026-10-10).** An entry the gate cannot price is
+allowed and counted by reason, as `F-11` decided. A dollar-sized DCA buy is
+not checked: it is `NoSize`, allowed and counted (`F-29`).
+
+**Order of checks in `place`.** Principal, `client_order_id` and idea; the
+extended-session conversion; the #90 out-of-hours refusal; the new pure
+`pre_submit_refusal` (an orphan `strategy_version`, an unusable
+`protective_stop_px`), which `submit_order_with` still runs for close and
+flatten; then the gate; then the write-ahead. A request that is already dead
+never reaches the gate's reads or counters.
+
+**Signals.** `overnight_gap_unknown{reason}` keeps `NoRow`, `TooFewSamples`
+and `Stale` byte for byte. `NoRow` now means only a missing statistics row: a
+failed statistics read is `MarketdataUnavailable`, and the other new reasons
+are `UnknownInstrument`, `LedgerUnavailable`, `NoSize`, `BadSize`,
+`AccountUnavailable`, `NoPrice` and `StalePrice`. New counters:
+`overnight_gap_priced_total{source=limit|quote|bar}` and
+`overnight_gap_refused_total{reason="Breach"}`. A bot's refusal keeps the
+`overnight_gap_exceeds_daily_kill:` prefix and adds "priced at P (source)"; an
+operator's breach is still a WARN, now with the price and its source.
+
+**Unchanged:** `evaluate` (its doc's "a reducing order can never breach" was
+false and is corrected: `F-28`), limit pricing (`F-27`), the stats and
+positions routes.
+
+**Tests.** `gap_gate` units (a limit wins and a zero limit is ignored; a current
+quote prices at its higher side, crossed too; a one-sided or stale quote falls
+to the bar; a Friday 16:00 quote is current on Saturday; a stale bar is
+`StalePrice` and nothing is `NoPrice`; a stop order is raised to its trigger;
+sizing by quantity, notional `NoSize`, malformed `BadSize`; the statistic's
+labels are the old bytes) and a proptest (a quote never prices below the mid).
+`tests/gap_gate_it.rs`, Postgres-gated, through the real handler: over budget
+at the ask (422, one quote and one account read, no write-ahead); within budget
+placed on one quote read; a failed quote priced from the bar; no quote and no
+bar counted `NoPrice` and then refused by the risk engine as `unpriced_size`;
+no statistic and crypto with no account read; a limit priced at its limit; an
+out-of-hours entry and the own-terms refusals answered before any read; a
+notional DCA buy placed and counted `NoSize`. All ten fail on the pre-`F-22`
+handler. `submit_http_it`'s malformed-id test now seeds a Known statistic,
+without which it passed whatever the order of the checks.
+
+**web-ui.** The Overnight gap column, the strip above it and the quote-cache
+banner no longer say a bot's market entry is not gap-limited. Losing the quote
+cache no longer switches the check off, so its banner is amber, not red.
+
+Original entry: **The overnight-gap gate cannot price a bot's equity market entry, so it never limits one.** `submit::http::overnight_gap_verdict` prices an order at its limit, else at the quote cache's mid (`lvc:quote:<id>`). Only the crypto venues produce `md.quotes.v1`, the gateway's only source for that key, and bot-runtime sends market entries (`sink.rs`), so every bot equity entry reads `Unknown` and is allowed: `F-11`'s refusal holds only for limit orders. The 2026-09-11 live check used a limit. Found by the gap #20 review (2026-10-08). The display route (`GET /risk/overnight-gap/positions`) prices from the newest stored 1m close instead and says so; the gate is unchanged (an order-path change: its own slice and paper run). Fix: price a market entry from the broker's latest trade or quote (one paced call, already on the order path) or the newest stored bar within a bound, and count `Unknown` by reason. Reached by: a bot market BUY of SOXL over the gap budget, in regular hours: placed, with `overnight_gap_unknown` incremented.
 
 ## `#168` — FIXED 2026-09-17 — a bot exit dropped the lock between its two calls
 
@@ -1281,7 +1679,7 @@ proposed as a fix at least once.
 |---|---|
 | `SUBMIT_MAX_QUOTE_AGE_NS` is 30s even though the quote cache now supplies sub-second quotes | Tightening it would reintroduce the original defect on the **fallback** path, which is REST-only and genuinely needs the generous bound — and that path is live exactly when the cache is down, the worst possible moment to start rejecting orders. |
 | `/api/{orders,positions,ledger_positions}` answer `500` on a disarmed deployment | `forward_get_json` already returns a clean `"<what> unavailable"`. The `500` is Dioxus's transport for an `Err` out of a `#[server]` fn, and `Err` is the correct representation of "could not read it". |
-| Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing. Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
+| Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing live (a finished gap-stats Job may name one; `assert_disarmed.py` skips finished Jobs). Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
 | The Dockerfile's `COPY . .` rebuilds every service on any file change | Real friction (~10 minute deploy cycles, the Rust toolchain re-downloaded per service) but a build-time cost, not a defect. Fixing it means restructuring the build context and dependency caching. |
 
 ### Closed 2026-08-12 — `O-1`, the NTP warnings

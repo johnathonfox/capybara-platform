@@ -23,6 +23,7 @@ use crate::context::next_earnings;
 use crate::core_api::{CandidateOut, CandidatesReq};
 use crate::filters;
 use crate::universe::{self, drop, Drops, Ranked};
+use contracts::idea_ops::degraded;
 
 /// How far back to look for a session (weekend + a holiday).
 const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
@@ -127,7 +128,7 @@ pub async fn run(
         Ok(m) => Some(m),
         Err(e) => {
             tracing::warn!(error = %e, "movers unavailable; scanning without the mover bonus");
-            drop(&mut drops, "movers_unavailable");
+            drop(&mut drops, degraded::MOVERS_UNAVAILABLE);
             None
         }
     };
@@ -156,7 +157,7 @@ pub async fn run(
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, "earnings calendar unavailable; blackout fails open");
-            drop(&mut drops, "earnings_calendar_unavailable");
+            drop(&mut drops, degraded::EARNINGS_CALENDAR_UNAVAILABLE);
         })
         .ok();
 
@@ -170,7 +171,7 @@ pub async fn run(
         .collect();
     let snapshots = snaps.snapshots(&window).await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "snapshots unavailable; spread filter fails open");
-        drop(&mut drops, "snapshots_unavailable");
+        drop(&mut drops, degraded::SNAPSHOTS_UNAVAILABLE);
         Vec::new()
     });
     let quotes: HashMap<&str, _> = snapshots

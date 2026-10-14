@@ -110,7 +110,10 @@ pub struct ReviewedOrder {
     pub geometry: Option<RecomputedGeometry>,
     /// `qty * entry`. `None` for a notional order or one with no entry price.
     pub estimated_notional: Option<Decimal>,
-    /// `risk_per_unit * qty`. `None` whenever `geometry` is.
+    /// Loss to the stop for the whole quantity: `risk_per_unit * qty` from
+    /// the bracket `geometry`, or, for a lone stop-only leg or post-fill stop
+    /// (no take-profit, so no geometry), from `single_stop_risk`. `None` when
+    /// the entry price, the stop or the quantity is unknown.
     pub max_loss: Option<Decimal>,
 }
 
@@ -119,9 +122,23 @@ pub struct ReviewedOrder {
 /// review panel that no rule derived is exactly the "stated number" this
 /// branch refuses to show.
 fn entry_price(request: &OrderRequest) -> Option<Decimal> {
-    let raw = match request.order_type.as_str() {
-        "limit" | "stop_limit" => request.limit_price.as_deref(),
-        "stop" => request.stop_price.as_deref(),
+    entry_price_of(
+        &request.order_type,
+        request.limit_price.as_deref(),
+        request.stop_price.as_deref(),
+    )
+}
+
+/// [`entry_price`]'s rule on its parts, so the ticket's suggested levels
+/// (`order::levels`) ask from the same price the review panel measures from.
+pub fn entry_price_of(
+    order_type: &str,
+    limit_price: Option<&str>,
+    stop_price: Option<&str>,
+) -> Option<Decimal> {
+    let raw = match order_type {
+        "limit" | "stop_limit" => limit_price,
+        "stop" => stop_price,
         _ => None,
     }?;
     parse_money(raw)
@@ -238,12 +255,34 @@ pub(crate) fn build_reviewed(
         },
         max_loss: match (geometry.as_ref(), qty) {
             (Some(g), Some(q)) => Some(max_loss(g.risk_per_unit, q)),
+            // A stop-only leg or a post-fill stop has no take-profit, so no
+            // bracket geometry, but the loss to the stop is still knowable
+            // when the entry price is (security review, 2026-10-08).
+            (None, Some(q)) => single_stop_risk(&request, entry).map(|r| max_loss(r, q)),
             _ => None,
         },
         geometry,
         asset_class,
         tif,
         request,
+    }
+}
+
+/// Per-unit loss from `entry` to a lone protective stop (a stop-only leg's
+/// `stop_loss`, or a post-fill `protective_stop_px`), signed like
+/// [`RecomputedGeometry::risk_per_unit`]: negative when the stop sits on the
+/// wrong side of the entry. `None` without a known entry or a parseable stop.
+pub(crate) fn single_stop_risk(request: &OrderRequest, entry: Option<Decimal>) -> Option<Decimal> {
+    let entry = entry?;
+    let stop = request
+        .stop_loss
+        .as_ref()
+        .map(|s| s.stop_price.as_str())
+        .or(request.protective_stop_px.as_deref())
+        .and_then(parse_money)?;
+    match OrderSide::from_wire(&request.side)? {
+        OrderSide::Buy => entry.checked_sub(stop),
+        OrderSide::Sell => stop.checked_sub(entry),
     }
 }
 
@@ -689,6 +728,8 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             bracket: true,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: "100".into(),
@@ -702,6 +743,31 @@ mod tests {
 
     fn reviewed() -> ReviewedOrder {
         review(&bracket_draft(), &instrument_choices()).expect("a valid draft")
+    }
+
+    #[test]
+    fn a_lone_stop_still_gets_a_recomputed_max_loss() {
+        // Security review, 2026-10-08: stop-only and post-fill have no
+        // take-profit, so the review used to show no risk at all.
+        let mut d = crate::order::ticket::OrderDraft::blank("AAPL.US");
+        d.order_type = "limit".into();
+        d.limit_price = "100".into();
+        d.size = "10".into();
+        d.post_fill_stop = true;
+        d.stop_loss_price = "95".into();
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert!(r.geometry.is_none());
+        assert_eq!(r.max_loss, Some(Decimal::from(50)));
+
+        d.post_fill_stop = false;
+        d.stop_only = true;
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert_eq!(r.max_loss, Some(Decimal::from(50)));
+
+        // A market entry has no price, so no number is invented.
+        d.order_type = "market".into();
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert_eq!(r.max_loss, None);
     }
 
     #[test]
@@ -767,14 +833,49 @@ mod tests {
     }
 
     #[test]
+    fn a_crypto_bracket_is_refused_at_review_not_at_the_broker() {
+        let mut draft = bracket_draft();
+        draft.instrument_id = "BTC-USD.X".into();
+        draft.size = "0.001".into();
+        assert!(review(&draft, &instrument_choices()).is_err());
+        draft.bracket = false;
+        draft.stop_only = true;
+        assert!(
+            review(&draft, &instrument_choices()).is_err(),
+            "oto is refused for crypto too"
+        );
+    }
+
+    #[test]
+    fn a_stop_only_equity_order_sends_one_oto_leg() {
+        let mut draft = bracket_draft();
+        draft.bracket = false;
+        draft.stop_only = true;
+        let r = review(&draft, &instrument_choices()).expect("valid");
+        assert_eq!(r.request.order_class, "oto");
+        assert!(r.request.take_profit.is_none());
+        assert!(r.request.stop_loss.is_some());
+        assert_eq!(r.request.protective_stop_px, None);
+    }
+
+    #[test]
     fn a_reviewed_crypto_order_carries_and_reports_the_gtc_coercion() {
         // Spec finding I4, end to end through the review snapshot.
         let mut draft = bracket_draft();
         draft.instrument_id = "BTC-USD.X".into();
         draft.size = "0.001".into();
         draft.requested_tif = "day".into();
+        // The broker refuses a bracket on crypto (gap #2); a post-fill stop
+        // is the protection crypto actually gets.
+        draft.bracket = false;
+        draft.post_fill_stop = true;
         let r = review(&draft, &instrument_choices()).expect("valid");
         assert_eq!(r.asset_class, AssetClass::Crypto);
+        assert_eq!(r.request.order_class, "");
+        assert_eq!(
+            r.request.protective_stop_px,
+            Some(draft.stop_loss_price.trim().to_string())
+        );
         assert_eq!(r.tif.effective, "gtc");
         assert_eq!(r.tif.coerced_from.as_deref(), Some("day"));
         assert_eq!(r.request.time_in_force, "gtc");

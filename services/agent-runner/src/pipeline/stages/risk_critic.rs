@@ -205,6 +205,7 @@ mod tests {
         async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
             self.seen.lock().unwrap().push(req.clone());
             Ok(CompletionResponse {
+                stop: llm::StopReason::Complete,
                 text: self.reply_text.clone(),
                 model: ModelId("test-model".to_string()),
                 usage: Usage {

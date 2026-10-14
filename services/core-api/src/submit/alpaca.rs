@@ -62,6 +62,138 @@ pub struct BrokerPosition {
     pub asset_class: Option<String>,
 }
 
+/// What the broker says one position is worth (gap #25), beside the
+/// [`BrokerPosition`] every order-path consumer reads. Kept apart so those
+/// consumers (panic, reconcile, protection) are untouched by it.
+///
+/// Every field is the broker's own figure at its own last price, `None` when
+/// the broker omits it. Nothing here is recomputed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrokerPositionValuation {
+    /// The broker's token: `long`, `short`, or a newer one.
+    pub side: Option<String>,
+    pub market_value: Option<Decimal>,
+    pub cost_basis: Option<Decimal>,
+    pub unrealized_pl: Option<Decimal>,
+    /// A fraction of cost basis (`0.0005` is 0.05%).
+    pub unrealized_plpc: Option<Decimal>,
+    pub current_price: Option<Decimal>,
+}
+
+impl From<&alpaca_rs_client::trading::models::Position> for BrokerPositionValuation {
+    fn from(p: &alpaca_rs_client::trading::models::Position) -> Self {
+        Self {
+            side: serde_json::to_value(&p.side)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string)),
+            market_value: p.market_value,
+            cost_basis: p.cost_basis,
+            unrealized_pl: p.unrealized_pl,
+            unrealized_plpc: p.unrealized_plpc,
+            current_price: p.current_price,
+        }
+    }
+}
+
+/// The order path's view of one SDK position.
+pub fn broker_position(p: &alpaca_rs_client::trading::models::Position) -> BrokerPosition {
+    BrokerPosition {
+        symbol: p.symbol.clone(),
+        // Kept as strings on this boundary type: bot-runtime's EvalCtx
+        // parses them, and re-formatting a Decimal here would be a
+        // second place money changes representation.
+        qty: p.qty.to_string(),
+        avg_entry_price: p.avg_entry_price.to_string(),
+        asset_class: serde_json::to_value(&p.asset_class)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
+    }
+}
+
+/// The exchanges at a latest quote's bid and ask, as Alpaca codes them (`"V"`
+/// is IEX), and whether the pinned feed was refused for it. Display and
+/// health only: the risk check reads the [`crate::risk::context::Touch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuoteMeta {
+    pub bid_exchange: Option<String>,
+    pub ask_exchange: Option<String>,
+    /// The pinned feed was refused and this quote is the account default's
+    /// (see [`TradingClient::latest_quote_detailed`]).
+    pub pinned_feed_refused: bool,
+}
+
+/// One session's daily bar, oldest-first in [`TradingClient::daily_bars`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyBar {
+    /// The session's Eastern date, as days from the common era
+    /// ([`common::session::us_session_date`] of the bar's timestamp).
+    pub session_date: i32,
+    pub ohlc: trade_idea::levels::Ohlc,
+}
+
+/// Alpaca's daily bars, oldest first, each on its Eastern session date. A bar
+/// whose timestamp cannot be placed is dropped rather than guessed.
+pub fn daily_bars_from(bars: &[alpaca_rs_client::data::Bar]) -> Vec<DailyBar> {
+    let mut out: Vec<DailyBar> = bars
+        .iter()
+        .filter_map(|b| {
+            let ts_ns = b.timestamp.timestamp_nanos_opt()?;
+            Some(DailyBar {
+                session_date: common::session::us_session_date(ts_ns)?,
+                ohlc: trade_idea::levels::Ohlc {
+                    high: b.high,
+                    low: b.low,
+                    close: b.close,
+                },
+            })
+        })
+        .collect();
+    out.sort_by_key(|b| b.session_date);
+    out.dedup_by_key(|b| b.session_date);
+    out
+}
+
+/// Calendar days that hold `sessions` trading sessions, with room for
+/// weekends and holidays. The rule idea-scout's Alpaca source uses
+/// (`context_sources::alpaca::bars_window`), so both read the same window.
+pub fn daily_bars_window_days(sessions: u32) -> i64 {
+    i64::from(sessions) * 3 / 2 + 15
+}
+
+/// An HTTP status that refuses a pinned quote feed rather than the request:
+/// a 4xx, except "no such symbol" (404) and "slow down" (429). Alpaca answers
+/// an unentitled `feed=sip` with 403 "subscription does not permit querying
+/// recent SIP data".
+fn refuses_feed(status: u16) -> bool {
+    (400..500).contains(&status) && status != 404 && status != 429
+}
+
+/// `ALPACA_QUOTE_FEED`: `sip` or `iex`; empty means the account's default.
+/// `delayed_sip` is refused, because a quote 15 minutes old fails the risk
+/// check's 30 s freshness gate on every order. Anything else is refused too,
+/// so a typo fails boot instead of quietly changing the tape.
+pub fn parse_equity_quote_feed(
+    raw: &str,
+) -> Result<Option<alpaca_rs_client::data::DataFeed>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "sip" => Ok(Some(alpaca_rs_client::data::DataFeed::Sip)),
+        "iex" => Ok(Some(alpaca_rs_client::data::DataFeed::Iex)),
+        "delayed_sip" => Err(
+            "ALPACA_QUOTE_FEED=delayed_sip is refused: a 15-minute-old quote fails the 30 s freshness gate on every order"
+                .into(),
+        ),
+        other => Err(format!(
+            "ALPACA_QUOTE_FEED={other:?} is not a supported quote feed (sip, iex, or unset for the account default)"
+        )),
+    }
+}
+
+/// [`parse_equity_quote_feed`] of the environment.
+pub fn equity_quote_feed_from_env() -> Result<Option<alpaca_rs_client::data::DataFeed>, String> {
+    parse_equity_quote_feed(&std::env::var("ALPACA_QUOTE_FEED").unwrap_or_default())
+}
+
 /// The two `GET /v2/account` fields the daily-loss/max-drawdown kill switches
 /// need: `equity` (current) and `last_equity` (prior market close — the
 /// intraday kill-switch baseline).
@@ -69,6 +201,59 @@ pub struct BrokerPosition {
 pub struct BrokerAccount {
     pub equity: String,
     pub last_equity: String,
+}
+
+/// What `GET /account/summary` shows the operator: whether the account can
+/// trade at all, and what it can spend (gap #24). Account-level broker facts
+/// (principle 9). Built from the SDK's typed account, which stays behind
+/// `TradingClient`. `pattern_day_trader` and `daytrade_count` are `None`
+/// whenever the broker omits them, which it has done since the 2026 PDT-rule
+/// sunset: `None` never means "not flagged".
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokerAccountSummary {
+    pub status: String,
+    pub crypto_status: Option<String>,
+    pub currency: Option<String>,
+    pub equity: Decimal,
+    pub last_equity: Decimal,
+    pub cash: Decimal,
+    pub buying_power: Decimal,
+    pub regt_buying_power: Option<Decimal>,
+    pub daytrading_buying_power: Option<Decimal>,
+    pub non_marginable_buying_power: Option<Decimal>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    pub pattern_day_trader: Option<bool>,
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
+}
+
+impl From<alpaca_rs_client::trading::models::Account> for BrokerAccountSummary {
+    fn from(a: alpaca_rs_client::trading::models::Account) -> Self {
+        Self {
+            status: a.status,
+            crypto_status: a.crypto_status,
+            currency: a.currency,
+            equity: a.equity,
+            last_equity: a.last_equity,
+            cash: a.cash,
+            buying_power: a.buying_power,
+            regt_buying_power: a.regt_buying_power,
+            daytrading_buying_power: a.daytrading_buying_power,
+            non_marginable_buying_power: a.non_marginable_buying_power,
+            multiplier: a.multiplier,
+            shorting_enabled: a.shorting_enabled,
+            pattern_day_trader: a.pattern_day_trader,
+            daytrade_count: a.daytrade_count,
+            trading_blocked: a.trading_blocked,
+            account_blocked: a.account_blocked,
+            transfers_blocked: a.transfers_blocked,
+            trade_suspended_by_user: a.trade_suspended_by_user,
+        }
+    }
 }
 
 /// One broker order's status and filled quantity, as wire strings.
@@ -146,9 +331,11 @@ pub struct TradingClient {
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
-    /// The broker's session phase and the Unix-ns instant it ends, from
-    /// `/v3/clock`. See [`TradingClient::us_session_phase`].
-    phase: std::sync::Mutex<Option<(UsSessionPhase, i64)>>,
+    /// The broker's NYSE clock from `/v3/clock`, held until its own
+    /// `phase_until`. One cache serves the order path's routing and the
+    /// shell's session chip, so the chip shows the phase routing uses. See
+    /// [`TradingClient::session_clock`].
+    session: std::sync::Mutex<Option<BrokerSessionClock>>,
     /// Bumped by every call that can change the broker's open orders --
     /// placement and every cancel -- whatever it returns (an error can follow
     /// a mutation the broker made). The open-orders cache behind
@@ -157,6 +344,15 @@ pub struct TradingClient {
     /// caller, so no path -- order submission, Close, panic, the protection
     /// sweep -- can place or cancel without invalidating it.
     mutations: std::sync::atomic::AtomicU64,
+    /// The tape every equity latest-quote read asks for (`ALPACA_QUOTE_FEED`).
+    /// `None` leaves it to the account's default, as before the setting
+    /// existed. The risk check, the protective sweep, the extended-hours close
+    /// and the ticket's quote strip all read through [`Self::latest_quote`], so
+    /// they move together.
+    equity_quote_feed: Option<alpaca_rs_client::data::DataFeed>,
+    /// When the pinned feed was last refused and the account default answered
+    /// instead (unix ns; 0 = never). Read by the risk-health probe.
+    quote_feed_refused_at_ns: std::sync::atomic::AtomicI64,
 }
 
 /// Map the broker's market phase onto the US equity session. `None` for a phase
@@ -172,6 +368,40 @@ pub fn session_phase_from_broker(
         MarketPhase::Post => Some(UsSessionPhase::AfterHours),
         _ => None,
     }
+}
+
+/// The broker's session clock for NYSE (`GET /v3/clock`), as core-api holds
+/// it. Times are Unix nanoseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerSessionClock {
+    /// The US equity phase, or `None` for a broker phase with no US equity
+    /// meaning (`lunch`, or one added after this SDK).
+    pub phase: Option<UsSessionPhase>,
+    /// The broker's own token: `pre`, `core`, `post`, `closed`, or another.
+    pub broker_phase: String,
+    /// When this phase ends. On a half day `post` ends at 17:00 ET, not 20:00.
+    pub phase_until_ns: i64,
+    /// False on a weekend or a holiday.
+    pub is_market_day: bool,
+    pub next_open_ns: i64,
+    pub next_close_ns: i64,
+    /// The broker's own time when it answered.
+    pub broker_ts_ns: i64,
+}
+
+/// Map one `/v3/clock` market entry. `None` when a time is out of range.
+pub fn session_clock_from_broker(
+    c: &alpaca_rs_client::trading::models::ClockV3,
+) -> Option<BrokerSessionClock> {
+    Some(BrokerSessionClock {
+        phase: session_phase_from_broker(&c.phase),
+        broker_phase: c.phase.as_str().to_string(),
+        phase_until_ns: c.phase_until.timestamp_nanos_opt()?,
+        is_market_day: c.is_market_day,
+        next_open_ns: c.next_market_open.timestamp_nanos_opt()?,
+        next_close_ns: c.next_market_close.timestamp_nanos_opt()?,
+        broker_ts_ns: c.timestamp.timestamp_nanos_opt()?,
+    })
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -442,7 +672,9 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
-            phase: std::sync::Mutex::new(None),
+            session: std::sync::Mutex::new(None),
+            equity_quote_feed: None,
+            quote_feed_refused_at_ns: std::sync::atomic::AtomicI64::new(0),
             mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -457,6 +689,52 @@ impl TradingClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The broker's NYSE session clock right now (#93, gap #23).
+    ///
+    /// Cached until the clock's own `phase_until`, and no later than the end
+    /// of the New York date the broker answered on. So this costs one paced
+    /// broker call per phase change plus one per date, shared by every reader:
+    /// the order path's routing ([`Self::us_session_phase`]) and
+    /// `GET /market/session`. The date bound exists for `is_market_day`, a fact
+    /// about one date: a closed phase runs across nights, weekends and
+    /// holidays, and serving Wednesday evening's answer on Thanksgiving would
+    /// call the holiday a market day. A phase this code does not model
+    /// (`lunch`, or a new one) is cached too, with `phase: None`; routing then
+    /// falls back as before, without a broker call on every order. An error is
+    /// never cached. `None` when the broker cannot say.
+    pub async fn session_clock(&self, now_ns: i64) -> Option<BrokerSessionClock> {
+        if let Some(c) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let same_date = common::session::us_session_date(now_ns)
+                == common::session::us_session_date(c.broker_ts_ns);
+            if now_ns < c.phase_until_ns && same_date {
+                return Some(c.clone());
+            }
+        }
+        self.pace().await;
+        let clock = match self
+            .sdk
+            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
+            .await
+        {
+            Ok(resp) => resp.clocks.into_iter().next(),
+            Err(e) => {
+                tracing::warn!(error = %e, "broker session clock unavailable");
+                return None;
+            }
+        };
+        let Some(c) = clock.as_ref().and_then(session_clock_from_broker) else {
+            tracing::warn!("broker session clock unavailable: no usable NYSE clock in the answer");
+            return None;
+        };
+        *self.session.lock().unwrap_or_else(|p| p.into_inner()) = Some(c.clone());
+        Some(c)
+    }
+
     /// The US equity session phase right now, as the BROKER sees it (#93).
     ///
     /// `common::session` hard-codes 04:00/09:30/16:00/20:00 Eastern on every
@@ -466,32 +744,11 @@ impl TradingClient {
     /// usual one — a Close at 14:00 on a half day judged "regular" goes out as
     /// a market order the broker holds until the next session.
     ///
-    /// Cached until the phase's own `phase_until`, so this costs one broker
-    /// call per phase change. `None` when the broker cannot say (unreachable,
-    /// or a phase this code does not model, e.g. `lunch`); the caller falls
-    /// back to the fixed windows and counts it.
+    /// Read from [`Self::session_clock`]'s cache. `None` when the broker cannot
+    /// say (unreachable, or a phase this code does not model, e.g. `lunch`);
+    /// the caller falls back to the fixed windows and counts it.
     pub async fn us_session_phase(&self, now_ns: i64) -> Option<UsSessionPhase> {
-        if let Some((phase, until_ns)) = *self.phase.lock().unwrap_or_else(|p| p.into_inner()) {
-            if now_ns < until_ns {
-                return Some(phase);
-            }
-        }
-        self.pace().await;
-        let clock = match self
-            .sdk
-            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
-            .await
-        {
-            Ok(resp) => resp.clocks.into_iter().next()?,
-            Err(e) => {
-                tracing::warn!(error = %e, "broker session clock unavailable");
-                return None;
-            }
-        };
-        let phase = session_phase_from_broker(&clock.phase)?;
-        let until_ns = clock.phase_until.timestamp_nanos_opt()?;
-        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = Some((phase, until_ns));
-        Some(phase)
+        self.session_clock(now_ns).await.and_then(|c| c.phase)
     }
 
     /// [`Self::us_session_phase`], or the fixed windows -- counted in
@@ -663,21 +920,170 @@ impl TradingClient {
         alpaca_symbol: &str,
         asset_class: AssetClass,
     ) -> Result<Option<crate::risk::context::Touch>, VendorError> {
+        Ok(self
+            .latest_quote_detailed(alpaca_symbol, asset_class)
+            .await?
+            .map(|(touch, _)| touch))
+    }
+
+    /// [`Self::latest_quote`], plus the exchanges at the touch. An equity read
+    /// asks for [`Self::equity_quote_feed`]'s tape; crypto has no feed to pick.
+    ///
+    /// If Alpaca refuses the pinned feed itself ([`refuses_feed`]: an
+    /// entitlement that lapsed after the deploy-time probe passed), the read is
+    /// asked once more with no feed, the account default, which is what it was
+    /// before the pin existed. Losing the quote instead would leave the risk
+    /// check with none: marketability and freshness pass a missing quote, the
+    /// protective sweep places stops unchecked, and the extended-hours close
+    /// has no price: an operator's is refused, and a service principal's
+    /// becomes a next-open market order. The fallback is never silent: it is
+    /// logged, counted (`equity_quote_feed_refused_total`), marked in the
+    /// returned [`QuoteMeta`] so the ticket says so, and reported by the
+    /// risk-health probe as `quote_feed`. It is marked only when the default
+    /// then answers, so a request that fails either way is not blamed on the
+    /// feed.
+    pub async fn latest_quote_detailed(
+        &self,
+        alpaca_symbol: &str,
+        asset_class: AssetClass,
+    ) -> Result<Option<(crate::risk::context::Touch, QuoteMeta)>, VendorError> {
         self.pace().await;
-        let req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
+        let mut req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
+        let mut pinned_feed_refused = false;
         let quotes = match asset_class {
             AssetClass::Crypto => {
                 Self::not_found_is_none(self.crypto_data.latest_quotes(&req).await)?
             }
-            _ => Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?,
+            _ => {
+                req.feed = self.equity_quote_feed;
+                match self.stock_data.latest_quotes(&req).await {
+                    Err(alpaca_rs_client::Error::Api {
+                        status, message, ..
+                    }) if req.feed.is_some() && refuses_feed(status) => {
+                        let pinned = self.equity_quote_feed().unwrap_or("?");
+                        req.feed = None;
+                        self.pace().await;
+                        let fallback =
+                            Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?;
+                        pinned_feed_refused = true;
+                        self.quote_feed_refused_at_ns.store(
+                            common::time::now_unix_ns(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        metrics::counter!("equity_quote_feed_refused_total", "feed" => pinned)
+                            .increment(1);
+                        tracing::warn!(
+                            feed = pinned,
+                            status,
+                            error = %message,
+                            symbol = alpaca_symbol,
+                            "pinned equity quote feed refused; using the account's default feed"
+                        );
+                        fallback
+                    }
+                    r => Self::not_found_is_none(r)?,
+                }
+            }
         };
         Ok(quotes
             .and_then(|r| r.quotes.get(alpaca_symbol).cloned())
-            .map(|q| crate::risk::context::Touch {
-                bid: q.bid_price,
-                ask: q.ask_price,
-                ts_ns: q.timestamp.timestamp_nanos_opt().unwrap_or(0),
+            .map(|q| {
+                (
+                    crate::risk::context::Touch {
+                        bid: q.bid_price,
+                        ask: q.ask_price,
+                        ts_ns: q.timestamp.timestamp_nanos_opt().unwrap_or(0),
+                    },
+                    QuoteMeta {
+                        bid_exchange: q.bid_exchange,
+                        ask_exchange: q.ask_exchange,
+                        pinned_feed_refused,
+                    },
+                )
             }))
+    }
+
+    /// An equity's split-adjusted daily bars over the last
+    /// [`daily_bars_window_days`]`(sessions)` calendar days, oldest first,
+    /// for the ticket's suggested bracket levels. Display input only: nothing
+    /// on the order path reads it.
+    ///
+    /// One paced request: no `limit` of ours, so the SDK's page size (10000
+    /// bars) holds the whole window (about 1.5 times `sessions` days) and its
+    /// page-following never fires an unpaced second call. Asked on [`Self::equity_quote_feed`]'s tape,
+    /// with the same refusal fallback as [`Self::latest_quote_detailed`],
+    /// counted as `equity_bars_feed_refused_total` (not the quote metric:
+    /// the risk-health banner is about quotes); the returned flag says the
+    /// pinned feed was refused and these are the account default's bars. A
+    /// 404 (no such symbol) is no bars.
+    pub async fn daily_bars(
+        &self,
+        alpaca_symbol: &str,
+        sessions: u32,
+    ) -> Result<(Vec<DailyBar>, bool), VendorError> {
+        use alpaca_rs_client::data::{Adjustment, BarsRequest, Sort, TimeFrame};
+        self.pace().await;
+        let mut req = BarsRequest::new([alpaca_symbol], TimeFrame::DAY);
+        req.start =
+            Some(chrono::Utc::now() - chrono::Duration::days(daily_bars_window_days(sessions)));
+        // Split-adjusted, like idea-scout's read: a split must not read as a
+        // huge true range.
+        req.adjustment = Some(Adjustment::Split);
+        req.sort = Some(Sort::Asc);
+        req.feed = self.equity_quote_feed;
+        let mut refused = false;
+        let bars = match self.stock_data.bars_for_symbol(alpaca_symbol, &req).await {
+            Err(alpaca_rs_client::Error::Api {
+                status, message, ..
+            }) if req.feed.is_some() && refuses_feed(status) => {
+                let pinned = self.equity_quote_feed().unwrap_or("?");
+                req.feed = None;
+                self.pace().await;
+                let fallback = Self::not_found_is_none(
+                    self.stock_data.bars_for_symbol(alpaca_symbol, &req).await,
+                )?;
+                refused = true;
+                metrics::counter!("equity_bars_feed_refused_total", "feed" => pinned).increment(1);
+                tracing::warn!(
+                    feed = pinned,
+                    status,
+                    error = %message,
+                    symbol = alpaca_symbol,
+                    "pinned equity feed refused for daily bars; using the account's default feed"
+                );
+                fallback
+            }
+            r => Self::not_found_is_none(r)?,
+        };
+        Ok((
+            bars.map(|r| daily_bars_from(&r.bars)).unwrap_or_default(),
+            refused,
+        ))
+    }
+
+    /// Pin the tape equity latest-quote reads ask for. See
+    /// [`parse_equity_quote_feed`].
+    pub fn with_equity_quote_feed(
+        mut self,
+        feed: Option<alpaca_rs_client::data::DataFeed>,
+    ) -> Self {
+        self.equity_quote_feed = feed;
+        self
+    }
+
+    /// The pinned equity quote tape, as the wire names it, or `None` for the
+    /// account's default.
+    pub fn equity_quote_feed(&self) -> Option<&'static str> {
+        self.equity_quote_feed.map(|f| f.as_str())
+    }
+
+    /// Whether the pinned feed was refused (and the account default used) at
+    /// or after `since_ns`. Never true while nothing is pinned.
+    pub fn quote_feed_refused_since(&self, since_ns: i64) -> bool {
+        let at = self
+            .quote_feed_refused_at_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        at != 0 && at >= since_ns
     }
 
     pub async fn clock_open(&self) -> Result<Option<bool>, VendorError> {
@@ -791,19 +1197,20 @@ impl TradingClient {
     pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
         self.pace().await;
         let positions = self.sdk.get_positions().await?;
+        Ok(positions.iter().map(broker_position).collect())
+    }
+
+    /// [`Self::list_positions`] with the broker's valuation of each position
+    /// (gap #25). One paced call, the same one. Only `GET /positions` reads
+    /// it; every order-path consumer keeps [`Self::list_positions`].
+    pub async fn list_positions_valued(
+        &self,
+    ) -> Result<Vec<(BrokerPosition, BrokerPositionValuation)>, VendorError> {
+        self.pace().await;
+        let positions = self.sdk.get_positions().await?;
         Ok(positions
-            .into_iter()
-            .map(|p| BrokerPosition {
-                symbol: p.symbol,
-                // Kept as strings on this boundary type: bot-runtime's EvalCtx
-                // parses them, and re-formatting a Decimal here would be a
-                // second place money changes representation.
-                qty: p.qty.to_string(),
-                avg_entry_price: p.avg_entry_price.to_string(),
-                asset_class: serde_json::to_value(&p.asset_class)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
-            })
+            .iter()
+            .map(|p| (broker_position(p), BrokerPositionValuation::from(p)))
             .collect())
     }
 
@@ -819,6 +1226,14 @@ impl TradingClient {
             equity: a.equity.to_string(),
             last_equity: a.last_equity.to_string(),
         })
+    }
+
+    /// The account's spendable and blocked state (`GET /v2/account`), for
+    /// `GET /account/summary`. One paced call, the same one `get_account`
+    /// makes; the kill-switch path keeps its two-field type untouched.
+    pub async fn get_account_summary(&self) -> Result<BrokerAccountSummary, VendorError> {
+        self.pace().await;
+        Ok(self.sdk.get_account().await?.into())
     }
 
     /// Every OPEN broker order for one venue symbol. Raw JSON objects, like
@@ -954,17 +1369,30 @@ impl TradingClient {
     }
 
     /// One broker order's status by id (`GET /v2/orders/{id}`), or `None` if
-    /// the broker does not know the id (404). Backs the protection sweep's check
-    /// of a recorded protective order that has fallen out of the symbol's
-    /// newest-orders page: absent from a page is not evidence it is dead.
-    ///
-    /// Hand-rolled on `self.client` so the call is bounded by the configured
-    /// timeout. Only the status and the filled quantity (a decimal STRING,
-    /// never parsed through a float) are decoded.
+    /// the broker does not know the id (404). See [`Self::order_by_id`], which
+    /// this wraps.
     pub async fn order_status_by_id(
         &self,
         broker_order_id: &str,
     ) -> Result<Option<OrderStatusRef>, VendorError> {
+        Ok(self.order_by_id(broker_order_id).await?.map(|(s, _)| s))
+    }
+
+    /// One broker order by id (`GET /v2/orders/{id}`): its status and filled
+    /// quantity, plus the whole body verbatim. `None` if the broker does not
+    /// know the id (404). Backs the protection sweep's check of a recorded
+    /// protective order that has fallen out of the symbol's newest-orders
+    /// page: absent from a page is not evidence it is dead. The body is kept
+    /// so a stop found live this way can be counted as coverage like a listed
+    /// one (`F-20`), with no second call.
+    ///
+    /// Hand-rolled on `self.client` so the call is bounded by the configured
+    /// timeout; one paced call. Only the status and the filled quantity (a
+    /// decimal STRING, never parsed through a float) are decoded here.
+    pub async fn order_by_id(
+        &self,
+        broker_order_id: &str,
+    ) -> Result<Option<(OrderStatusRef, Box<RawValue>)>, VendorError> {
         self.pace().await;
         let url = format!(
             "{}/v2/orders/{}",
@@ -982,7 +1410,8 @@ impl TradingClient {
         }
         let parsed: OrderStatusRef =
             serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-        Ok(Some(parsed))
+        let body = RawValue::from_string(text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(Some((parsed, body)))
     }
 
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
@@ -1024,6 +1453,30 @@ impl TradingClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_quote_feed_is_sip_iex_or_the_account_default() {
+        use alpaca_rs_client::data::DataFeed;
+        assert_eq!(super::parse_equity_quote_feed(""), Ok(None));
+        assert_eq!(super::parse_equity_quote_feed("  "), Ok(None));
+        assert_eq!(
+            super::parse_equity_quote_feed("sip"),
+            Ok(Some(DataFeed::Sip))
+        );
+        assert_eq!(
+            super::parse_equity_quote_feed(" SIP "),
+            Ok(Some(DataFeed::Sip))
+        );
+        assert_eq!(
+            super::parse_equity_quote_feed("iex"),
+            Ok(Some(DataFeed::Iex))
+        );
+        // A delayed tape fails every order's freshness gate; a typo must not
+        // quietly change the tape. Both fail boot.
+        for bad in ["delayed_sip", "sips", "otc", "overnight", "boats", "1"] {
+            assert!(super::parse_equity_quote_feed(bad).is_err(), "{bad}");
+        }
+    }
+
     /// Captured `GET /v2/assets/{symbol}` shapes, kept verbatim from the
     /// bodies the hand-rolled parser was written against.
     const SHORTABLE_TRUE: &str = r#"{"id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true,"shortable":true}"#;
@@ -1056,6 +1509,35 @@ mod tests {
         );
         assert_eq!(session_phase_from_broker(&parse("lunch")), None);
         assert_eq!(session_phase_from_broker(&parse("auction")), None);
+    }
+
+    /// The mapping only: a clock keeps the broker's token beside the US equity
+    /// phase, and its times come out as Unix ns whatever offset they carried.
+    #[test]
+    fn a_broker_clock_maps_with_its_token_and_times() {
+        let c: alpaca_rs_client::trading::models::ClockV3 =
+            serde_json::from_value(serde_json::json!({
+                "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
+                           "timezone": "America/New_York", "mic": "XNYS", "bic": null},
+                "timestamp": "2025-11-28T13:30:00-05:00", "is_market_day": true,
+                "next_market_open": "2025-12-01T09:30:00-05:00",
+                "next_market_close": "2025-12-01T16:00:00-05:00",
+                "phase": "post", "phase_until": "2025-11-28T17:00:00-05:00"
+            }))
+            .unwrap();
+        let m = session_clock_from_broker(&c).unwrap();
+        assert_eq!(m.phase, Some(UsSessionPhase::AfterHours));
+        assert_eq!(m.broker_phase, "post");
+        assert!(m.is_market_day);
+        // 2025-11-28 17:00 EST is 22:00 UTC.
+        assert_eq!(m.phase_until_ns, 1_764_367_200_000_000_000);
+        assert_eq!(m.broker_ts_ns, 1_764_354_600_000_000_000);
+        assert!(m.next_open_ns < m.next_close_ns);
+
+        let mut lunch = c.clone();
+        lunch.phase = serde_json::from_str("\"lunch\"").unwrap();
+        let m = session_clock_from_broker(&lunch).unwrap();
+        assert_eq!((m.phase, m.broker_phase.as_str()), (None, "lunch"));
     }
 
     #[test]
@@ -1430,6 +1912,14 @@ mod tests {
             client.order_status_by_id("broken").await.is_err(),
             "a 500 is not evidence the order is dead"
         );
+        // The full read keeps the body verbatim, so the sweep can count a stop
+        // found this way as coverage (`F-20`).
+        let (found, body) = client.order_by_id("live").await.unwrap().unwrap();
+        assert_eq!(found.status.as_deref(), Some("held"));
+        let body: serde_json::Value = serde_json::from_str(body.get()).unwrap();
+        assert_eq!(body["id"], "live");
+        assert!(client.order_by_id("gone").await.unwrap().is_none());
+        assert!(client.order_by_id("broken").await.is_err());
     }
 
     /// #77. The SDK used to build its own `reqwest::Client::new()` -- no

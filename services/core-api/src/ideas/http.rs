@@ -12,11 +12,13 @@ use axum::{
     routing::{get, post, put},
     Extension, Json, Router,
 };
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+use contracts::idea_ops::drop_reason;
 
 use super::config::IdeasConfig;
 use super::db::{self, IdeaDbError, IdeaRow, RunReport};
@@ -50,14 +52,22 @@ pub fn router(st: IdeasState) -> Router {
         .layer(axum::middleware::from_fn(guard::require_service))
         .with_state(st.clone());
 
+    // Human only, like the status pass-throughs (`ideas::status`): no service
+    // needs the run log, and every service-token holder is one principal.
+    let human_reads = Router::new()
+        .route("/ideas/runs", get(runs))
+        .layer(axum::middleware::from_fn(guard::require_human))
+        .with_state(st.clone());
+
     let reads = Router::new()
         .route("/ideas", get(list))
         .route("/ideas/budget", get(budget))
         .route("/ideas/scans/latest", get(latest_scan))
         .route("/ideas/{id}", get(get_one))
+        .route("/ideas/{id}/orders", get(idea_orders))
         .with_state(st);
 
-    human.merge(service).merge(reads)
+    human.merge(service).merge(human_reads).merge(reads)
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -225,6 +235,150 @@ async fn list(State(st): State<IdeasState>, Query(q): Query<ListQ>) -> Response 
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct RunsQ {
+    limit: Option<i64>,
+    since: Option<String>,
+    /// New York days back, today included; ignored when `since` is given.
+    days: Option<i64>,
+}
+
+/// The start of a run-log window: `since` (RFC3339) when given, else the
+/// start of the New York day `days - 1` (default `default_days - 1`) days
+/// ago; never earlier than `max_days` New York days back. `Err` for a
+/// `since` that does not parse.
+fn runs_since(
+    now: DateTime<Utc>,
+    since: Option<&str>,
+    days: Option<i64>,
+    default_days: i64,
+    max_days: i64,
+) -> Result<DateTime<Utc>, ()> {
+    let today = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    // On calendar dates: 24 hours before a New York midnight is not one when
+    // the clocks change in between.
+    let days_back = |n: i64| {
+        let day = today - chrono::Days::new((n.clamp(1, 3_650) - 1) as u64);
+        state::et_date_start(day).unwrap_or_else(|| state::et_day_start(now))
+    };
+    let asked = match since.map(str::trim) {
+        None | Some("") => days_back(days.unwrap_or(default_days)),
+        Some(s) => DateTime::parse_from_rfc3339(s)
+            .map_err(|_| ())?
+            .with_timezone(&Utc),
+    };
+    Ok(asked.max(days_back(max_days)))
+}
+
+fn run_models(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Committee runs across every idea (UI gap #76), newest first, with totals
+/// and per-New-York-day spend over the whole window. A run's error appears
+/// only as a class (`contracts::idea_ops::classify_run_error`).
+async fn runs(State(st): State<IdeasState>, Query(q): Query<RunsQ>) -> Response {
+    use contracts::idea_ops::{
+        classify_run_error, IdeaRunDay, IdeaRunRow, IdeaRunTotals, IdeaRunsPage,
+    };
+    let Ok(since) = runs_since(
+        Utc::now(),
+        q.since.as_deref(),
+        q.days,
+        st.cfg.runs_default_days,
+        st.cfg.runs_max_days,
+    ) else {
+        return err(StatusCode::BAD_REQUEST, "since must be an RFC3339 time");
+    };
+    let limit = q
+        .limit
+        .unwrap_or(st.cfg.runs_default_limit)
+        .clamp(1, st.cfg.runs_max_limit.max(1));
+    let (rows, has_more) = match db::runs_window(&st.pool, since, limit).await {
+        Ok(r) => r,
+        Err(e) => return internal(e, "run log"),
+    };
+    let by_outcome = match db::runs_by_outcome(&st.pool, since).await {
+        Ok(r) => r,
+        Err(e) => return internal(e, "run totals"),
+    };
+    let by_day = match db::runs_by_et_day(&st.pool, since).await {
+        Ok(r) => r,
+        Err(e) => return internal(e, "run days"),
+    };
+    let mut totals = IdeaRunTotals::default();
+    let mut cost = Decimal::ZERO;
+    for (outcome, n, c, tin, tout) in by_outcome {
+        totals.runs += n;
+        cost += c;
+        totals.tokens_in += tin;
+        totals.tokens_out += tout;
+        match outcome {
+            Some(o) => *totals.by_outcome.entry(o).or_default() += n,
+            None => totals.open += n,
+        }
+    }
+    totals.cost_usd = cost.to_string();
+    let page = IdeaRunsPage {
+        since: since.to_rfc3339(),
+        limit: u32::try_from(limit).unwrap_or(u32::MAX),
+        has_more,
+        runs: rows
+            .iter()
+            .map(|r| IdeaRunRow {
+                run_id: r.run_id,
+                idea_id: r.idea_id.clone(),
+                symbol: r.symbol.clone(),
+                origin: Some(r.origin.clone()),
+                started_at: r.started_at.to_rfc3339(),
+                finished_at: r.finished_at.map(|t| t.to_rfc3339()),
+                outcome: r.outcome.clone(),
+                error_class: classify_run_error(r.outcome.as_deref(), r.error.as_deref())
+                    .map(str::to_string),
+                cost_usd: r.cost_usd.to_string(),
+                tokens_in: r.tokens_in,
+                tokens_out: r.tokens_out,
+                models: run_models(r.models.as_ref()),
+            })
+            .collect(),
+        totals,
+        by_day: by_day
+            .into_iter()
+            .map(|(d, n, c)| IdeaRunDay {
+                day_et: d.to_string(),
+                runs: n,
+                cost_usd: c.to_string(),
+            })
+            .collect(),
+    };
+    Json(page).into_response()
+}
+
+/// The newest attempts to place an order from this idea (gap #13), whether
+/// or not the broker saw them. Pool-only, so it answers on a disarmed host,
+/// and an unknown idea is `[]`: the attempts are the question, not the idea.
+async fn idea_orders(State(st): State<IdeasState>, Path(id): Path<String>) -> Response {
+    if !db::is_idea_id(&id) {
+        return err(StatusCode::NOT_FOUND, "idea not found");
+    }
+    match crate::submit::orders::fetch_idea_orders(&st.pool, &id, IDEA_ORDERS_LIMIT).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => internal(e, "idea orders"),
+    }
+}
+
+/// An idea is loaded into the ticket by hand: fifty attempts is far past
+/// any real one.
+const IDEA_ORDERS_LIMIT: i64 = 50;
+
 async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Response {
     if !db::is_idea_id(&id) {
         return err(StatusCode::NOT_FOUND, "idea not found");
@@ -328,20 +482,20 @@ async fn candidates(State(st): State<IdeasState>, Json(req): Json<CandidatesReq>
     };
     for c in &req.candidates {
         let Some(symbol) = normalize_symbol(&c.symbol) else {
-            skip("malformed_symbol", &c.symbol);
+            skip(drop_reason::MALFORMED_SYMBOL, &c.symbol);
             continue;
         };
         let hint = match c.direction_hint.as_deref() {
             None => None,
             Some(h) if gate::parse_direction(h).is_some() => Some(h),
             Some(_) => {
-                skip("malformed_direction", &symbol);
+                skip(drop_reason::MALFORMED_DIRECTION, &symbol);
                 continue;
             }
         };
         match held(&st.pool, &symbol).await {
             Ok(true) => {
-                skip("held", &symbol);
+                skip(drop_reason::HELD, &symbol);
                 continue;
             }
             Ok(false) => {}
@@ -349,13 +503,13 @@ async fn candidates(State(st): State<IdeasState>, Json(req): Json<CandidatesReq>
             // account may already be in.
             Err(e) => {
                 tracing::warn!(error = %e, symbol, "held check failed; dropping candidate");
-                skip("held_unknown", &symbol);
+                skip(drop_reason::HELD_UNKNOWN, &symbol);
                 continue;
             }
         }
         match db::recently_closed(&st.pool, &symbol, cooldown_since).await {
             Ok(true) => {
-                skip("cooldown", &symbol);
+                skip(drop_reason::COOLDOWN, &symbol);
                 continue;
             }
             Ok(false) => {}
@@ -371,7 +525,7 @@ async fn candidates(State(st): State<IdeasState>, Json(req): Json<CandidatesReq>
         };
         match db::insert_candidate(&st.pool, &nc).await {
             Ok(Some(id)) => inserted.push(json!({ "symbol": symbol, "id": id })),
-            Ok(None) => skip("already_open", &symbol),
+            Ok(None) => skip(drop_reason::ALREADY_OPEN, &symbol),
             Err(e) => return internal(e, "insert_candidate"),
         }
     }
@@ -758,6 +912,71 @@ async fn fail(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_run_log_window_defaults_to_new_york_days_and_is_clamped() {
+        // 2026-10-09 13:00Z is 09:00 EDT; the ET day starts at 04:00Z.
+        let now: DateTime<Utc> = "2026-10-09T13:00:00Z".parse().unwrap();
+        let day = |s: &str| Ok(s.parse::<DateTime<Utc>>().unwrap());
+        assert_eq!(
+            runs_since(now, None, None, 7, 90),
+            day("2026-10-03T04:00:00Z")
+        );
+        assert_eq!(
+            runs_since(now, Some(""), None, 1, 90),
+            day("2026-10-09T04:00:00Z")
+        );
+        assert_eq!(
+            runs_since(now, None, Some(30), 7, 90),
+            day("2026-09-10T04:00:00Z")
+        );
+        let since = Some("2026-10-08T00:00:00Z");
+        assert_eq!(
+            runs_since(now, since, Some(1), 7, 90),
+            day("2026-10-08T00:00:00Z")
+        );
+        // Far in the past: clamped to the oldest allowed New York day.
+        let far = Some("2020-01-01T00:00:00Z");
+        assert_eq!(
+            runs_since(now, far, None, 7, 2),
+            day("2026-10-08T04:00:00Z")
+        );
+        assert_eq!(
+            runs_since(now, None, Some(400), 7, 90),
+            runs_since(now, None, Some(90), 7, 90)
+        );
+        assert_eq!(runs_since(now, Some("yesterday"), None, 7, 90), Err(()));
+        // A zero or negative day count still means "today".
+        assert_eq!(
+            runs_since(now, None, Some(-3), 0, 0),
+            day("2026-10-09T04:00:00Z")
+        );
+        // Across a clock change the window still starts at a New York midnight.
+        let fall: DateTime<Utc> = "2026-11-05T15:00:00Z".parse().unwrap();
+        assert_eq!(
+            runs_since(fall, None, Some(7), 7, 90),
+            day("2026-10-30T04:00:00Z")
+        );
+        let spring: DateTime<Utc> = "2026-03-10T15:00:00Z".parse().unwrap();
+        assert_eq!(
+            runs_since(spring, None, Some(7), 7, 90),
+            day("2026-03-04T05:00:00Z")
+        );
+    }
+
+    #[test]
+    fn run_models_reads_only_strings() {
+        assert_eq!(
+            run_models(Some(&json!(["claude-opus-5-5", 3, "claude-haiku-5-5"]))),
+            vec![
+                "claude-opus-5-5".to_string(),
+                "claude-haiku-5-5".to_string()
+            ]
+        );
+        assert!(run_models(Some(&json!({"a": 1}))).is_empty());
+        assert!(run_models(None).is_empty());
+    }
+
     use super::*;
 
     #[test]

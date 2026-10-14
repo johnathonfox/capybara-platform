@@ -31,4 +31,6 @@ pub use openai_compat::{OpenAiCompatProvider, Vendor};
 pub use provider::Provider;
 pub use router::{Router, RouterConfig, TierPrice};
 pub use sleeper::{NoopSleeper, Sleeper, TokioSleeper};
-pub use types::{CompletionRequest, CompletionResponse, Message, ModelId, Role, Tier, Usage};
+pub use types::{
+    CompletionRequest, CompletionResponse, Message, ModelId, Role, StopReason, Tier, Usage,
+};

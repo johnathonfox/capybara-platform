@@ -181,24 +181,18 @@ pub fn range_position_20(bars: &[DailyBar]) -> Option<Decimal> {
 
 /// ATR(14), Wilder smoothing, in price units. Not in v1 as a separate
 /// function (v1 divided inline); the context facts need the absolute value.
+/// The arithmetic is `trade_idea::levels::atr`, which the ticket's suggested
+/// bracket levels read too.
 pub fn atr_14(bars: &[DailyBar]) -> Option<Decimal> {
-    const P: usize = 14;
-    if bars.len() < P + 1 {
-        return None;
-    }
-    let tr: Vec<Decimal> = bars
-        .windows(2)
-        .map(|w| {
-            let (h, l, pc) = (w[1].high, w[1].low, w[0].close);
-            (h - l).max((h - pc).abs()).max((l - pc).abs())
+    let ohlc: Vec<trade_idea::levels::Ohlc> = bars
+        .iter()
+        .map(|b| trade_idea::levels::Ohlc {
+            high: b.high,
+            low: b.low,
+            close: b.close,
         })
         .collect();
-    let p = Decimal::from(P);
-    let mut atr = mean(&tr[..P]);
-    for t in &tr[P..] {
-        atr = (atr * (p - Decimal::ONE) + *t) / p;
-    }
-    Some(atr)
+    trade_idea::levels::atr(&ohlc, 14)
 }
 
 /// ATR(14) as a percent of the latest close.

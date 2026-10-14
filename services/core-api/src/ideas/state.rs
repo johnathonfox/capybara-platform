@@ -224,14 +224,21 @@ pub fn session_close_after(now: DateTime<Utc>) -> DateTime<Utc> {
 /// 00:00 New York time today, as UTC: the start of the day the daily caps
 /// count from.
 pub fn et_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    let day = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    et_date_start(day).unwrap_or(now)
+}
+
+/// 00:00 New York time on `day`, as UTC. Day arithmetic belongs on the
+/// calendar date: 24 hours before a New York midnight is not one when the
+/// clocks change between them.
+pub fn et_date_start(day: chrono::NaiveDate) -> Option<DateTime<Utc>> {
     use chrono::{NaiveTime, TimeZone};
-    use chrono_tz::America::New_York;
-    let day = now.with_timezone(&New_York).date_naive();
-    New_York
+    chrono_tz::America::New_York
         .from_local_datetime(&day.and_time(NaiveTime::MIN))
         .earliest()
         .map(|t| t.with_timezone(&Utc))
-        .unwrap_or(now)
 }
 
 #[cfg(test)]

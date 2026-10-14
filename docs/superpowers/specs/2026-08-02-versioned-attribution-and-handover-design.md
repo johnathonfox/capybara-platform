@@ -186,5 +186,11 @@ this without that label produces the next B4-BL6.
 
 - Unrealized P&L. Realized only, as in the shipped FIFO design.
 - Exposing per-version P&L on any screen.
+  *Note, 2026-10-09:* now exposed, as UI review gap #34 (S14). The strategy
+  page's "Realized P&L by version" card reads `GET /strategies/{id}/pnl` and
+  carries the label this design requires: an ATTRIBUTED chip, plus a note
+  that the figures will not tie to the broker. The unrecorded bucket is shown
+  as "Version unrecorded", never v1. This line is kept as the scope of the
+  2026-08-02 design, which did not build it.
 - Deciding whether a strategy runs at all (R-BL5's residue: the pointer selects
   a version, not existence).

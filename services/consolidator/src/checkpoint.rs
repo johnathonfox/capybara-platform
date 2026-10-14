@@ -62,6 +62,14 @@ impl Checkpoint {
         self.open_first.remove(instrument_id);
     }
 
+    /// Forget every open bar for which `is_open` no longer holds: a minute the
+    /// aggregator closed WITHOUT a bar (`F-25`: no print in it set a price)
+    /// never reaches [`bar_emitted`](Self::bar_emitted), and would otherwise
+    /// hold the committed offset back until the instrument next traded.
+    pub fn retain_open(&mut self, is_open: impl Fn(&str) -> bool) {
+        self.open_first.retain(|id, _| is_open(id));
+    }
+
     /// Remember an instrument's partition from a recovered checkpoint, so its
     /// watermark is re-committed even before it trades again.
     pub fn seed_partition(&mut self, instrument_id: &str, partition: i32) {
@@ -172,6 +180,19 @@ mod tests {
         cp.bar_emitted("AAPL.US");
         assert_eq!(cp.commits(std::iter::empty())[0].next_offset, 12);
         cp.bar_emitted("MSFT.US");
+        assert_eq!(cp.commits(std::iter::empty())[0].next_offset, 13);
+    }
+
+    /// `F-25`: a minute closed with no bar releases its hold like an emitted
+    /// one; a bar still open keeps it.
+    #[test]
+    fn a_minute_closed_without_a_bar_releases_the_commit() {
+        let mut cp = Checkpoint::default();
+        cp.observe("AAPL.US", at(0, 10), true);
+        cp.observe("MSFT.US", at(0, 12), true);
+        cp.retain_open(|id| id == "MSFT.US");
+        assert_eq!(cp.commits(std::iter::empty())[0].next_offset, 12);
+        cp.retain_open(|_| false);
         assert_eq!(cp.commits(std::iter::empty())[0].next_offset, 13);
     }
 

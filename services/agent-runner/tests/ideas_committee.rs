@@ -329,6 +329,91 @@ async fn the_run_cap_stops_the_committee_and_is_not_retried() {
     assert!(r.provider().snapshot().refused >= 1);
 }
 
+/// A model's own refusal (Haiku 5.5 safety classifiers) is declined again on
+/// the same input, and each attempt is billed: never retried. A budget spent
+/// on thinking before any text may succeed next time.
+/// Answers like the mock, but `role`'s call stops at its token limit with
+/// its text cut short, as Haiku 5.5 can after thinking.
+struct CutRole {
+    inner: MockProvider,
+    role: &'static str,
+}
+
+impl llm::Provider for CutRole {
+    async fn complete(
+        &self,
+        req: &llm::CompletionRequest,
+    ) -> Result<llm::CompletionResponse, llm::LlmError> {
+        let mut resp = self.inner.complete(req).await?;
+        if req.label == self.role {
+            resp.stop = llm::StopReason::MaxTokens;
+        }
+        Ok(resp)
+    }
+}
+
+/// A cut-short answer is flagged in the transcript and marked for the roles
+/// after it, and a cut-short macro note is never cached for the session.
+#[tokio::test]
+async fn an_answer_cut_at_the_token_limit_is_flagged_and_never_cached() {
+    let budget = BudgetConfig {
+        run_cap: Decimal::from(2),
+        price_frontier: zero_price(),
+        price_cheap: zero_price(),
+        allow_zero_prices: true,
+    };
+    let r = Router::new(
+        BudgetedProvider::new(
+            CutRole {
+                inner: mock(LONG, GOOD_IDEA, APPROVE),
+                role: roles::MACRO,
+            },
+            budget,
+        )
+        .unwrap(),
+        router_cfg(zero_price()),
+        NoopSleeper,
+    );
+    let mut cache = MacroCache::default();
+    let out = committee::run(&r, &prompts(), &claimed(), &mut cache, 4000)
+        .await
+        .unwrap();
+    let macro_turn = out
+        .transcript
+        .iter()
+        .find(|t| t.role == roles::MACRO)
+        .expect("macro ran");
+    assert!(macro_turn.cut_at_token_limit);
+    assert!(out
+        .transcript
+        .iter()
+        .filter(|t| t.role != roles::MACRO)
+        .all(|t| !t.cut_at_token_limit));
+    assert!(cache.note.is_none(), "a cut-short macro note is not reused");
+    let json = serde_json::to_value(macro_turn).unwrap();
+    assert_eq!(json["cut_at_token_limit"], true);
+    let other = out
+        .transcript
+        .iter()
+        .find(|t| t.role == roles::BULL)
+        .unwrap();
+    assert!(serde_json::to_value(other)
+        .unwrap()
+        .get("cut_at_token_limit")
+        .is_none());
+}
+
+#[test]
+fn a_refusal_is_not_retried_but_an_exhausted_budget_is() {
+    let refused = committee::CommitteeError::Llm(llm::LlmError::Refused {
+        category: Some("cyber".into()),
+    });
+    assert!(!refused.retryable());
+    let exhausted =
+        committee::CommitteeError::Llm(llm::LlmError::TokensExhausted { max_tokens: 700 });
+    assert!(exhausted.retryable());
+}
+
 #[test]
 fn a_long_turn_is_cut_and_marked() {
     let long = "x".repeat(committee::TRANSCRIPT_CHARS + 1);

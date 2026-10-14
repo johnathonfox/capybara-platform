@@ -189,6 +189,8 @@ fn request_to_draft(r: &OrderRequest) -> OrderDraft {
         side: r.side.clone(),
         order_type: r.order_type.clone(),
         bracket: r.order_class == "bracket",
+        stop_only: r.order_class == "oto",
+        post_fill_stop: r.protective_stop_px.is_some(),
         // Restored from the frozen request, not reset: this rebuilds a ticket
         // the operator already reviewed, and it must come back as the order
         // they were looking at.
@@ -202,10 +204,15 @@ fn request_to_draft(r: &OrderRequest) -> OrderDraft {
             .as_ref()
             .map(|t| t.limit_price.clone())
             .unwrap_or_default(),
+        // A post-fill request carries its level only as
+        // `protective_stop_px` (no `stop_loss` leg); without this fallback the
+        // rebuilt draft fails `validate_draft` and an in-flight order loses
+        // its same-key retry on reload.
         stop_loss_price: r
             .stop_loss
             .as_ref()
             .map(|s| s.stop_price.clone())
+            .or_else(|| r.protective_stop_px.clone())
             .unwrap_or_default(),
         stop_loss_limit_price: r
             .stop_loss
@@ -355,6 +362,8 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             bracket: true,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: "100".into(),
@@ -373,6 +382,8 @@ mod tests {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "0.001".into(),
             limit_price: String::new(),
@@ -443,6 +454,29 @@ mod tests {
         for draft in [bracket_draft(), crypto_draft()] {
             let r = review(&draft, &instrument_choices()).expect("valid");
             let _ = serialize(&r, USER); // must not panic
+        }
+    }
+
+    #[test]
+    fn every_protection_mode_resumes_with_the_same_key() {
+        // Security review, 2026-10-08: a post-fill request carries its level
+        // only as `protective_stop_px`, so the rebuilt draft came back with
+        // an empty stop-loss, failed `validate_draft`, and the in-flight
+        // order was dropped on reload: the next submit minted a new key and
+        // core-api's dedup could not catch a duplicate.
+        let mut post_fill = crypto_draft();
+        post_fill.post_fill_stop = true;
+        post_fill.stop_loss_price = "58000".into();
+        let mut stop_only = bracket_draft();
+        stop_only.bracket = false;
+        stop_only.stop_only = true;
+        stop_only.take_profit_price = String::new();
+        for draft in [bracket_draft(), post_fill, stop_only] {
+            let r = review(&draft, &instrument_choices()).expect("valid");
+            let restored = deserialize(&serialize(&r, USER), &instrument_choices(), USER)
+                .unwrap_or_else(|| panic!("must resume: {draft:?}"));
+            assert_eq!(restored, r);
+            assert_eq!(restored.request.client_order_id, r.request.client_order_id);
         }
     }
 

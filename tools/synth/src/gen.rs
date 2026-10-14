@@ -96,6 +96,8 @@ impl Generator {
                     size: size.to_string(),
                     seq: walker.seq,
                     exchange: String::new(),
+                    conditions: Vec::new(),
+                    tape: String::new(),
                 }
             })
             .collect()

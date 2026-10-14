@@ -146,8 +146,8 @@ fn panic_busy_response(code: &str, since_ns: i64, ttl_ns: i64) -> Response {
                  for {}s; this request did NOTHING. \
                  Do NOT simply wait and retry: a second sweep started while the first \
                  is still running would close the same positions twice, which can turn \
-                 a long into a short. Check admin_actions or query the broker directly \
-                 to see exactly what has been closed and what is still open. This guard \
+                 a long into a short. Check Sweep history on /admin/panic, or the broker \
+                 directly, to see exactly what has been closed and what is still open. This guard \
                  has a {}s backstop for a sweep that is truly lost (not merely slow) — \
                  that is a last resort for use only after confirming via the broker \
                  that nothing is actually running, not a countdown to retry against.",

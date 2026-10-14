@@ -99,6 +99,23 @@ class AssertDisarmed(unittest.TestCase):
         cron = {"kind": "CronJob", "metadata": {"name": "c"}, "spec": {"jobTemplate": {"spec": pod}}}
         self.assertIn("cronjob/c container core-api: SUBMIT_ENABLED=true", findings([cron], world())[0])
 
+    def test_a_finished_job_is_skipped_and_a_running_one_is_checked(self):
+        # A gap-stats run keeps the template it was created from, including a
+        # trading-config hash that may since have been deleted.
+        stale = deploy(env_from=[{"configMapRef": {"name": "trading-config-gone"}}])["spec"]
+
+        def job(conditions):
+            return {"kind": "Job", "metadata": {"name": "gap-stats-1"}, "spec": stale,
+                    "status": {"conditions": conditions}}
+
+        for kind in ("Complete", "Failed"):
+            done = job([{"type": kind, "status": "True"}])
+            self.assertEqual(findings([done], world()), [], kind)
+        running = job([{"type": "Complete", "status": "False"}])
+        self.assertIn("trading-config-gone is required and does not exist",
+                      findings([running], world())[0])
+        self.assertIn("does not exist", findings([job([])], world())[0])
+
     def test_malformed_secret_fails_with_message_not_value(self):
         with self.assertRaises(SystemExit) as ctx:
             decode_secret_value("trading-secrets", "SUBMIT_ENABLED", "not*base64!")

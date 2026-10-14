@@ -77,6 +77,8 @@ Per table:
 No retention/drop policy — this is the backtest tick store; retaining data is
 the point. A retention policy is added later only if disk pressure appears.
 
+> **2026-10-14:** retention now exists for the RAW tables only (BACKLOG `F-24`, `services/consolidator/src/retention.rs`): ticks, quotes and mids are dropped after `MD_RETENTION_*_DAYS` (30 in base). Bars, the backtest store, are kept.
+
 ## Writer runtime
 
 - One shared `sqlx::PgPool`. `sqlx::migrate!()` runs on boot **before** any

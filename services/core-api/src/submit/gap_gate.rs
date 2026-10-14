@@ -1,0 +1,601 @@
+//! The overnight-gap gate's pure half (`F-11`, `F-22`): the price it judges an
+//! order at, the position it projects, and the labels it counts.
+//!
+//! The async orchestration (the statistic, ledger, account, quote and bar
+//! reads, in that order) is `submit::http::overnight_gap_gate`. Every input
+//! it reads is optional in practice, and each missing one is a
+//! [`GateUnknown`] rather than a zero or a guess: a fabricated equity, price
+//! or position would give a confident verdict about a number nobody measured.
+//! An Unknown is allowed and counted by reason (F-11's policy, kept by the
+//! operator on 2026-10-10), never silently.
+//!
+//! **What `F-22` changed.** The gate used to price an order at its limit, else
+//! at the quote cache's mid. The cache carries no equity quotes (only the
+//! crypto venues produce `md.quotes.v1`) and bot-runtime sends market entries,
+//! so every bot equity entry read Unknown and was allowed: the gap limit held
+//! only for limit orders. A market entry is now priced by [`gap_price`]:
+//!
+//! 1. a limit above zero, as before;
+//! 2. else the order path's own risk quote (`quote_view::risk_quote`, the read
+//!    `build_market_context` makes anyway and now reuses), when it is two-sided
+//!    and current by [`bar_price_is_current`]. The price is the HIGHER side,
+//!    `max(bid, ask)`, never the mid: the gap loss grows with the price, so the
+//!    mid would understate it. A stop order is raised to its trigger;
+//! 3. else the newest stored 1m close, when it is current;
+//! 4. else [`GateUnknown::StalePrice`] if a quote or bar existed but was old,
+//!    or [`GateUnknown::NoPrice`] if none did.
+//!
+//! A dollar-sized (notional-only) order is not checked: it is
+//! [`GateUnknown::NoSize`], allowed and counted (operator decision,
+//! 2026-10-10: bot DCA buys are notional).
+//!
+//! **`F-28`.** A verdict also says whether the order [`reduces`] the
+//! position. A reducing `Breach` is allowed from every principal and counted
+//! (`overnight_gap_breach_allowed_total{reason="reduces_position"}`):
+//! refusing it would keep the larger position.
+
+use rust_decimal::Decimal;
+
+use crate::risk::context::Touch;
+use crate::risk::gap_stats::UnknownReason;
+use crate::risk::overnight_gap::GapVerdict;
+use crate::risk::request::OrderRequest;
+use crate::submit::gap_check::bar_price_is_current;
+
+/// Which input priced a verdict. Its [`Self::as_str`] is the
+/// `overnight_gap_priced_total{source}` label and the refusal's wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceSource {
+    /// The order's own limit price.
+    Limit,
+    /// The risk quote's higher side.
+    Quote,
+    /// The newest stored 1m close.
+    Bar,
+}
+
+impl PriceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PriceSource::Limit => "limit",
+            PriceSource::Quote => "quote",
+            PriceSource::Bar => "bar",
+        }
+    }
+}
+
+/// Why the gate could not judge an order. Allowed and counted, never a
+/// refusal: failing closed would block every instrument the statistics job
+/// has not measured yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateUnknown {
+    /// The statistic itself, by the stats route's own reasons.
+    Stat(UnknownReason),
+    /// No marketdata pool, or its statistics read failed.
+    MarketdataUnavailable,
+    /// Not in the registry: the risk engine refuses it on its own terms.
+    UnknownInstrument,
+    /// The ledger's net position could not be read.
+    LedgerUnavailable,
+    /// No quantity: a dollar-sized order (or neither size), which the risk
+    /// engine judges. Not checked, by operator decision (2026-10-10).
+    NoSize,
+    /// A quantity that is not a positive decimal: the risk engine refuses it.
+    BadSize,
+    /// The account's equity could not be read.
+    AccountUnavailable,
+    /// Neither a quote nor a bar to price the order at.
+    NoPrice,
+    /// A quote or bar existed, but had missed too much regular trading.
+    StalePrice,
+}
+
+impl GateUnknown {
+    /// The `overnight_gap_unknown{reason}` label. The statistic's three keep
+    /// the exact bytes they had before `F-22` (`format!("{reason:?}")`), so a
+    /// dashboard or alert on them reads on; the rest are new, in the same
+    /// PascalCase. `NoRow` now means only a missing statistics row: before
+    /// `F-22` every other unknown was counted under it too.
+    pub fn label(self) -> &'static str {
+        match self {
+            GateUnknown::Stat(UnknownReason::NoRow) => "NoRow",
+            GateUnknown::Stat(UnknownReason::TooFewSamples) => "TooFewSamples",
+            GateUnknown::Stat(UnknownReason::Stale) => "Stale",
+            GateUnknown::MarketdataUnavailable => "MarketdataUnavailable",
+            GateUnknown::UnknownInstrument => "UnknownInstrument",
+            GateUnknown::LedgerUnavailable => "LedgerUnavailable",
+            GateUnknown::NoSize => "NoSize",
+            GateUnknown::BadSize => "BadSize",
+            GateUnknown::AccountUnavailable => "AccountUnavailable",
+            GateUnknown::NoPrice => "NoPrice",
+            GateUnknown::StalePrice => "StalePrice",
+        }
+    }
+}
+
+/// What the gate concluded about one order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateOutcome {
+    /// A priced answer: `verdict` is always `WithinBudget` or `Breach` (see
+    /// [`GateOutcome::priced`]).
+    Verdict {
+        verdict: GapVerdict,
+        price: Decimal,
+        source: PriceSource,
+        /// The order shrinks the position without flipping it ([`reduces`]).
+        /// A `Breach` that reduces is allowed from every principal (`F-28`).
+        reduces: bool,
+    },
+    /// Crypto trades continuously: no overnight gap. A final answer.
+    NotApplicable,
+    Unknown(GateUnknown),
+}
+
+impl GateOutcome {
+    /// `overnight_gap::evaluate`'s answer at `price`. Its `NotApplicable` and
+    /// `Unknown`, which a Known statistic never yields, keep their own
+    /// variants, so a `Verdict` always carries money.
+    pub fn priced(verdict: GapVerdict, price: Decimal, source: PriceSource, reduces: bool) -> Self {
+        match verdict {
+            GapVerdict::NotApplicable => GateOutcome::NotApplicable,
+            GapVerdict::Unknown(r) => GateOutcome::Unknown(GateUnknown::Stat(r)),
+            v => GateOutcome::Verdict {
+                verdict: v,
+                price,
+                source,
+                reduces,
+            },
+        }
+    }
+}
+
+/// Does an order that takes the net position from `current` to `after`
+/// REDUCE it (`F-28`)? Only when it shrinks the position on the side it is
+/// already on, or flattens it.
+///
+/// `evaluate` judges the remainder, so a sell that trims an over-budget long
+/// to a smaller over-budget long is still a `Breach`. Refusing it would keep
+/// the LARGER position, the opposite of what the gate is for, so `place`
+/// allows and counts it. A flip is not a reduction: long 100, sell 300 opens
+/// a short of 200 on the other tail, and is judged like any entry. Nor is an
+/// order from flat.
+pub fn reduces(current: Decimal, after: Decimal) -> bool {
+    !current.is_zero()
+        && (after.is_zero() || after.is_sign_negative() == current.is_sign_negative())
+        && after.abs() < current.abs()
+}
+
+/// The net position the order would leave behind: `current` plus the order's
+/// signed quantity (a sell subtracts). The RESULTING position, not the
+/// order, is what carries gap risk overnight.
+///
+/// Sized by `qty` only, parsed exactly. Absent (or empty, which the risk
+/// engine reads as absent) is [`GateUnknown::NoSize`]: a notional-only order
+/// has no quantity to project, and pretending it adds nothing would clear an
+/// order this check cannot judge. Anything but a positive decimal is
+/// [`GateUnknown::BadSize`]. Saturating, never `+`: `qty` is unbounded until
+/// the risk engine runs, after this (#92), and `evaluate` reads a saturated
+/// position as a breach.
+pub fn net_after(current: Decimal, req: &OrderRequest) -> Result<Decimal, GateUnknown> {
+    let raw = match req.qty.as_deref() {
+        None | Some("") => return Err(GateUnknown::NoSize),
+        Some(raw) => raw,
+    };
+    let qty = match Decimal::from_str_exact(raw.trim()) {
+        Ok(q) if q > Decimal::ZERO => q,
+        _ => return Err(GateUnknown::BadSize),
+    };
+    let signed = if req.side.eq_ignore_ascii_case("sell") {
+        -qty
+    } else {
+        qty
+    };
+    Ok(current.saturating_add(signed))
+}
+
+fn positive(p: Option<&str>) -> Option<Decimal> {
+    p.and_then(|p| Decimal::from_str_exact(p.trim()).ok())
+        .filter(|p| *p > Decimal::ZERO)
+}
+
+/// The order's own limit, when it is above zero. It wins over any market
+/// price: it is what the order will pay at worst (a converted extended-hours
+/// entry is priced at the limit it is sent with).
+pub fn limit_price(req: &OrderRequest) -> Option<Decimal> {
+    positive(req.limit_price.as_deref())
+}
+
+/// A stop order fills at or through its trigger, so a market-derived price
+/// is raised to it. Its limit (a stop-limit) already won in [`gap_price`].
+fn raised_to_stop(req: &OrderRequest, price: Decimal) -> Decimal {
+    let stop = matches!(req.order_type.as_str(), "stop" | "stop_limit")
+        .then(|| positive(req.stop_price.as_deref()))
+        .flatten();
+    stop.map_or(price, |s| s.max(price))
+}
+
+fn two_sided(t: &Touch) -> bool {
+    t.bid > Decimal::ZERO && t.ask > Decimal::ZERO
+}
+
+/// The quote's price, when it can price the order: two-sided and current.
+/// The higher side (a crossed book's bid), raised to a stop's trigger.
+pub fn quote_price(req: &OrderRequest, quote: Option<&Touch>, now_ns: i64) -> Option<Decimal> {
+    quote
+        .filter(|t| two_sided(t) && bar_price_is_current(t.ts_ns, now_ns))
+        .map(|t| raised_to_stop(req, t.bid.max(t.ask)))
+}
+
+/// The stored close's price, when it can price the order: above zero and
+/// current. `bar` is `(close, ts_open_ns)`.
+pub fn bar_price(req: &OrderRequest, bar: Option<(Decimal, i64)>, now_ns: i64) -> Option<Decimal> {
+    bar.filter(|(close, ts)| *close > Decimal::ZERO && bar_price_is_current(*ts, now_ns))
+        .map(|(close, _)| raised_to_stop(req, close))
+}
+
+/// The price the gate judges an order at, and where it came from: the
+/// order's limit, else a current two-sided quote, else a current bar (see
+/// the module doc). `quote` and `bar` are whatever the caller read; the
+/// orchestration reads each only when the one before it cannot price.
+pub fn gap_price(
+    req: &OrderRequest,
+    quote: Option<&Touch>,
+    bar: Option<(Decimal, i64)>,
+    now_ns: i64,
+) -> Result<(Decimal, PriceSource), GateUnknown> {
+    if let Some(p) = limit_price(req) {
+        return Ok((p, PriceSource::Limit));
+    }
+    if let Some(p) = quote_price(req, quote, now_ns) {
+        return Ok((p, PriceSource::Quote));
+    }
+    if let Some(p) = bar_price(req, bar, now_ns) {
+        return Ok((p, PriceSource::Bar));
+    }
+    // Neither priced it. A two-sided quote or a positive close that still
+    // failed was old; anything else was never a price at all.
+    let old_quote = quote.is_some_and(two_sided);
+    let old_bar = bar.is_some_and(|(close, _)| close > Decimal::ZERO);
+    Err(if old_quote || old_bar {
+        GateUnknown::StalePrice
+    } else {
+        GateUnknown::NoPrice
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).unwrap()
+    }
+
+    /// New York wall time on 2026-01-`day`. 2026-01-14 is a Wednesday and
+    /// 2026-01-16 a Friday.
+    fn et_ns(day: u32, h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 1, day, h, m, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    }
+
+    /// The bot's regular-hours entry body (`bot-runtime/src/sink.rs`): a
+    /// market OTO sized by quantity.
+    fn market_buy(qty: &str) -> OrderRequest {
+        OrderRequest {
+            instrument_id: "SOXL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            order_class: "oto".into(),
+            qty: Some(qty.into()),
+            time_in_force: "day".into(),
+            ..Default::default()
+        }
+    }
+
+    fn touch(bid: &str, ask: &str, ts_ns: i64) -> Touch {
+        Touch {
+            bid: d(bid),
+            ask: d(ask),
+            ts_ns,
+        }
+    }
+
+    /// Wednesday 11:00, inside the regular session.
+    fn now() -> i64 {
+        et_ns(14, 11, 0)
+    }
+
+    #[test]
+    fn a_limit_wins_and_a_zero_limit_is_ignored() {
+        let mut req = market_buy("10");
+        req.order_type = "limit".into();
+        req.limit_price = Some("100.5".into());
+        let q = touch("105.9", "106.1", now());
+        assert_eq!(
+            gap_price(&req, Some(&q), None, now()),
+            Ok((d("100.5"), PriceSource::Limit))
+        );
+        req.limit_price = Some("0".into());
+        assert_eq!(
+            gap_price(&req, Some(&q), None, now()),
+            Ok((d("106.1"), PriceSource::Quote)),
+            "a zero limit is no price"
+        );
+    }
+
+    /// The gap loss grows with the price: the higher side, never the mid.
+    #[test]
+    fn a_current_quote_prices_at_its_higher_side_even_crossed() {
+        let req = market_buy("10");
+        let q = touch("105.9", "106.1", now());
+        assert_eq!(
+            gap_price(&req, Some(&q), None, now()),
+            Ok((d("106.1"), PriceSource::Quote))
+        );
+        let crossed = touch("106.3", "106.1", now());
+        assert_eq!(
+            gap_price(&req, Some(&crossed), None, now()),
+            Ok((d("106.3"), PriceSource::Quote))
+        );
+        // A sell (a short entry) is priced the same way: the upside tail
+        // costs more at the higher price too.
+        let mut sell = market_buy("10");
+        sell.side = "sell".into();
+        assert_eq!(
+            gap_price(&sell, Some(&q), None, now()),
+            Ok((d("106.1"), PriceSource::Quote))
+        );
+    }
+
+    #[test]
+    fn a_quote_with_a_zero_side_falls_to_the_bar() {
+        let req = market_buy("10");
+        let bar = Some((d("106"), et_ns(14, 10, 55)));
+        for q in [touch("0", "106.1", now()), touch("105.9", "0", now())] {
+            assert_eq!(
+                gap_price(&req, Some(&q), bar, now()),
+                Ok((d("106"), PriceSource::Bar)),
+                "{q:?}"
+            );
+            assert_eq!(
+                gap_price(&req, Some(&q), None, now()),
+                Err(GateUnknown::NoPrice),
+                "a one-sided quote was never a price: {q:?}"
+            );
+        }
+    }
+
+    /// Current means at most 30 minutes of regular trading missed
+    /// (`gap_check::bar_price_is_current`), for a quote as for a bar.
+    #[test]
+    fn a_stale_quote_falls_to_the_bar_and_a_weekend_quote_is_current() {
+        let req = market_buy("10");
+        // Wednesday 10:00 at 11:00: an hour of the session missed.
+        let stale = touch("105.9", "106.1", et_ns(14, 10, 0));
+        let bar = Some((d("106"), et_ns(14, 10, 50)));
+        assert_eq!(
+            gap_price(&req, Some(&stale), bar, now()),
+            Ok((d("106"), PriceSource::Bar))
+        );
+        // Friday's 16:00 quote on Saturday has missed no regular trading.
+        let friday = touch("105.9", "106.1", et_ns(16, 16, 0));
+        assert_eq!(
+            gap_price(&req, Some(&friday), None, et_ns(17, 12, 0)),
+            Ok((d("106.1"), PriceSource::Quote))
+        );
+    }
+
+    #[test]
+    fn a_stale_bar_is_stale_price_and_nothing_is_no_price() {
+        let req = market_buy("10");
+        let old_bar = Some((d("106"), et_ns(14, 10, 0)));
+        assert_eq!(
+            gap_price(&req, None, old_bar, now()),
+            Err(GateUnknown::StalePrice)
+        );
+        let old_quote = touch("105.9", "106.1", et_ns(14, 10, 0));
+        assert_eq!(
+            gap_price(&req, Some(&old_quote), None, now()),
+            Err(GateUnknown::StalePrice)
+        );
+        assert_eq!(
+            gap_price(&req, None, None, now()),
+            Err(GateUnknown::NoPrice)
+        );
+        // A zero close is no price either.
+        assert_eq!(
+            gap_price(&req, None, Some((Decimal::ZERO, now())), now()),
+            Err(GateUnknown::NoPrice)
+        );
+    }
+
+    /// A buy stop fills at or through its trigger, above the market.
+    #[test]
+    fn a_stop_order_is_raised_to_its_trigger() {
+        let mut req = market_buy("10");
+        req.order_type = "stop".into();
+        req.stop_price = Some("110".into());
+        let q = touch("105.9", "106.1", now());
+        assert_eq!(
+            gap_price(&req, Some(&q), None, now()),
+            Ok((d("110"), PriceSource::Quote))
+        );
+        assert_eq!(
+            gap_price(&req, None, Some((d("106"), now())), now()),
+            Ok((d("110"), PriceSource::Bar))
+        );
+        // A sell stop below the market keeps the higher quote side.
+        req.side = "sell".into();
+        req.stop_price = Some("100".into());
+        assert_eq!(
+            gap_price(&req, Some(&q), None, now()),
+            Ok((d("106.1"), PriceSource::Quote))
+        );
+        // Only a stop order's trigger counts: a market order's stray
+        // stop_price is not a fill price.
+        let mut market = market_buy("10");
+        market.stop_price = Some("110".into());
+        assert_eq!(
+            gap_price(&market, Some(&q), None, now()),
+            Ok((d("106.1"), PriceSource::Quote))
+        );
+    }
+
+    #[test]
+    fn the_position_is_sized_by_quantity_only() {
+        assert_eq!(net_after(d("5"), &market_buy("10")), Ok(d("15")));
+        let mut sell = market_buy("10");
+        sell.side = "sell".into();
+        assert_eq!(net_after(d("5"), &sell), Ok(d("-5")));
+        // Dollar-sized: not checked (operator, 2026-10-10).
+        let notional = OrderRequest {
+            qty: None,
+            notional: Some("100".into()),
+            ..market_buy("1")
+        };
+        assert_eq!(net_after(d("5"), &notional), Err(GateUnknown::NoSize));
+        let empty = OrderRequest {
+            qty: Some(String::new()),
+            ..notional.clone()
+        };
+        assert_eq!(net_after(d("5"), &empty), Err(GateUnknown::NoSize));
+        for bad in ["ten", "-3", "0", "1e3"] {
+            assert_eq!(
+                net_after(d("5"), &market_buy(bad)),
+                Err(GateUnknown::BadSize),
+                "{bad}"
+            );
+        }
+        // #92: unbounded until the risk engine runs, so it saturates.
+        assert_eq!(net_after(Decimal::MAX, &market_buy("10")), Ok(Decimal::MAX));
+    }
+
+    /// The statistic's labels are the bytes the counter carried before
+    /// `F-22`, when it was `format!("{reason:?}")`.
+    #[test]
+    fn the_statistic_labels_are_unchanged() {
+        for r in [
+            UnknownReason::NoRow,
+            UnknownReason::TooFewSamples,
+            UnknownReason::Stale,
+        ] {
+            assert_eq!(GateUnknown::Stat(r).label(), format!("{r:?}"));
+        }
+        assert_eq!(GateUnknown::NoSize.label(), "NoSize");
+        assert_eq!(GateUnknown::StalePrice.label(), "StalePrice");
+    }
+
+    #[test]
+    fn a_verdict_always_carries_money() {
+        use crate::risk::overnight_gap::{GapBudget, GapTail};
+        let b = GapBudget {
+            worst_case: d("2"),
+            budget: d("1"),
+            tail: GapTail::Downside,
+        };
+        assert!(matches!(
+            GateOutcome::priced(GapVerdict::Breach(b), d("106"), PriceSource::Quote, true),
+            GateOutcome::Verdict {
+                source: PriceSource::Quote,
+                reduces: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            GateOutcome::priced(GapVerdict::NotApplicable, d("1"), PriceSource::Bar, false),
+            GateOutcome::NotApplicable
+        );
+        assert_eq!(
+            GateOutcome::priced(
+                GapVerdict::Unknown(UnknownReason::Stale),
+                d("1"),
+                PriceSource::Bar,
+                false
+            ),
+            GateOutcome::Unknown(GateUnknown::Stat(UnknownReason::Stale))
+        );
+    }
+
+    /// `F-28`: what counts as reducing a position.
+    #[test]
+    fn a_reduction_shrinks_the_position_on_its_own_side() {
+        // Trims and flattens, long and short.
+        assert!(reduces(d("150"), d("130")));
+        assert!(reduces(d("150"), Decimal::ZERO));
+        assert!(reduces(d("-150"), d("-130")));
+        assert!(reduces(d("-150"), Decimal::ZERO));
+        assert!(reduces(d("0.5"), d("0.25")), "a fractional trim");
+        // A flip opens the other side, whatever its size.
+        assert!(!reduces(d("150"), d("-170")));
+        assert!(!reduces(d("150"), d("-10")));
+        assert!(!reduces(d("-150"), d("10")));
+        // Adding, and opening from flat.
+        assert!(!reduces(d("150"), d("151")));
+        assert!(!reduces(d("-150"), d("-151")));
+        assert!(!reduces(Decimal::ZERO, d("10")));
+        assert!(!reduces(Decimal::ZERO, d("-10")));
+        // An order changes the position; an unchanged one reduces nothing.
+        assert!(!reduces(d("150"), d("150")));
+    }
+
+    proptest! {
+        /// Whatever the book and the order, a quote never prices a market
+        /// entry below its mid: the gap loss grows with the price.
+        #[test]
+        fn the_price_is_never_below_the_mid(
+            bid in 1i64..10_000_000,
+            ask in 1i64..10_000_000,
+            stop in proptest::option::of(1i64..10_000_000),
+            sell in any::<bool>(),
+            age_secs in 0i64..1_800,
+        ) {
+            let mut req = market_buy("10");
+            if sell {
+                req.side = "sell".into();
+            }
+            if let Some(s) = stop {
+                req.order_type = "stop".into();
+                req.stop_price = Some(Decimal::new(s, 2).to_string());
+            }
+            let (bid, ask) = (Decimal::new(bid, 2), Decimal::new(ask, 2));
+            let q = Touch { bid, ask, ts_ns: now() - age_secs * 1_000_000_000 };
+            let (price, source) = gap_price(&req, Some(&q), None, now()).unwrap();
+            prop_assert_eq!(source, PriceSource::Quote);
+            prop_assert!(price >= (bid + ask) / Decimal::from(2));
+            prop_assert!(price >= bid.max(ask));
+        }
+
+        /// `F-28`: a reduction never grows the position or flips it; an order
+        /// on the position's own side, or from flat, is never one; and an
+        /// opposite-side order no larger than the position always is.
+        #[test]
+        fn a_reduction_never_grows_or_flips_the_position(
+            current in -1_000_000i64..1_000_000,
+            qty in 1i64..2_000_000,
+            sell in any::<bool>(),
+        ) {
+            let (current, size) = (Decimal::new(current, 2), Decimal::new(qty, 2));
+            let mut req = market_buy(&size.to_string());
+            if sell {
+                req.side = "sell".into();
+            }
+            let after = net_after(current, &req).unwrap();
+            let r = reduces(current, after);
+            if r {
+                prop_assert!(after.abs() < current.abs());
+                prop_assert!(after * current >= Decimal::ZERO, "never flips");
+            }
+            let same_side = (current > Decimal::ZERO && !sell) || (current < Decimal::ZERO && sell);
+            if current.is_zero() || same_side {
+                prop_assert!(!r);
+            } else if size <= current.abs() {
+                prop_assert!(r);
+            }
+        }
+    }
+}

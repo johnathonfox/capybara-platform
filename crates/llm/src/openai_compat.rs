@@ -168,7 +168,8 @@ impl OpenAiCompatProvider {
         self.vendor
     }
 
-    fn model_for(&self, tier: Tier) -> &str {
+    /// The model id a tier resolves to.
+    pub fn model_for(&self, tier: Tier) -> &str {
         match tier {
             Tier::Frontier => &self.model_frontier,
             Tier::Cheap => &self.model_cheap,
@@ -283,6 +284,7 @@ impl Provider for OpenAiCompatProvider {
         }
 
         Ok(CompletionResponse {
+            stop: crate::types::StopReason::Complete,
             text: choice.message.content,
             model: ModelId(parsed.model),
             usage: Usage {

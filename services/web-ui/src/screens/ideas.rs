@@ -1,5 +1,10 @@
-//! The Ideas screen (PLAN B7, DECISIONS 21): trade ideas from the post-close
-//! scan and from "Analyze symbol", split into tabs, with today's LLM budget.
+//! The Ideas screen (PLAN B7, DECISIONS 21): trade ideas from the daily scan
+//! and from "Analyze symbol", split into tabs, with today's LLM budget, the
+//! pipeline's own status (the committee worker and the scanner, UI gaps
+//! #74/#75) and every committee run (gap #76).
+//!
+//! The scan time is never assumed: it is the scanner's own report, and when
+//! that cannot be read no time is shown at all (gap #77).
 //!
 //! Nothing here can place an order. "Analyze" queues work for the agents and
 //! "Dismiss" (on the detail screen) closes an idea; loading an idea into the
@@ -12,7 +17,8 @@ use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView, LatestScan};
 use crate::app::Route;
-use crate::components::NavHeader;
+use crate::components::idea_runs::IdeaRuns;
+use crate::components::idea_status::{self, PipelineStrip};
 use crate::ideas::{self, Tab, TABS};
 
 /// Re-fetch cadence. Analyses take minutes; 20s is fresh enough to watch one
@@ -51,20 +57,47 @@ pub fn Ideas() -> Element {
         let _ = tick();
         api::idea_latest_scan().await
     });
+    let worker = use_resource(move || async move {
+        let _ = tick();
+        api::idea_worker().await
+    });
+    let scout = use_resource(move || async move {
+        let _ = tick();
+        api::idea_scout().await
+    });
+    let mut run_days = use_signal(|| 7u32);
+    // Tagged with the window it answers, so a new window reads "loading"
+    // instead of showing the old window's totals under the new button.
+    let runs = use_resource(move || async move {
+        let _ = tick();
+        let days = run_days();
+        (days, api::idea_runs(days).await)
+    });
     let mut tab = use_signal(|| Tab::Actionable);
+    // The empty-state hint names the scan time only when the scanner said it.
+    let scan_hint = match scout() {
+        Some(Ok(r)) => idea_status::schedule_line(&r),
+        _ => None,
+    };
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
-                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Trade ideas" }
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Trade ideas" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Ideas from the agent committee. Every number shown was rechecked by core-api, and nothing here places an order: you load an idea into the ticket, size it, and submit it yourself."
                 }
 
                 BudgetLine { budget: budget() }
-                if let Some(Ok(latest)) = scan() {
-                    ScanLine { latest, on_pick: move |t| tab.set(t) }
+                PipelineStrip { worker: worker(), scout: scout() }
+                match scan() {
+                    Some(Ok(latest)) => rsx! { ScanLine { latest, on_pick: move |t| tab.set(t) } },
+                    Some(Err(_)) => rsx! {
+                        div { class: "mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700",
+                            "The latest scan could not be read. This is an error reading it, not a scan that never ran."
+                        }
+                    },
+                    None => rsx! {},
                 }
                 AnalyzeForm {
                     on_queued: move |_| {
@@ -73,15 +106,17 @@ pub fn Ideas() -> Element {
                     },
                 }
 
-                div { class: "mb-3 flex gap-1 border-b border-slate-200",
+                div { class: "mb-3 flex gap-1 border-b border-slate-200", role: "tablist", "aria-label": "Idea status",
                     for t in TABS {
                         button {
                             key: "{t.label()}",
                             r#type: "button",
+                            role: "tab",
+                            "aria-selected": if tab() == t { "true" } else { "false" },
                             class: if tab() == t {
-                                "border-b-2 border-slate-800 px-3 py-2 text-sm font-medium text-slate-900"
+                                "border-b-2 border-brand px-3 py-2 text-sm font-semibold text-slate-900"
                             } else {
-                                "px-3 py-2 text-sm text-slate-500 hover:text-slate-800"
+                                "border-b-2 border-transparent px-3 py-2 text-sm text-slate-500 hover:text-slate-800"
                             },
                             onclick: move |_| tab.set(t),
                             "{t.label()}"
@@ -104,29 +139,36 @@ pub fn Ideas() -> Element {
                             .into_iter()
                             .filter(|i| tab().contains(&i.effective_status))
                             .collect();
-                        rsx! { IdeaTable { ideas: shown, tab: tab() } }
+                        rsx! { IdeaTable { ideas: shown, tab: tab(), scan_hint: scan_hint.clone() } }
                     }
+                }
+
+                IdeaRuns {
+                    page: runs().filter(|(d, _)| *d == run_days()).map(|(_, p)| p),
+                    days: run_days(),
+                    on_days: move |d| run_days.set(d),
                 }
             }
         }
     }
 }
 
-/// What the latest post-close scan did, so a morning where the committee
+/// What the latest recorded scan did, so a morning where the committee
 /// rejected everything doesn't look like a scan that never ran. Each count
-/// switches to its tab. Shown only when it loaded: the list itself already
-/// says when ideas can't be read.
+/// switches to its tab. Only successful scans are recorded: a failed one is
+/// the scanner's to report (the pipeline strip above).
 #[component]
 fn ScanLine(latest: LatestScan, on_pick: EventHandler<Tab>) -> Element {
     let Some(s) = latest.scan else {
         return rsx! {
             div { class: "mb-4 rounded-md border border-slate-200 bg-white p-3 text-sm text-slate-500",
-                "No post-close scan has run yet."
+                "No daily scan has been recorded yet."
             }
         };
     };
     let funnel = ideas::scan_funnel(s.universe, s.ranked, s.inserted);
     let counts = ideas::scan_tab_counts(&s.ideas);
+    let (drops, markers) = idea_status::split_dropped(&s.dropped);
     let ran = s
         .finished_at
         .as_deref()
@@ -135,7 +177,7 @@ fn ScanLine(latest: LatestScan, on_pick: EventHandler<Tab>) -> Element {
     rsx! {
         div { class: "mb-4 rounded-md border border-slate-200 bg-white p-3 text-sm text-slate-700",
             div { class: "flex flex-wrap items-baseline gap-x-2",
-                span { class: "font-medium", "Latest scan" }
+                span { class: "font-medium", "Latest recorded scan" }
                 span { class: "text-xs text-slate-500", "session {s.session_date} · ran {ran}" }
             }
             div { class: "mt-1 flex flex-wrap items-center gap-x-3 gap-y-1",
@@ -148,6 +190,18 @@ fn ScanLine(latest: LatestScan, on_pick: EventHandler<Tab>) -> Element {
                         onclick: move |_| on_pick.call(t),
                         "{n} {t.label().to_lowercase()}"
                     }
+                }
+            }
+            if !drops.is_empty() {
+                div { class: "mt-1 text-xs text-slate-500",
+                    "Dropped: "
+                    {drops.iter().map(|(k, n)| format!("{n} {}", idea_status::drop_label(k))).collect::<Vec<_>>().join(" · ")}
+                }
+            }
+            for m in markers {
+                div { key: "{m}", class: "mt-1 flex items-center gap-2 text-xs",
+                    span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Warn), "DEGRADED" }
+                    span { class: "text-amber-900", "{idea_status::degraded_label(&m)}" }
                 }
             }
         }
@@ -191,7 +245,7 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
 
     rsx! {
         form {
-            class: "mb-5 flex flex-wrap items-end gap-3 rounded-md bg-white p-4 shadow-sm",
+            class: "mb-5 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4",
             onsubmit: move |e| {
                 e.prevent_default();
                 let Some(sym) = ideas::normalize_symbol(&symbol()) else { return };
@@ -248,7 +302,7 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
             button {
                 r#type: "submit",
                 disabled: !can_submit,
-                class: "rounded bg-slate-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50",
+                class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                 if busy() { "Queuing…" } else { "Analyze" }
             }
             if !symbol().trim().is_empty() && normalized.is_none() {
@@ -262,20 +316,25 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
 }
 
 #[component]
-fn IdeaTable(ideas: Vec<IdeaView>, tab: Tab) -> Element {
+fn IdeaTable(ideas: Vec<IdeaView>, tab: Tab, scan_hint: Option<String>) -> Element {
     if ideas.is_empty() {
         let empty = match tab {
-            Tab::Actionable => "No ideas are ready right now. The scan runs after the US close; you can also analyze a symbol above.",
-            Tab::InProgress => "Nothing is being worked on.",
-            Tab::Rejected => "No rejected ideas.",
-            Tab::Closed => "No closed ideas.",
+            Tab::Actionable => match &scan_hint {
+                Some(s) => format!(
+                    "No ideas are ready right now. {s}. You can also analyze a symbol above."
+                ),
+                None => "No ideas are ready right now. You can analyze a symbol above.".to_string(),
+            },
+            Tab::InProgress => "Nothing is being worked on.".to_string(),
+            Tab::Rejected => "No rejected ideas.".to_string(),
+            Tab::Closed => "No closed ideas.".to_string(),
         };
         return rsx! {
             div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600", "{empty}" }
         };
     }
     rsx! {
-        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+        div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
                 thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
                     tr {
@@ -386,14 +445,60 @@ mod scan_line_tests {
                         ranked: Some(36),
                         inserted: 5,
                         ideas,
+                        dropped: serde_json::json!({
+                            "below_shortlist": 40, "held": 2,
+                            "earnings_calendar_unavailable": 1
+                        }),
                     }),
                 },
             },
         );
-        assert!(html.contains("Latest scan"));
+        assert!(html.contains("Latest recorded scan"));
+        assert!(
+            html.contains("Dropped: 40 below the shortlist · 2 already held"),
+            "{html}"
+        );
+        assert!(
+            html.contains("DEGRADED") && html.contains("earnings blackout was not applied"),
+            "{html}"
+        );
         assert!(html.contains("session 2026-10-02 · ran 2026-10-05 12:30 UTC"));
         assert!(html.contains("12,601 symbols → 36 ranked → 5 ideas"));
         assert!(html.contains("5 rejected"));
+    }
+
+    #[test]
+    fn a_summary_without_dropped_still_decodes() {
+        let v: ScanSummary = serde_json::from_value(serde_json::json!({
+            "session_date": "2026-10-02", "started_at": "2026-10-05T12:30:40Z", "inserted": 0
+        }))
+        .unwrap();
+        assert!(v.dropped.is_null());
+    }
+
+    #[test]
+    fn the_empty_hint_names_the_scan_time_only_when_the_scanner_said_it() {
+        #[derive(Props, Clone, PartialEq)]
+        struct T {
+            hint: Option<String>,
+        }
+        fn t(p: T) -> Element {
+            rsx! { IdeaTable { ideas: vec![], tab: Tab::Actionable, scan_hint: p.hint } }
+        }
+        let known = render(
+            t,
+            T {
+                hint: Some(
+                    "Daily scan · weekdays 08:30 ET · premarket, scans the previous session".into(),
+                ),
+            },
+        );
+        assert!(known.contains("weekdays 08:30 ET"), "{known}");
+        let unknown = render(t, T { hint: None });
+        assert!(
+            !unknown.contains("after the US close") && !unknown.contains("ET"),
+            "{unknown}"
+        );
     }
 
     #[test]
@@ -404,6 +509,6 @@ mod scan_line_tests {
                 latest: LatestScan { scan: None },
             },
         );
-        assert!(html.contains("No post-close scan has run yet."));
+        assert!(html.contains("No daily scan has been recorded yet."));
     }
 }

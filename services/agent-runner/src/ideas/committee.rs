@@ -20,7 +20,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use llm::{CompletionRequest, LlmError, Message, Provider, Role, Router, Sleeper, Tier};
+use llm::{
+    CompletionRequest, LlmError, Message, Provider, Role, Router, Sleeper, StopReason, Tier,
+};
 
 use super::brief;
 use super::client::Claimed;
@@ -52,53 +54,21 @@ pub enum CommitteeError {
 }
 
 impl CommitteeError {
-    /// Budget refusals and misconfiguration will not fix themselves on retry.
+    /// Budget refusals, misconfiguration and a model's own refusal will not
+    /// fix themselves on retry (the same input is declined again, and each
+    /// attempt is billed).
     pub fn retryable(&self) -> bool {
         match self {
             CommitteeError::MissingPrompt(_) => false,
-            CommitteeError::Llm(e) => {
-                !matches!(e, LlmError::Misconfig(_) | LlmError::BudgetExceeded { .. })
-            }
+            CommitteeError::Llm(e) => !matches!(
+                e,
+                LlmError::Misconfig(_) | LlmError::BudgetExceeded { .. } | LlmError::Refused { .. }
+            ),
         }
     }
 }
 
-/// One step of the committee as stored in `idea_runs.transcript` and shown
-/// on the idea's page. Fields after `output` were added 2026-10-04 and are
-/// absent from older runs; readers treat every one as optional.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Turn {
-    pub role: String,
-    pub tier: &'static str,
-    pub output: String,
-    /// The model that answered (not recorded for the guardrail paraphrase).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens_in: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens_out: Option<u32>,
-    /// Wall time of the call, pacing and retries included.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<u64>,
-    /// `output` was cut to `TRANSCRIPT_CHARS`.
-    pub truncated: bool,
-}
-
-impl Turn {
-    pub fn new(role: &str, tier: &'static str, text: &str) -> Self {
-        Self {
-            role: role.to_string(),
-            tier,
-            output: text.chars().take(TRANSCRIPT_CHARS).collect(),
-            model: None,
-            tokens_in: None,
-            tokens_out: None,
-            elapsed_ms: None,
-            truncated: text.chars().count() > TRANSCRIPT_CHARS,
-        }
-    }
-}
+pub use crate::run_record::{Turn, TRANSCRIPT_CHARS};
 
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -134,8 +104,9 @@ struct RiskVerdict {
     idea: Option<Value>,
 }
 
-/// Longest role output kept in the transcript sent to core-api, in chars.
-pub const TRANSCRIPT_CHARS: usize = 4000;
+/// Appended to an answer that stopped at its token limit before it is passed
+/// to the next role.
+pub const CUT_MARKER: &str = "[This analysis was cut short at its token limit.]";
 
 struct Ctx<'a, P: Provider, S: Sleeper> {
     router: &'a Router<P, S>,
@@ -175,14 +146,30 @@ impl<P: Provider, S: Sleeper> Ctx<'_, P, S> {
             Tier::Frontier => "frontier",
             Tier::Cheap => "cheap",
         };
+        let cut = resp.stop == StopReason::MaxTokens;
         self.out.transcript.push(Turn {
             model: Some(resp.model.0.clone()),
             tokens_in: Some(resp.usage.input_tokens),
             tokens_out: Some(resp.usage.output_tokens),
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).ok(),
+            cut_at_token_limit: cut,
             ..Turn::new(role, tier_name, &resp.text)
         });
-        Ok(resp.text)
+        // A cut-short answer is still passed on, but never as if complete:
+        // the roles downstream read the marker.
+        Ok(if cut {
+            format!("{}\n{CUT_MARKER}", resp.text)
+        } else {
+            resp.text
+        })
+    }
+
+    /// Whether the last call stopped at its token limit.
+    fn last_was_cut(&self) -> bool {
+        self.out
+            .transcript
+            .last()
+            .is_some_and(|t| t.cut_at_token_limit)
     }
 
     /// Ask for a TradeIdea and hold it to the schema: strict validation, one
@@ -280,8 +267,11 @@ pub async fn run<P: Provider, S: Sleeper>(
         _ => match brief::macro_brief(claimed) {
             Some(m) => {
                 let n = cx.call(roles::MACRO, Tier::Cheap, m, 500).await?;
-                macro_cache.session = Some(claimed.context.as_of_session);
-                macro_cache.note = Some(n.clone());
+                // A cut-short note is used once, never reused for the session.
+                if !cx.last_was_cut() {
+                    macro_cache.session = Some(claimed.context.as_of_session);
+                    macro_cache.note = Some(n.clone());
+                }
                 n
             }
             None => "No macro snapshot for this session.".to_string(),

@@ -135,6 +135,18 @@ pub enum Status {
     Connecting,
     Open,
     Reconnecting,
+    /// The gateway kept refusing the upgrade and `GET /auth/me` says there is
+    /// no session (gap #52). Retrying cannot help; signing in again can. Used
+    /// to look exactly like an endless "reconnecting…".
+    SignedOut,
+}
+
+/// Whether the reconnect loop should ask core-api if the session is still
+/// alive before trying again: every third consecutive failure to open. A
+/// refused upgrade (401) and a gateway that is down look identical from the
+/// browser; only the session check tells them apart.
+pub fn should_recheck_session(failed_attempts: u32) -> bool {
+    failed_attempts > 0 && failed_attempts.is_multiple_of(3)
 }
 
 /// Effective mid for a quote: `mid` if non-empty and parseable, else the
@@ -276,6 +288,20 @@ pub fn ping_json() -> String {
 pub fn backoff_delay_ms(attempt: u32) -> u64 {
     let shifted = 250u64.saturating_mul(1u64 << attempt.min(5));
     shifted.min(5000)
+}
+
+#[cfg(test)]
+mod session_recheck_tests {
+    use super::should_recheck_session;
+
+    #[test]
+    fn the_session_is_rechecked_every_third_failure_not_on_the_first() {
+        assert!(!should_recheck_session(0));
+        assert!(!should_recheck_session(1));
+        assert!(should_recheck_session(3));
+        assert!(should_recheck_session(6));
+        assert!(!should_recheck_session(7));
+    }
 }
 
 #[cfg(test)]

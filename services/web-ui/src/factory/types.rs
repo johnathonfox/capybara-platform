@@ -99,6 +99,18 @@ pub const TAB_STATUSES: [StrategyStatus; 3] = [
 /// defensible choice — it is simply this codebase's own, and no longer a match
 /// for any reference implementation, since `web/` was deleted in SP5.
 /// [`tests::status_label_is_the_wire_value_capitalized`] pins the relationship.
+/// The chip tone for a status (UI review: every status used to wear the same
+/// slate chip, so Candidate, Approved and Rejected looked identical).
+pub fn status_tone(status: StrategyStatus) -> crate::components::ui::Tone {
+    use crate::components::ui::Tone;
+    match status {
+        StrategyStatus::Candidate => Tone::Warn,
+        StrategyStatus::Approved => Tone::Good,
+        StrategyStatus::Rejected => Tone::Bad,
+        StrategyStatus::Retired => Tone::Neutral,
+    }
+}
+
 pub fn status_label(status: StrategyStatus) -> &'static str {
     match status {
         StrategyStatus::Candidate => "Candidate",
@@ -143,6 +155,39 @@ pub struct PromotionRow {
     pub report: Value,
     pub verdict: Verdict,
     pub created_at: String,
+}
+
+/// One version's figure from `GET /strategies/:id/pnl` (gap #34).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionPnlView {
+    /// `None` is the unrecorded bucket: orders sent without a version. It is
+    /// never version 1, and must never be displayed as one.
+    pub version: Option<i32>,
+    /// A decimal string, rendered from the wire (CLAUDE.md #4).
+    pub realized_pnl: String,
+}
+
+/// `GET /strategies/:id/pnl`: realized P&L per version, attributed by the
+/// leaderboard's FIFO rule (`core-api/src/strategy_registry/pnl.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyPnlView {
+    pub id: String,
+    /// Always true from core-api. The page labels the figures ATTRIBUTED
+    /// whatever this says: they are never the broker's cash.
+    #[serde(default)]
+    pub attributed: bool,
+    /// The leaderboard's own `realized_pnl` for this id.
+    pub realized_pnl_total: String,
+    /// Newest version first, the unrecorded bucket last; only versions that
+    /// closed a lot.
+    #[serde(default)]
+    pub by_version: Vec<VersionPnlView>,
+    #[serde(default)]
+    pub handovers: u64,
+    /// Account-wide orders that moved shares no realized figure can count:
+    /// a fill with no fill price or no side (BACKLOG F-23).
+    #[serde(default)]
+    pub filled_orders_not_counted: i64,
 }
 
 /// The backtest block of an already-persisted promotion report, decoded for

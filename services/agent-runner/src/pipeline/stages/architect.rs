@@ -741,6 +741,7 @@ mod tests {
             self.seen.lock().unwrap().push(req.clone());
             let text = self.replies.lock().unwrap().remove(0);
             Ok(CompletionResponse {
+                stop: llm::StopReason::Complete,
                 text,
                 model: ModelId("test-model".to_string()),
                 usage: Usage {
@@ -1017,6 +1018,7 @@ mod tests {
         async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
             self.seen.lock().unwrap().push(req.clone());
             Ok(CompletionResponse {
+                stop: llm::StopReason::Complete,
                 text: self.reply_text.clone(),
                 model: ModelId("test-model".to_string()),
                 usage: Usage {

@@ -69,6 +69,10 @@ async fn insert_trades_is_idempotent() {
         size: Decimal::from(10u64),
         seq: Decimal::from(42u64),
         exchange: None,
+        conditions: Vec::new(),
+        tape: String::new(),
+        bar_price: true,
+        bar_volume: true,
     };
 
     let first = insert_trades(&pool, std::slice::from_ref(&row))

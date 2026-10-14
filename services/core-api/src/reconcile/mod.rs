@@ -4,6 +4,7 @@
 //! `oms_orders` directly (one interpreter).
 
 pub mod activities;
+pub mod beat;
 pub mod config;
 pub mod convert;
 pub mod pending;

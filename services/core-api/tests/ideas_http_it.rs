@@ -562,3 +562,129 @@ async fn the_latest_scan_reports_how_its_ideas_stand() {
         .await
         .unwrap();
 }
+
+/// UI gap #76: the run log lists runs across ideas, newest first, with an
+/// error class and never the error text, the transcript or the runner's gate.
+#[tokio::test]
+#[ignore]
+async fn the_run_log_lists_runs_across_ideas_as_classes_not_text() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+
+    let a = symbol();
+    let (ida, runa) = to_analyzing(&app, &a).await;
+    let body = json!({
+        "run": {"run_id": runa, "cost_usd": "0.42", "tokens_in": 1200, "tokens_out": 400,
+                "models": ["m-frontier", "m-cheap"], "transcript": [{"role": "bull", "text": "SECRET-TRANSCRIPT"}],
+                "runner_gate": {"verdict": "Pass"}},
+        "idea": good_idea(&a)
+    });
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{ida}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let b = symbol();
+    let (idb, runb) = to_analyzing(&app, &b).await;
+    let body = json!({"run": {"run_id": runb, "cost_usd": "0.01"},
+                      "reason": "llm: throttled", "retryable": false});
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{idb}/fail"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let c = symbol();
+    let (idc, _) = to_analyzing(&app, &c).await; // left open
+
+    let (s, page) = call(&app, "GET", "/ideas/runs?limit=500", None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let text = page.to_string();
+    assert!(
+        !text.contains("SECRET-TRANSCRIPT"),
+        "no transcript in the log"
+    );
+    assert!(
+        !text.contains("llm: throttled"),
+        "no raw error text in the log"
+    );
+    let runs = page["runs"].as_array().unwrap();
+    let row = |id: &str| {
+        runs.iter()
+            .find(|r| r["idea_id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from {page}"))
+            .clone()
+    };
+    let ra = row(&ida);
+    assert_eq!(ra["symbol"], a.as_str());
+    assert_eq!(ra["cost_usd"], "0.42");
+    assert_eq!(ra["models"], json!(["m-frontier", "m-cheap"]));
+    assert_eq!(ra["outcome"], "analyzed");
+    assert!(ra["error_class"].is_null());
+    assert!(
+        ra.get("error").is_none()
+            && ra.get("transcript").is_none()
+            && ra.get("runner_gate").is_none()
+    );
+    let rb = row(&idb);
+    assert_eq!(
+        (rb["outcome"].as_str(), rb["error_class"].as_str()),
+        (Some("failed"), Some("throttled"))
+    );
+    let rc = row(&idc);
+    assert!(
+        rc["outcome"].is_null() && rc["finished_at"].is_null(),
+        "{rc}"
+    );
+    // Newest first: c started after b, b after a.
+    let pos = |id: &str| runs.iter().position(|r| r["idea_id"] == id).unwrap();
+    assert!(pos(&idc) < pos(&idb) && pos(&idb) < pos(&ida));
+
+    assert!(page["totals"]["runs"].as_i64().unwrap() >= 3);
+    assert!(page["totals"]["open"].as_i64().unwrap() >= 1);
+    assert!(page["totals"]["by_outcome"]["failed"].as_i64().unwrap() >= 1);
+    let today = chrono::Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
+        .to_string();
+    assert_eq!(page["by_day"][0]["day_et"], today.as_str(), "{page}");
+
+    // One row a page: the newest, and more to come.
+    let (s, one) = call(&app, "GET", "/ideas/runs?limit=0", None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(one["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(one["has_more"], true);
+    assert_eq!(one["limit"], 1);
+
+    let (s, _) = call(&app, "GET", "/ideas/runs?since=yesterday", None, HUMAN).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, far) = call(
+        &app,
+        "GET",
+        "/ideas/runs?since=2001-01-01T00:00:00Z",
+        None,
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(
+        far["since"], "2001-01-01T00:00:00+00:00",
+        "clamped to the max window"
+    );
+
+    let (s, _) = call(&app, "GET", "/ideas/runs", None, SERVICE).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    for sym in [a, b, c] {
+        cleanup(&pool, &sym).await;
+    }
+}

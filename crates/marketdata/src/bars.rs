@@ -13,8 +13,21 @@
 //! late after a wall-clock flush, or replayed after a restart — is refused as
 //! `AlreadyEmitted` instead of opening a second, partial bar with the same
 //! `ts_open_ns` (#88).
+//!
+//! **Which prints move which fields** (BACKLOG `F-25`) follows Alpaca's own
+//! minute-bar rules (`crate::eligibility`), so a live-built SIP bar is the bar
+//! Alpaca's REST history returns: an odd lot, an average-price or an
+//! out-of-sequence print adds volume and moves no price, and an official open
+//! or close adds nothing. A minute whose prints set no price, or no volume,
+//! has no bar, as at Alpaca. A crypto print carries no conditions and moves
+//! every field.
+//!
+//! **A print delivered twice is folded once.** Two feed-handlers pods during a
+//! rolling deploy produce the same prints; each open bar remembers the
+//! `(exchange, seq)` of every identified print it folded and refuses a repeat
+//! as `Duplicate`. `seq` 0 means the vendor sent no id, and is never deduped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_decimal::Decimal;
 use thiserror::Error;
@@ -22,6 +35,7 @@ use thiserror::Error;
 use contracts::proto::market::{Bar, Trade};
 
 use crate::decimal::{parse_decimal, MoneyError};
+use crate::eligibility::{self, BarEligibility};
 
 /// One minute in nanoseconds — the only span aggregated in phase 1.
 const MINUTE_NS: i64 = 60_000_000_000;
@@ -49,55 +63,89 @@ pub enum AggError {
         bucket: i64,
         emitted: i64,
     },
+    /// The same print (`exchange`, `seq`) was already folded into this bar.
+    #[error(
+        "duplicate trade for {instrument}: {exchange}/{seq} already folded into bucket {bucket}"
+    )]
+    Duplicate {
+        instrument: String,
+        bucket: i64,
+        exchange: String,
+        seq: u64,
+    },
 }
 
-/// The in-progress bar for a single instrument.
+/// The in-progress bar for a single instrument. Prices are unset until a
+/// print that may move them arrives (`F-25`).
 struct OpenBar {
     bucket_ns: i64,
-    open: Decimal,
-    high: Decimal,
-    low: Decimal,
-    close: Decimal,
+    open: Option<Decimal>,
+    high: Option<Decimal>,
+    low: Option<Decimal>,
+    close: Option<Decimal>,
     volume: Decimal,
     trade_count: u64,
     source: i32,
+    /// `(exchange, seq)` of every identified print folded into this bar.
+    seen: HashSet<(String, u64)>,
 }
 
 impl OpenBar {
-    fn start(bucket_ns: i64, price: Decimal, size: Decimal, source: i32) -> Self {
+    fn new(bucket_ns: i64, source: i32) -> Self {
         Self {
             bucket_ns,
-            open: price,
-            high: price,
-            low: price,
-            close: price,
-            volume: size,
-            trade_count: 1,
+            open: None,
+            high: None,
+            low: None,
+            close: None,
+            volume: Decimal::ZERO,
+            trade_count: 0,
             source,
+            seen: HashSet::new(),
         }
     }
 
-    fn fold(&mut self, price: Decimal, size: Decimal) {
-        self.high = self.high.max(price);
-        self.low = self.low.min(price);
-        self.close = price;
-        self.volume += size;
-        self.trade_count += 1;
+    /// Whether this print was already folded. Records it if not.
+    fn repeat(&mut self, trade: &Trade) -> bool {
+        trade.seq != 0 && !self.seen.insert((trade.exchange.clone(), trade.seq))
     }
 
-    fn into_bar(self, instrument_id: String) -> Bar {
-        Bar {
+    fn fold(&mut self, price: Decimal, size: Decimal, rule: BarEligibility) {
+        if rule.price {
+            self.open.get_or_insert(price);
+            self.high = Some(self.high.map_or(price, |h| h.max(price)));
+            self.low = Some(self.low.map_or(price, |l| l.min(price)));
+            self.close = Some(price);
+        }
+        if rule.volume {
+            self.volume += size;
+            self.trade_count += 1;
+        }
+    }
+
+    /// The bar, if Alpaca would emit one: none of open, high, low, close and
+    /// volume is zero (unset).
+    fn into_bar(self, instrument_id: String) -> Option<Bar> {
+        let (Some(open), Some(high), Some(low), Some(close)) =
+            (self.open, self.high, self.low, self.close)
+        else {
+            return None;
+        };
+        if self.volume.is_zero() {
+            return None;
+        }
+        Some(Bar {
             instrument_id,
             span: SPAN_1M.to_string(),
             ts_open_ns: self.bucket_ns,
-            open: self.open.to_string(),
-            high: self.high.to_string(),
-            low: self.low.to_string(),
-            close: self.close.to_string(),
+            open: open.to_string(),
+            high: high.to_string(),
+            low: low.to_string(),
+            close: close.to_string(),
             volume: self.volume.to_string(),
             trade_count: self.trade_count,
             source: self.source,
-        }
+        })
     }
 }
 
@@ -139,12 +187,14 @@ impl Aggregator {
     }
 
     /// Fold `trade` into its instrument's bar. Returns the just-completed bar
-    /// when this trade advances the instrument into a new minute; otherwise
-    /// `None`. A trade older than the open bucket is a `LateTrade` error.
+    /// when this trade advances the instrument into a new minute and that
+    /// minute has a bar; otherwise `None`. A trade older than the open bucket
+    /// is a `LateTrade` error, a print already folded is a `Duplicate`.
     pub fn observe(&mut self, trade: &Trade) -> Result<Option<Bar>, AggError> {
         let price = parse_decimal(&trade.price)?;
         let size = parse_decimal(&trade.size)?;
         let bucket = bucket_start(trade.ts_event_ns);
+        let rule = eligibility::minute_bar(&trade.conditions, &trade.tape);
 
         let Some(bar) = self.open.get_mut(&trade.instrument_id) else {
             if let Some(&emitted) = self.emitted.get(&trade.instrument_id) {
@@ -156,22 +206,32 @@ impl Aggregator {
                     });
                 }
             }
-            self.open.insert(
-                trade.instrument_id.clone(),
-                OpenBar::start(bucket, price, size, trade.source),
-            );
+            let mut bar = OpenBar::new(bucket, trade.source);
+            bar.repeat(trade);
+            bar.fold(price, size, rule);
+            self.open.insert(trade.instrument_id.clone(), bar);
             return Ok(None);
         };
 
         if bucket == bar.bucket_ns {
-            bar.fold(price, size);
+            if bar.repeat(trade) {
+                return Err(AggError::Duplicate {
+                    instrument: trade.instrument_id.clone(),
+                    bucket,
+                    exchange: trade.exchange.clone(),
+                    seq: trade.seq,
+                });
+            }
+            bar.fold(price, size, rule);
             Ok(None)
         } else if bucket > bar.bucket_ns {
-            let completed =
-                std::mem::replace(bar, OpenBar::start(bucket, price, size, trade.source));
+            let mut next = OpenBar::new(bucket, trade.source);
+            next.repeat(trade);
+            next.fold(price, size, rule);
+            let completed = std::mem::replace(bar, next);
             self.emitted
                 .insert(trade.instrument_id.clone(), completed.bucket_ns);
-            Ok(Some(completed.into_bar(trade.instrument_id.clone())))
+            Ok(completed.into_bar(trade.instrument_id.clone()))
         } else {
             Err(AggError::LateTrade {
                 instrument: trade.instrument_id.clone(),
@@ -213,14 +273,15 @@ impl Aggregator {
     }
 
     /// Remove `ids` and return their bars in a stable (ts_open, instrument)
-    /// order so batched emissions are deterministic.
+    /// order so batched emissions are deterministic. A closed minute with no
+    /// bar (`F-25`) is still recorded as emitted: it must not reopen.
     fn take(&mut self, ids: Vec<String>) -> Vec<Bar> {
         let mut bars: Vec<Bar> = ids
             .into_iter()
             .filter_map(|id| {
                 let bar = self.open.remove(&id)?;
                 self.emitted.insert(id.clone(), bar.bucket_ns);
-                Some(bar.into_bar(id))
+                bar.into_bar(id)
             })
             .collect();
         bars.sort_by(|a, b| {
@@ -254,6 +315,8 @@ mod tests {
             size: size.into(),
             seq: 0,
             exchange: String::new(),
+            conditions: Vec::new(),
+            tape: String::new(),
         }
     }
 
@@ -421,6 +484,119 @@ mod tests {
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].instrument_id, "MSFT.US");
         assert_eq!(agg.open_bucket("AAPL.US"), Some(MIN1));
+    }
+
+    fn print(ts_ns: i64, px: &str, sz: &str, seq: u64, conds: &[&str]) -> Trade {
+        Trade {
+            seq,
+            exchange: "V".into(),
+            conditions: conds.iter().map(|c| c.to_string()).collect(),
+            tape: "C".into(),
+            ..trade("AAPL.US", ts_ns, px, sz)
+        }
+    }
+
+    /// `F-25`: an odd lot and an out-of-sequence print add volume and move no
+    /// price; an official close adds nothing; regular sales set every field.
+    #[test]
+    fn ineligible_prints_move_only_what_alpaca_lets_them() {
+        let mut agg = Aggregator::new();
+        for t in [
+            print(MIN1, "90", "5", 1, &["@", "I"]), // odd lot: volume only
+            print(MIN1 + 1, "100", "100", 2, &["@"]), // opens
+            print(MIN1 + 2, "130", "200", 3, &["@", "Z"]), // out of sequence
+            print(MIN1 + 3, "101", "100", 4, &["@", "F"]), // sweep: closes
+            print(MIN1 + 4, "50", "9999", 5, &["M"]), // official close: nothing
+            print(MIN1 + 5, "99", "300", 6, &["B"]), // tape C: bunched, all
+            print(MIN1 + 6, "70", "10", 7, &["@", "4"]), // derivatively priced
+        ] {
+            assert_eq!(agg.observe(&t).unwrap(), None);
+        }
+        let bar = &agg.drain()[0];
+        assert_eq!(
+            (&*bar.open, &*bar.high, &*bar.low, &*bar.close),
+            ("100", "101", "99", "99")
+        );
+        assert_eq!(bar.volume, "715"); // 5 + 100 + 200 + 100 + 300 + 10
+        assert_eq!(bar.trade_count, 6);
+    }
+
+    /// A minute of prints that set no price has no bar, as at Alpaca, and
+    /// stays closed: a late print for it is refused like any emitted minute.
+    #[test]
+    fn a_minute_with_no_price_setting_print_has_no_bar() {
+        let mut agg = Aggregator::new();
+        agg.observe(&print(MIN1, "100", "5", 1, &["@", "I"]))
+            .unwrap();
+        agg.observe(&print(MIN1 + 1, "100", "0", 2, &["Q"]))
+            .unwrap();
+        // Advancing closes MIN1 without a bar.
+        assert_eq!(
+            agg.observe(&print(MIN2, "101", "100", 3, &["@"])).unwrap(),
+            None
+        );
+        // By wall clock: MIN3 holds only an odd lot, so the flush closes it
+        // with no bar, and it stays closed.
+        let min3 = MIN2 + 60_000_000_000;
+        let emitted = agg
+            .observe(&print(min3, "1", "1", 5, &["@", "I"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(emitted.ts_open_ns, MIN2);
+        assert!(agg.flush_elapsed(min3 + 60_000_000_000).is_empty());
+        assert_eq!(agg.open_bucket("AAPL.US"), None);
+        assert!(matches!(
+            agg.observe(&print(min3 + 5, "100", "100", 6, &["@"])),
+            Err(AggError::AlreadyEmitted { bucket, .. }) if bucket == min3
+        ));
+    }
+
+    /// `F-25`: two feed-handlers pods during a rolling deploy deliver every
+    /// print twice. Each is folded once; a print with no id is never deduped.
+    #[test]
+    fn a_print_delivered_twice_is_folded_once() {
+        let mut agg = Aggregator::new();
+        let a = print(MIN1, "100", "10", 7, &["@"]);
+        let b = print(MIN1 + 1, "101", "20", 8, &["@"]);
+        agg.observe(&a).unwrap();
+        agg.observe(&b).unwrap();
+        assert!(matches!(
+            agg.observe(&a),
+            Err(AggError::Duplicate { seq: 7, .. })
+        ));
+        assert!(matches!(
+            agg.observe(&b),
+            Err(AggError::Duplicate { seq: 8, .. })
+        ));
+        // The same id on another exchange is another print.
+        let other = Trade {
+            exchange: "N".into(),
+            ..print(MIN1 + 2, "102", "30", 7, &["@"])
+        };
+        agg.observe(&other).unwrap();
+        // No id: two identical crypto-style prints both count.
+        let anon = print(MIN1 + 3, "103", "1", 0, &[]);
+        agg.observe(&anon).unwrap();
+        agg.observe(&anon).unwrap();
+        let bar = &agg.drain()[0];
+        assert_eq!(bar.volume, "62");
+        assert_eq!(bar.trade_count, 5);
+        assert_eq!(bar.close, "103");
+    }
+
+    /// The opening print of a minute is remembered too, so its repeat is
+    /// refused even when it is the bar's first.
+    #[test]
+    fn the_first_print_of_a_minute_is_deduped() {
+        let mut agg = Aggregator::new();
+        agg.observe(&print(MIN1, "100", "1", 1, &["@"])).unwrap();
+        let first = print(MIN2, "101", "10", 2, &["@"]);
+        assert!(agg.observe(&first).unwrap().is_some());
+        assert!(matches!(
+            agg.observe(&first),
+            Err(AggError::Duplicate { .. })
+        ));
+        assert_eq!(agg.drain()[0].volume, "10");
     }
 
     #[test]

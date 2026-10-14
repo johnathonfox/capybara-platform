@@ -7,8 +7,9 @@
 //! and starts at `Idle`, with **nothing on screen to say a sweep ever ran**.
 //!
 //! That is worse here than anywhere else in the app, because nothing else
-//! displays `unprotected`. It exists only in core-api's `admin_actions` row,
-//! unreachable without querying the database directly. So an F5 at the wrong
+//! displays `unprotected` for the sweep just fired. core-api's
+//! `admin_actions` row has it, and since gap #82 Sweep history on the same
+//! screen reads it back, but only once re-read. So an F5 at the wrong
 //! moment turns *"these positions may have no stop"* into a blank screen —
 //! the exact "reads as nothing happened" failure the screen's own brief bans
 //! for `Unreadable`/`Unreachable`, reached through a different door.

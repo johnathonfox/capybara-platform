@@ -3,7 +3,9 @@
 //! A batch job, which is what makes it allowed to talk to a vendor at all:
 //! CLAUDE.md permits vendor calls from "feed handlers and batch jobs" only.
 //! Bots, agents and the web never reach a vendor, and this does not run in a
-//! service — it is invoked by an operator.
+//! service — it is invoked by an operator, or by the `gap-stats` CronJob
+//! (`deploy/k8s/base/jobs.yaml`, F-21) as `--equities --resume` before it
+//! recomputes the overnight-gap statistics.
 //!
 //! # Why this exists
 //!
@@ -42,6 +44,7 @@
 //! same source — is left exactly as it was, so re-running is safe and boring.
 
 mod bars;
+mod compare;
 
 use anyhow::{bail, Context};
 use clap::Parser;
@@ -98,6 +101,27 @@ const PAGE_PAUSE: Duration = Duration::from_millis(250);
 /// Rows per INSERT. Postgres caps a statement at 65535 bind parameters and
 /// each row binds 11, so 4000 rows (44k params) stays comfortably under it.
 const INSERT_CHUNK: usize = 4_000;
+/// How far before the newest stored minute a `--resume` run starts. A day
+/// re-fetches the tail a previous run may have cut at [`SIP_EMBARGO_MINUTES`]
+/// or lost mid-page; `ON CONFLICT DO NOTHING` makes the overlap free.
+const RESUME_OVERLAP_HOURS: i64 = 24;
+/// Alpaca's Basic data plan refuses any SIP request whose `end` falls inside
+/// the most recent 15 minutes (403, "subscription does not permit querying
+/// recent SIP data"). The k3d account is entitled (2026-09-30 record); the
+/// paper host's own account has no recorded entitlement, so the SIP feed's
+/// window always ends a minute clear of that embargo. An entitled account
+/// loses nothing: the next `--resume` run starts a day earlier.
+const SIP_EMBARGO_MINUTES: i64 = 16;
+/// How far after the window's start the oldest stored minute may sit and the
+/// start still count as covered: the window can open on a weekend or a long
+/// holiday weekend, when no minute exists to be stored.
+const START_SLACK_DAYS: i64 = 5;
+/// `pg_advisory_lock` key held for a whole writing run, so two runs never
+/// fetch the same history at once. The CronJob's `concurrencyPolicy: Forbid`
+/// cannot see a Job started by hand or by the deploy step
+/// (`kubectl create job --from=cronjob/...`), so the exclusion lives here.
+/// The value is arbitrary and only has to be this tool's own ("backfil").
+const RUN_LOCK_KEY: i64 = 0x6261_636b_6669_6c00;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -106,8 +130,31 @@ const INSERT_CHUNK: usize = 4_000;
 )]
 struct Cli {
     /// Registry instrument id, e.g. `BTC-USD.X`. Repeatable.
-    #[arg(long = "instrument", required = true)]
+    #[arg(long = "instrument", required_unless_present_any = ["equities", "crypto"])]
     instruments: Vec<String>,
+    /// Every US equity in the registry, after any `--instrument`s (duplicates
+    /// dropped). What the `gap-stats` CronJob passes, so an equity added to
+    /// the registry is backfilled without anyone editing a manifest.
+    #[arg(long, default_value_t = false)]
+    equities: bool,
+    /// Every crypto pair in the registry, after the equities. The gate needs
+    /// stored history to judge a crypto strategy (DECISIONS 22), and a host
+    /// that does not stream crypto has none.
+    #[arg(long, default_value_t = false)]
+    crypto: bool,
+    /// Skip what an earlier run already loaded. When the instrument's own
+    /// source already covers the START of the window (its oldest stored
+    /// minute within [`START_SLACK_DAYS`] of it), start at the newest stored
+    /// minute less [`RESUME_OVERLAP_HOURS`]; otherwise fetch the whole window.
+    /// Checking the start matters because the backfill is not the only writer
+    /// of its source: a live SIP feed (the local overlay) and live crypto
+    /// write the same `source`, so "something recent is stored" is not "the
+    /// history is loaded". A first run fetches the whole window; a run cut
+    /// short resumes where it stopped (pages arrive oldest first); a nightly
+    /// run fetches about a day. It never looks for holes INSIDE the stored
+    /// range: a plain re-run without `--resume` repairs those.
+    #[arg(long, default_value_t = false)]
+    resume: bool,
     /// How many days back from `--to` to fetch.
     #[arg(long, default_value_t = 365)]
     days: i64,
@@ -141,6 +188,8 @@ async fn main() -> anyhow::Result<()> {
         None => chrono::Utc::now(),
     };
     let from = to - chrono::Duration::days(cli.days);
+    let now = chrono::Utc::now();
+    let instruments = selected_instruments(&registry, &cli.instruments, cli.equities, cli.crypto);
 
     let pool = if cli.dry_run {
         None
@@ -152,13 +201,22 @@ async fn main() -> anyhow::Result<()> {
                 .context("connecting to the marketdata database")?,
         )
     };
+    // Held until main returns; closing its session releases the lock.
+    let _run_lock = match &pool {
+        Some(pool) => Some(
+            hold_run_lock(pool)
+                .await
+                .context("taking the backfill run lock")?,
+        ),
+        None => None,
+    };
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
 
     let mut total = 0u64;
-    for instrument_id in &cli.instruments {
+    for instrument_id in &instruments {
         let instrument = registry
             .get(instrument_id)
             .with_context(|| format!("{instrument_id} is not in the instrument registry"))?;
@@ -172,6 +230,39 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("{instrument_id} has no alpaca venue symbol"))?;
 
         let feed = feed_for(&instrument.asset_class);
+        let end = window_end(&feed, to, now);
+        let start = match (&pool, cli.resume) {
+            (Some(pool), true) => {
+                let stored = stored_range(pool, instrument_id, feed.source, from, end)
+                    .await
+                    .with_context(|| format!("reading the stored range of {instrument_id}"))?;
+                let start = resume_start(from, stored);
+                tracing::info!(
+                    instrument_id = %instrument_id,
+                    oldest_stored = ?stored.map(|(o, _)| o.to_rfc3339()),
+                    newest_stored = ?stored.map(|(_, n)| n.to_rfc3339()),
+                    start = %start.to_rfc3339(),
+                    "backfill: resuming"
+                );
+                start
+            }
+            (None, true) => {
+                // Nothing to read the stored range from; a dry run reports
+                // the whole window, which is what a first run would fetch.
+                tracing::info!(instrument_id = %instrument_id, "backfill: --resume ignored on a dry run");
+                from
+            }
+            (_, false) => from,
+        };
+        if start >= end {
+            tracing::info!(
+                instrument_id = %instrument_id,
+                start = %start.to_rfc3339(),
+                end = %end.to_rfc3339(),
+                "backfill: nothing to fetch"
+            );
+            continue;
+        }
         let written = backfill_one(
             &http,
             pool.as_ref(),
@@ -180,8 +271,8 @@ async fn main() -> anyhow::Result<()> {
             instrument_id,
             &venue_symbol,
             &feed,
-            from,
-            to,
+            start,
+            end,
         )
         .await?;
         total += written;
@@ -190,6 +281,8 @@ async fn main() -> anyhow::Result<()> {
             venue_symbol = %venue_symbol,
             source = feed.source,
             bars = written,
+            start = %start.to_rfc3339(),
+            end = %end.to_rfc3339(),
             "backfill: instrument complete"
         );
     }
@@ -202,6 +295,169 @@ async fn main() -> anyhow::Result<()> {
         "backfill: done"
     );
     Ok(())
+}
+
+/// The instruments a run fetches: each `--instrument` in the order given,
+/// then (with `--equities`) every registry US equity, then (with `--crypto`)
+/// every registry crypto pair, each once.
+fn selected_instruments(
+    registry: &contracts::registry::Registry,
+    named: &[String],
+    equities: bool,
+    crypto: bool,
+) -> Vec<String> {
+    use contracts::registry::AssetClass;
+    let mut out: Vec<String> = Vec::new();
+    let of = |class: AssetClass| {
+        registry
+            .iter()
+            .filter(move |i| i.asset_class == class)
+            .map(|i| i.id.clone())
+    };
+    let mut extra: Vec<String> = Vec::new();
+    if equities {
+        extra.extend(of(AssetClass::UsEquity));
+    }
+    if crypto {
+        extra.extend(of(AssetClass::Crypto));
+    }
+    for id in named.iter().cloned().chain(extra) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Where a `--resume` run starts, from the (oldest, newest) minute stored
+/// under the instrument's own source inside the window. Nothing stored, or a
+/// stored range that does not reach back to the window's start, means the
+/// whole window; otherwise a day before the newest minute, never before the
+/// window.
+fn resume_start(from: Ts, stored: Option<(Ts, Ts)>) -> Ts {
+    match stored {
+        Some((oldest, newest)) if oldest <= from + chrono::Duration::days(START_SLACK_DAYS) => {
+            (newest - chrono::Duration::hours(RESUME_OVERLAP_HOURS)).max(from)
+        }
+        _ => from,
+    }
+}
+
+/// The window's end for this feed: `to`, except that SIP stops
+/// [`SIP_EMBARGO_MINUTES`] short of now.
+fn window_end(
+    feed: &Feed,
+    to: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    if feed.feed_param == Some("sip") {
+        to.min(now - chrono::Duration::minutes(SIP_EMBARGO_MINUTES))
+    } else {
+        to
+    }
+}
+
+/// The oldest and newest minute stored for one instrument under one source,
+/// within the window `[from, end)`. Bounded on both sides in SQL, so
+/// TimescaleDB opens only the window's chunks and a `--to` in the past is not
+/// read as done by later rows. Its own source only: a live IEX minute is not
+/// a SIP minute, and must not make a SIP backfill think it is already done.
+///
+/// Backfill-written rows only (`emitted_trade_count IS NULL`; the consolidator
+/// sets it on every bar it builds, BACKLOG `F-25`). A live SIP stream files
+/// its bars under the same source, so anchoring on them would start every
+/// run at the last live minute, and a night the job missed would never be
+/// fetched.
+const Q_STORED_RANGE: &str = "SELECT min(ts_open), max(ts_open) FROM md_bars_1m \
+     WHERE instrument_id = $1 AND span = $2 AND source = $3 \
+       AND ts_open >= $4 AND ts_open < $5 AND emitted_trade_count IS NULL";
+
+type Ts = chrono::DateTime<chrono::Utc>;
+
+async fn stored_range(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    from: Ts,
+    end: Ts,
+) -> Result<Option<(Ts, Ts)>, sqlx::Error> {
+    let (oldest, newest): (Option<Ts>, Option<Ts>) = sqlx::query_as(Q_STORED_RANGE)
+        .bind(instrument_id)
+        .bind(SPAN_1M)
+        .bind(source)
+        .bind(from)
+        .bind(end)
+        .fetch_one(pool)
+        .await?;
+    Ok(oldest.zip(newest))
+}
+
+/// The consolidator's own bars (`emitted_trade_count IS NOT NULL`) over the
+/// span of one REST page, for [`compare::Tally`] (BACKLOG `F-25`).
+const Q_LIVE_BARS: &str = "SELECT ts_open_ns, open, high, low, close, volume, trade_count \
+     FROM md_bars_1m WHERE instrument_id = $1 AND span = $2 AND source = $3 \
+       AND ts_open >= $4 AND ts_open <= $5 AND emitted_trade_count IS NOT NULL";
+
+async fn live_bars(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    page: &[bars::BarRow],
+) -> Result<Vec<bars::BarRow>, sqlx::Error> {
+    let (Some(first), Some(last)) = (page.first(), page.last()) else {
+        return Ok(Vec::new());
+    };
+    let at = |ns: i64| chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(ns);
+    let rows: Vec<(
+        i64,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        i64,
+    )> = sqlx::query_as(Q_LIVE_BARS)
+        .bind(instrument_id)
+        .bind(SPAN_1M)
+        .bind(source)
+        .bind(at(first.ts_open_ns))
+        .bind(at(last.ts_open_ns))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(ts_open_ns, open, high, low, close, volume, trade_count)| bars::BarRow {
+                ts_open_ns,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                trade_count,
+            },
+        )
+        .collect())
+}
+
+/// Take [`RUN_LOCK_KEY`] on a connection detached from the pool (so holding
+/// it never starves the inserts), waiting while another run holds it. The
+/// lock goes when that connection closes: dropped at the end of main, or the
+/// process exiting.
+async fn hold_run_lock(pool: &sqlx::PgPool) -> Result<sqlx::PgConnection, sqlx::Error> {
+    let mut conn = pool.acquire().await?.detach();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(RUN_LOCK_KEY)
+        .fetch_one(&mut conn)
+        .await?;
+    if !got {
+        tracing::info!("backfill: another run holds the backfill lock; waiting for it to finish");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(RUN_LOCK_KEY)
+            .execute(&mut conn)
+            .await?;
+    }
+    Ok(conn)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,6 +475,9 @@ async fn backfill_one(
     let mut page_token: Option<String> = None;
     let mut written = 0u64;
     let mut pages = 0u32;
+    // F-25: SIP equities are compared with the live bars already stored.
+    let compare = feed.feed_param == Some("sip");
+    let mut tally = compare::Tally::default();
 
     loop {
         let mut req = http
@@ -253,6 +512,12 @@ async fn backfill_one(
         pages += 1;
 
         if let Some(pool) = pool {
+            if compare {
+                let live = live_bars(pool, instrument_id, feed.source, &page.bars)
+                    .await
+                    .with_context(|| format!("reading live bars of {instrument_id}"))?;
+                tally.add(&page.bars, &live);
+            }
             written += insert_bars(pool, instrument_id, feed.source, &page.bars).await?;
         } else {
             written += page.bars.len() as u64;
@@ -273,6 +538,18 @@ async fn backfill_one(
             }
             None => break,
         }
+    }
+    if compare && pool.is_some() {
+        tracing::info!(
+            instrument_id = %instrument_id,
+            compared = tally.compared,
+            matched = tally.matched,
+            differed = tally.differed,
+            rest_only = tally.rest_only,
+            live_only = tally.live_only,
+            examples = ?tally.examples,
+            "backfill: live bars vs Alpaca REST bars (F-25)"
+        );
     }
     Ok(written)
 }
@@ -315,4 +592,251 @@ async fn insert_bars(
         written += qb.build().execute(pool).await?.rows_affected();
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, TimeZone, Utc};
+    use clap::Parser;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn equities_selects_every_registry_equity_and_no_crypto() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let picked = selected_instruments(&registry, &[], true, false);
+        let want: Vec<String> = registry
+            .iter()
+            .filter(|i| matches!(i.asset_class, contracts::registry::AssetClass::UsEquity))
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(picked, want);
+        assert!(picked.iter().all(|id| id.ends_with(".US")), "{picked:?}");
+    }
+
+    #[test]
+    fn crypto_selects_every_registry_pair_after_the_equities() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let crypto = selected_instruments(&registry, &[], false, true);
+        assert!(!crypto.is_empty());
+        assert!(crypto.iter().all(|id| id.ends_with(".X")), "{crypto:?}");
+        let both = selected_instruments(&registry, &[], true, true);
+        let equities = selected_instruments(&registry, &[], true, false);
+        assert_eq!(both, [equities, crypto].concat());
+    }
+
+    #[test]
+    fn named_instruments_come_first_and_are_not_repeated() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let named = vec!["BTC-USD.X".to_string(), "SOXL.US".to_string()];
+        let picked = selected_instruments(&registry, &named, true, false);
+        assert_eq!(&picked[..2], &named[..]);
+        assert_eq!(picked.iter().filter(|id| *id == "SOXL.US").count(), 1);
+        // Without --equities, exactly what was named.
+        assert_eq!(selected_instruments(&registry, &named, false, false), named);
+    }
+
+    #[test]
+    fn resume_starts_a_day_before_the_newest_minute_and_never_before_the_window() {
+        let from = at("2023-10-09T00:00:00Z");
+        assert_eq!(
+            resume_start(from, None),
+            from,
+            "nothing stored: the whole window"
+        );
+        // History loaded from the window's first session (a Monday, 08:00Z).
+        let oldest = at("2023-10-09T08:00:00Z");
+        assert_eq!(
+            resume_start(from, Some((oldest, at("2026-10-08T23:59:00Z")))),
+            at("2026-10-07T23:59:00Z")
+        );
+        // Newest stored within a day of the window's start: clamped to it.
+        assert_eq!(
+            resume_start(from, Some((oldest, at("2023-10-09T06:00:00Z")))),
+            from
+        );
+    }
+
+    #[test]
+    fn a_stored_range_that_does_not_reach_the_window_start_is_not_progress() {
+        // A live writer under the same source (local SIP feed, live crypto)
+        // leaves recent minutes but no history: the whole window is fetched.
+        let from = at("2023-10-10T00:40:00Z");
+        let recent = Some((at("2026-08-01T13:30:00Z"), at("2026-10-08T23:59:00Z")));
+        assert_eq!(resume_start(from, recent), from);
+        // A window opening on a long weekend still counts as covered when the
+        // first stored minute is the next session's (within the slack).
+        let friday_night = at("2023-12-22T23:00:00Z");
+        let tuesday = at("2023-12-26T09:00:00Z");
+        let newest = at("2026-10-08T23:59:00Z");
+        assert_eq!(
+            resume_start(friday_night, Some((tuesday, newest))),
+            at("2026-10-07T23:59:00Z")
+        );
+    }
+
+    #[test]
+    fn sip_ends_clear_of_the_recent_data_embargo_and_crypto_does_not() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 9, 0, 40, 0).unwrap();
+        let sip = feed_for(&contracts::registry::AssetClass::UsEquity);
+        let crypto = feed_for(&contracts::registry::AssetClass::Crypto);
+        assert_eq!(window_end(&sip, now, now), at("2026-10-09T00:24:00Z"));
+        assert_eq!(window_end(&crypto, now, now), now);
+        // An explicit --to already clear of the embargo is kept.
+        let earlier = at("2026-10-01T00:00:00Z");
+        assert_eq!(window_end(&sip, earlier, now), earlier);
+    }
+
+    #[test]
+    fn equities_alone_parses_and_neither_selector_is_an_error() {
+        let cli = Cli::try_parse_from(["backfill", "--equities", "--resume", "--days", "1095"])
+            .expect("--equities needs no --instrument");
+        assert!(cli.equities && cli.resume && cli.instruments.is_empty());
+        assert_eq!(cli.days, 1095);
+        assert!(Cli::try_parse_from(["backfill"]).is_err());
+        assert!(Cli::try_parse_from(["backfill", "--instrument", "AAPL.US"]).is_ok());
+        let cli = Cli::try_parse_from(["backfill", "--crypto"]).expect("--crypto alone parses");
+        assert!(cli.crypto && !cli.equities);
+    }
+
+    /// The resume query and the run lock against a real database. The range
+    /// is the asked source's only, bounded by the window on both sides.
+    /// Creates a minimal `md_bars_1m` when the database has none (a migrated
+    /// one keeps its own).
+    #[tokio::test]
+    #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
+    async fn stored_range_reads_only_its_own_source_inside_the_window() {
+        let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS md_bars_1m (ts_open timestamptz NOT NULL, \
+             instrument_id text NOT NULL, span text NOT NULL, source smallint NOT NULL, \
+             ts_open_ns bigint NOT NULL, open numeric NOT NULL, high numeric NOT NULL, \
+             low numeric NOT NULL, close numeric NOT NULL, volume numeric NOT NULL, \
+             trade_count bigint NOT NULL, emitted_trade_count bigint, \
+             UNIQUE (ts_open, instrument_id, span, source))",
+        )
+        .execute(&pool)
+        .await
+        .expect("create");
+        sqlx::query("ALTER TABLE md_bars_1m ADD COLUMN IF NOT EXISTS emitted_trade_count bigint")
+            .execute(&pool)
+            .await
+            .expect("alter");
+        let id = format!("ZZRESUME{}.US", std::process::id());
+        let row = |ts: &str| bars::BarRow {
+            ts_open_ns: at(ts).timestamp_nanos_opt().unwrap(),
+            open: 1.into(),
+            high: 1.into(),
+            low: 1.into(),
+            close: 1.into(),
+            volume: 1.into(),
+            trade_count: 1,
+        };
+        insert_bars(
+            &pool,
+            &id,
+            SOURCE_ALPACA_SIP,
+            &[row("2026-10-06T13:30:00Z"), row("2026-10-07T19:59:00Z")],
+        )
+        .await
+        .unwrap();
+        // A newer minute under another source (live IEX, 9) must not count.
+        insert_bars(&pool, &id, 9, &[row("2026-10-08T19:59:00Z")])
+            .await
+            .unwrap();
+        // Nor a newer LIVE minute under the same source (F-25): the
+        // consolidator's bars carry emitted_trade_count.
+        sqlx::query(
+            "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
+             open, high, low, close, volume, trade_count, emitted_trade_count) \
+             VALUES ($1, $2, '1m', $3, $4, 1, 1, 1, 1, 1, 1, 1)",
+        )
+        .bind(at("2026-10-08T14:00:00Z"))
+        .bind(&id)
+        .bind(SOURCE_ALPACA_SIP)
+        .bind(at("2026-10-08T14:00:00Z").timestamp_nanos_opt().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let from = at("2023-10-09T00:00:00Z");
+        let end = at("2026-10-09T00:00:00Z");
+        let range = stored_range(&pool, &id, SOURCE_ALPACA_SIP, from, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            range,
+            Some((at("2026-10-06T13:30:00Z"), at("2026-10-07T19:59:00Z")))
+        );
+        // Recent rows with no history behind them are not progress.
+        assert_eq!(resume_start(from, range), from);
+        // F-25: the comparison reads only the consolidator's bars over a
+        // page's span: the live SIP minute, not the backfilled ones beside it.
+        let page = [row("2026-10-07T19:59:00Z"), row("2026-10-08T14:00:00Z")];
+        let live = live_bars(&pool, &id, SOURCE_ALPACA_SIP, &page)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.iter().map(|b| b.ts_open_ns).collect::<Vec<_>>(),
+            [at("2026-10-08T14:00:00Z").timestamp_nanos_opt().unwrap()]
+        );
+        // Outside the window, on either side, reads as nothing stored.
+        let later = at("2026-10-08T00:00:00Z");
+        let none = stored_range(&pool, &id, SOURCE_ALPACA_SIP, later, end).await;
+        assert_eq!(none.unwrap(), None);
+        let earlier_end = at("2026-10-01T00:00:00Z");
+        let none = stored_range(&pool, &id, SOURCE_ALPACA_SIP, from, earlier_end).await;
+        assert_eq!(none.unwrap(), None);
+        let none = stored_range(&pool, "ZZNONE.US", SOURCE_ALPACA_SIP, from, end).await;
+        assert_eq!(none.unwrap(), None);
+
+        // The run lock: held by one run, refused to a second until released.
+        let held = hold_run_lock(&pool).await.unwrap();
+        let mut other = pool.acquire().await.unwrap();
+        let try_lock = "SELECT pg_try_advisory_lock($1)";
+        let got: bool = sqlx::query_scalar(try_lock)
+            .bind(RUN_LOCK_KEY)
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        assert!(
+            !got,
+            "a second run must wait while the first holds the lock"
+        );
+        drop(held);
+        // The server notices the closed session; poll briefly for the release.
+        let mut released = false;
+        for _ in 0..50 {
+            let got: bool = sqlx::query_scalar(try_lock)
+                .bind(RUN_LOCK_KEY)
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+            if got {
+                released = true;
+                sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(RUN_LOCK_KEY)
+                    .execute(&mut *other)
+                    .await
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            released,
+            "closing the holder's connection releases the lock"
+        );
+
+        sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

@@ -13,13 +13,16 @@ async fn pool() -> sqlx::PgPool {
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     // Every table with a foreign key into `strategies` must be named here —
     // Postgres refuses to truncate a referenced table otherwise, and R-BL5's
-    // `strategy_active_versions` added a second referencing table. Explicit
-    // rather than `CASCADE`, so adding a third table breaks this loudly
+    // `strategy_active_versions` added a second referencing table and
+    // DECISIONS 22's `strategy_brief_runs` a third. Explicit
+    // rather than `CASCADE`, so adding a fourth table breaks this loudly
     // instead of silently wiping something nobody listed.
-    sqlx::query("TRUNCATE strategy_promotions, strategy_active_versions, strategies")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "TRUNCATE strategy_promotions, strategy_active_versions, strategy_brief_runs, strategies",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     pool
 }
 
