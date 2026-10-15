@@ -20,9 +20,14 @@
 //!   backfilled prints advance the tracker, so a failed reconnect never
 //!   re-emits a growing window.
 //!
-//! Not repaired: a minute the consolidator already emitted as a bar while the
-//! feed was away. It refuses a late trade for an emitted minute (#88), so a
-//! long gap fills `md_trades` but not those bars.
+//! A minute the consolidator already emitted while the feed was away refuses
+//! the late trades on the bus (#88), so the live bar published then stays as it
+//! was. The stored bar does not: the consolidator rebuilds it from md_trades,
+//! which keeps every backfilled print (`corrections::rebuild_late`, BACKLOG
+//! `F-36`).
+//!
+//! Armed by `BACKFILL_ENABLED` (off unless set; the devbox overlay sets it for
+//! its SIP stream, `F-36`).
 //!
 //! Pacing: outbound REST calls go through a [`RateGate`] (LESSONS §4 — pace
 //! client-side; an SDK 429-retry hang is worse than waiting for a slot).
@@ -31,18 +36,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Context;
-use bus::Producer;
 use contracts::registry::Registry;
 use tracing::warn;
 
 use crate::config::EquityFeed;
+use crate::publish::{Kind, Publisher, M_BACKFILL_ERRORS, M_BACKFILL_TRADES};
 use common::rate::RateGate;
 use common::time::now_unix_ns;
 use marketdata::alpaca::normalize_rest_trade;
 
-const M_BACKFILL_TRADES: &str = "feed_backfill_trades_total";
 const M_BACKFILL_REQUESTS: &str = "feed_backfill_requests_total";
-const M_BACKFILL_ERRORS: &str = "feed_backfill_errors_total";
 
 /// Page size requested per REST call. Not an env knob (CLAUDE.md: no config
 /// constants for business values) — this is a technical page-size bound well
@@ -224,8 +227,10 @@ impl RestBackfiller {
     /// bounds are inclusive; `tracker` drops what the feed already saw),
     /// paging until Alpaca stops returning a `next_page_token`. Each page is
     /// normalized through the same `parse_rest_trades` the offline tests
-    /// cover, then produced onto `md.trades.v1`. Returns the count of trades
-    /// successfully produced. A malformed element within an otherwise-valid
+    /// cover, then queued onto `md.trades.v1` without waiting for the broker
+    /// (`publish.rs`; the live socket is not being read meanwhile). Returns
+    /// the count queued; the broker's answers land in the backfill counters.
+    /// A malformed element within an otherwise-valid
     /// page is warned+counted, not fatal; a request/parse failure aborts the
     /// remaining pages for this symbol and returns `Err` (the caller logs and
     /// moves on to the next symbol — one symbol's backfill failure must not
@@ -236,7 +241,7 @@ impl RestBackfiller {
         start_ns: i64,
         end_ns: i64,
         registry: &Registry,
-        producer: &Producer,
+        publisher: &Publisher,
         tracker: &mut GapTracker,
     ) -> anyhow::Result<u64> {
         let mut produced: u64 = 0;
@@ -288,15 +293,8 @@ impl RestBackfiller {
                 ) {
                     continue;
                 }
-                match producer.send(&trade).await {
-                    Ok(()) => {
-                        produced += 1;
-                        metrics::counter!(M_BACKFILL_TRADES).increment(1);
-                    }
-                    Err(err) => {
-                        warn!(error = %err, symbol = %alpaca_symbol, "backfill produce trade failed");
-                        metrics::counter!(M_BACKFILL_ERRORS).increment(1);
-                    }
+                if publisher.publish(&trade, Kind::Backfilled).await {
+                    produced += 1;
                 }
             }
 

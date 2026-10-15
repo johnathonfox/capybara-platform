@@ -23,6 +23,7 @@ mod config;
 mod crypto;
 mod crypto_trades;
 mod liveness;
+mod publish;
 mod status;
 mod stream;
 

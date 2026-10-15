@@ -1615,6 +1615,22 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       `cancel-orders` leaves. Scheduled for the 2026-10-15 regular session.
       The fix is decided from what it shows.
 
+### SIP prints lost to a slow client, `F-36` (operator request 2026-10-15: "work on f-36")
+
+- [x] Diagnose from the paper host's data (devbox-diagnostics `bars_day`):
+      stored prints equal every bar's folded count (none late); receive lag
+      to 175 s in the closing hour; 23 stream-wide silences, each ending in a
+      fresh print. Serial `send` measured at 161 prints a second.
+- [x] Pipelined produce (`Producer::enqueue`, `publish::Publisher`):
+      5,000 prints in 28 ms against 31 s, in order.
+- [x] `BACKFILL_ENABLED=true` on devbox.
+- [x] Late and backfilled prints rebuild their stored bar
+      (`corrections::rebuild_late`).
+- [ ] Paper host, 2026-10-15 session: receive lag in milliseconds all day,
+      no stream silences, stored = folded or rebuilt; then that night's
+      comparison of live bars with Alpaca's. Record:
+      `docs/verification/2026-10-15-f36-slow-client.md`.
+
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
 - [x] `F-19`: `register` refuses a spec id that is a static route under

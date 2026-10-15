@@ -65,6 +65,14 @@ impl Persistable for Trade {
         let written = insert::insert_trades(pool, r).await?;
         // A correction may have landed before the print it names.
         corrections::apply_for(pool, r.iter().map(|row| row.ts_event)).await?;
+        // A print whose minute's bar is already stored reached the platform
+        // after the minute closed; the bar is rebuilt to include it (F-36).
+        corrections::rebuild_late(
+            pool,
+            r.iter()
+                .map(|row| (row.instrument_id.clone(), row.source, row.ts_event)),
+        )
+        .await?;
         Ok(written)
     }
 }
@@ -109,6 +117,13 @@ impl Persistable for Bar {
         let written = insert::insert_bars(pool, r).await?;
         // ...or before the bar of that print's minute.
         corrections::apply_for(pool, r.iter().map(|row| row.ts_open)).await?;
+        // So may a late print (F-36).
+        corrections::rebuild_late(
+            pool,
+            r.iter()
+                .map(|row| (row.instrument_id.clone(), row.source, row.ts_open)),
+        )
+        .await?;
         Ok(written)
     }
 }

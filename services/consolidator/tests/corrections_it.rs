@@ -6,7 +6,7 @@
 //! database and rerun cleanly.
 
 use chrono::DateTime;
-use consolidator::corrections::{apply_for, SkippedBar};
+use consolidator::corrections::{apply_for, rebuild_late, SkippedBar};
 use consolidator::insert::{insert_bars, insert_trade_corrections, insert_trades};
 use consolidator::rows::{BarRow, TradeCorrectionRow, TradeRow};
 use rust_decimal::Decimal;
@@ -152,17 +152,45 @@ fn correction(of: &TradeRow, seq: u64, price: &str, size: &str) -> TradeCorrecti
 }
 
 /// What a flush does: insert, then apply corrections over the batch window.
+/// As `persist.rs` flushes a batch: insert, apply corrections, then rebuild
+/// any bar its late prints belong to (`F-36`).
 async fn flush_trades(pool: &PgPool, rows: &[TradeRow]) -> Vec<SkippedBar> {
     insert_trades(pool, rows).await.unwrap();
-    apply_for(pool, rows.iter().map(|r| r.ts_event))
+    let skipped = apply_for(pool, rows.iter().map(|r| r.ts_event))
         .await
-        .unwrap()
+        .unwrap();
+    rebuild_late(
+        pool,
+        rows.iter()
+            .map(|r| (r.instrument_id.clone(), r.source, r.ts_event)),
+    )
+    .await
+    .unwrap();
+    skipped
 }
 async fn flush_bars(pool: &PgPool, rows: &[BarRow]) -> Vec<SkippedBar> {
     insert_bars(pool, rows).await.unwrap();
-    apply_for(pool, rows.iter().map(|r| r.ts_open))
+    let skipped = apply_for(pool, rows.iter().map(|r| r.ts_open))
         .await
-        .unwrap()
+        .unwrap();
+    rebuild_late(
+        pool,
+        rows.iter()
+            .map(|r| (r.instrument_id.clone(), r.source, r.ts_open)),
+    )
+    .await
+    .unwrap();
+    skipped
+}
+/// `rebuild_late` alone over `rows`' minutes: how many bars it rebuilt.
+async fn rebuild_for(pool: &PgPool, rows: &[TradeRow]) -> u64 {
+    rebuild_late(
+        pool,
+        rows.iter()
+            .map(|r| (r.instrument_id.clone(), r.source, r.ts_event)),
+    )
+    .await
+    .unwrap()
 }
 /// Returns the corrected bars the apply had to skip.
 async fn flush_corrections(pool: &PgPool, rows: &[TradeCorrectionRow]) -> Vec<SkippedBar> {
@@ -472,6 +500,145 @@ async fn a_bar_with_a_late_live_print_is_not_dropped() {
     assert_eq!(
         stored_bar(&pool, id).await.unwrap(),
         stored("99.00", "99.00", "99.00", "99.00", "4", 1)
+    );
+}
+
+/// `F-36`: a print stored after its minute's bar was written (the aggregator
+/// refused it as late; or a reconnect's REST backfill fetched it after the
+/// minute closed) rebuilds the bar on its own flush, with no correction.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_late_print_rebuilds_its_bar_when_it_is_stored() {
+    let id = "IT.LATE.STORED";
+    let pool = pool(id).await;
+    let emitted = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+    ];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "150.00", "100.00", "150.00", "17", 2),
+        "a complete bar is left as emitted"
+    );
+
+    // Two late prints, one a new low, one the minute's last.
+    let late = [
+        trade(id, 3_000, "99.00", "4", 3),
+        trade(id, 59_000, "120.00", "1", 4),
+    ];
+    flush_trades(&pool, &late).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "150.00", "99.00", "120.00", "22", 4),
+        "rebuilt from every stored print"
+    );
+    // Rebuilt once; the same minutes again change nothing.
+    assert_eq!(rebuild_for(&pool, &late).await, 0);
+}
+
+/// `F-36`, the other order: the late print is stored first, the bar of the
+/// prints the aggregator folded lands after. The bar's own flush rebuilds it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_stored_after_its_late_print_is_rebuilt_on_its_flush() {
+    let id = "IT.LATE.BARLAST";
+    let pool = pool(id).await;
+    let late = trade(id, 2_000, "101.00", "3", 2);
+    flush_trades(&pool, &[trade(id, 1_000, "100.00", "10", 1), late]).await;
+    let folded = [trade(id, 1_000, "100.00", "10", 1)];
+    flush_bars(&pool, &[bar_of(id, &folded)]).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "13", 2)
+    );
+}
+
+/// `F-36`'s test is `delivered > emitted_trade_count`, and nothing weaker: a
+/// bar whose prints are still being stored (the writers are separate
+/// consumers) reads fewer, then equal, and is never touched.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_whose_prints_are_still_arriving_is_left_alone() {
+    let id = "IT.LATE.ARRIVING";
+    let pool = pool(id).await;
+    let all = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+        trade(id, 3_000, "90.00", "4", 3),
+    ];
+    let emitted = stored("100.00", "150.00", "90.00", "90.00", "21", 3);
+    flush_bars(&pool, &[bar_of(id, &all)]).await;
+    flush_trades(&pool, &all[..1]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        emitted,
+        "fewer stored"
+    );
+    flush_trades(&pool, &all[1..]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        emitted,
+        "as many stored"
+    );
+    assert_eq!(rebuild_for(&pool, &all).await, 0);
+}
+
+/// A late print that adds no volume (an official close, `M`) is not a print
+/// the bar lacks: the backing count is `bar_volume` prints, as a bar's
+/// `emitted_trade_count` is its trade count (`F-25`).
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_late_print_that_adds_no_volume_does_not_rebuild_the_bar() {
+    let id = "IT.LATE.NOVOL";
+    let pool = pool(id).await;
+    let emitted = [trade(id, 1_000, "100.00", "10", 1)];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    let close = print(id, 59_000, "98.00", "500", 2, &["M"]);
+    assert!(!close.bar_volume, "the fixture is a volume-less print");
+    flush_trades(&pool, &[close]).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.00", "100.00", "100.00", "10", 1)
+    );
+}
+
+/// A REST bar from tools/backfill (no `emitted_trade_count`) is Alpaca's own
+/// bar: a live print of its minute never rewrites it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_rest_bar_is_never_rebuilt_from_late_prints() {
+    let id = "IT.LATE.REST";
+    let pool = pool(id).await;
+    sqlx::query(
+        "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
+         open, high, low, close, volume, trade_count) \
+         VALUES ($1, $2, '1m', $3, $4, 100, 100, 100, 100, 10, 1)",
+    )
+    .bind(DateTime::from_timestamp_nanos(MINUTE))
+    .bind(id)
+    .bind(SOURCE)
+    .bind(MINUTE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    flush_trades(
+        &pool,
+        &[
+            trade(id, 1_000, "100.00", "10", 1),
+            trade(id, 2_000, "80.00", "5", 2),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100", "100", "100", "100", "10", 1)
     );
 }
 
@@ -801,7 +968,19 @@ async fn every_md_trades_statement_excludes_chunks_outside_the_window() {
     let first = DateTime::from_timestamp_nanos(MINUTE);
     let (t_lo, t_hi) = consolidator::corrections::t_bounds(first, first);
 
-    for (name, sql) in consolidator::corrections::MD_TRADES_STATEMENTS {
+    // `REBUILD_LATE` (`F-36`) takes the flushed minutes as arrays as well.
+    let late = consolidator::corrections::REBUILD_LATE_STATEMENT
+        .replace("$1::text[]", &format!("ARRAY['{id}']::text[]"))
+        .replace("$2::smallint[]", &format!("ARRAY[{SOURCE}]::smallint[]"))
+        .replace(
+            "$5::timestamptz[]",
+            &format!("ARRAY['{}']::timestamptz[]", first.to_rfc3339()),
+        );
+    let statements = consolidator::corrections::MD_TRADES_STATEMENTS
+        .iter()
+        .map(|(name, sql)| (*name, sql.to_string()))
+        .chain([("REBUILD_LATE", late)]);
+    for (name, sql) in statements {
         let literal = sql
             .replace(
                 "$1::timestamptz",
