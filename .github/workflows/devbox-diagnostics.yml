@@ -21,6 +21,10 @@ on:
         description: "Log lines per container"
         required: false
         default: "60"
+      bars_day:
+        description: "UTC day (YYYY-MM-DD): live SIP bars against the prints stored for them (F-36). Empty = skip."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -34,6 +38,7 @@ jobs:
       NS: trading
       SERVICE: ${{ inputs.service }}
       TAIL: ${{ inputs.tail }}
+      BARS_DAY: ${{ inputs.bars_day }}
     steps:
       - name: Validate inputs
         run: |
@@ -43,6 +48,9 @@ jobs:
           fi
           case "$TAIL" in ""|*[!0-9]*) echo "::error::tail must be a number"; exit 1 ;; esac
           [ "$TAIL" -le 500 ] || { echo "::error::tail is capped at 500"; exit 1; }
+          if [ -n "$BARS_DAY" ] && ! printf '%s' "$BARS_DAY" | grep -qxE '[0-9]{4}-[0-9]{2}-[0-9]{2}'; then
+            echo "::error::bars_day must be YYYY-MM-DD"; exit 1
+          fi
 
       - name: Cluster summary
         run: |
@@ -76,6 +84,62 @@ jobs:
           echo "::group::resource use"; kubectl -n "$NS" top pods 2>&1 || true; echo "::endgroup::"
           echo "::group::traefik (last 30 lines)"
           kubectl -n kube-system logs deploy/traefik --tail=30 2>&1 || true
+          echo "::endgroup::"
+
+      - name: Live SIP bars against their stored prints (F-36)
+        if: ${{ inputs.bars_day != '' }}
+        run: |
+          set -u
+          # For each consolidator-built SIP bar of the day (emitted_trade_count
+          # set), the volume prints md_trades holds for its minute, counted as
+          # a stored bar counts them (consolidator corrections.rs: delivered,
+          # not a correction's replacement, bar_volume or a pre-0005 NULL),
+          # against how many the bar folded when it was emitted.
+          #   stored > folded: prints reached the platform after the bar
+          #     closed (a late print, or a reconnect's REST backfill);
+          #   stored = folded: whatever the bar lacks never arrived.
+          # SELECTs only, bounded to the day on ts_open / ts_event. BARS_DAY is
+          # validated as YYYY-MM-DD above before it is put in the SQL.
+          FROM="'${BARS_DAY}T00:00:00Z'::timestamptz"
+          CTE="WITH bars AS (
+                 SELECT instrument_id, ts_open, emitted_trade_count AS folded
+                 FROM md_bars_1m
+                 WHERE span = '1m' AND source = 1 AND emitted_trade_count IS NOT NULL
+                   AND ts_open >= $FROM AND ts_open < $FROM + interval '1 day'),
+               prints AS (
+                 SELECT instrument_id, date_trunc('minute', ts_event) AS ts_open,
+                        count(*) FILTER (WHERE replaces_seq IS NULL
+                                           AND COALESCE(bar_volume, TRUE)) AS stored
+                 FROM md_trades
+                 WHERE source = 1 AND ts_event >= $FROM AND ts_event < $FROM + interval '1 day'
+                 GROUP BY 1, 2)"
+          q() { kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d marketdata -At -F ' | ' -c "$1" 2>&1 || true; }
+          echo "::group::per instrument: live_bars | stored_beyond_bar | stored_as_bar | stored_below_bar | prints_not_in_bars"
+          q "$CTE SELECT b.instrument_id, count(*),
+                   count(*) FILTER (WHERE p.stored > b.folded),
+                   count(*) FILTER (WHERE p.stored = b.folded),
+                   count(*) FILTER (WHERE COALESCE(p.stored, 0) < b.folded),
+                   COALESCE(sum(GREATEST(p.stored - b.folded, 0)), 0)
+             FROM bars b LEFT JOIN prints p USING (instrument_id, ts_open)
+             GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
+          echo "::group::minutes whose stored prints exceed the bar (UTC HH:MM +prints)"
+          q "$CTE SELECT b.instrument_id,
+                   string_agg(to_char(b.ts_open AT TIME ZONE 'UTC', 'HH24:MI') || ' +' || (p.stored - b.folded), ', '
+                              ORDER BY b.ts_open)
+             FROM bars b JOIN prints p USING (instrument_id, ts_open)
+             WHERE p.stored > b.folded GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
+          echo "::group::minutes whose stored prints fall short of the bar (UTC HH:MM -prints)"
+          q "$CTE SELECT b.instrument_id,
+                   string_agg(to_char(b.ts_open AT TIME ZONE 'UTC', 'HH24:MI') || ' ' || (COALESCE(p.stored, 0) - b.folded), ', '
+                              ORDER BY b.ts_open)
+             FROM bars b LEFT JOIN prints p USING (instrument_id, ts_open)
+             WHERE COALESCE(p.stored, 0) < b.folded GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
+          echo "::group::live SIP bar span of the day, per instrument (first, last)"
+          q "$CTE SELECT instrument_id, to_char(min(ts_open) AT TIME ZONE 'UTC', 'HH24:MI'),
+                   to_char(max(ts_open) AT TIME ZONE 'UTC', 'HH24:MI') FROM bars GROUP BY 1 ORDER BY 1"
           echo "::endgroup::"
 
       - name: HTTP path (host -> Traefik -> web-ui)
