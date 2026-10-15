@@ -71,6 +71,14 @@ configMapGenerator:
       # live_paper environment (BACKLOG F-15). To go back to IEX, delete this
       # line: unset means IEX for the stream.
       - ALPACA_DATA_FEED=sip
+      # A dropped SIP socket's missed prints are fetched over REST on the
+      # reconnect, before the new session's first frame (BACKLOG F-36). Off,
+      # every print Alpaca sent while the socket was down, or still queued for
+      # a client it dropped as slow (407), was lost for good: 23 stream-wide
+      # silences on 2026-10-14, up to 177 s long, left about 7% of that day's
+      # live bars short of Alpaca's. Paced at REST_MIN_INTERVAL_MS (300 ms
+      # unset), at most 50 pages of 1,000 prints per symbol per reconnect.
+      - BACKFILL_ENABLED=true
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and
