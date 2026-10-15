@@ -1624,10 +1624,13 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
       projecting its position; `NoSize` only for neither size; the refusal
       names the dollars. Units, a proptest, five `gap_gate_it` cases, a
       mutation check.
-- [ ] Paper (`f29.sh`, service principal, SOXL, regular session): before the
-      deploy a notional buy that crosses the budget is placed unchecked;
-      after it, refused `overnight_gap_exceeds_daily_kill`, and one within
-      budget placed and priced. Account left flat.
+- [x] Paper (`f29.sh`, service principal, SOXL, regular session, build
+      `d2ae466`): $53,943.81 from flat and $24,000 beside a $24,000 position
+      refused `overnight_gap_exceeds_daily_kill`, naming their dollars; the
+      first $24,000 placed, priced at the quote; `NoSize` stayed 0. The
+      before (both $24,000 buys placed unchecked, to a breach) is `F-28`'s
+      record. Account left flat. Record:
+      `docs/verification/2026-10-15-f29-notional-gap-check.md`.
 
 ### SIP prints lost to a slow client, `F-36` (operator request 2026-10-15: "work on f-36")
 
