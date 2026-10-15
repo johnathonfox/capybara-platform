@@ -25,9 +25,16 @@
 //! 4. else [`GateUnknown::StalePrice`] if a quote or bar existed but was old,
 //!    or [`GateUnknown::NoPrice`] if none did.
 //!
-//! A dollar-sized (notional-only) order is not checked: it is
-//! [`GateUnknown::NoSize`], allowed and counted (operator decision,
-//! 2026-10-10: bot DCA buys are notional).
+//! **`F-29`.** A dollar-sized (notional-only) order is sized at the gate's own
+//! price: `notional / price` shares ([`OrderSize`], [`shares`]). bot-runtime's
+//! DCA buys are notional market orders, and until 2026-10-15 they were
+//! [`GateUnknown::NoSize`], allowed unchecked (operator decision,
+//! 2026-10-10, reversed by the operator 2026-10-15: "fix the overnight gap
+//! check for f-29"). A DCA spec could build an over-budget position one buy
+//! at a time. Priced at the quote's higher side, a buy's dollars come to the
+//! shares it buys at the ask, so its own exposure is its notional; an order
+//! the gate cannot price is `NoPrice` or `StalePrice`, as a share-sized one
+//! is. `NoSize` is now an order with neither size.
 //!
 //! **`F-28`.** A verdict also says whether the order [`reduces`] the
 //! position. A reducing `Breach` is allowed from every principal and counted
@@ -88,10 +95,10 @@ pub enum GateUnknown {
     UnknownInstrument,
     /// The ledger's net position could not be read.
     LedgerUnavailable,
-    /// No quantity: a dollar-sized order (or neither size), which the risk
-    /// engine judges. Not checked, by operator decision (2026-10-10).
+    /// Neither a quantity nor a notional: the risk engine refuses it.
     NoSize,
-    /// A quantity that is not a positive decimal: the risk engine refuses it.
+    /// A quantity or notional that is not a positive decimal: the risk
+    /// engine refuses it.
     BadSize,
     /// The account's equity could not be read.
     AccountUnavailable,
@@ -300,32 +307,64 @@ pub fn price_position(
     })
 }
 
-/// The net position the order would leave behind: `current` plus the order's
-/// signed quantity (a sell subtracts). The RESULTING position, not the
-/// order, is what carries gap risk overnight.
-///
-/// Sized by `qty` only, parsed exactly. Absent (or empty, which the risk
-/// engine reads as absent) is [`GateUnknown::NoSize`]: a notional-only order
-/// has no quantity to project, and pretending it adds nothing would clear an
-/// order this check cannot judge. Anything but a positive decimal is
-/// [`GateUnknown::BadSize`]. Saturating, never `+`: `qty` is unbounded until
-/// the risk engine runs, after this (#92), and `evaluate` reads a saturated
-/// position as a breach.
-pub fn net_after(current: Decimal, req: &OrderRequest) -> Result<Decimal, GateUnknown> {
-    let raw = match req.qty.as_deref() {
-        None | Some("") => return Err(GateUnknown::NoSize),
-        Some(raw) => raw,
+/// How an order is sized for the gate (`F-29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderSize {
+    /// Shares, as sent.
+    Qty(Decimal),
+    /// Dollars: its shares are `notional / price`, at the gate's own price
+    /// ([`shares`]), so it is projected only once priced.
+    Notional(Decimal),
+}
+
+/// The order's size, parsed exactly: its `qty` when it has one, else its
+/// `notional`. Absent (or empty, which the risk engine reads as absent) on
+/// both is [`GateUnknown::NoSize`]; anything but a positive decimal is
+/// [`GateUnknown::BadSize`]. Both sent is the risk engine's to refuse; the
+/// quantity is the one judged here.
+pub fn order_size(req: &OrderRequest) -> Result<OrderSize, GateUnknown> {
+    let parse = |raw: &str| match Decimal::from_str_exact(raw.trim()) {
+        Ok(v) if v > Decimal::ZERO => Ok(v),
+        _ => Err(GateUnknown::BadSize),
     };
-    let qty = match Decimal::from_str_exact(raw.trim()) {
-        Ok(q) if q > Decimal::ZERO => q,
-        _ => return Err(GateUnknown::BadSize),
-    };
+    match (req.qty.as_deref(), req.notional.as_deref()) {
+        (Some(q), _) if !q.is_empty() => parse(q).map(OrderSize::Qty),
+        (_, Some(n)) if !n.is_empty() => parse(n).map(OrderSize::Notional),
+        _ => Err(GateUnknown::NoSize),
+    }
+}
+
+/// The shares `size` comes to at the order's own `price` ([`gap_price`],
+/// always above zero). A notional saturates rather than fail on a price too
+/// small to divide by, which `evaluate` reads as a breach (#92).
+pub fn shares(size: OrderSize, price: Decimal) -> Decimal {
+    match size {
+        OrderSize::Qty(q) => q,
+        OrderSize::Notional(n) => n.checked_div(price).unwrap_or(Decimal::MAX),
+    }
+}
+
+/// How the refusal and the log name the order's size: its quantity, or its
+/// dollars (`$20000`).
+pub fn size_label(req: &OrderRequest) -> String {
+    match order_size(req) {
+        Ok(OrderSize::Qty(_)) | Err(_) => req.qty.clone().unwrap_or_else(|| "?".into()),
+        Ok(OrderSize::Notional(_)) => format!("${}", req.notional.as_deref().unwrap_or("?")),
+    }
+}
+
+/// The net position the order would leave behind: `current` plus `qty`
+/// shares, signed by the order's side (a sell subtracts). The RESULTING
+/// position, not the order, is what carries gap risk overnight. Saturating,
+/// never `+`: the size is unbounded until the risk engine runs, after this
+/// (#92), and `evaluate` reads a saturated position as a breach.
+pub fn net_after(current: Decimal, req: &OrderRequest, qty: Decimal) -> Decimal {
     let signed = if req.side.eq_ignore_ascii_case("sell") {
         -qty
     } else {
         qty
     };
-    Ok(current.saturating_add(signed))
+    current.saturating_add(signed)
 }
 
 fn positive(p: Option<&str>) -> Option<Decimal> {
@@ -581,33 +620,103 @@ mod tests {
         );
     }
 
+    fn notional_buy(dollars: &str) -> OrderRequest {
+        OrderRequest {
+            qty: None,
+            notional: Some(dollars.into()),
+            ..market_buy("1")
+        }
+    }
+
     #[test]
-    fn the_position_is_sized_by_quantity_only() {
-        assert_eq!(net_after(d("5"), &market_buy("10")), Ok(d("15")));
+    fn the_position_is_projected_from_the_signed_quantity() {
+        assert_eq!(net_after(d("5"), &market_buy("10"), d("10")), d("15"));
         let mut sell = market_buy("10");
         sell.side = "sell".into();
-        assert_eq!(net_after(d("5"), &sell), Ok(d("-5")));
-        // Dollar-sized: not checked (operator, 2026-10-10).
-        let notional = OrderRequest {
-            qty: None,
-            notional: Some("100".into()),
-            ..market_buy("1")
+        assert_eq!(net_after(d("5"), &sell, d("10")), d("-5"));
+        // #92: unbounded until the risk engine runs, so it saturates.
+        assert_eq!(
+            net_after(Decimal::MAX, &market_buy("10"), d("10")),
+            Decimal::MAX
+        );
+    }
+
+    /// `F-29`: a dollar-sized order is sized, not skipped.
+    #[test]
+    fn an_order_is_sized_by_its_quantity_else_its_notional() {
+        assert_eq!(order_size(&market_buy("10")), Ok(OrderSize::Qty(d("10"))));
+        assert_eq!(
+            order_size(&notional_buy("20000")),
+            Ok(OrderSize::Notional(d("20000")))
+        );
+        // A quantity wins; an empty one reads as absent, as the risk
+        // engine reads it.
+        let both = OrderRequest {
+            qty: Some("3".into()),
+            ..notional_buy("20000")
         };
-        assert_eq!(net_after(d("5"), &notional), Err(GateUnknown::NoSize));
-        let empty = OrderRequest {
+        assert_eq!(order_size(&both), Ok(OrderSize::Qty(d("3"))));
+        let empty_qty = OrderRequest {
             qty: Some(String::new()),
-            ..notional.clone()
+            ..notional_buy("20000")
         };
-        assert_eq!(net_after(d("5"), &empty), Err(GateUnknown::NoSize));
+        assert_eq!(order_size(&empty_qty), Ok(OrderSize::Notional(d("20000"))));
+        // Neither size.
+        let neither = OrderRequest {
+            notional: Some(String::new()),
+            ..empty_qty.clone()
+        };
+        assert_eq!(order_size(&neither), Err(GateUnknown::NoSize));
         for bad in ["ten", "-3", "0", "1e3"] {
             assert_eq!(
-                net_after(d("5"), &market_buy(bad)),
+                order_size(&market_buy(bad)),
                 Err(GateUnknown::BadSize),
-                "{bad}"
+                "qty {bad}"
+            );
+            assert_eq!(
+                order_size(&notional_buy(bad)),
+                Err(GateUnknown::BadSize),
+                "notional {bad}"
             );
         }
-        // #92: unbounded until the risk engine runs, so it saturates.
-        assert_eq!(net_after(Decimal::MAX, &market_buy("10")), Ok(Decimal::MAX));
+    }
+
+    #[test]
+    fn a_notional_comes_to_its_dollars_over_the_price() {
+        assert_eq!(shares(OrderSize::Qty(d("10")), d("106.1")), d("10"));
+        assert_eq!(
+            shares(OrderSize::Notional(d("21220")), d("106.1")),
+            d("200")
+        );
+        // Too small a price to divide by saturates, as #92 reads it.
+        assert_eq!(
+            shares(OrderSize::Notional(Decimal::MAX), d("0.0000001")),
+            Decimal::MAX
+        );
+        assert_eq!(size_label(&market_buy("10")), "10");
+        assert_eq!(size_label(&notional_buy("20000")), "$20000");
+    }
+
+    proptest! {
+        /// From flat, a notional order's own exposure is its notional, at
+        /// whatever price the gate read: the dollars it buys are what it
+        /// carries overnight (to Decimal's last digit).
+        #[test]
+        fn a_notional_buys_its_dollars_of_exposure(
+            cents in 1u64..10_000_000_000,
+            price_cents in 1u64..100_000_000,
+        ) {
+            let notional = Decimal::new(cents as i64, 2);
+            let price = Decimal::new(price_cents as i64, 2);
+            let req = notional_buy(&notional.to_string());
+            let size = order_size(&req).unwrap();
+            let after = net_after(Decimal::ZERO, &req, shares(size, price));
+            let exposure = after * price;
+            prop_assert!(
+                (exposure - notional).abs() <= Decimal::new(1, 12),
+                "{notional} at {price} came to {exposure}"
+            );
+        }
     }
 
     /// The statistic's labels are the bytes the counter carried before
@@ -725,7 +834,7 @@ mod tests {
             if sell {
                 req.side = "sell".into();
             }
-            let after = net_after(current, &req).unwrap();
+            let after = net_after(current, &req, size);
             let r = reduces(current, after);
             if r {
                 prop_assert!(after.abs() < current.abs());
@@ -754,7 +863,7 @@ mod tests {
             if sell {
                 req.side = "sell".into();
             }
-            let after = net_after(current, &req).unwrap();
+            let after = net_after(current, &req, size);
             let (kept, new) = split_position(current, after);
             prop_assert_eq!(kept + new, after.abs());
             prop_assert!(kept <= current.abs());

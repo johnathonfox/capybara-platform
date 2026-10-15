@@ -4,7 +4,8 @@
 # The gate used to price the whole resulting position at the order's limit,
 # so a buy limit far under the bid made the shares already held look cheap.
 # This builds a SOXL long worth about 75% of the gap budget with dollar-sized
-# buys (not gap-checked: `NoSize`, BACKLOG `F-29`), then a bot sends a qty
+# buys (gap-checked since `F-29`, 2026-10-15; each step stays within the
+# budget, so each is placed), then a bot sends a qty
 # buy limit at half the bid, sized so that:
 #   - priced the old way, the whole result at the limit, it is well inside
 #     the budget: the gate passes it and it is placed (and rests, far from the

@@ -685,31 +685,131 @@ async fn a_request_refused_on_its_own_terms_never_reaches_the_gate() {
     assert_eq!((c.account, c.quote, c.place), (0, 0, 0));
 }
 
-/// (j) A dollar-sized DCA buy is not gap-checked (operator, 2026-10-10): it
-/// is allowed, counted `NoSize`, and costs no account read.
+/// bot-runtime's DCA body (`sink.rs`, `build_buy_body_tagged`): a market buy
+/// sized in dollars.
+fn dca_buy(notional: &str) -> Value {
+    json!({
+        "instrument_id": "SOXL.US", "side": "buy", "order_type": "market",
+        "notional": notional, "time_in_force": "day",
+    })
+}
+
+/// (j) `F-29`: a dollar-sized DCA buy is gap-checked, sized at notional /
+/// price. Before 2026-10-15 it was `NoSize`, allowed unchecked (operator,
+/// 2026-10-10), so this $20,000 buy was placed. At the ask of 106.1 it buys
+/// 188.5 SOXL, whose worst case is 20,000 x 14.44% = 2,888 against 1,616.67.
 #[tokio::test]
 #[ignore]
-async fn a_notional_dca_buy_is_allowed_unchecked_and_counted() {
+async fn a_notional_dca_buy_over_budget_is_refused_at_its_ask() {
     let pool = pool().await;
     let md = md_pool().await;
     known_soxl(&md).await;
     let (broker, base) = spawn_broker().await;
     let st = state(pool.clone(), base, md);
-    let no_size0 = unknown("NoSize");
+    let (no_size0, quote0, refused0) = (unknown("NoSize"), priced("quote"), refused());
 
-    // bot-runtime's DCA body (`sink.rs`, `build_buy_body_tagged`).
-    let (status, body, _) = post_as_bot(
-        &st,
-        json!({
-            "instrument_id": "SOXL.US", "side": "buy", "order_type": "market",
-            "notional": "20000", "time_in_force": "day",
-        }),
-    )
-    .await;
+    let (status, body, coid) = post_as_bot(&st, dca_buy("20000")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("overnight_gap_exceeds_daily_kill: $20000 SOXL.US"),
+        "{msg}"
+    );
+    assert!(msg.contains("gap risk of 2888"), "{msg}");
+    assert!(msg.contains("priced at 106.1 (quote)"), "{msg}");
+    let c = calls(&broker);
+    assert_eq!((c.quote, c.account, c.place), (1, 1, 0));
+    assert_eq!(
+        submission_status(&pool, &coid).await,
+        None,
+        "no write-ahead"
+    );
+    assert_eq!(priced("quote"), quote0 + 1);
+    assert_eq!(refused(), refused0 + 1);
+    assert_eq!(unknown("NoSize"), no_size0, "sized, not skipped");
+}
+
+/// (j2) Within budget it is placed, on the one quote read the risk engine
+/// reuses: $5,000 is 722 of worst case.
+#[tokio::test]
+#[ignore]
+async fn a_notional_dca_buy_within_budget_is_placed_and_priced() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let quote0 = priced("quote");
+
+    let (status, body, coid) = post_as_bot(&st, dca_buy("5000")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let c = calls(&broker);
-    assert_eq!((c.account, c.quote, c.place), (0, 1, 1));
-    assert_eq!(unknown("NoSize"), no_size0 + 1);
+    assert_eq!((c.quote, c.account, c.place), (1, 1, 1));
+    assert_eq!(
+        submission_status(&pool, &coid).await.as_deref(),
+        Some("submitted")
+    );
+    assert_eq!(priced("quote"), quote0 + 1);
+}
+
+/// (j3) The case BACKLOG `F-29` named: a DCA buy beside a position. The same
+/// $5,000 is refused beside 60 SOXL held: 60 x 106.1 x 14.44% = 919.25 held
+/// plus 722 bought is 1,641.25, over 1,616.67. One buy at a time could build
+/// an over-budget position before.
+#[tokio::test]
+#[ignore]
+async fn a_notional_dca_buy_beside_a_held_position_counts_the_held() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    hold_soxl(&pool, 60).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let refused0 = refused();
+
+    let (status, body, _) = post_as_bot(&st, dca_buy("5000")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("gap risk of 1641.25"), "{msg}");
+    assert_eq!(calls(&broker).place, 0);
+    assert_eq!(refused(), refused0 + 1);
+}
+
+/// (j4) The operator's dollar-sized buy over budget is warned and placed, as
+/// a share-sized one is: they can see the figures and decide.
+#[tokio::test]
+#[ignore]
+async fn the_operators_notional_buy_over_budget_is_placed() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let refused0 = refused();
+
+    let coid = core_api::submit::order::new_client_order_id();
+    let (status, body) = post_keyed(&st, ROLE_ADMIN, dca_buy("20000"), &coid).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(calls(&broker).place, 1);
+    assert_eq!(refused(), refused0, "warned, not refused");
+}
+
+/// (j5) A dollar-sized order the gate cannot price has no shares to project:
+/// it is `NoPrice`, as a share-sized one is, never `NoSize` again.
+#[tokio::test]
+#[ignore]
+async fn an_unpriceable_notional_buy_is_no_price_not_no_size() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    *broker.touch.lock().unwrap() = None;
+    let st = state(pool.clone(), base, md);
+    let (no_price0, no_size0) = (unknown("NoPrice"), unknown("NoSize"));
+
+    post_as_bot(&st, dca_buy("20000")).await;
+    assert_eq!(unknown("NoPrice"), no_price0 + 1);
+    assert_eq!(unknown("NoSize"), no_size0);
 }
 
 /// (k) A same-key replay of an entry that was placed and filled is that
