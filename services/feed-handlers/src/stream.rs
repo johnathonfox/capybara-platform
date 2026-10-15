@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use bus::Producer;
 use common::time::now_unix_ns;
 use contracts::registry::Registry;
 use tracing::{info, warn};
@@ -24,6 +23,7 @@ use crate::backfill::{describe_backfill_metrics, GapTracker, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
 use crate::liveness::{self, Liveness, Probed};
+use crate::publish::{Kind, Publisher, M_CORRECTIONS, M_PRODUCE_ERR, M_TRADES};
 
 /// The `source` tag stamped on every captured frame from this feed, and the
 /// registry venue key equity symbols resolve against.
@@ -38,11 +38,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// only a de-duplicated overlap.
 const BACKFILL_END_MARGIN_NS: i64 = 2_000_000_000;
 
-const M_TRADES: &str = "feed_trades_produced_total";
-const M_CORRECTIONS: &str = "feed_trade_corrections_produced_total";
 const M_UNKNOWN: &str = "feed_unknown_symbol_total";
 const M_NORMALIZE_ERR: &str = "feed_normalize_errors_total";
-const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
 const M_RECONNECTS: &str = "feed_reconnects_total";
 const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
 const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
@@ -91,7 +88,10 @@ pub async fn run_stream(
     describe_metrics();
     describe_backfill_metrics();
     liveness::describe_metrics();
-    let producer = Producer::connect(&params.brokers).context("connect kafka producer")?;
+    // Queues without waiting for the broker (BACKLOG `F-36`): a read loop that
+    // waited on each acknowledgement fell behind SIP and was dropped as a slow
+    // client.
+    let publisher = Publisher::connect(&params.brokers).context("connect kafka producer")?;
     info!(symbol_count = params.symbols.len(), url = %params.ws_url, "feed handler starting");
 
     let mut capture = match &params.capture_path {
@@ -112,7 +112,7 @@ pub async fn run_stream(
         match session(
             &params,
             &registry,
-            &producer,
+            &publisher,
             &mut backoff,
             &mut capture,
             &mut gaps,
@@ -186,7 +186,7 @@ async fn backfill_gaps(
     backfiller: &mut RestBackfiller,
     symbols: &[String],
     registry: &Registry,
-    producer: &Producer,
+    publisher: &Publisher,
     gaps: &mut GapTracker,
     end_ns: i64,
 ) {
@@ -199,7 +199,7 @@ async fn backfill_gaps(
             continue;
         };
         match backfiller
-            .backfill_symbol(symbol, start_ns, end_ns, registry, producer, gaps)
+            .backfill_symbol(symbol, start_ns, end_ns, registry, publisher, gaps)
             .await
         {
             Ok(count) => info!(symbol = %symbol, trades = count, "REST backfill complete"),
@@ -214,7 +214,7 @@ async fn backfill_gaps(
 async fn session(
     params: &StreamParams,
     registry: &Registry,
-    producer: &Producer,
+    publisher: &Publisher,
     backoff: &mut Backoff,
     capture: &mut Option<CaptureWriter>,
     gaps: &mut GapTracker,
@@ -271,7 +271,7 @@ async fn session(
             backfiller,
             &params.symbols,
             registry,
-            producer,
+            publisher,
             gaps,
             end_ns,
         )
@@ -286,7 +286,7 @@ async fn session(
     stream_frames(
         &mut socket,
         registry,
-        producer,
+        publisher,
         capture,
         &params.capture_source,
         params.source,
@@ -342,7 +342,7 @@ impl Probed for AlpacaDataSocket<'_> {
 async fn stream_frames(
     socket: &mut AlpacaDataSocket<'_>,
     registry: &Registry,
-    producer: &Producer,
+    publisher: &Publisher,
     capture: &mut Option<CaptureWriter>,
     capture_source: &str,
     source: i32,
@@ -364,20 +364,22 @@ async fn stream_frames(
                 Err(err) => warn!(error = %err, "capture write failed"),
             }
         }
-        handle_batch(&raw, registry, producer, source, gaps).await
+        handle_batch(&raw, registry, publisher, source, gaps).await
     }
     warn!("server closed the stream");
     Ok(())
 }
 
-/// Decode a batch through the shared normalizer, produce each trade, and fold
-/// the decode counts into the existing unknown/malformed metrics. Every
-/// decoded trade goes through `gaps`, which moves the disconnect-window edge
-/// and drops a print the reconnect backfill already produced.
+/// Decode a batch through the shared normalizer, queue each trade on the bus,
+/// and fold the decode counts into the existing unknown/malformed metrics.
+/// Every decoded trade goes through `gaps`, which moves the disconnect-window
+/// edge and drops a print the reconnect backfill already produced. Nothing
+/// here waits for the broker (`publish.rs`), so the socket is read as fast as
+/// frames decode.
 async fn handle_batch(
     text: &str,
     registry: &Registry,
-    producer: &Producer,
+    publisher: &Publisher,
     source: i32,
     gaps: &mut GapTracker,
 ) {
@@ -406,13 +408,7 @@ async fn handle_batch(
             orig_seq = correction.orig_seq,
             "trade correction received"
         );
-        match producer.send(&correction).await {
-            Ok(()) => metrics::counter!(M_CORRECTIONS).increment(1),
-            Err(err) => {
-                warn!(error = %err, "produce trade correction failed");
-                metrics::counter!(M_PRODUCE_ERR).increment(1);
-            }
-        }
+        publisher.publish(&correction, Kind::Correction).await;
     }
     for trade in decoded.trades {
         if !gaps.admit_live(
@@ -424,13 +420,7 @@ async fn handle_batch(
             metrics::counter!(M_BACKFILL_OVERLAP).increment(1);
             continue;
         }
-        match producer.send(&trade).await {
-            Ok(()) => metrics::counter!(M_TRADES).increment(1),
-            Err(err) => {
-                warn!(error = %err, "produce trade failed");
-                metrics::counter!(M_PRODUCE_ERR).increment(1);
-            }
-        }
+        publisher.publish(&trade, Kind::Trade).await;
     }
 }
 

@@ -8,3 +8,6 @@ contracts = { path = "../contracts" }
 rdkafka = { workspace = true }
 prost = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
