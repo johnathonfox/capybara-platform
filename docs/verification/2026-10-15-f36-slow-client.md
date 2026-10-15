@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-15, before the session. Diagnosis from the paper host's own
 stored data for 2026-10-14. The fix is in `3e7e23a`, `8d0c210` and `4658b5b`.
-Today's session is the live check; its result is added below.
+The 2026-10-15 session was the live check; its result is below.
 
 No order was sent.
 
@@ -123,8 +123,113 @@ aggregator dedupes the overlap.
 
 ## Live check (2026-10-15 session)
 
-To be added:
-- `bars_day=2026-10-15`: receive lag by hour, stream silences, stored against
-  folded;
-- feed-handlers' reconnect and backfill log lines;
-- the nightly comparison of the 15th's live minutes.
+**Verdict: the fix held on the live stream.** Nothing fell behind and nothing
+was dropped by Alpaca. The busiest hour's p99 receive lag was 1.65 s, against
+152 s on the 14th. No stream silence occurred inside the regular session except
+Alpaca's own outage, and the late-print rebuild repaired every minute that
+needed it. Tonight's REST comparison (01:05Z) is the confirmation against
+Alpaca.
+
+**Read:** devbox-diagnostics `bars_day=2026-10-15`, runs
+[38800153565](https://github.com/johnathonfox/capybara-platform/actions/runs/38800153565)
+(feed-handlers) and
+[38800485473](https://github.com/johnathonfox/capybara-platform/actions/runs/38800485473)
+(consolidator, and each repaired minute's counts), at 20:13–20:16Z.
+**Build:** the fix, `37ca7fb`, from before the open. Three later deploys
+replaced the pods: main's `6fd1a70` during the outage, `ec981fd` at 18:13:57Z
+and `262059f` at 18:24:56Z. None of them changes feed-handlers, the
+consolidator, `bus` or `marketdata` (`git diff 37ca7fb 262059f` is empty
+there).
+
+**Alpaca's outage, 16:56:33–18:11:45Z.**
+- No SIP print for any of the five symbols for 75 minutes.
+- Alpaca's own latest trades sat at 16:56:33Z through 17:50Z, and the
+  feed-handlers socket stayed up (its liveness probes kept answering;
+  paper-run `md-status`). So this was the vendor, not the platform.
+- Prints resumed at 18:11:45Z on the pod already running, 2 minutes before
+  the 18:13:57Z deploy replaced it. A fresh pod had subscribed during the
+  outage and received nothing either, so the restart was not what fixed it.
+- The first print after it arrived 41 ms after its exchange time: Alpaca
+  resumed at the present and did not replay.
+- There was no reconnect, so nothing backfilled the window. Whether Alpaca's
+  REST bars hold prints for it is for tonight's comparison to show.
+
+### Receive lag, by UTC hour (`ts_recv_ns − ts_event_ns`)
+
+| UTC hour | prints | p50 | p99 | max | 2026-10-14 p99 / max |
+|---|---|---|---|---|---|
+| 08–12 (pre-market) | 635,223 | 40–41 ms | 111–173 ms | 313 ms | — |
+| 13 (open) | 962,763 | 45 ms | 1,275 ms | 2,208 ms | — |
+| 14 | 872,847 | 43 ms | 165 ms | 642 ms | — |
+| 15 | 568,311 | 42 ms | 224 ms | 4,853 ms | — |
+| 16 | 303,540 | 42 ms | 342 ms | 1,060 ms | 6.5 s / 7.7 s |
+| 17 | 0 (Alpaca's outage) | | | | 19.8 s / 22.1 s |
+| 18 | 204,598 | 42 ms | 115 ms | 533 ms | 72.5 s / 75.8 s |
+| 19 (15:00–16:00 ET) | 689,994 | 44 ms | **1,654 ms** | **4,122 ms** | **152 s / 175 s** |
+| 20 (after the close) | 15,687 | 41 ms | 1,533 ms | 2,122 ms | 2.0 s / 3.3 s |
+
+- The closing hour carried 25% more prints than the 14th's (689,994 against
+  552,289). Its p99 was 92 times lower.
+- p50 sat at 40–45 ms all day, against 107 ms to 1.5 s on the 14th.
+- **Not in milliseconds yet:** p99 passed a second in the open and closing
+  hours, the two busiest. Whether that second is ours or upstream is not
+  visible in this data. It is far below what makes Alpaca drop a client.
+
+### Stream silences over 2 s, 13:00–21:00Z
+
+| from | to | seconds | first print's lag |
+|---|---|---|---|
+| 16:56:33.637 | 18:11:45.240 | 4,511.6 | 41 ms (Alpaca's outage) |
+| 20:08:29.686 | 20:08:31.845 | 2.2 | 42 ms (after the close) |
+| 20:11:52.612 | 20:11:54.759 | 2.2 | 41 ms (after the close) |
+
+None of the 14th's 23 silences of 2–177 s has a counterpart. The two after the
+close are the thin after-hours tape.
+
+### Stored prints against the bars they folded
+
+| Instrument | live bars | stored > folded | stored = folded | stored < folded |
+|---|---|---|---|---|
+| AAPL.US | 621 | 2 | 619 | 0 |
+| MSFT.US | 600 | 2 | 598 | 0 |
+| SOXL.US | 661 | 0 | 661 | 0 |
+| SOXS.US | 661 | 0 | 661 | 0 |
+| SPY.US | 636 | 0 | 636 | 0 |
+
+The four minutes with prints beyond the bar are 04:00 and 04:04 ET, the start
+of the pre-market. **The rebuild repaired every one.** Each bar's
+`trade_count` now holds the late prints (emitted → now):
+
+| Instrument | 08:00Z | 08:04Z |
+|---|---|---|
+| AAPL.US | +19 (1,549 → 1,568) | +9 (1,985 → 1,994) |
+| MSFT.US | +38 (970 → 1,008) | +5 (1,665 → 1,670) |
+
+This is the first live run of `corrections::rebuild_late`. On the 14th such
+prints would have been refused by the aggregator and left out of storage's bar.
+
+### Logs
+
+- **feed-handlers**, the pod from 18:24:56Z on:
+  - "REST gap backfill enabled" at start;
+  - no reconnect, no `407`, no backfill line;
+  - six trade corrections;
+  - one "unparseable/malformed frames in batch" (2 frames) at 20:09:19Z,
+    after the close.
+- **The earlier pods' logs**, from the open to 18:24Z, went with them when the
+  deploys replaced them. The stored data shows no unexplained gap, and no
+  burst of late prints that a reconnect's backfill would leave: the day's
+  largest lag is 4.9 s.
+- **consolidator**, from 18:24:57Z on:
+  - no "bars rebuilt from prints that arrived after their minute closed"
+    line, since the four rebuilds came before this pod;
+  - two "trade correction applied to md_trades but its bar was not rebuilt"
+    warnings (`trades_not_all_stored`), for MSFT's 19:42 and 19:43Z minutes.
+    1,281 and 1,198 of 1,284 and 1,200 prints were stored at the time. Both
+    minutes now store as many as they folded. Whether the next flush's
+    correction pass rebuilt them is not shown here; tonight's comparison
+    covers those minutes.
+
+**Still to come:** tonight's REST comparison of the 15th's live minutes. Its
+expected misses are the 75-minute outage, if Alpaca's REST holds prints for it,
+and the MSFT correction minutes above.
