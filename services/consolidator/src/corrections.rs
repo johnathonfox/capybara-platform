@@ -37,6 +37,13 @@
 //!     trade writer lagging, or storage partial): a later trade flush
 //!     re-applies.
 //!
+//! **Late prints rebuild their bar too, with no correction** (step 4,
+//! `REBUILD_LATE`, BACKLOG `F-36`). Every trade and bar flush asks, for the
+//! minutes it touched, whether md_trades holds MORE delivered prints than a
+//! consolidator bar was emitted from, and if so rebuilds that bar by the same
+//! rules. Until 2026-10-15 those prints reached the bar only if a correction
+//! later touched the minute.
+//!
 //! Every skip in a correction window is counted
 //! (`timescale_correction_bar_skipped_total{reason}`) and logged.
 //!
@@ -143,8 +150,18 @@ macro_rules! minutes {
                SELECT DISTINCT c.instrument_id, c.source, date_trunc('minute', c.ts_event) AS ts_open \
                FROM md_trade_corrections c WHERE ",
             window!(),
-            "), \
-             agg AS ( \
+            "), ",
+            agg!()
+        )
+    };
+}
+
+/// `agg`, over whatever minutes the statement's own `m` names: the backing
+/// count and the unamended OHLCV of each (see `minutes!()`).
+macro_rules! agg {
+    () => {
+        concat!(
+            "agg AS ( \
                SELECT m.instrument_id, m.source, m.ts_open, \
                       count(t.seq) FILTER (WHERE t.replaces_seq IS NULL \
                                              AND COALESCE(t.bar_volume, TRUE)) AS delivered, \
@@ -270,6 +287,48 @@ const SKIPPED_BARS: &str = concat!(
      WHERE b.emitted_trade_count IS NULL OR agg.delivered < b.emitted_trade_count"
 );
 
+/// Step 4, run by every trade and bar flush, not only a correction's (BACKLOG
+/// `F-36`): rebuild a consolidator bar whose minute md_trades holds MORE
+/// delivered prints for than the bar was emitted from. Those are prints the
+/// aggregator refused because their minute had already closed: a late print,
+/// or one a reconnect's REST backfill fetched after the minute closed. The
+/// trade writer stores every one, so md_trades is a superset of the bar and
+/// the rebuild, by the same rules as step 3a, is the bar of every print that
+/// arrived. Until 2026-10-15 such a minute was rebuilt only if a correction
+/// later touched it.
+///
+/// `delivered > emitted_trade_count` is the whole test. A bar written before
+/// all of its prints were stored reads fewer (the writers are separate
+/// consumers), a complete one reads equal, and both are left alone; the flush
+/// that stores the rest runs this again. A bar already rebuilt is not written
+/// again unless the prints changed it (`IS DISTINCT FROM`).
+///
+/// `$1`/`$2`/`$5`: the flushed minutes as instrument, source and `ts_open`
+/// arrays; `$3`/`$4`: `t_bounds` over them, for chunk exclusion.
+const REBUILD_LATE: &str = concat!(
+    "WITH m AS ( \
+       SELECT DISTINCT b.instrument_id, b.source, b.ts_open \
+       FROM md_bars_1m b \
+       JOIN unnest($1::text[], $2::smallint[], $5::timestamptz[]) AS k(instrument_id, source, ts_open) \
+         ON b.instrument_id = k.instrument_id AND b.source = k.source AND b.ts_open = k.ts_open \
+       WHERE b.span = '1m' AND b.emitted_trade_count IS NOT NULL AND ",
+    b_window!(),
+    "), ",
+    agg!(),
+    "UPDATE md_bars_1m b \
+     SET open = agg.open, high = agg.high, low = agg.low, close = agg.close, \
+         volume = agg.volume, trade_count = agg.n \
+     FROM agg \
+     WHERE ",
+    b_window!(),
+    " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
+       AND b.source = agg.source AND b.span = '1m' \
+       AND agg.delivered > b.emitted_trade_count \
+       AND agg.open IS NOT NULL AND agg.volume > 0 \
+       AND (b.open, b.high, b.low, b.close, b.volume, b.trade_count) \
+           IS DISTINCT FROM (agg.open, agg.high, agg.low, agg.close, agg.volume, agg.n)"
+);
+
 /// The statements that reach `md_trades` and **do** get chunk exclusion,
 /// exposed so `corrections_it.rs` can `EXPLAIN` each and assert it (`F-17`).
 /// Not part of this module's behavioural API.
@@ -286,6 +345,9 @@ const SKIPPED_BARS: &str = concat!(
 /// different fix needed. Measured and recorded 2026-10-01 in
 /// `docs/verification/2026-10-01-write-amplification-root-cause.md`.
 #[doc(hidden)]
+pub const REBUILD_LATE_STATEMENT: &str = REBUILD_LATE;
+
+#[doc(hidden)]
 pub const MD_TRADES_STATEMENTS: &[(&str, &str)] = &[
     ("MARK_AMENDED", MARK_AMENDED),
     ("MARK_SUPERSEDED", MARK_SUPERSEDED),
@@ -295,6 +357,7 @@ pub const MD_TRADES_STATEMENTS: &[(&str, &str)] = &[
 ];
 
 const M_SKIPPED: &str = "timescale_correction_bar_skipped_total";
+const M_LATE_REBUILT: &str = "timescale_late_print_bars_rebuilt_total";
 
 /// A corrected minute whose stored bar could not be rebuilt or dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,14 +374,9 @@ pub struct SkippedBar {
 /// reproduce exactly what production binds.
 #[doc(hidden)]
 pub fn t_bounds(first: DateTime<Utc>, last: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let floor = |t: DateTime<Utc>| {
-        t.with_second(0)
-            .and_then(|t| t.with_nanosecond(0))
-            .unwrap_or(t)
-    };
     (
-        floor(first) - chrono::Duration::minutes(1),
-        floor(last) + chrono::Duration::minutes(2),
+        minute_of(first) - chrono::Duration::minutes(1),
+        minute_of(last) + chrono::Duration::minutes(2),
     )
 }
 
@@ -404,4 +462,61 @@ pub async fn apply_for(
         Some((first, last)) => apply_window(pool, first, last).await,
         None => Ok(Vec::new()),
     }
+}
+
+/// The minute a print or bar instant falls in.
+pub fn minute_of(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(at)
+}
+
+/// Rebuild every consolidator bar among `minutes` (instrument, source, minute)
+/// that md_trades holds more delivered prints for than it was emitted from
+/// (`REBUILD_LATE`, BACKLOG `F-36`). Returns how many were rebuilt; each is
+/// counted and logged. A no-op for an empty batch, and a single probe of
+/// `md_bars_1m` when none of the minutes has a bar yet (a live flush's minute
+/// is normally still open).
+pub async fn rebuild_late(
+    pool: &PgPool,
+    minutes: impl Iterator<Item = (String, i16, DateTime<Utc>)>,
+) -> Result<u64, sqlx::Error> {
+    let keys: std::collections::BTreeSet<(String, i16, DateTime<Utc>)> = minutes
+        .map(|(id, source, at)| (id, source, minute_of(at)))
+        .collect();
+    let (Some(first), Some(last)) = (
+        keys.iter().map(|k| k.2).min(),
+        keys.iter().map(|k| k.2).max(),
+    ) else {
+        return Ok(0);
+    };
+    let (t_lo, t_hi) = t_bounds(first, last);
+    let (ids, sources, opens): (Vec<String>, Vec<i16>, Vec<DateTime<Utc>>) = keys.into_iter().fold(
+        (Vec::new(), Vec::new(), Vec::new()),
+        |(mut ids, mut sources, mut opens), (id, source, at)| {
+            ids.push(id);
+            sources.push(source);
+            opens.push(at);
+            (ids, sources, opens)
+        },
+    );
+    let rebuilt = sqlx::query(REBUILD_LATE)
+        .bind(&ids)
+        .bind(&sources)
+        .bind(t_lo)
+        .bind(t_hi)
+        .bind(&opens)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if rebuilt > 0 {
+        metrics::counter!(M_LATE_REBUILT).increment(rebuilt);
+        tracing::info!(
+            rebuilt,
+            first = %first,
+            last = %last,
+            "bars rebuilt from prints that arrived after their minute closed (F-36)"
+        );
+    }
+    Ok(rebuilt)
 }
