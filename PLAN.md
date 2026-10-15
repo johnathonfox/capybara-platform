@@ -1615,6 +1615,20 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       `cancel-orders` leaves. Scheduled for the 2026-10-15 regular session.
       The fix is decided from what it shows.
 
+### Dollar-sized bot buys are gap-checked, `F-29` (operator request 2026-10-15: "fix the overnight gap check for f-29")
+
+Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
+
+- [x] `gap_gate::order_size` (qty, else notional) and `shares` (notional /
+      the gate's price); the orchestration prices a notional before
+      projecting its position; `NoSize` only for neither size; the refusal
+      names the dollars. Units, a proptest, five `gap_gate_it` cases, a
+      mutation check.
+- [ ] Paper (`f29.sh`, service principal, SOXL, regular session): before the
+      deploy a notional buy that crosses the budget is placed unchecked;
+      after it, refused `overnight_gap_exceeds_daily_kill`, and one within
+      budget placed and priced. Account left flat.
+
 ### SIP prints lost to a slow client, `F-36` (operator request 2026-10-15: "work on f-36")
 
 - [x] Diagnose from the paper host's data (devbox-diagnostics `bars_day`):

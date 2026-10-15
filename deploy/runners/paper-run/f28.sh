@@ -1,11 +1,19 @@
 # F-28: an order that REDUCES a position over the overnight-gap budget (PLAN
 # "F-28 paper"). SOXL, regular session.
 #
+# SUPERSEDED as written by `F-29` (2026-10-15). It built its over-budget long
+# with dollar-sized buys, which the gate then left unchecked (`NoSize`); it now
+# sizes them at notional / price and refuses the buy that crosses the budget,
+# so as the service principal this scenario stops at that buy. Its record,
+# `docs/verification/2026-10-14-f28-reducing-orders.md`, stands. Re-proving
+# F-28 now needs a long built over budget some other way (the operator's own
+# orders are warned, not refused).
+#
 # A service principal cannot reach an over-budget position with qty-sized
 # orders: the gate refuses the step that crosses the budget. Dollar-sized
-# buys are not checked by the gate (`NoSize`, operator decision 2026-10-10,
-# BACKLOG `F-29`), so the long is built with those, each under the 25,000
-# `max_notional`, until `GET /risk/overnight-gap/positions` reads `breach`.
+# buys were not checked by the gate then, so the long was built with those,
+# each under the 25,000 `max_notional`, until `GET /risk/overnight-gap/positions`
+# read `breach`.
 # Then a qty BUY of 1 must be refused (it adds), and a qty SELL of 5 is the
 # F-28 case: refused before the fix, placed and counted after it.
 preflight

@@ -834,7 +834,7 @@ async fn place(
                     tracing::warn!(
                         instrument_id = %req.instrument_id,
                         side = %req.side,
-                        qty = req.qty.as_deref().unwrap_or("?"),
+                        size = %crate::submit::gap_gate::size_label(&req),
                         worst_case = %b.worst_case,
                         budget = %b.budget,
                         price = %price,
@@ -850,7 +850,7 @@ async fn place(
                         format!(
                             "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
                              gap risk of {} against a daily-loss budget of {}, priced at {} ({}){}",
-                            req.qty.as_deref().unwrap_or("?"),
+                            crate::submit::gap_gate::size_label(&req),
                             req.instrument_id,
                             b.worst_case,
                             b.budget,
@@ -862,6 +862,7 @@ async fn place(
                 } else {
                     tracing::warn!(
                         instrument_id = %req.instrument_id,
+                        size = %crate::submit::gap_gate::size_label(&req),
                         worst_case = %b.worst_case,
                         budget = %b.budget,
                         price = %price,
@@ -972,8 +973,9 @@ const DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS: u64 = 500;
 /// 3. no marketdata pool is `MarketdataUnavailable`;
 /// 4. the statistic, through its TTL cache: anything but Known ends here,
 ///    with no account or quote read;
-/// 5. the ledger's net position, then the order's quantity (a notional-only
-///    order is `NoSize`, unchecked by operator decision);
+/// 5. the ledger's net position, then the order's size: its quantity, else
+///    its notional, whose shares are `notional / price` at step 7's price
+///    (`F-29`; neither size is `NoSize`);
 /// 6. the account's equity, one paced call, read BEFORE the quote so the
 ///    quote the order path reuses is as fresh as possible;
 /// 7. the price: the order's limit, else `quote_view::risk_quote` (one paced
@@ -1057,9 +1059,15 @@ async fn overnight_gap_gate(
     let Ok(current) = db::net_position(&st.pool, &req.instrument_id).await else {
         return unknown(GateUnknown::LedgerUnavailable);
     };
-    let net_after = match gap_gate::net_after(current, req) {
-        Ok(n) => n,
+    let size = match gap_gate::order_size(req) {
+        Ok(size) => size,
         Err(why) => return unknown(why),
+    };
+    // A share count projects the position now. A dollar amount's shares
+    // depend on the price (F-29), so its position waits for the price below.
+    let qty_after = match size {
+        gap_gate::OrderSize::Qty(q) => Some(gap_gate::net_after(current, req, q)),
+        gap_gate::OrderSize::Notional(_) => None,
     };
 
     let equity = match st.client.get_account().await {
@@ -1081,8 +1089,9 @@ async fn overnight_gap_gate(
     let mut quote = None;
     let mut bar = None;
     let mut now_ns = common::time::now_unix_ns();
-    let (kept, _) = gap_gate::split_position(current, net_after);
-    if gap_gate::limit_price(req).is_none() || !kept.is_zero() {
+    // A notional's kept shares are unknown until priced: read the market.
+    let keeps = qty_after.is_none_or(|n| !gap_gate::split_position(current, n).0.is_zero());
+    if gap_gate::limit_price(req).is_none() || keeps {
         let rq = crate::submit::quote_view::risk_quote(st, &req.instrument_id).await;
         now_ns = common::time::now_unix_ns();
         quote = rq.touch.clone();
@@ -1113,6 +1122,13 @@ async fn overnight_gap_gate(
             rq,
         });
     }
+    let net_after = match qty_after {
+        Some(n) => n,
+        None => match gap_gate::gap_price(req, quote.as_ref(), bar, now_ns) {
+            Ok((price, _)) => gap_gate::net_after(current, req, gap_gate::shares(size, price)),
+            Err(why) => return (GateOutcome::Unknown(why), prefetched),
+        },
+    };
     let outcome =
         match gap_gate::price_position(req, current, net_after, quote.as_ref(), bar, now_ns) {
             Ok(priced) => GateOutcome::priced(
