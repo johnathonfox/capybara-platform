@@ -301,7 +301,8 @@ pub fn classify(
     // Every live stop is listed, a dormant bracket leg included; only the
     // ACTIVE ones count. A bracket/OTO entry that has not completely filled
     // holds its stop leg dormant: `held`, like an active one, but it will not
-    // trigger. One definition with the sweep (`plan::coverage`, `F-20`).
+    // trigger; nor will one left `held` under a cancelled or expired entry
+    // (`F-26`). One definition with the sweep (`plan::coverage`, `F-20`).
     let stops = plan::live_stops(orders, entry_side).unwrap_or_default();
     let coverage = plan::coverage(orders, entry_side).unwrap_or_default();
     let covered = coverage.active;
@@ -317,7 +318,7 @@ pub fn classify(
     let mut reason = None;
     if coverage.dormant > Decimal::ZERO && status != "protected" {
         reason = Some(
-            "a bracket entry is still filling: its stop leg is not active until the entry fills",
+            "a bracket entry's stop leg is not active: the entry is still filling, or it ended part filled before the leg activated",
         );
     }
     let mut alarm = false;

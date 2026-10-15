@@ -208,7 +208,43 @@ pub async fn sweep_page(
         .into_iter()
         .take(instrument_limit.max(0) as usize)
         .collect();
+    let groups = groups_for(pool, instruments, rows_per_instrument).await?;
+    Ok(SweepPage { groups, truncated })
+}
 
+/// One instrument's group, as a sweep pass would load it, outside the
+/// rotation: what the fill trigger hands to the sweep's own judgement when an
+/// attached entry ends part filled (`F-26`). `None` when nothing on it wants
+/// protection.
+pub async fn sweep_group(
+    pool: &PgPool,
+    instrument_id: &str,
+    rows_per_instrument: i64,
+) -> Result<Option<SweepGroup>, sqlx::Error> {
+    let groups = groups_for(pool, vec![instrument_id.to_string()], rows_per_instrument).await?;
+    Ok(groups.into_iter().find(|g| !g.rows.is_empty()))
+}
+
+/// `F-37`. The instrument and status the OMS projection holds for `order_id`,
+/// any origin: a bracket leg the broker minted is an EXTERNAL row. `None`
+/// when the OMS has not seen it.
+pub async fn order_brief(
+    pool: &PgPool,
+    order_id: &str,
+) -> Result<Option<(String, i16)>, sqlx::Error> {
+    let row = sqlx::query("SELECT instrument_id, status FROM oms_orders WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| (r.get("instrument_id"), r.get("status"))))
+}
+
+/// Each of `instruments`' windows of rows (see [`sweep_page`]), in that order.
+async fn groups_for(
+    pool: &PgPool,
+    instruments: Vec<String>,
+    rows_per_instrument: i64,
+) -> Result<Vec<SweepGroup>, sqlx::Error> {
     let terminal = terminal_codes();
 
     // The window, returned oldest first. `take_rank` puts each side's newest
@@ -265,7 +301,7 @@ pub async fn sweep_page(
     for g in &mut groups {
         g.deferred -= g.rows.len() as i64;
     }
-    Ok(SweepPage { groups, truncated })
+    Ok(groups)
 }
 
 /// Stamp these rows as swept now, moving their instrument to the back of the

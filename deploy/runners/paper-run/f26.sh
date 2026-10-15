@@ -10,8 +10,16 @@
 #   - partially_filled: record the order with nested=true (the legs while the
 #     parent still works), core-api's protection view of the filled shares,
 #     then cancel through core-api and record the order and the account again;
+#     then wait past one protective sweep (core-api's RECONCILE_INTERVAL_SECS,
+#     60 s by default and unset on devbox) and record them once more, to see
+#     what the sweep made of what was left;
 #   - filled in full: close, retry;
 #   - nothing within F26_WAIT seconds: cancel, retry.
+# The cancel is core-api's symbol-scoped one, which lists `status=open`. That
+# excludes `held`, so while the parent is partly filled it cancels the parent
+# alone, as bot-runtime's `POST /orders/working/cancel` of a stale entry does.
+# `status=open` also hides a held leg from `is_flat`, so every order still live
+# at the broker, held included, is read from `status=all` after teardown.
 # Sized to end well inside the runner's 420 s pod deadline, so teardown runs.
 preflight
 touch_instrument AAPL.US
@@ -51,6 +59,12 @@ while [ "$i" -lt "$TRIES" ]; do
   tp=$(px "$bid * 1.10"); sl=$(px "$bid * 0.90")
   k=$(coid); used "$k"
   core POST /orders "{\"client_order_id\":\"$k\",\"instrument_id\":\"AAPL.US\",\"side\":\"buy\",\"order_type\":\"limit\",\"limit_price\":\"$bid\",\"order_class\":\"bracket\",\"qty\":\"$QTY\",\"time_in_force\":\"day\",\"take_profit\":{\"limit_price\":\"$tp\"},\"stop_loss\":{\"stop_price\":\"$sl\"},\"strategy_id\":\"paper-run\"}"
+  if [ "$code" = 422 ] && grep -q '"marketable"' /tmp/body; then
+    # The bid moved between our quote and core-api's: the limit now meets
+    # the ask, which core-api refuses. Nothing was sent; quote again.
+    echo "attempt $i: the bid moved and the limit became marketable; nothing sent"
+    continue
+  fi
   if [ "$code" != 202 ]; then fail "attempt $i: the bracket was not placed (HTTP $code)"; break; fi
   w=0; s=""
   while [ "$w" -lt "$WAIT" ]; do
@@ -65,13 +79,20 @@ while [ "$i" -lt "$TRIES" ]; do
       core GET '/positions/protection?fresh=1'
       core POST /positions/AAPL.US/cancel-orders
       echo "cancel-orders answered HTTP $code"
-      echo "parent settled: $(settle "$k")"
+      settled=$(settle "$k")
+      echo "parent settled: $settled"
       sleep 3
       nested f26-after-cancel "$k"
       frame f26-open-orders '/v2/orders?status=open&nested=true&symbols=AAPL'
+      frame f26-all-orders '/v2/orders?status=all&symbols=AAPL&limit=6&direction=desc'
       frame f26-position /v2/positions/AAPL
       core GET '/positions/protection?fresh=1'
-      got=1
+      echo "waiting 65 s, past one protective sweep"
+      sleep 65
+      nested f26-after-sweep "$k"
+      frame f26-all-after-sweep '/v2/orders?status=all&symbols=AAPL&limit=8&direction=desc'
+      core GET '/positions/protection?fresh=1'
+      got=$settled
       break
       ;;
     filled)
@@ -87,9 +108,19 @@ while [ "$i" -lt "$TRIES" ]; do
       ;;
   esac
 done
-if [ -n "$got" ]; then
-  echo "OUTCOME measured"
+if [ "$got" = filled ]; then
+  # The remainder filled before the cancel landed: the entry completed, and
+  # the cancel then met its legs (seen 2026-10-15, run 38749340707).
+  echo "OUTCOME raced: the entry filled before the cancel took effect"
+elif [ -n "$got" ]; then
+  echo "OUTCOME measured: the parent settled $got"
 else
   echo "OUTCOME no partial in $i attempts (paper partials are random)"
 fi
-finish
+rc=0
+finish || rc=$?
+broker '/v2/orders?status=all&symbols=AAPL&limit=20&direction=desc'
+live=$(grep -oE '"status":"(new|accepted|held|pending_new|partially_filled|pending_cancel|pending_replace|accepted_for_bidding)"' /tmp/body | wc -l)
+echo "AAPL orders still live at the broker after teardown, held included: $live"
+[ "$live" -eq 0 ] || frame f26-left '/v2/orders?status=all&symbols=AAPL&limit=20&direction=desc'
+exit $rc
