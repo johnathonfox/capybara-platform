@@ -137,6 +137,37 @@ jobs:
              FROM bars b LEFT JOIN prints p USING (instrument_id, ts_open)
              WHERE COALESCE(p.stored, 0) < b.folded GROUP BY 1 ORDER BY 1"
           echo "::endgroup::"
+          # Stream-wide silences: gaps in the exchange time of the stored SIP
+          # prints of all instruments together, inside the regular session
+          # (13:00-21:00Z covers 09:30-16:00 ET in both EST and EDT). AAPL and
+          # SPY print several times a second there, so a gap of seconds is the
+          # stream, not the market. For each: where it starts and ends, and how
+          # late the first print after it was received (ts_recv - ts_event),
+          # which tells a replayed backlog from a fresh session.
+          echo "::group::stream silences over 2 s in the regular session (UTC from | to | seconds | first print's receive lag ms)"
+          q "SELECT to_char(prev AT TIME ZONE 'UTC', 'HH24:MI:SS.MS'),
+                    to_char(ts_event AT TIME ZONE 'UTC', 'HH24:MI:SS.MS'),
+                    round(extract(epoch FROM ts_event - prev)::numeric, 2),
+                    round((ts_recv_ns - ts_event_ns) / 1e6)
+             FROM (SELECT ts_event, ts_event_ns, ts_recv_ns,
+                          lag(ts_event) OVER (ORDER BY ts_event, ts_event_ns) AS prev
+                   FROM md_trades
+                   WHERE source = 1 AND replaces_seq IS NULL
+                     AND ts_event >= $FROM + interval '13 hours'
+                     AND ts_event < $FROM + interval '21 hours') x
+             WHERE ts_event - prev > interval '2 seconds'
+             ORDER BY prev"
+          echo "::endgroup::"
+          echo "::group::receive lag of stored SIP prints per hour (UTC hour | prints | p50 ms | p99 ms | max ms)"
+          q "SELECT to_char(date_trunc('hour', ts_event) AT TIME ZONE 'UTC', 'HH24'), count(*),
+                    round(percentile_cont(0.5) WITHIN GROUP (ORDER BY (ts_recv_ns - ts_event_ns) / 1e6)::numeric),
+                    round(percentile_cont(0.99) WITHIN GROUP (ORDER BY (ts_recv_ns - ts_event_ns) / 1e6)::numeric),
+                    round(max((ts_recv_ns - ts_event_ns) / 1e6)::numeric)
+             FROM md_trades
+             WHERE source = 1 AND replaces_seq IS NULL
+               AND ts_event >= $FROM AND ts_event < $FROM + interval '1 day'
+             GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
           echo "::group::live SIP bar span of the day, per instrument (first, last)"
           q "$CTE SELECT instrument_id, to_char(min(ts_open) AT TIME ZONE 'UTC', 'HH24:MI'),
                    to_char(max(ts_open) AT TIME ZONE 'UTC', 'HH24:MI') FROM bars GROUP BY 1 ORDER BY 1"
