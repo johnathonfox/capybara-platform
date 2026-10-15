@@ -529,10 +529,10 @@ Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-
 - A Postgres-gated test checks that `for_each_bar` returns what `fetch_bars` returns, in order and session-filtered.
 - Each of two mutations (dropping the ended bucket's flush; dropping the 600 cap) fails two tests.
 
-**Verified on the paper host** (`262059f`, deployed 18:25Z; diagnostics runs 38786760499 and 38786990670). The operator re-activated `soxl-us-c48c` at 18:32Z.
+**Verified on the paper host** (`docs/verification/2026-10-15-f38-warmup-oom.md`; `262059f`, deployed 18:25Z). The operator re-activated `soxl-us-c48c` at 18:32Z.
 - The controller rolled its runner onto `262059f`; the pod started 18:33:01Z.
 - It logged "warm-up: engine seeded from history" a second later: 294,943 minutes, 600 daily bars, 229 open-day minutes.
-- Restart count 0 and 65 Mi in use, against 28 OOM kills at the same step before.
+- Restart count 0 after 51 minutes and 65 Mi in use, against 28 OOM kills at the same step before.
 - Its heartbeat reports v1 running.
 
 ## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
