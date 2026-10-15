@@ -16,9 +16,11 @@
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod shortable;
 pub mod state;
 pub mod status;
 pub mod sweep;
 
 pub use config::BriefsConfig;
 pub use http::{router, BriefsState};
+pub use shortable::Shortability;

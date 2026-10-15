@@ -8,6 +8,8 @@ resources:
   - infra.yaml
   - ingress.yaml
   - jobs.yaml
+  # F-16: egress allow-lists for the services that must never reach a vendor.
+  - networkpolicy.yaml
 # Non-secret config only. The Postgres password lives in the trading-secrets
 # Secret (secretRef in services.yaml, secretKeyRef in infra.yaml), never here.
 configMapGenerator:

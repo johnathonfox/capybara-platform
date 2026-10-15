@@ -938,8 +938,14 @@ narrower sweeps.
       (`docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`).
 - [ ] The operator confirms that the "Risk checks degraded" banner is gone
       and that the gap strip counts 5 of 5.
-- [ ] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
-      resume about a day.
+- [x] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
+      resume about a day. **Done:** the four weeknight runs through
+      2026-10-14 all succeeded (the 10-09 run left the job history as the
+      fourth success, and no failed run is kept). The newest,
+      `gap-stats-29867080`, resumed from a day before its newest
+      backfill-written minute, ran 11 s and wrote all 5 equities (752
+      sessions, 751 gaps each)
+      (`docs/verification/2026-10-14-f25-live-sip-bars.md`).
 
 ### Realized P&L per version, gap #34 (S14, 2026-10-09)
 
@@ -1536,13 +1542,25 @@ moves to SIP.
       feeds panel calls a retired tape "not armed", not "stalled"; golden
       bars regenerated from the unchanged capture.
 - [x] `ALPACA_DATA_FEED=sip` in the devbox overlay.
-- [ ] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream.
+- [x] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream
+      (every devbox deploy since `7709032`, 2026-10-14; e.g. run
+      38653410912: SIP authenticated and subscribed, 1,442 trades).
 - [x] `backfill` compares each SIP page, read-only, with the live bars
       stored for those minutes and logs the tally (`compare::Tally`), so the
       nightly gap-stats run reports how far live bars are from Alpaca's.
 - [ ] Paper host: live SIP bars compared with Alpaca's REST bars for the
       same minutes (the gap-stats run after the deploy); record in
-      `docs/verification/`.
+      `docs/verification/`. **First night, 2026-10-14: not equal.** 2,000 of
+      2,158 minutes exact, `live_only` 0, and every differing minute logged
+      short of prints, never long: BACKLOG `F-36`
+      (`docs/verification/2026-10-14-f25-live-sip-bars.md`).
+- [x] The comparison classes each differing minute (short, long, price
+      only, mixed; md_trades holding more volume prints than the live bar
+      folded, as many, or fewer) and lists them by time, so a night's log
+      says why bars are apart (2026-10-15; Postgres test and mutation
+      checks; `-p backfill` joins CI's Postgres-gated step).
+- [ ] The 2026-10-15 run's classes for the 14th's and 15th's minutes, then
+      `F-36`'s fix.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 
@@ -1566,6 +1584,36 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
 - [ ] Slice 3 (capture distribution for `replay`): needs the operator's
       answers on where captures live, how far back, and real-time or
       free-running replay. Not started.
+
+### The remaining backlog (operator request 2026-10-14: "work through the remaining backlog items")
+
+- [x] `F-21a`: `check_overlay_policy.py` fails an overlay that arms
+      `SUBMIT_ENABLED` while its `gap-stats` CronJob is suspended (`local`
+      exempt). Unit tests; the real render passes on all five overlays and
+      fails with livebox armed.
+- [x] `SB-1`: a derived brief lineage with versions and no brief behind
+      any of them is refused 409 `lineage_collision`; named, it is allowed.
+      `briefs_http_it`, failing without the check.
+- [x] `SB-2`: a brief asking for shorts on an equity the broker will not
+      short is made long-only (`not_shortable`) at create, from the paced
+      asset read behind a cache; unknown keeps the operator's choice. The
+      form and list say why. Units, `briefs_http_it`, a web-ui label test.
+- [x] `F-16` runtime half: egress NetworkPolicies for bot runners, the
+      anchor, mcp-server, web-ui, gateway and strategy-controller
+      (`deploy/k8s/base/networkpolicy.yaml`). Every devbox deploy proves
+      them (`check-egress-policy.sh`). Paper host `eb579cc`: core-api 200,
+      Alpaca and a public host 000. Record:
+      `docs/verification/2026-10-14-f16-egress-policies.md`.
+- [x] `F-35` (found writing F-16): strategy-controller names the anchor's
+      hashed `trading-config-<hash>` on every runner and rolls a runner whose
+      ConfigMap differs, instead of the literal name kustomize never creates.
+      Units, each failing without its change. Live proof waits for an
+      activated strategy.
+- [ ] `F-26` measure first: `deploy/runners/paper-run/f26.sh` rests a
+      bracket buy limit at the bid until one fills in part, then records the
+      legs (`nested=true`), core-api's protection view, and what
+      `cancel-orders` leaves. Scheduled for the 2026-10-15 regular session.
+      The fix is decided from what it shows.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

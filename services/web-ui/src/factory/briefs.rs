@@ -56,6 +56,15 @@ pub fn status_chip(b: &BriefView) -> (Tone, &'static str, String) {
     }
 }
 
+/// Why a brief is long-only, in words (`long_only_reason`).
+pub fn long_only_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "crypto" => "crypto cannot be sold short at the broker",
+        "not_shortable" => "the broker will not short this equity",
+        _ => "you asked for long only",
+    }
+}
+
 /// Why a brief failed, in words.
 pub fn reason_label(reason: Option<&str>) -> &'static str {
     match reason {
@@ -272,6 +281,22 @@ pub fn objective_count(text: &str, min: i64, max: i64) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_long_only_reason_reads_in_words() {
+        assert_eq!(
+            long_only_reason_label("not_shortable"),
+            "the broker will not short this equity"
+        );
+        assert_eq!(
+            long_only_reason_label("crypto"),
+            "crypto cannot be sold short at the broker"
+        );
+        assert_eq!(
+            long_only_reason_label("operator"),
+            "you asked for long only"
+        );
+    }
 
     fn brief(status: &str, verdict: Option<&str>) -> BriefView {
         BriefView {

@@ -38,7 +38,9 @@ kind: Kustomization
 # gracefully, and the `gap-stats` CronJob enabled here with this host's own
 # data keys and run once before orders are armed. Base suspends it. Without
 # it, every equity's overnight-gap statistic is missing and the gate allows
-# bot entries unchecked (BACKLOG `F-21a`).
+# bot entries unchecked (BACKLOG `F-21a`). CI enforces this one:
+# scripts/check_overlay_policy.py fails an overlay that sets
+# SUBMIT_ENABLED=true while gap-stats is suspended.
 resources:
   - ../../base
 configMapGenerator:

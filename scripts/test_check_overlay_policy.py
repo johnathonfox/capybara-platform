@@ -1,4 +1,5 @@
-"""Unit tests for check_overlay_policy's DATA_SOURCE rule (BACKLOG F-15).
+"""Unit tests for check_overlay_policy's DATA_SOURCE rule (BACKLOG F-15) and
+its gap-stats rule (BACKLOG F-21a).
 
 The overlay renders themselves need kubectl; the rule is pure and tested here.
 """
@@ -8,7 +9,11 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from check_overlay_policy import data_source_failures  # noqa: E402
+from check_overlay_policy import (  # noqa: E402
+    data_source_failures,
+    gap_stats_enabled,
+    gap_stats_failures,
+)
 
 
 def overlays(**labels):
@@ -48,6 +53,35 @@ class DataSourceRule(unittest.TestCase):
         self.assertEqual(
             data_source_failures(overlays(local="replay", ci="replay", livebox="none", prod="none")),
             [])
+
+
+class GapStatsRule(unittest.TestCase):
+    def armed(self, **submit):
+        return {o: {"SUBMIT_ENABLED": v} for o, v in submit.items()}
+
+    def test_todays_overlays_pass(self):
+        # devbox arms submission and runs gap-stats; local arms it, exempt;
+        # livebox, prod and ci arm nothing.
+        configs = self.armed(local="true", devbox="true", livebox="false")
+        configs.update({"ci": {}, "prod": {}})
+        on = {"devbox": True}
+        self.assertEqual(gap_stats_failures(configs, on), [])
+
+    def test_arming_livebox_without_gap_stats_is_refused(self):
+        failures = gap_stats_failures(self.armed(livebox="true", devbox="true"), {"devbox": True})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("livebox: SUBMIT_ENABLED=true"), failures)
+        self.assertEqual(
+            gap_stats_failures(self.armed(livebox="true"), {"livebox": True}), [])
+
+    def test_the_cronjob_counts_only_when_rendered_unsuspended(self):
+        job = {"kind": "CronJob", "metadata": {"name": "gap-stats"}, "spec": {"suspend": True}}
+        self.assertFalse(gap_stats_enabled([job]))
+        self.assertFalse(gap_stats_enabled([]))
+        job["spec"]["suspend"] = False
+        self.assertTrue(gap_stats_enabled([job]))
+        del job["spec"]["suspend"]
+        self.assertTrue(gap_stats_enabled([job]))
 
 
 if __name__ == "__main__":

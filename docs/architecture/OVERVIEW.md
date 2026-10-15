@@ -31,7 +31,14 @@ and nothing at the network layer would stop the traffic. **Since 2026-10-03**
 `scripts/check_vendor_isolation.py` fails CI if one of those crates gains a
 vendor client (writing it found agent-runner already linking
 `alpaca-rs-client` through `backtester` → `marketdata`, now feature-gated).
-The runtime half (NetworkPolicies) is still `F-16`. Fills stream back via Alpaca's trade_updates into the
+**Since 2026-10-14** the runtime half exists too (`F-16`):
+`deploy/k8s/base/networkpolicy.yaml` holds bot runners, `mcp-server`, `web-ui`,
+`gateway` and `strategy-controller` to an in-cluster egress allow-list, and
+every devbox deploy proves that a bot-runner pod reaches core-api but not
+Alpaca (`deploy/runners/check-egress-policy.sh`). `agent-runner` is not
+covered: it must reach LLM providers over HTTPS, which an IP-level policy
+cannot tell apart from a broker, so it stays on the build-time guarantee.
+Fills stream back via Alpaca's trade_updates into the
 OMS and portfolio, then out to clients as live P&L. Every bot position
 carries broker-side bracket/OCO protection, so a dead platform leaves no
 naked position. Crypto orders are tagged by asset class: GTC time-in-force,

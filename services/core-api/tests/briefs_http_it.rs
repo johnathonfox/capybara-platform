@@ -13,7 +13,7 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
-use core_api::briefs::{router, BriefsConfig, BriefsState};
+use core_api::briefs::{router, BriefsConfig, BriefsState, Shortability};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
@@ -55,6 +55,11 @@ fn app(pool: &sqlx::PgPool, c: BriefsConfig) -> axum::Router {
         pool: pool.clone(),
         cfg: Arc::new(c),
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        // The broker's answers today: SOXL is not shortable, AAPL is (SB-2).
+        shortability: Shortability::Fixed(Arc::new(std::collections::HashMap::from([
+            ("SOXL".to_string(), false),
+            ("AAPL".to_string(), true),
+        ]))),
     })
 }
 
@@ -277,6 +282,101 @@ async fn only_the_admin_creates_and_only_the_service_works() {
             assert_eq!(s, StatusCode::OK, "{uri} {v}");
         }
     }
+}
+
+/// SB-1: a derived lineage id is `<instrument>-<16-bit digest>`, the
+/// scheduled factory's scheme too. One that already has versions no brief
+/// registered belongs to another author: refused, and named it is allowed.
+#[tokio::test]
+#[ignore]
+async fn a_derived_lineage_held_by_versions_no_brief_registered_is_refused() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let obj = objective("collide");
+    // What the derived id will be, held by a version no brief registered (a
+    // scheduled-factory spec on the same instrument).
+    let sid = promotion::lineage::lineage_id("AAPL.US", &obj, None);
+    version(&pool, &sid, 1, "AAPL.US", "long", 60.0).await;
+
+    let (s, v) = create(&app, json!({"instrument_id": "AAPL.US", "objective": obj})).await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("lineage_collision")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("no brief registered"),
+        "{v}"
+    );
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM strategy_briefs WHERE strategy_id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "the refused brief was stored");
+
+    // Named, the operator continues that lineage on purpose.
+    let (s, v) = create(
+        &app,
+        json!({"instrument_id": "AAPL.US", "objective": obj, "strategy_id": sid}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    // A derived lineage whose versions a brief registered is that brief's:
+    // the same request again is the open brief, not a refusal.
+    let (s, again) = create(
+        &app,
+        json!({"instrument_id": "AAPL.US", "objective": obj, "strategy_id": sid}),
+    )
+    .await;
+    assert_eq!(
+        (s, &again["existing"]),
+        (StatusCode::OK, &json!(true)),
+        "{again}"
+    );
+}
+
+/// SB-2: shorts on an equity the broker will not short could never trade, so
+/// the brief is made long-only at create, and says why. A shortable equity
+/// keeps the operator's choice.
+#[tokio::test]
+#[ignore]
+async fn a_brief_asking_for_shorts_the_broker_will_not_allow_is_long_only() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let (s, v) = create(
+        &app,
+        json!({"instrument_id": "SOXL.US", "objective": objective("soxl-short"), "long_only": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        (&v["long_only"], &v["long_only_reason"]),
+        (&json!(true), &json!("not_shortable")),
+        "{v}"
+    );
+    let b = get(&app, v["id"].as_str().unwrap()).await;
+    assert_eq!(
+        (&b["brief"]["long_only"], &b["brief"]["long_only_reason"]),
+        (&json!(true), &json!("not_shortable"))
+    );
+
+    let (s, v) = create(
+        &app,
+        json!({"instrument_id": "AAPL.US", "objective": objective("aapl-short"), "long_only": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        (&v["long_only"], &v["long_only_reason"]),
+        (&json!(false), &json!("operator")),
+        "{v}"
+    );
 }
 
 #[tokio::test]

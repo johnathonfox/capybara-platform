@@ -1,0 +1,188 @@
+# BACKLOG F-16, the runtime half: services that must never reach a broker or a
+# data vendor are held to an egress allow-list.
+#
+# CLAUDE.md principle 2 (one order path) was upheld only by the dependency
+# graph: `alpaca-rs-client` is linked by marketdata, core-api and
+# feed-handlers alone, and scripts/check_vendor_isolation.py keeps it so in
+# CI. That stops a service from CONTAINING a broker client. These policies
+# stop it from REACHING one: an egress to any host outside this list is
+# dropped, whatever the binary does. The vendors are reached over HTTPS (TCP
+# 443) to public addresses. None of these services may open TCP to the
+# internet, and none of them needs to.
+#
+# Egress only (`policyTypes: [Egress]`): inbound traffic is untouched (Traefik
+# to web-ui and gateway, core-api to the `*-probe` Services, kubelet probes).
+#
+# What each one may reach, from its own config (see the services' config
+# modules; the shared values are in kustomization.yaml):
+#   - DNS: CoreDNS in kube-system, 53/UDP and 53/TCP (every short Service
+#     name, and pool.ntp.org);
+#   - NTP: 123/UDP anywhere. Every Rust service's clock monitor samples
+#     NTP_SERVER (pool.ntp.org). UDP 123 carries no broker or vendor API;
+#   - its in-cluster dependencies, by pod label and port, as below.
+#
+# Not here, because they reach vendors by design: core-api (the broker),
+# feed-handlers, scanner, idea-scout, consolidator, the gap-stats job
+# (market data), agent-runner (LLM providers), bank-sync (Plaid).
+#
+# Enforced by k3s's embedded kube-router network policy controller (k3s
+# defaults; deploy/runners/provision.sh passes no --disable-network-policy).
+# The deploy proves it after every rollout (deploy/runners/check-egress-policy.sh):
+# a pod labelled as a bot runner must reach core-api and must NOT reach
+# Alpaca.
+---
+# Bot runners: one Deployment per active strategy, created at runtime by
+# strategy-controller with this label (services/strategy-controller/src/plan.rs).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bot-runner-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: strategy-controller
+  policyTypes: [Egress]
+  egress:
+    # The order path, the active pointer and heartbeats (core_api_client.rs).
+    - to: [{ podSelector: { matchLabels: { app: core-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    # Bars from the bus (KAFKA_BROKERS).
+    - to: [{ podSelector: { matchLabels: { app: redpanda } } }]
+      ports: [{ protocol: TCP, port: 9092 }]
+    # Warm-up history from the marketdata database (warmup.rs).
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+---
+# The zero-replica `bot-runtime` image anchor, should it ever be scaled up:
+# the same binary, the same allow-list.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bot-runtime-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: bot-runtime
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: core-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to: [{ podSelector: { matchLabels: { app: redpanda } } }]
+      ports: [{ protocol: TCP, port: 9092 }]
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+---
+# mcp-server: core-api's routes, and the marketdata database for its bars tool.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-server-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: mcp-server
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: core-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+---
+# web-ui's server: every server function proxies to core-api, and the chart's
+# bars come from the marketdata database. The browser's own requests (the
+# /ws socket, Plaid's script) do not leave from this pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-ui-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: web-ui
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: core-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+---
+# gateway: the bus, its Redis fan-out, and core-api's /auth/me per socket.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: core-api } } }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to: [{ podSelector: { matchLabels: { app: redpanda } } }]
+      ports: [{ protocol: TCP, port: 9092 }]
+    - to: [{ podSelector: { matchLabels: { app: redis } } }]
+      ports: [{ protocol: TCP, port: 6379 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+---
+# strategy-controller: the Kubernetes API (it creates and rolls the bot
+# runners) and the trading database's active pointers.
+#
+# The API server: in-cluster clients dial the `kubernetes` Service (443),
+# which k3s DNATs to the server's own address on 6443 before kube-router
+# judges the packet. So 6443 is allowed to any address. It is not a vendor
+# port. 443 is allowed only to the Service's own address, for a CNI that
+# judges before the DNAT. Under EKS (prod) the endpoint is 443 on the
+# control plane's ENIs: this rule needs that overlay's CIDR when prod is
+# promoted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strategy-controller-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: strategy-controller
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ protocol: TCP, port: 5432 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: TCP, port: 6443 }]
+    - to: [{ ipBlock: { cidr: 10.43.0.1/32 } }]
+      ports: [{ protocol: TCP, port: 443 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]

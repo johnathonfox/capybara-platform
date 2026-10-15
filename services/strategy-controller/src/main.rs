@@ -105,8 +105,8 @@ async fn reconcile_once(
     // never revisited. The live bot sat three days behind every rebuild that
     // way, invisibly, because a stale pod and a current one both report 1/1
     // Running. One GET per interval is the price of that not recurring.
-    let image = k8s::runner_image(client, ns, fallback_image).await;
-    let p = plan::plan(&active, &existing, &image);
+    let template = k8s::runner_template(client, ns, fallback_image).await;
+    let p = plan::plan(&active, &existing, &template);
 
     metrics::gauge!("strategies_refused_unsafe_name").set(p.refused.len() as f64);
     for (id, why) in &p.refused {
@@ -120,7 +120,16 @@ async fn reconcile_once(
 
     let mut still_missing = 0usize;
     for w in &p.to_create {
-        match k8s::create(client, ns, w, image.as_str(), poll_secs).await {
+        match k8s::create(
+            client,
+            ns,
+            w,
+            template.image.as_str(),
+            template.config_map_for_create(),
+            poll_secs,
+        )
+        .await
+        {
             Ok(true) => {
                 tracing::info!(
                     strategy_id = %w.strategy_id, deployment = %w.deployment_name,
@@ -151,14 +160,24 @@ async fn reconcile_once(
     // answerable from the log alone, not inferred from pod ages.
     let mut stale = 0usize;
     for u in &p.to_update {
-        match k8s::update_image(client, ns, &u.wanted.deployment_name, &u.to).await {
+        match k8s::update_image(
+            client,
+            ns,
+            &u.wanted.deployment_name,
+            &u.to,
+            u.config_to.as_deref(),
+        )
+        .await
+        {
             Ok(()) => {
                 tracing::info!(
                     strategy_id = %u.wanted.strategy_id,
                     deployment = %u.wanted.deployment_name,
                     from = u.from.as_deref().unwrap_or("<unreadable>"),
                     to = %u.to,
-                    "rolling runner onto the current image"
+                    config_from = u.config_from.as_deref().unwrap_or("<none>"),
+                    config_to = u.config_to.as_deref().unwrap_or("<unchanged>"),
+                    "rolling runner onto the current image and config"
                 );
                 metrics::counter!("strategy_runners_image_updated_total").increment(1);
             }

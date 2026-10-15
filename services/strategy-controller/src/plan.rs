@@ -108,6 +108,40 @@ pub struct Existing {
     /// The first container's image, or `None` if the object carries none that
     /// can be read. Absent is treated as stale — see [`plan`].
     pub image: Option<String>,
+    /// The ConfigMap its `envFrom` names, or `None` if it names none.
+    pub config_map: Option<String>,
+}
+
+/// What a runner is built from: the anchor `bot-runtime` Deployment's image
+/// and the ConfigMap its `envFrom` names.
+///
+/// **The ConfigMap name is read, not written down (BACKLOG `F-35`).**
+/// kustomize names the generated ConfigMap `trading-config-<hash>` and
+/// renames it on every config change; that is deliberate (see
+/// `deploy/k8s/base/kustomization.yaml`). It rewrites every reference inside
+/// the manifests, the anchor's included, but a runner is created here at
+/// runtime, outside kustomize. Runners used to name the literal
+/// `trading-config`, which kustomize never creates: a runner could not start,
+/// or started on a ConfigMap left over from before the hash was turned on.
+/// Copying the anchor's name, as the image is copied, keeps runners on the
+/// live config. A config change renames it, and the runners roll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerTemplate {
+    pub image: RunnerImage,
+    /// `None` when the anchor cannot be read or names no ConfigMap. A runner
+    /// is then created on [`FALLBACK_CONFIG_MAP`], and none is rolled.
+    pub config_map: Option<String>,
+}
+
+/// The ConfigMap a runner names when the anchor's cannot be read: the
+/// unhashed name, which only exists where something created it by hand.
+pub const FALLBACK_CONFIG_MAP: &str = "trading-config";
+
+impl RunnerTemplate {
+    /// The ConfigMap a new runner names.
+    pub fn config_map_for_create(&self) -> &str {
+        self.config_map.as_deref().unwrap_or(FALLBACK_CONFIG_MAP)
+    }
 }
 
 /// Where the runner image came from, which decides what may be done with it.
@@ -146,13 +180,18 @@ impl RunnerImage {
     }
 }
 
-/// One runner whose image has drifted from the target.
+/// One runner whose image or ConfigMap has drifted from the anchor's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
     pub wanted: Wanted,
     /// What it is on now, for the log. `None` when unreadable.
     pub from: Option<String>,
     pub to: String,
+    /// The ConfigMap it names now, for the log.
+    pub config_from: Option<String>,
+    /// The anchor's ConfigMap, set on the runner with the image (`F-35`).
+    /// `None` when the anchor names none: the runner's is then left alone.
+    pub config_to: Option<String>,
 }
 
 /// What one reconcile pass decided.
@@ -190,7 +229,12 @@ pub struct Plan {
 /// whose image cannot be read counts as drifted rather than as matching —
 /// patching it is how it stops being ambiguous, and the alternative is a runner
 /// that is silently exempt from reconciliation forever.
-pub fn plan(active_ids: &[String], existing_managed: &[Existing], image: &RunnerImage) -> Plan {
+pub fn plan(
+    active_ids: &[String],
+    existing_managed: &[Existing],
+    template: &RunnerTemplate,
+) -> Plan {
+    let image = &template.image;
     let mut out = Plan::default();
     for id in active_ids {
         let name = match deployment_name(id) {
@@ -212,11 +256,17 @@ pub fn plan(active_ids: &[String], existing_managed: &[Existing], image: &Runner
             continue;
         };
         if let Some(target) = image.rollable() {
-            if found.image.as_deref() != Some(target) {
+            let config_drift = template
+                .config_map
+                .as_deref()
+                .is_some_and(|cm| found.config_map.as_deref() != Some(cm));
+            if found.image.as_deref() != Some(target) || config_drift {
                 out.to_update.push(Update {
                     wanted: w.clone(),
                     from: found.image.clone(),
                     to: target.to_string(),
+                    config_from: found.config_map.clone(),
+                    config_to: template.config_map.clone(),
                 });
             }
         }
@@ -346,15 +396,57 @@ mod tests {
     const IMG: &str = "registry:5000/capybara_bot-runtime:tilt-newhash";
     const OLD: &str = "registry:5000/capybara_bot-runtime:tilt-oldhash";
 
-    fn anchor() -> RunnerImage {
-        RunnerImage::Anchor(IMG.to_string())
+    const CM: &str = "trading-config-newhash";
+
+    fn anchor() -> RunnerTemplate {
+        RunnerTemplate {
+            image: RunnerImage::Anchor(IMG.to_string()),
+            config_map: Some(CM.to_string()),
+        }
     }
 
     fn on_image(name: &str, image: &str) -> Existing {
         Existing {
             deployment_name: name.to_string(),
             image: Some(image.to_string()),
+            config_map: Some(CM.to_string()),
         }
+    }
+
+    /// F-35: a config change renames the anchor's ConfigMap. A runner on the
+    /// old one is rolled onto it, with the image it already has.
+    #[test]
+    fn a_runner_on_a_superseded_config_map_is_rolled() {
+        let mut runner = on_image("bot-runtime-alpha", IMG);
+        runner.config_map = Some("trading-config-oldhash".to_string());
+        let p = plan(&["alpha".to_string()], &[runner], &anchor());
+        assert_eq!(p.to_update.len(), 1);
+        let u = &p.to_update[0];
+        assert_eq!(u.to, IMG);
+        assert_eq!(u.config_from.as_deref(), Some("trading-config-oldhash"));
+        assert_eq!(u.config_to.as_deref(), Some(CM));
+
+        // The literal name runners used to carry is drift too.
+        let mut legacy = on_image("bot-runtime-alpha", IMG);
+        legacy.config_map = Some(FALLBACK_CONFIG_MAP.to_string());
+        let p = plan(&["alpha".to_string()], &[legacy], &anchor());
+        assert_eq!(p.to_update.len(), 1);
+    }
+
+    /// An anchor naming no ConfigMap rolls nothing on config alone, and a new
+    /// runner falls back to the unhashed name.
+    #[test]
+    fn an_unknown_config_map_is_never_a_reason_to_roll() {
+        let template = RunnerTemplate {
+            image: RunnerImage::Anchor(IMG.to_string()),
+            config_map: None,
+        };
+        let mut runner = on_image("bot-runtime-alpha", IMG);
+        runner.config_map = Some("trading-config-oldhash".to_string());
+        let p = plan(&["alpha".to_string()], &[runner], &template);
+        assert!(p.to_update.is_empty());
+        assert_eq!(template.config_map_for_create(), FALLBACK_CONFIG_MAP);
+        assert_eq!(anchor().config_map_for_create(), CM);
     }
 
     /// The whole point of the feature: a runner left behind by a rebuild is
@@ -383,7 +475,10 @@ mod tests {
     fn a_fallback_image_never_rolls_a_running_bot() {
         let active = vec!["alpha".to_string(), "beta".to_string()];
         let existing = vec![on_image("bot-runtime-alpha", OLD)];
-        let fallback = RunnerImage::Fallback("capybara/bot-runtime:dev".to_string());
+        let fallback = RunnerTemplate {
+            image: RunnerImage::Fallback("capybara/bot-runtime:dev".to_string()),
+            config_map: None,
+        };
 
         let p = plan(&active, &existing, &fallback);
 
@@ -406,6 +501,7 @@ mod tests {
         let existing = vec![Existing {
             deployment_name: "bot-runtime-alpha".to_string(),
             image: None,
+            config_map: Some(CM.to_string()),
         }];
         let p = plan(&["alpha".to_string()], &existing, &anchor());
 

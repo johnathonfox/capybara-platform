@@ -88,6 +88,7 @@ pub async fn spawn_core_api_with_briefs(pool: PgPool) -> String {
         pool: pool.clone(),
         cfg: std::sync::Arc::new(core_api::briefs::BriefsConfig::from_env()),
         registry: std::sync::Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        shortability: core_api::briefs::Shortability::Unchecked,
     });
     let app =
         core_api::strategy_registry::router(core_api::strategy_registry::StrategyRegistryState {
