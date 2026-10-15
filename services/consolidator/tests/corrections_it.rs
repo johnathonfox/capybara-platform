@@ -489,15 +489,28 @@ async fn a_correction_applies_to_an_already_compressed_chunk() {
     ];
     flush_trades(&pool, &trades).await;
     flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    // Chunk by chunk, because the migrations' compression policy runs as a
+    // background job and can compress a chunk between `if_not_compressed`'s
+    // check and the work: that answers 42710 "already compressed", which is
+    // the state this test wants, not a failure (CI, 2026-10-15).
     for table in ["md_trades", "md_bars_1m"] {
-        let compressed: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(compress_chunk(c, if_not_compressed => true)) \
-             FROM show_chunks('{table}') c"
-        ))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(compressed > 0, "{table} has a chunk to compress");
+        let chunks: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT c::text FROM show_chunks('{table}') c"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(!chunks.is_empty(), "{table} has a chunk to compress");
+        for chunk in chunks {
+            match sqlx::query("SELECT compress_chunk($1::regclass, if_not_compressed => true)")
+                .bind(&chunk)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => {}
+                Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42710") => {}
+                Err(e) => panic!("compressing {chunk}: {e}"),
+            }
+        }
     }
     let still_compressed: bool = sqlx::query_scalar(
         "SELECT bool_and(is_compressed) FROM timescaledb_information.chunks \
