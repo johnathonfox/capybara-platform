@@ -1646,10 +1646,12 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       legs' own cancels swept and found it covered; the scenario's cancel of
       the stop was re-armed in 1.8 s, and the close still cancelled it first.
       Account left flat.
-- [ ] Decide the remaining `F-26` window (a resting part-filled limit
-      bracket's filled shares, the operator's or the service token's):
-      a stop for the filled part, an automatic cancel of the remainder, or
-      accept it as visible. Operator's call.
+- [x] Decide the remaining `F-26` window (a resting part-filled limit
+      bracket's filled shares, the operator's or the service token's).
+      **Operator, 2026-10-15: accept it as visible** ("if it's still filling
+      it's hard to stop out an order"). It reads "still filling" in the
+      protection view, and cancelling the remainder protects the filled
+      shares within seconds. BACKLOG `F-26` (resting half): ACCEPTED.
 
 ### Dollar-sized bot buys are gap-checked, `F-29` (operator request 2026-10-15: "fix the overnight gap check for f-29")
 

@@ -21,7 +21,6 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
-| `F-26` | **A partly filled bracket or OTO entry that keeps resting: its filled shares have no active stop until it completes or ends.** *(Narrowed 2026-10-15; the cancel and expiry half is FIXED, see its section below.)* Measured on paper (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket BUY LIMIT for 5 has filled 3, both legs are `held` for 5, and the sweep leaves the 3 to them (`plan::armable_qty` subtracts the pending fill, since a stop placed now would leave more stop than position once the legs activate for the full 5; on a short, enough to flip it long). It is visible, not silent: the sweep logs it, `protective_stop_uncovered_positions_total{reason="entry_still_filling"}` counts it, and `GET /positions/protection` reads "still filling". **Narrower than first filed:** bot-runtime's regular-session entries are MARKET brackets (`sink.rs`), where the window is milliseconds, and its out-of-hours limit entries are not brackets (post-fill shape). So a resting part-filled bracket is the operator's or the service token's limit bracket. Cancelling its remainder now protects the filled shares at once. **Options, for the operator:** (a) a stop for the filled part, cancelled when the entry completes; unmeasured is what Alpaca does when the legs activate beside it (refused for want of `qty_available` on a long, or doubled on a short until our cancel lands); (b) cancel the remainder of a part-filled bracket after N seconds, which changes the entry; (c) accept it as visible and operator-controlled. Found by the `F-20` design (2026-10-10). | An operator's bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -487,6 +486,25 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-26` (resting half) — ACCEPTED by the operator 2026-10-15 — a part-filled bracket entry that keeps resting has no active stop for its filled shares
+
+**Operator decision 2026-10-15:** keep it as is. In the operator's words: "if it's still filling it's hard to stop out an order". Two other options were offered and declined:
+- (a) a stop for the filled part, cancelled when the entry completes. Unmeasured: what Alpaca does when the legs activate beside it, on a long and on a short.
+- (b) an automatic cancel of the remainder after N seconds. This would change the entry.
+
+**What stands instead:**
+- **It is visible.** The protection view reads "still filling", and the sweep logs and counts it (`protective_stop_uncovered_positions_total{reason="entry_still_filling"}`).
+- **The operator controls it.** Cancelling the remainder now protects the filled shares within seconds: the cancel half of `F-26`, and `F-37`.
+- **Bots are not exposed.** bot-runtime's regular-session entries are market brackets, filled in milliseconds, and its out-of-hours limit entries take the post-fill stop shape.
+
+Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket buy limit for 5 had filled 3, both legs were `held` for the full 5.
+
+**The open row, as it stood:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-26` | **A partly filled bracket or OTO entry that keeps resting: its filled shares have no active stop until it completes or ends.** *(Narrowed 2026-10-15; the cancel and expiry half is FIXED, see its section below.)* Measured on paper (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket BUY LIMIT for 5 has filled 3, both legs are `held` for 5, and the sweep leaves the 3 to them (`plan::armable_qty` subtracts the pending fill, since a stop placed now would leave more stop than position once the legs activate for the full 5; on a short, enough to flip it long). It is visible, not silent: the sweep logs it, `protective_stop_uncovered_positions_total{reason="entry_still_filling"}` counts it, and `GET /positions/protection` reads "still filling". **Narrower than first filed:** bot-runtime's regular-session entries are MARKET brackets (`sink.rs`), where the window is milliseconds, and its out-of-hours limit entries are not brackets (post-fill shape). So a resting part-filled bracket is the operator's or the service token's limit bracket. Cancelling its remainder now protects the filled shares at once. **Options, for the operator:** (a) a stop for the filled part, cancelled when the entry completes; unmeasured is what Alpaca does when the legs activate beside it (refused for want of `qty_available` on a long, or doubled on a short until our cancel lands); (b) cancel the remainder of a part-filled bracket after N seconds, which changes the entry; (c) accept it as visible and operator-controlled. Found by the `F-20` design (2026-10-10). | An operator's bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 
 ## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
 

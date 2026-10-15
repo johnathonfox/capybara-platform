@@ -91,6 +91,10 @@ said:
   filling"). With this fix, cancelling the remainder protects the filled
   shares at once.
 
+**The operator accepted this window as it stands** (2026-10-15: "if it's
+still filling it's hard to stop out an order"). BACKLOG `F-26` (resting
+half) is ACCEPTED.
+
 ## The fix
 
 1. **The fill trigger** (`protect::protect_filled`).
