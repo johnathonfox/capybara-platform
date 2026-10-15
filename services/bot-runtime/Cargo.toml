@@ -31,6 +31,8 @@ axum = { workspace = true }
 # would take seconds each and tempt someone to shorten the interval under test
 # until it no longer resembled the configured one.
 tokio = { workspace = true, features = ["test-util"] }
+# F-38: the streamed warm-up seed is checked against the sliced one.
+proptest = { workspace = true }
 # The #154 parity test runs the real backtest over the same bars the live
 # driver sees, so the two paths are compared end to end.
 backtester = { path = "../../tools/backtester" }

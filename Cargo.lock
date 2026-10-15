@@ -587,6 +587,7 @@ dependencies = [
  "contracts",
  "marketdata-store",
  "metrics",
+ "proptest",
  "reqwest 0.12.28",
  "rust_decimal",
  "serde",
@@ -3601,6 +3602,7 @@ name = "marketdata-store"
 version = "0.1.0"
 dependencies = [
  "common",
+ "futures-util",
  "rust_decimal",
  "spec-engine",
  "sqlx",

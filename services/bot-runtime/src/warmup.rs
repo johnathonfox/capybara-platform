@@ -14,15 +14,18 @@
 //! nothing at all live, is not the same strategy. Deploys are frequent, so the
 //! blind window was a permanent condition rather than a startup transient.
 //!
-//! Seeding reads the SAME `md_bars_1m` rows through the SAME
-//! `marketdata_store::fetch_bars` the gate uses, with the SAME session filter,
-//! so a warm engine holds what the backtest held.
+//! Seeding reads the SAME `md_bars_1m` rows the gate's
+//! `marketdata_store::fetch_bars` reads, through the SAME query and session
+//! filter (`marketdata_store::for_each_bar`, streamed: `F-38`), so a warm
+//! engine holds what the backtest held.
 //!
 //! **No order can escape.** History goes through `StrategyEngine::warm`, which
 //! returns nothing and advances only indicator and cadence state; the sink is
 //! never involved. (It used to go through `on_bar` with an empty context and
 //! drop the intents, which kept orders out but corrupted position tracking and
 //! DCA buy counters -- #84, #85.)
+
+use std::collections::VecDeque;
 
 use spec_engine::timeframe::Roller;
 use spec_engine::{Bar, StrategyEngine};
@@ -86,33 +89,96 @@ pub struct SeedSplit {
 /// here, partial, and again when the live roller rebuilt it from later minutes
 /// with the wrong open, high and low.
 pub fn split_seed(raw: &[Bar], timeframe: contracts::spec::Timeframe, now_ns: i64) -> SeedSplit {
-    let through_ns = raw.last().map(|b| b.ts_ns);
-    let width = spec_engine::timeframe::bucket_width_ns(timeframe);
-    let open_from = match (timeframe, raw.last()) {
-        (contracts::spec::Timeframe::M1, _) | (_, None) => raw.len(),
-        (_, Some(last)) => {
-            let bucket = last.ts_ns.div_euclid(width) * width;
-            if bucket + width > now_ns {
-                raw.iter()
-                    .position(|b| b.ts_ns.div_euclid(width) * width == bucket)
-                    .unwrap_or(raw.len())
-            } else {
-                raw.len()
+    let mut seed = SeedBuilder::new(timeframe);
+    for bar in raw {
+        seed.push(*bar);
+    }
+    seed.finish(now_ns)
+}
+
+/// [`split_seed`] fed one 1m bar at a time, oldest first, holding only what
+/// the split keeps: the newest `SEED_BARS` ended buckets, the bucket being
+/// rolled, and that bucket's minutes (BACKLOG `F-38`).
+///
+/// The seed window is calendar time, not bars, and the paper host stores
+/// three years of minutes. A daily spec's window reaches past all of them, so
+/// holding them first, as a `Vec`, was most of a runner's 256 Mi.
+/// `soxl-us-c48c` was OOM-killed on every boot until it was deactivated.
+pub struct SeedBuilder {
+    timeframe: contracts::spec::Timeframe,
+    width: i64,
+    roller: Roller,
+    complete: VecDeque<Bar>,
+    /// The bucket `roller` is building, and its minutes so far.
+    bucket: Option<i64>,
+    bucket_minutes: Vec<Bar>,
+    through_ns: Option<i64>,
+    raw: usize,
+}
+
+impl SeedBuilder {
+    pub fn new(timeframe: contracts::spec::Timeframe) -> Self {
+        Self {
+            timeframe,
+            width: spec_engine::timeframe::bucket_width_ns(timeframe),
+            roller: Roller::new(timeframe),
+            complete: VecDeque::with_capacity(SEED_BARS as usize),
+            bucket: None,
+            bucket_minutes: Vec::new(),
+            through_ns: None,
+            raw: 0,
+        }
+    }
+
+    /// The next stored minute; they must arrive in time order, as
+    /// `marketdata_store` yields them.
+    pub fn push(&mut self, bar: Bar) {
+        self.raw += 1;
+        self.through_ns = Some(bar.ts_ns);
+        if self.timeframe == contracts::spec::Timeframe::M1 {
+            self.keep(bar);
+            return;
+        }
+        let bucket = bar.ts_ns.div_euclid(self.width) * self.width;
+        if self.bucket != Some(bucket) {
+            self.bucket = Some(bucket);
+            self.bucket_minutes.clear();
+        }
+        self.bucket_minutes.push(bar);
+        if let Some(ended) = self.roller.push(bar) {
+            self.keep(ended);
+        }
+    }
+
+    /// How many minutes were pushed.
+    pub fn raw_bars(&self) -> usize {
+        self.raw
+    }
+
+    /// The split as of `now_ns`. The last bucket is still open when it ends
+    /// after `now_ns`: its minutes go to the live roller, not the engine
+    /// (#87). Otherwise it has ended and is the newest complete bucket.
+    pub fn finish(mut self, now_ns: i64) -> SeedSplit {
+        let mut open_minutes = Vec::new();
+        if let Some(bucket) = self.bucket {
+            if bucket + self.width > now_ns {
+                open_minutes = std::mem::take(&mut self.bucket_minutes);
+            } else if let Some(ended) = self.roller.flush() {
+                self.keep(ended);
             }
         }
-    };
-    let rolled = spec_engine::timeframe::roll_up(&raw[..open_from], timeframe);
-    let complete = rolled
-        .iter()
-        .rev()
-        .take(SEED_BARS as usize)
-        .rev()
-        .copied()
-        .collect();
-    SeedSplit {
-        complete,
-        open_minutes: raw[open_from..].to_vec(),
-        through_ns,
+        SeedSplit {
+            complete: self.complete.into(),
+            open_minutes,
+            through_ns: self.through_ns,
+        }
+    }
+
+    fn keep(&mut self, bucket: Bar) {
+        if self.complete.len() == SEED_BARS as usize {
+            self.complete.pop_front();
+        }
+        self.complete.push_back(bucket);
     }
 }
 
@@ -141,19 +207,22 @@ pub async fn seed_engine(
         }
     };
     let from_ns = now_ns.saturating_sub(window_ns(timeframe));
-    let raw =
-        match marketdata_store::fetch_bars(&pool, symbol, "1m", None, session, from_ns, now_ns)
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!(error = %e, symbol, "warm-up: bar fetch failed; starting COLD");
-                metrics::counter!("bot_warmup_failures_total").increment(1);
-                return None;
-            }
-        };
+    // Streamed into the builder, never held whole (F-38): the window can
+    // span years of minutes.
+    let mut seed = SeedBuilder::new(timeframe);
+    if let Err(e) =
+        marketdata_store::for_each_bar(&pool, symbol, "1m", None, session, from_ns, now_ns, |bar| {
+            seed.push(bar)
+        })
+        .await
+    {
+        tracing::error!(error = %e, symbol, "warm-up: bar fetch failed; starting COLD");
+        metrics::counter!("bot_warmup_failures_total").increment(1);
+        return None;
+    }
 
-    let split = split_seed(&raw, timeframe, now_ns);
+    let raw_bars = seed.raw_bars();
+    let split = seed.finish(now_ns);
     for bar in &split.complete {
         engine.warm(symbol, bar);
     }
@@ -166,7 +235,7 @@ pub async fn seed_engine(
 
     metrics::counter!("bot_warmup_bars_total").increment(seed.len() as u64);
     Some(Seeded {
-        raw_bars: raw.len(),
+        raw_bars,
         timeframe_bars: seed.len(),
         open_minutes: split.open_minutes.len(),
         through_ns: split.through_ns,
@@ -252,6 +321,92 @@ mod tests {
         let split = split_seed(&[], Timeframe::M15, 0);
         assert!(split.complete.is_empty() && split.open_minutes.is_empty());
         assert_eq!(split.through_ns, None);
+    }
+
+    /// F-38: a daily spec's window held every stored minute. The builder keeps
+    /// the newest `SEED_BARS` days and the open day's minutes, however long
+    /// the history it is fed.
+    #[test]
+    fn a_long_history_keeps_only_what_the_seed_needs() {
+        const DAY: i64 = 24 * 60;
+        let days = 2 * SEED_BARS;
+        let now = (days * DAY + 10) * 60 * 1_000_000_000;
+        let mut seed = SeedBuilder::new(Timeframe::D1);
+        for minute in 0..days * DAY + 10 {
+            if minute % 7 == 0 {
+                seed.push(m(minute, minute));
+            }
+        }
+        assert!(seed.complete.len() <= SEED_BARS as usize);
+        assert!(seed.bucket_minutes.len() <= DAY as usize);
+        let split = seed.finish(now);
+        assert_eq!(split.complete.len(), SEED_BARS as usize);
+        // The newest ended day is the one before the day still open at `now`.
+        let last_day = split.complete.last().unwrap().ts_ns / (DAY * 60 * 1_000_000_000);
+        assert_eq!(last_day, days - 1);
+        let open_day = (days * DAY..days * DAY + 10).filter(|m| m % 7 == 0).count();
+        assert_eq!(split.open_minutes.len(), open_day);
+    }
+
+    /// The pre-F-38 `split_seed`, verbatim, over a whole slice: the oracle the
+    /// streaming builder must match.
+    fn reference_split(raw: &[Bar], timeframe: Timeframe, now_ns: i64) -> SeedSplit {
+        let through_ns = raw.last().map(|b| b.ts_ns);
+        let width = spec_engine::timeframe::bucket_width_ns(timeframe);
+        let open_from = match (timeframe, raw.last()) {
+            (Timeframe::M1, _) | (_, None) => raw.len(),
+            (_, Some(last)) => {
+                let bucket = last.ts_ns.div_euclid(width) * width;
+                if bucket + width > now_ns {
+                    raw.iter()
+                        .position(|b| b.ts_ns.div_euclid(width) * width == bucket)
+                        .unwrap_or(raw.len())
+                } else {
+                    raw.len()
+                }
+            }
+        };
+        let rolled = spec_engine::timeframe::roll_up(&raw[..open_from], timeframe);
+        let complete = rolled
+            .iter()
+            .rev()
+            .take(SEED_BARS as usize)
+            .rev()
+            .copied()
+            .collect();
+        SeedSplit {
+            complete,
+            open_minutes: raw[open_from..].to_vec(),
+            through_ns,
+        }
+    }
+
+    proptest::proptest! {
+        /// Streaming changes how much is held, never what is seeded: for any
+        /// ascending run of minutes, any timeframe and any `now`, the builder's
+        /// split is the slice algorithm's (principle 8: a warm engine holds
+        /// what the backtest held).
+        #[test]
+        fn the_streamed_seed_is_the_sliced_seed(
+            gaps in proptest::collection::vec(1i64..400, 0..2_500),
+            closes in proptest::collection::vec(1i64..1_000, 2_500),
+            tf in proptest::sample::select(vec![
+                Timeframe::M1, Timeframe::M5, Timeframe::M15, Timeframe::H1, Timeframe::D1,
+            ]),
+            now_after in 0i64..3_000,
+        ) {
+            let mut minute = 0;
+            let raw: Vec<Bar> = gaps
+                .iter()
+                .zip(&closes)
+                .map(|(gap, close)| {
+                    minute += gap;
+                    m(minute, *close)
+                })
+                .collect();
+            let now = (minute + now_after) * 60 * 1_000_000_000;
+            proptest::prop_assert_eq!(split_seed(&raw, tf, now), reference_split(&raw, tf, now));
+        }
     }
 
     /// Warm-up feeds bars through `StrategyEngine::warm`, which returns

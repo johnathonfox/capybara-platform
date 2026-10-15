@@ -506,6 +506,31 @@ Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-
 |---|---|---|
 | `F-26` | **A partly filled bracket or OTO entry that keeps resting: its filled shares have no active stop until it completes or ends.** *(Narrowed 2026-10-15; the cancel and expiry half is FIXED, see its section below.)* Measured on paper (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket BUY LIMIT for 5 has filled 3, both legs are `held` for 5, and the sweep leaves the 3 to them (`plan::armable_qty` subtracts the pending fill, since a stop placed now would leave more stop than position once the legs activate for the full 5; on a short, enough to flip it long). It is visible, not silent: the sweep logs it, `protective_stop_uncovered_positions_total{reason="entry_still_filling"}` counts it, and `GET /positions/protection` reads "still filling". **Narrower than first filed:** bot-runtime's regular-session entries are MARKET brackets (`sink.rs`), where the window is milliseconds, and its out-of-hours limit entries are not brackets (post-fill shape). So a resting part-filled bracket is the operator's or the service token's limit bracket. Cancelling its remainder now protects the filled shares at once. **Options, for the operator:** (a) a stop for the filled part, cancelled when the entry completes; unmeasured is what Alpaca does when the legs activate beside it (refused for want of `qty_available` on a long, or doubled on a short until our cancel lands); (b) cancel the remainder of a part-filled bracket after N seconds, which changes the entry; (c) accept it as visible and operator-controlled. Found by the `F-20` design (2026-10-10). | An operator's bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 
+## `F-38` — FIXED in code 2026-10-15, reproduced and measured — a daily strategy's runner was OOM-killed at every boot by its warm-up
+
+**Found on the paper host 2026-10-15.** `soxl-us-c48c` v1 was activated about 14:05Z. Its runner was `OOMKilled` 28 times, each about 1 s after logging "booting with a loaded spec", until the operator deactivated it before 17:02Z. It never reached the bar loop, so it never traded.
+
+**Why:** the warm-up seed window is calendar time: 600 bars × the bar's minutes × 8.
+- For `1d` that is about 13 years, so the window reaches every stored minute: three years since the `gap-stats` backfill (`--days 1095`).
+- `marketdata_store::fetch_bars` read them with `fetch_all`. All of them, plus every converted bar, were held at once before `split_seed` kept 600.
+- Reproduced locally with the real binary, a `1d` SOXL spec and 752,278 stored minutes (305,638 regular session): peak RSS **275 MiB**, above the runner's 256 Mi limit.
+- `1h` reaches about 200 days; shorter bars far less.
+
+**Fixed:**
+- `marketdata_store::for_each_bar` hands over `fetch_bars`' bars as each row arrives: the same query, order and session filter, with nothing held. `fetch_bars` is now built on it.
+- The warm-up streams into `warmup::SeedBuilder`. It holds only the newest 600 ended buckets, the bucket being rolled and that bucket's minutes.
+- `split_seed` is the builder over a slice.
+
+**Measured** on the same data and spec: peak RSS **70 MiB**, with the same seed (305,638 minutes, 600 daily bars, 268 minutes of the open day).
+
+**Tests:**
+- A proptest checks the streamed seed against the pre-fix slice algorithm, kept verbatim as the oracle, over all five timeframes.
+- A long `1d` history keeps 600 days and one open day.
+- A Postgres-gated test checks that `for_each_bar` returns what `fetch_bars` returns, in order and session-filtered.
+- Each of two mutations (dropping the ended bucket's flush; dropping the 600 cap) fails two tests.
+
+**Live check pending:** the operator re-activates `soxl-us-c48c` on the fixed build, and its runner logs "warm-up: engine seeded from history" without a restart.
+
 ## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
 
 **Found by `F-26`'s paper runs** (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`). Three of the five part-filled bracket entries cancelled on 2026-10-15 completed before the cancel landed. Alpaca then cancelled the completed entry's legs, 0.19 to 1.1 s after the fill; core-api sent no cancel for them. The entry's fill trigger had already run at the fill and rightly trusted the then-live legs. So the 5 shares waited for the periodic sweep (`RECONCILE_INTERVAL_SECS`, 60 s by default): unguarded for 42.0 s, 18.4 s and 58.5 s. Reached by any cancel of a resting bracket entry that races its fill: the operator's cancel, `POST /positions/{id}/cancel-orders`, a bot's `POST /orders/working/cancel`.

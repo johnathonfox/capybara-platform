@@ -114,7 +114,44 @@ pub async fn fetch_bars(
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, MarketDataStoreError> {
-    let rows = sqlx::query(
+    let mut bars = Vec::new();
+    for_each_bar(
+        pool,
+        instrument_id,
+        span,
+        source,
+        session,
+        from_ns,
+        to_ns,
+        |bar| bars.push(bar),
+    )
+    .await?;
+    Ok(bars)
+}
+
+/// [`fetch_bars`]' bars handed to `on_bar` one at a time, as each row arrives:
+/// the same query, order and session filter, with nothing held. Returns how
+/// many it handed over.
+///
+/// For a caller that keeps a bounded part of a long range (BACKLOG `F-38`).
+/// The paper host stores three years of minutes, and `bot-runtime`'s warm-up
+/// asked for all of them for a daily strategy. Read with `fetch_all`, every
+/// row and every bar was held at once (275 MiB for 752k rows), and the runner
+/// was OOM-killed at its 256 Mi limit on each boot.
+#[allow(clippy::too_many_arguments)]
+pub async fn for_each_bar(
+    pool: &PgPool,
+    instrument_id: &str,
+    span: &str,
+    source: Option<i16>,
+    session: common::session::Session,
+    from_ns: i64,
+    to_ns: i64,
+    mut on_bar: impl FnMut(spec_engine::Bar),
+) -> Result<usize, MarketDataStoreError> {
+    use futures_util::TryStreamExt;
+
+    let mut rows = sqlx::query(
         "SELECT DISTINCT ON (ts_open_ns) ts_open_ns, open, high, low, close, volume \
          FROM md_bars_1m \
          WHERE instrument_id = $1 AND span = $2 AND ts_open_ns >= $3 AND ts_open_ns < $4 \
@@ -126,12 +163,10 @@ pub async fn fetch_bars(
     .bind(from_ns)
     .bind(to_ns)
     .bind(source)
-    .fetch_all(pool)
-    .await
-    .map_err(MarketDataStoreError::Query)?;
+    .fetch(pool);
 
-    let mut bars = Vec::with_capacity(rows.len());
-    for row in &rows {
+    let mut handed = 0;
+    while let Some(row) = rows.try_next().await.map_err(MarketDataStoreError::Query)? {
         let ts_ns: i64 = row
             .try_get("ts_open_ns")
             .map_err(MarketDataStoreError::Row)?;
@@ -148,7 +183,7 @@ pub async fn fetch_bars(
         let low: Decimal = row.try_get("low").map_err(MarketDataStoreError::Row)?;
         let close: Decimal = row.try_get("close").map_err(MarketDataStoreError::Row)?;
         let volume: Option<Decimal> = row.try_get("volume").map_err(MarketDataStoreError::Row)?;
-        bars.push(spec_engine::Bar {
+        on_bar(spec_engine::Bar {
             ts_ns,
             open,
             high,
@@ -156,8 +191,9 @@ pub async fn fetch_bars(
             close,
             volume: volume.unwrap_or(Decimal::ZERO),
         });
+        handed += 1;
     }
-    Ok(bars)
+    Ok(handed)
 }
 
 #[cfg(test)]
@@ -361,6 +397,75 @@ mod postgres_tests {
 
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close, "10.0".parse::<Decimal>().unwrap());
+
+        cleanup(&pool, instrument_id).await;
+    }
+
+    /// F-38: the streaming reader is `fetch_bars` without the holding — the
+    /// same bars, in order, after the same session filter.
+    #[tokio::test]
+    #[ignore]
+    async fn for_each_bar_hands_over_what_fetch_bars_returns() {
+        let pool = pool().await;
+        let instrument_id = "MARKETDATA-STORE-IT-STREAM.X";
+        cleanup(&pool, instrument_id).await;
+        let ns = |rfc3339: &str| {
+            DateTime::parse_from_rfc3339(rfc3339)
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap()
+        };
+        // 04:00 ET (pre-market), then three regular-session minutes, seeded
+        // out of order.
+        let pre = ns("2026-10-15T08:00:00Z");
+        let rth = [
+            ns("2026-10-15T14:02:00Z"),
+            ns("2026-10-15T14:00:00Z"),
+            ns("2026-10-15T14:01:00Z"),
+        ];
+        seed_bar(&pool, instrument_id, "1m", pre, "9.0").await;
+        for (ts, px) in rth.iter().zip(["12.0", "10.0", "11.0"]) {
+            seed_bar(&pool, instrument_id, "1m", *ts, px).await;
+        }
+
+        for session in [
+            common::session::Session::Any,
+            common::session::Session::UsRegularHours,
+        ] {
+            let mut seen = Vec::new();
+            let handed = for_each_bar(
+                &pool,
+                instrument_id,
+                "1m",
+                None,
+                session,
+                0,
+                i64::MAX,
+                |bar| seen.push(bar),
+            )
+            .await
+            .unwrap();
+            let fetched = fetch_bars(&pool, instrument_id, "1m", None, session, 0, i64::MAX)
+                .await
+                .unwrap();
+            assert_eq!(seen, fetched, "{session:?}");
+            assert_eq!(handed, seen.len(), "{session:?}");
+            assert!(seen.windows(2).all(|w| w[0].ts_ns < w[1].ts_ns));
+        }
+        let mut regular = Vec::new();
+        for_each_bar(
+            &pool,
+            instrument_id,
+            "1m",
+            None,
+            common::session::Session::UsRegularHours,
+            0,
+            i64::MAX,
+            |bar| regular.push(bar.ts_ns),
+        )
+        .await
+        .unwrap();
+        assert_eq!(regular, [rth[1], rth[2], rth[0]], "pre-market dropped");
 
         cleanup(&pool, instrument_id).await;
     }
