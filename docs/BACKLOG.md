@@ -506,7 +506,7 @@ Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-
 |---|---|---|
 | `F-26` | **A partly filled bracket or OTO entry that keeps resting: its filled shares have no active stop until it completes or ends.** *(Narrowed 2026-10-15; the cancel and expiry half is FIXED, see its section below.)* Measured on paper (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket BUY LIMIT for 5 has filled 3, both legs are `held` for 5, and the sweep leaves the 3 to them (`plan::armable_qty` subtracts the pending fill, since a stop placed now would leave more stop than position once the legs activate for the full 5; on a short, enough to flip it long). It is visible, not silent: the sweep logs it, `protective_stop_uncovered_positions_total{reason="entry_still_filling"}` counts it, and `GET /positions/protection` reads "still filling". **Narrower than first filed:** bot-runtime's regular-session entries are MARKET brackets (`sink.rs`), where the window is milliseconds, and its out-of-hours limit entries are not brackets (post-fill shape). So a resting part-filled bracket is the operator's or the service token's limit bracket. Cancelling its remainder now protects the filled shares at once. **Options, for the operator:** (a) a stop for the filled part, cancelled when the entry completes; unmeasured is what Alpaca does when the legs activate beside it (refused for want of `qty_available` on a long, or doubled on a short until our cancel lands); (b) cancel the remainder of a part-filled bracket after N seconds, which changes the entry; (c) accept it as visible and operator-controlled. Found by the `F-20` design (2026-10-10). | An operator's bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 
-## `F-38` — FIXED in code 2026-10-15, reproduced and measured — a daily strategy's runner was OOM-killed at every boot by its warm-up
+## `F-38` — FIXED and verified on the paper host 2026-10-15 — a daily strategy's runner was OOM-killed at every boot by its warm-up
 
 **Found on the paper host 2026-10-15.** `soxl-us-c48c` v1 was activated about 14:05Z. Its runner was `OOMKilled` 28 times, each about 1 s after logging "booting with a loaded spec", until the operator deactivated it before 17:02Z. It never reached the bar loop, so it never traded.
 
@@ -529,7 +529,11 @@ Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-
 - A Postgres-gated test checks that `for_each_bar` returns what `fetch_bars` returns, in order and session-filtered.
 - Each of two mutations (dropping the ended bucket's flush; dropping the 600 cap) fails two tests.
 
-**Live check pending:** the operator re-activates `soxl-us-c48c` on the fixed build, and its runner logs "warm-up: engine seeded from history" without a restart.
+**Verified on the paper host** (`262059f`, deployed 18:25Z; diagnostics runs 38786760499 and 38786990670). The operator re-activated `soxl-us-c48c` at 18:32Z.
+- The controller rolled its runner onto `262059f`; the pod started 18:33:01Z.
+- It logged "warm-up: engine seeded from history" a second later: 294,943 minutes, 600 daily bars, 229 open-day minutes.
+- Restart count 0 and 65 Mi in use, against 28 OOM kills at the same step before.
+- Its heartbeat reports v1 running.
 
 ## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
 
