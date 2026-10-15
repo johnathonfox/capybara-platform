@@ -506,6 +506,35 @@ Measured on paper 2026-10-15 (`docs/verification/2026-10-15-f26-partial-bracket-
 |---|---|---|
 | `F-26` | **A partly filled bracket or OTO entry that keeps resting: its filled shares have no active stop until it completes or ends.** *(Narrowed 2026-10-15; the cancel and expiry half is FIXED, see its section below.)* Measured on paper (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`): while a bracket BUY LIMIT for 5 has filled 3, both legs are `held` for 5, and the sweep leaves the 3 to them (`plan::armable_qty` subtracts the pending fill, since a stop placed now would leave more stop than position once the legs activate for the full 5; on a short, enough to flip it long). It is visible, not silent: the sweep logs it, `protective_stop_uncovered_positions_total{reason="entry_still_filling"}` counts it, and `GET /positions/protection` reads "still filling". **Narrower than first filed:** bot-runtime's regular-session entries are MARKET brackets (`sink.rs`), where the window is milliseconds, and its out-of-hours limit entries are not brackets (post-fill shape). So a resting part-filled bracket is the operator's or the service token's limit bracket. Cancelling its remainder now protects the filled shares at once. **Options, for the operator:** (a) a stop for the filled part, cancelled when the entry completes; unmeasured is what Alpaca does when the legs activate beside it (refused for want of `qty_available` on a long, or doubled on a short until our cancel lands); (b) cancel the remainder of a part-filled bracket after N seconds, which changes the entry; (c) accept it as visible and operator-controlled. Found by the `F-20` design (2026-10-10). | An operator's bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 
+## `F-38` — FIXED and verified on the paper host 2026-10-15 — a daily strategy's runner was OOM-killed at every boot by its warm-up
+
+**Found on the paper host 2026-10-15.** `soxl-us-c48c` v1 was activated about 14:05Z. Its runner was `OOMKilled` 28 times, each about 1 s after logging "booting with a loaded spec", until the operator deactivated it before 17:02Z. It never reached the bar loop, so it never traded.
+
+**Why:** the warm-up seed window is calendar time: 600 bars × the bar's minutes × 8.
+- For `1d` that is about 13 years, so the window reaches every stored minute: three years since the `gap-stats` backfill (`--days 1095`).
+- `marketdata_store::fetch_bars` read them with `fetch_all`. All of them, plus every converted bar, were held at once before `split_seed` kept 600.
+- Reproduced locally with the real binary, a `1d` SOXL spec and 752,278 stored minutes (305,638 regular session): peak RSS **275 MiB**, above the runner's 256 Mi limit.
+- `1h` reaches about 200 days; shorter bars far less.
+
+**Fixed:**
+- `marketdata_store::for_each_bar` hands over `fetch_bars`' bars as each row arrives: the same query, order and session filter, with nothing held. `fetch_bars` is now built on it.
+- The warm-up streams into `warmup::SeedBuilder`. It holds only the newest 600 ended buckets, the bucket being rolled and that bucket's minutes.
+- `split_seed` is the builder over a slice.
+
+**Measured** on the same data and spec: peak RSS **70 MiB**, with the same seed (305,638 minutes, 600 daily bars, 268 minutes of the open day).
+
+**Tests:**
+- A proptest checks the streamed seed against the pre-fix slice algorithm, kept verbatim as the oracle, over all five timeframes.
+- A long `1d` history keeps 600 days and one open day.
+- A Postgres-gated test checks that `for_each_bar` returns what `fetch_bars` returns, in order and session-filtered.
+- Each of two mutations (dropping the ended bucket's flush; dropping the 600 cap) fails two tests.
+
+**Verified on the paper host** (`docs/verification/2026-10-15-f38-warmup-oom.md`; `262059f`, deployed 18:25Z). The operator re-activated `soxl-us-c48c` at 18:32Z.
+- The controller rolled its runner onto `262059f`; the pod started 18:33:01Z.
+- It logged "warm-up: engine seeded from history" a second later: 294,943 minutes, 600 daily bars, 229 open-day minutes.
+- Restart count 0 after 51 minutes and 65 Mi in use, against 28 OOM kills at the same step before.
+- Its heartbeat reports v1 running.
+
 ## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
 
 **Found by `F-26`'s paper runs** (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`). Three of the five part-filled bracket entries cancelled on 2026-10-15 completed before the cancel landed. Alpaca then cancelled the completed entry's legs, 0.19 to 1.1 s after the fill; core-api sent no cancel for them. The entry's fill trigger had already run at the fill and rightly trusted the then-live legs. So the 5 shares waited for the periodic sweep (`RECONCILE_INTERVAL_SECS`, 60 s by default): unguarded for 42.0 s, 18.4 s and 58.5 s. Reached by any cancel of a resting bracket entry that races its fill: the operator's cancel, `POST /positions/{id}/cancel-orders`, a bot's `POST /orders/working/cancel`.
@@ -545,11 +574,15 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 |---|---|---|
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
-## `F-36` — FIXED in code 2026-10-15 — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
+## `F-36` — FIXED 2026-10-15, held on the live stream (REST comparison pending) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
 
 **Cause, from the paper host's own data for 2026-10-14** (`docs/verification/2026-10-15-f36-slow-client.md`): every live bar folded exactly the prints md_trades holds, so no print arrived late; the missing prints never reached the bus. feed-handlers produced one print at a time and awaited each acknowledgement, 161 prints a second against Redpanda; the closing hour carried 153 a second on average, receive lag reached 175 s, and 23 stream-wide silences of 2–177 s each ended in a fresh print. Alpaca drops a client that slow (`407 slow client`), and with `BACKFILL_ENABLED` unset the backlog was lost.
 
-**Fixed:** (1) `Producer::enqueue` and `connect_pipelined` (one request in flight per connection, so order holds across retries); feed-handlers' `publish::Publisher` queues trades, corrections and backfilled prints and counts each outcome in its own task, so the socket is never read at the broker's pace: 5,000 prints in 28 ms against 31 s. (2) `BACKFILL_ENABLED=true` in the devbox overlay: a reconnect fetches its missed window over REST. (3) Every trade and bar flush rebuilds a consolidator bar whose minute holds more delivered prints than it was emitted from (`corrections::rebuild_late`), so a backfilled or late print reaches storage's bar. Tests: a unit test that publishing never waits for the broker, the broker-backed ordering and throughput test, five corrections ITs, each failing with its change removed. Not covered: a feed-handlers restart (new process, no gap tracker); the rolling update overlaps the pods. **Live check:** the 2026-10-15 session and that night's comparison.
+**Fixed:** (1) `Producer::enqueue` and `connect_pipelined` (one request in flight per connection, so order holds across retries); feed-handlers' `publish::Publisher` queues trades, corrections and backfilled prints and counts each outcome in its own task, so the socket is never read at the broker's pace: 5,000 prints in 28 ms against 31 s. (2) `BACKFILL_ENABLED=true` in the devbox overlay: a reconnect fetches its missed window over REST. (3) Every trade and bar flush rebuilds a consolidator bar whose minute holds more delivered prints than it was emitted from (`corrections::rebuild_late`), so a backfilled or late print reaches storage's bar. Tests: a unit test that publishing never waits for the broker, the broker-backed ordering and throughput test, five corrections ITs, each failing with its change removed. Not covered: a feed-handlers restart (new process, no gap tracker); the rolling update overlaps the pods. **Live check, 2026-10-15 session** (`docs/verification/2026-10-15-f36-slow-client.md`):
+- The closing hour's p99 receive lag was 1.65 s, against 152 s on the 14th, on 25% more prints.
+- No stream silence inside the regular session except Alpaca's own 75-minute outage (16:56:33–18:11:45Z), against 23 on the 14th.
+- No bar holds fewer prints than storage does. The four pre-market minutes with late prints were all rebuilt by `rebuild_late`.
+- Still open: p99 passes a second in the open and closing hours. That night's REST comparison is the confirmation against Alpaca.
 
 **Original entry:**
 
