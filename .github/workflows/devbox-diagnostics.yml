@@ -108,7 +108,7 @@ jobs:
           # validated as YYYY-MM-DD above before it is put in the SQL.
           FROM="'${BARS_DAY}T00:00:00Z'::timestamptz"
           CTE="WITH bars AS (
-                 SELECT instrument_id, ts_open, emitted_trade_count AS folded
+                 SELECT instrument_id, ts_open, emitted_trade_count AS folded, trade_count AS now_count
                  FROM md_bars_1m
                  WHERE span = '1m' AND source = 1 AND emitted_trade_count IS NOT NULL
                    AND ts_open >= $FROM AND ts_open < $FROM + interval '1 day'),
@@ -129,9 +129,14 @@ jobs:
              FROM bars b LEFT JOIN prints p USING (instrument_id, ts_open)
              GROUP BY 1 ORDER BY 1"
           echo "::endgroup::"
-          echo "::group::minutes whose stored prints exceed the bar (UTC HH:MM +prints)"
+          # `trade_count` is what the bar holds now: the late-print rebuild
+          # (corrections::rebuild_late) rewrites it and leaves emitted_trade_count
+          # alone. A bar now above what it was emitted from was rebuilt (now counts
+          # the minute's prints less any a correction amended).
+          echo "::group::minutes whose stored prints exceed the bar (UTC HH:MM +prints, emitted -> bar now)"
           q "$CTE SELECT b.instrument_id,
-                   string_agg(to_char(b.ts_open AT TIME ZONE 'UTC', 'HH24:MI') || ' +' || (p.stored - b.folded), ', '
+                   string_agg(to_char(b.ts_open AT TIME ZONE 'UTC', 'HH24:MI') || ' +' || (p.stored - b.folded)
+                              || ' (' || b.folded || ' -> ' || b.now_count || ')', ', '
                               ORDER BY b.ts_open)
              FROM bars b JOIN prints p USING (instrument_id, ts_open)
              WHERE p.stored > b.folded GROUP BY 1 ORDER BY 1"
