@@ -47,4 +47,33 @@ agg=$(metric "$CO" consolidator_agg_errors_total)
 echo "consolidator: bars produced $bars, duplicate prints dropped $dups, already-emitted $late, other agg errors $agg"
 [ "$bars" -gt 0 ] 2>/dev/null && pass "F-25: the consolidator is producing bars ($bars)" \
   || echo "note: no bar produced yet by this consolidator pod"
+
+# Where a silent tape stops (2026-10-15: no print stored after 16:56Z). Every
+# counter of both services, twice, SPAN seconds apart: what moves between the
+# reads shows how far prints get. Liveness probes climbing while trades stay
+# put mean the socket answers but carries no print; unknown or overlap
+# climbing mean prints arrive and are dropped before the bus.
+counters() {
+  curl -sS -m 10 "$1/metrics" | grep -E "^$2" | grep -vE '_(bucket|sum|count)[{ ]' | sort
+}
+SPAN=45
+counters "$FH" feed_ > /tmp/fh0; counters "$CO" consolidator_ > /tmp/co0
+echo "-- SIP latest trades at Alpaca (REST, read only)"
+code=$(curl -sS -m 30 -o /tmp/body -w '%{http_code}' \
+  --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
+  --expand-header 'APCA-API-KEY-ID: {{ALPACA_KEY_ID}}' \
+  --expand-header 'APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}' \
+  "$DATA/v2/stocks/trades/latest?symbols=AAPL,MSFT,SPY,SOXL,SOXS&feed=sip") || code=000
+echo "   HTTP $code $(cat /tmp/body)"
+echo "-- waiting ${SPAN}s between counter reads"
+sleep "$SPAN"
+counters "$FH" feed_ > /tmp/fh1; counters "$CO" consolidator_ > /tmp/co1
+for side in fh co; do
+  echo "-- $side counters (then | +${SPAN}s)"
+  awk 'FNR == NR { k = $0; sub(/ [^ ]*$/, "", k); a[k] = $NF; keys[k] = 1; next }
+       { k = $0; sub(/ [^ ]*$/, "", k); b[k] = $NF; keys[k] = 1 }
+       END { for (k in keys) { x = (k in a) ? a[k] : "-"; y = (k in b) ? b[k] : "-"
+             printf "   %s %s | %s%s\n", k, x, y, (x != y) ? "  <- moved" : "" } }' \
+    /tmp/${side}0 /tmp/${side}1 | sort
+done
 finish
