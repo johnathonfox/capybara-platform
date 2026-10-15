@@ -10,8 +10,15 @@
 #   - partially_filled: record the order with nested=true (the legs while the
 #     parent still works), core-api's protection view of the filled shares,
 #     then cancel through core-api and record the order and the account again;
+#     then wait past one protective sweep (RECONCILE_INTERVAL_SECS, 30 s) and
+#     record them once more, to see what the sweep made of what was left;
 #   - filled in full: close, retry;
 #   - nothing within F26_WAIT seconds: cancel, retry.
+# The cancel is core-api's symbol-scoped one, which lists `status=open`. That
+# excludes `held`, so while the parent is partly filled it cancels the parent
+# alone, as bot-runtime's `POST /orders/working/cancel` of a stale entry does.
+# `status=open` also hides a held leg from `is_flat`, so every order still live
+# at the broker, held included, is read from `status=all` after teardown.
 # Sized to end well inside the runner's 420 s pod deadline, so teardown runs.
 preflight
 touch_instrument AAPL.US
@@ -69,7 +76,13 @@ while [ "$i" -lt "$TRIES" ]; do
       sleep 3
       nested f26-after-cancel "$k"
       frame f26-open-orders '/v2/orders?status=open&nested=true&symbols=AAPL'
+      frame f26-all-orders '/v2/orders?status=all&symbols=AAPL&limit=6&direction=desc'
       frame f26-position /v2/positions/AAPL
+      core GET '/positions/protection?fresh=1'
+      echo "waiting 40 s, past one protective sweep"
+      sleep 40
+      nested f26-after-sweep "$k"
+      frame f26-all-after-sweep '/v2/orders?status=all&symbols=AAPL&limit=8&direction=desc'
       core GET '/positions/protection?fresh=1'
       got=1
       break
@@ -92,4 +105,10 @@ if [ -n "$got" ]; then
 else
   echo "OUTCOME no partial in $i attempts (paper partials are random)"
 fi
-finish
+rc=0
+finish || rc=$?
+broker '/v2/orders?status=all&symbols=AAPL&limit=20&direction=desc'
+live=$(grep -oE '"status":"(new|accepted|held|pending_new|partially_filled|pending_cancel|pending_replace|accepted_for_bidding)"' /tmp/body | wc -l)
+echo "AAPL orders still live at the broker after teardown, held included: $live"
+[ "$live" -eq 0 ] || frame f26-left '/v2/orders?status=all&symbols=AAPL&limit=20&direction=desc'
+exit $rc
