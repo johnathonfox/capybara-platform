@@ -59,7 +59,8 @@ its filled shares. The fill trigger runs the instant the OMS projects the
 premise that "an attached bracket is already resting the instant the entry
 fills". That premise holds for a fill. It does not hold for a cancel or an
 expiry part way. So only the sweep could arm the shares, on its next pass
-(`RECONCILE_INTERVAL_SECS`, 30 s).
+(core-api's `RECONCILE_INTERVAL_SECS`, 60 s by default and not set on
+devbox; the 24.6 s here is where the cancel fell in that cycle).
 
 **Outcome (c) was not seen, but would have been silent.** `plan::coverage`
 counted any live leg of a dead parent as active. Two cases would have hit
