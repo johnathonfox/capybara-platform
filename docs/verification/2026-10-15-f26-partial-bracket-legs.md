@@ -138,9 +138,86 @@ said:
     golden;
   - applying it to activated legs fails a unit and the proptest.
 
-## After the fix
+## After the fix: three more runs on `b8fb731`, and a second fix
 
-To be added: the same scenario on the deployed fix. Expected: the stop is
-placed within about a second of the cancel, so the protection view read 3 s
-after it says `protected`. core-api should log "a bracket entry ended part
-filled, so its legs may be gone; sweeping its instrument now".
+The deploy of `b8fb731` ended 14:12:05Z.
+
+### Run [38749340707](https://github.com/johnathonfox/capybara-platform/actions/runs/38749340707): the cancel lost a race to the last fill (`F-37`)
+
+This run did not reach the fix. It found a different gap.
+- **14:12:58.007:** a bracket buy limit for 5 at 345.27 filled 4. The
+  scenario cancelled it, and core-api's cancel answered `"canceled":1`.
+- **14:12:58.524:** the last share filled before the cancel landed. The
+  entry completed (5 at 345.158), and its take-profit went live (`submitted_at`
+  14:12:58.547).
+- **14:12:59.664 and .668: Alpaca cancelled both legs**, 1.1 s after the
+  fill. core-api sent no cancel for them. The pending cancel of the parent
+  evidently met its legs.
+- The fill trigger had run at the fill, when the legs were live, so it
+  rightly trusted them. Nothing looked again until the periodic sweep
+  placed a 5-share stop at 310.74, at 14:13:41.63.
+- **5 shares were unguarded for 42.0 s.**
+
+Frames, by the sha256 printed in the log (the log host is not reachable
+from this session, so they were not stored):
+- `f26-after-cancel` `07bba6c0…`;
+- `f26-all-orders` `064a8adc…`;
+- `f26-all-after-sweep` `f36cbe59…`.
+
+Filed as BACKLOG `F-37`.
+
+### Run [38749835035](https://github.com/johnathonfox/capybara-platform/actions/runs/38749835035): nothing sent
+
+The bid moved between the scenario's quote and core-api's check. The limit
+met the ask, and core-api refused it as marketable (422). Nothing reached
+the broker. `f26.sh` now quotes again after that refusal, waits 65 s for the
+sweep, and reports a lost race as one.
+
+### Run [38750008791](https://github.com/johnathonfox/capybara-platform/actions/runs/38750008791): the fix fired, and the order list lagged
+
+The first attempt filled in full and was closed. The second:
+
+| UTC | What happened |
+|---|---|
+| 14:17:29.455 | Bracket buy limit for 5 at 345.09 filled **2** at 345.07 |
+| 14:17:31.853 | Parent `canceled`; both legs `canceled` 1.6 ms later |
+| 14:17:31.918 | **The fill trigger, 65 ms later:** "a bracket entry ended part filled, so its legs may be gone; sweeping its instrument now" |
+| 14:17:32.785 | **Its sweep armed nothing.** It read dormant 5, pending fill 2: "no protective stop placed: the rest is a still-filling bracket entry's" |
+| 14:17:50.07 | The periodic sweep placed 2 at 310.58 |
+
+**Why the fill trigger's sweep armed nothing.** A pending fill exists only
+under a LIVE parent. So 0.9 s after the trade stream reported the cancel,
+the broker's `status=all` order list still showed the entry
+`partially_filled`, with its legs `held`. The sweep judges coverage from
+that list. The 2 shares were unguarded for 18.2 s: less than before, but
+only because the next periodic pass happened to be close.
+
+(The protection view read 3 s after the cancel was the cached one,
+`"stale":true`. It is not evidence either way.)
+
+### The second fix: wait for the list to agree with the stream
+
+- Before its sweep, the fill trigger now re-reads the symbol's order list
+  every 500 ms (`protect::await_list_catch_up`). It stops once the entry no
+  longer reads live (`plan::listed_live`), or after
+  `FILL_PROTECTION_LIST_CATCH_UP_MS` (default 5,000 ms).
+- If the bound runs out, the trigger sweeps anyway, counts
+  `protective_stop_list_lag_unresolved_total`, and the periodic pass checks
+  again.
+- The wait blocks the OMS consumer, which already waits up to 5 s for the
+  instrument lock on this path.
+
+**Tests:**
+- A unit for `listed_live`.
+- **`protect_sweep_it`:**
+  - `the_fill_trigger_waits_for_the_order_list_to_show_the_cancel`: the
+    stub lists the entry still filling, and a task flips it to cancelled
+    0.9 s later. The trigger arms 3. Without the wait it arms nothing, so
+    the test fails.
+  - `the_fill_trigger_stops_waiting_for_a_list_that_never_catches_up`:
+    bounded at 600 ms, nothing armed.
+- All 57 sweep ITs pass.
+
+### After the second fix
+
+To be added.

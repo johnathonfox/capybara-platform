@@ -211,6 +211,10 @@ pub fn describe_metrics() {
         "sweep rows judged unprotected only because a still-filling bracket/OTO entry's dormant stop leg no longer counts as protection (with it, the position would have read as covered; F-20), by instrument"
     );
     metrics::describe_counter!(
+        "protective_stop_list_lag_unresolved_total",
+        "fill-trigger sweeps run while the broker's order list still showed a bracket entry live that the trade stream had reported ended part filled, after waiting FILL_PROTECTION_LIST_CATCH_UP_MS (F-26)"
+    );
+    metrics::describe_counter!(
         "protective_stop_multileg_unpaired_total",
         "sweep reads holding a live bracket/OTO entry whose legs could not be paired by created_at, so its dormant legs were judged by the unpaired bound (F-20), by instrument"
     );
@@ -1453,6 +1457,58 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt, &market).await
 }
 
+/// How long the fill trigger waits for the broker's order list to show an
+/// entry the trade stream has already reported ended (`F-26`). On paper the
+/// list was still behind 0.9 s after the stream.
+const DEFAULT_LIST_CATCH_UP_MS: u64 = 5_000;
+
+/// Between two reads of the order list while it catches up.
+const LIST_CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `F-26`. Wait, within `FILL_PROTECTION_LIST_CATCH_UP_MS`, until the broker's
+/// order list stops showing `w` as live ([`plan::listed_live`]). The sweep
+/// judges coverage from that list; judged while the list still shows the
+/// entry filling, its filled shares are left to legs that are gone.
+///
+/// Never an error: an order missing from the page, a failed read or the
+/// bound running out only stops the wait. The sweep then judges what it
+/// reads, and the periodic pass checks again.
+async fn await_list_catch_up(deps: &ProtectDeps, w: &db::Wanted) {
+    let Ok(ctx) = instrument_ctx(deps, &w.instrument_id) else {
+        return;
+    };
+    let bound = std::time::Duration::from_millis(common::config::env_parse(
+        "FILL_PROTECTION_LIST_CATCH_UP_MS",
+        DEFAULT_LIST_CATCH_UP_MS,
+    ));
+    let started = tokio::time::Instant::now();
+    loop {
+        match deps.client.list_live_orders_for_symbol(&ctx.symbol).await {
+            Ok(page) if plan::listed_live(&page, &w.client_order_id) == Some(true) => {}
+            Ok(_) => return,
+            Err(err) => {
+                warn!(
+                    client_order_id = %w.client_order_id,
+                    error = %err,
+                    "order list read failed while waiting for it to show the entry ended; sweeping on what the sweep reads"
+                );
+                return;
+            }
+        }
+        if started.elapsed() >= bound {
+            warn!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "the broker's order list still shows an entry the stream reported ended; sweeping anyway, and the periodic pass checks again"
+            );
+            metrics::counter!("protective_stop_list_lag_unresolved_total").increment(1);
+            return;
+        }
+        tokio::time::sleep(LIST_CATCH_UP_POLL).await;
+    }
+}
+
 /// `F-26`. One sweep pass over `w`'s instrument, run by the fill trigger, and
 /// `w`'s own outcome from it. The same judgement as the periodic sweep
 /// ([`sweep_instrument`]): the broker's orders and position under the
@@ -1471,6 +1527,7 @@ async fn sweep_now(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
         filled_qty = %w.filled_qty,
         "a bracket entry ended part filled, so its legs may be gone; sweeping its instrument now"
     );
+    await_list_catch_up(deps, w).await;
     let (results, _uncovered) = sweep_instrument(deps, &group).await;
     let mut own = Protected::NotSettled;
     let mut decided = Vec::new();

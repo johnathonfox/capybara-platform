@@ -2041,6 +2041,90 @@ async fn a_dead_parent_s_activated_legs_still_hold() {
     assert_eq!(s.count("place:"), 0, "{:?}", s.log());
 }
 
+/// Rest the captured group as a bracket entry still filling 3 of 5 (legs
+/// `held`), its parent keyed `coid` as the ledger knows it.
+fn listed_still_filling(book: &Shared, coid: &str) {
+    captured_bracket(
+        book,
+        AAPL_GROUP,
+        "AAPL",
+        ("partially_filled", "5", "3"),
+        "held",
+        "held",
+        false,
+    );
+    let mut b = book.lock().unwrap();
+    let parent = b.orders.iter_mut().find(|o| o["side"] == "buy").unwrap();
+    parent["client_order_id"] = json!(coid);
+}
+
+/// `F-26`, the second paper run (38750008791): the trade stream reported the
+/// entry `canceled`, but the broker's order list still showed it
+/// `partially_filled` with its legs `held` 0.9 s later, and the fill
+/// trigger's sweep left the 3 shares to those legs. The trigger now waits
+/// for the list to show the entry ended, then arms the 3.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_waits_for_the_order_list_to_show_the_cancel() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "3", Status::Canceled).await;
+    listed_still_filling(&s.book, "capy-b");
+    position(&s.book, "AAPL", "3", "3");
+    let book = s.book.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        for o in book.lock().unwrap().orders.iter_mut() {
+            o["status"] = json!("canceled");
+        }
+    });
+
+    let out = protect::ensure_protected(&s.deps, "capy-b").await;
+
+    assert!(
+        matches!(out, protect::Protected::Placed(_)),
+        "{out:?} {:?}",
+        s.log()
+    );
+    assert_eq!(
+        placements(&s)
+            .iter()
+            .map(|p| p.2.as_str())
+            .collect::<Vec<_>>(),
+        vec!["3"],
+        "{:?}",
+        s.log()
+    );
+    assert!(
+        s.count("orders:") >= 3,
+        "it re-read the list: {:?}",
+        s.log()
+    );
+}
+
+/// The wait is bounded. A list that never catches up stops it at
+/// `FILL_PROTECTION_LIST_CATCH_UP_MS`; the sweep then judges what it reads
+/// (still filling: nothing armed), and the periodic pass checks again.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_stops_waiting_for_a_list_that_never_catches_up() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "3", Status::Canceled).await;
+    listed_still_filling(&s.book, "capy-b");
+    position(&s.book, "AAPL", "3", "3");
+    std::env::set_var("FILL_PROTECTION_LIST_CATCH_UP_MS", "600");
+
+    let started = std::time::Instant::now();
+    let out = protect::ensure_protected(&s.deps, "capy-b").await;
+    let took = started.elapsed();
+    std::env::remove_var("FILL_PROTECTION_LIST_CATCH_UP_MS");
+
+    assert!(took < Duration::from_secs(3), "bounded: {took:?}");
+    assert!(!matches!(out, protect::Protected::Placed(_)), "{out:?}");
+    assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+}
+
 /// A bracket entry that FILLED: its legs are active, so the fill trigger
 /// still leaves it alone, without a single broker call.
 #[tokio::test]

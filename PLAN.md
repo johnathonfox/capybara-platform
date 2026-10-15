@@ -1626,8 +1626,20 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       parent are dormant (never activated); legs past `held` still guard.
       Goldens on the captured frames, units, the proptest's model, four
       `protect_sweep_it` cases; three mutations caught.
-- [ ] Paper, after the deploy: the same scenario's stop placed within about a
-      second of the cancel (`protected` at the 3 s read).
+- [x] Paper on `b8fb731` (run 38750008791): the fill trigger fired 65 ms after
+      the cancel, but the broker's order list still showed the entry filling
+      0.9 s later, so its sweep armed nothing; the periodic pass armed the 2
+      shares 18.2 s after the cancel.
+- [x] The fill trigger waits, within `FILL_PROTECTION_LIST_CATCH_UP_MS` (5 s),
+      for the order list to show the entry ended (`await_list_catch_up`,
+      `plan::listed_live`). Two `protect_sweep_it` cases; the mutation is
+      caught.
+- [ ] Paper, after that deploy: the stop placed within a few seconds of the
+      cancel.
+- [ ] `F-37` (found by the paper runs): a cancel that loses the race to the
+      entry's last fill leaves a complete position whose legs Alpaca then
+      cancels; 42 s unguarded on paper. Proposed: sweep on a leg's own
+      `canceled` event. Operator's call.
 - [ ] Decide the remaining `F-26` window (a resting part-filled limit
       bracket's filled shares, the operator's or the service token's):
       a stop for the filled part, an automatic cancel of the remainder, or

@@ -256,6 +256,30 @@ pub fn attached_entry_ended_part_filled(status: Status, filled_qty: Decimal) -> 
     should_protect(status, filled_qty) && status != Status::Filled
 }
 
+/// `F-26`. How the broker's order list shows the order `client_order_id`:
+/// `Some(true)` live, `Some(false)` ended, `None` not on the page.
+///
+/// The list lags the broker's own trade stream. On paper (2026-10-15, run
+/// 38750008791) it still showed a bracket entry `partially_filled`, legs
+/// `held`, 0.9 s after the stream had reported it `canceled`. A sweep judged
+/// on that read leaves the filled shares to legs that are already gone.
+pub fn listed_live(
+    page: &[Box<serde_json::value::RawValue>],
+    client_order_id: &str,
+) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        #[serde(default)]
+        client_order_id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+    }
+    page.iter()
+        .filter_map(|raw| serde_json::from_str::<Listed>(raw.get()).ok())
+        .find(|o| o.client_order_id.as_deref() == Some(client_order_id))
+        .map(|o| crate::submit::alpaca::is_live_order_status(o.status.as_deref()))
+}
+
 /// Whether the broker itself currently guards this position.
 ///
 /// This is the predicate `F-7` turned on. The sweep used to ask our OWN
@@ -2900,6 +2924,27 @@ mod tests {
         ));
         assert_eq!(coverage(&orders, "buy"), Some(Coverage::default()));
         assert_eq!(armable_qty(&orders, d("3"), "buy"), d("3"));
+    }
+
+    /// `F-26`: where the broker's list shows an order, by client order id.
+    #[test]
+    fn listed_live_reads_the_order_s_listed_status() {
+        let [p, tp, sl] = captured_group(TQQQ);
+        let coid = p["client_order_id"].as_str().unwrap().to_string();
+        let page_with = |status: &str| {
+            page(&[
+                rekey(p.clone(), status, "5", "3"),
+                rekey(tp.clone(), "held", "5", "0"),
+                rekey(sl.clone(), "held", "5", "0"),
+            ])
+        };
+        assert_eq!(
+            listed_live(&page_with("partially_filled"), &coid),
+            Some(true)
+        );
+        assert_eq!(listed_live(&page_with("canceled"), &coid), Some(false));
+        assert_eq!(listed_live(&page_with("expired"), &coid), Some(false));
+        assert_eq!(listed_live(&page_with("canceled"), "capy-elsewhere"), None);
     }
 
     /// `F-26`'s fill-trigger rule: an ATTACHED entry the trigger must look at
