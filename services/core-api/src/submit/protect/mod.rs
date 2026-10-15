@@ -228,7 +228,20 @@ pub fn describe_metrics() {
 pub async fn ensure_protected(deps: &ProtectDeps, client_order_id: &str) -> Protected {
     match db::wanted(&deps.pool, client_order_id).await {
         Ok(Some(w)) => protect_filled(deps, &w).await,
-        Ok(None) => Protected::NotSettled,
+        // `F-37`. Not an entry that wants protection, but it may have been
+        // guarding one (a bracket leg). Spawned, not awaited like the fill
+        // trigger: it is only an earlier look than the periodic sweep, which
+        // stays the backstop if this task is lost on shutdown, and awaited
+        // it would let a burst of cancels (a panic flatten) stall the OMS
+        // behind up to `FILL_PROTECTION_LIST_CATCH_UP_MS` each.
+        Ok(None) => {
+            let deps = deps.clone();
+            let order_id = client_order_id.to_string();
+            tokio::spawn(async move {
+                protect_after_order_ended(&deps, &order_id).await;
+            });
+            Protected::NotSettled
+        }
         Err(err) => {
             // A read failure is not evidence the entry is fine, so it is a
             // failure rather than a quiet "nothing to do" -- the sweep retries.
@@ -1370,7 +1383,7 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // did survive still count and nothing is doubled.
     if w.shape == ProtectionShape::Attached {
         if plan::attached_entry_ended_part_filled(status, w.filled_qty) {
-            return sweep_now(deps, w).await;
+            return sweep_for_part_filled_entry(deps, w).await;
         }
         return Protected::NotSettled;
     }
@@ -1458,7 +1471,7 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
 }
 
 /// How long the fill trigger waits for the broker's order list to show an
-/// entry the trade stream has already reported ended (`F-26`). On paper the
+/// order the trade stream has already reported ended (`F-26`). On paper the
 /// list was still behind 0.9 s after the stream.
 const DEFAULT_LIST_CATCH_UP_MS: u64 = 5_000;
 
@@ -1466,15 +1479,15 @@ const DEFAULT_LIST_CATCH_UP_MS: u64 = 5_000;
 const LIST_CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `F-26`. Wait, within `FILL_PROTECTION_LIST_CATCH_UP_MS`, until the broker's
-/// order list stops showing `w` as live ([`plan::listed_live`]). The sweep
+/// order list stops showing `ended` as live ([`plan::listed_live`]). The sweep
 /// judges coverage from that list; judged while the list still shows the
-/// entry filling, its filled shares are left to legs that are gone.
+/// order working, a position is left to legs that are gone.
 ///
 /// Never an error: an order missing from the page, a failed read or the
 /// bound running out only stops the wait. The sweep then judges what it
 /// reads, and the periodic pass checks again.
-async fn await_list_catch_up(deps: &ProtectDeps, w: &db::Wanted) {
-    let Ok(ctx) = instrument_ctx(deps, &w.instrument_id) else {
+async fn await_list_catch_up(deps: &ProtectDeps, instrument_id: &str, ended: &str) {
+    let Ok(ctx) = instrument_ctx(deps, instrument_id) else {
         return;
     };
     let bound = std::time::Duration::from_millis(common::config::env_parse(
@@ -1484,23 +1497,23 @@ async fn await_list_catch_up(deps: &ProtectDeps, w: &db::Wanted) {
     let started = tokio::time::Instant::now();
     loop {
         match deps.client.list_live_orders_for_symbol(&ctx.symbol).await {
-            Ok(page) if plan::listed_live(&page, &w.client_order_id) == Some(true) => {}
+            Ok(page) if plan::listed_live(&page, ended) == Some(true) => {}
             Ok(_) => return,
             Err(err) => {
                 warn!(
-                    client_order_id = %w.client_order_id,
+                    client_order_id = %ended,
                     error = %err,
-                    "order list read failed while waiting for it to show the entry ended; sweeping on what the sweep reads"
+                    "order list read failed while waiting for it to show the order ended; sweeping on what the sweep reads"
                 );
                 return;
             }
         }
         if started.elapsed() >= bound {
             warn!(
-                client_order_id = %w.client_order_id,
-                instrument_id = %w.instrument_id,
+                client_order_id = %ended,
+                instrument_id = %instrument_id,
                 waited_ms = started.elapsed().as_millis() as u64,
-                "the broker's order list still shows an entry the stream reported ended; sweeping anyway, and the periodic pass checks again"
+                "the broker's order list still shows an order the stream reported ended; sweeping anyway, and the periodic pass checks again"
             );
             metrics::counter!("protective_stop_list_lag_unresolved_total").increment(1);
             return;
@@ -1509,44 +1522,103 @@ async fn await_list_catch_up(deps: &ProtectDeps, w: &db::Wanted) {
     }
 }
 
-/// `F-26`. One sweep pass over `w`'s instrument, run by the fill trigger, and
-/// `w`'s own outcome from it. The same judgement as the periodic sweep
-/// ([`sweep_instrument`]): the broker's orders and position under the
-/// instrument lock, every row on the instrument judged together. A busy lock
-/// or a failed read leaves `w` to the next periodic pass, as there.
-async fn sweep_now(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
-    let group =
-        match db::sweep_group(&deps.pool, &w.instrument_id, db::SWEEP_ROWS_PER_INSTRUMENT).await {
-            Ok(Some(group)) => group,
-            Ok(None) => return Protected::NotSettled,
-            Err(err) => return fail(w, format!("sweep read failed: {err}")),
-        };
+/// One sweep pass over `instrument_id`, run now by the fill trigger once the
+/// order list shows `ended` ended, and each row's outcome. The same judgement
+/// as the periodic sweep ([`sweep_instrument`]): the broker's orders and
+/// position under the instrument lock, every row on the instrument judged
+/// together. A busy lock or a failed read leaves the rows to the next
+/// periodic pass, as there. `Ok(None)`: nothing on it wants protection.
+async fn sweep_now(
+    deps: &ProtectDeps,
+    instrument_id: &str,
+    ended: &str,
+) -> Result<Option<Vec<(String, Protected)>>, sqlx::Error> {
+    let Some(group) =
+        db::sweep_group(&deps.pool, instrument_id, db::SWEEP_ROWS_PER_INSTRUMENT).await?
+    else {
+        return Ok(None);
+    };
+    await_list_catch_up(deps, instrument_id, ended).await;
+    let (results, _uncovered) = sweep_instrument(deps, &group).await;
+    let mut outcomes = Vec::with_capacity(results.len());
+    let mut decided = Vec::new();
+    for (row, (outcome, done)) in group.rows.iter().zip(results) {
+        if done {
+            decided.push(row.clone());
+        }
+        outcomes.push((row.client_order_id.clone(), outcome));
+    }
+    if let Err(err) = db::mark_swept(&deps.pool, &decided).await {
+        warn!(
+            instrument_id = %instrument_id,
+            error = %err,
+            "could not record the sweep rotation; this instrument may lead the next pass again"
+        );
+    }
+    Ok(Some(outcomes))
+}
+
+/// `F-26`: an ATTACHED entry that ended part filled. Its own outcome from
+/// [`sweep_now`].
+async fn sweep_for_part_filled_entry(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     info!(
         client_order_id = %w.client_order_id,
         instrument_id = %w.instrument_id,
         filled_qty = %w.filled_qty,
         "a bracket entry ended part filled, so its legs may be gone; sweeping its instrument now"
     );
-    await_list_catch_up(deps, w).await;
-    let (results, _uncovered) = sweep_instrument(deps, &group).await;
-    let mut own = Protected::NotSettled;
-    let mut decided = Vec::new();
-    for (row, (outcome, done)) in group.rows.iter().zip(results) {
-        if done {
-            decided.push(row.clone());
+    match sweep_now(deps, &w.instrument_id, &w.client_order_id).await {
+        Ok(Some(outcomes)) => outcomes
+            .into_iter()
+            .find(|(id, _)| *id == w.client_order_id)
+            .map_or(Protected::NotSettled, |(_, outcome)| outcome),
+        Ok(None) => Protected::NotSettled,
+        Err(err) => fail(w, format!("sweep read failed: {err}")),
+    }
+}
+
+/// `F-37`. An order with no protection row of its own ended: cancelled or
+/// expired. A bracket's legs are such orders (the broker mints their ids), and
+/// a cancel that loses the race to its entry's last fill lets the entry
+/// complete and then takes the legs (paper, 2026-10-15: 1.1 s after the
+/// fill, three times in five). The entry's own fill trigger had already
+/// trusted them. So when such an order ends on an instrument where something
+/// wants protection, sweep it now rather than on the next pass.
+///
+/// Placing nothing it would not: the sweep reads the broker, and a position
+/// still guarded reads covered. The outcome is the first placement among the
+/// instrument's rows, else `NotSettled`.
+async fn protect_after_order_ended(deps: &ProtectDeps, order_id: &str) -> Protected {
+    let (instrument_id, status) = match db::order_brief(&deps.pool, order_id).await {
+        Ok(Some(brief)) => brief,
+        Ok(None) => return Protected::NotSettled,
+        Err(err) => {
+            warn!(client_order_id = %order_id, error = %err, "order lookup failed after it ended; the sweep checks its instrument on its next pass");
+            return Protected::NotSettled;
         }
-        if row.client_order_id == w.client_order_id {
-            own = outcome;
+    };
+    let status = Status::try_from(i32::from(status)).unwrap_or(Status::Unspecified);
+    if !plan::ended_unfilled(status) {
+        return Protected::NotSettled;
+    }
+    info!(
+        client_order_id = %order_id,
+        instrument_id = %instrument_id,
+        status = ?status,
+        "an order ended on an instrument that may want protection; sweeping it now"
+    );
+    match sweep_now(deps, &instrument_id, order_id).await {
+        Ok(Some(outcomes)) => outcomes
+            .into_iter()
+            .map(|(_, outcome)| outcome)
+            .find(|o| matches!(o, Protected::Placed(_)))
+            .unwrap_or(Protected::NotSettled),
+        Ok(None) => Protected::NotSettled,
+        Err(err) => {
+            warn!(instrument_id = %instrument_id, error = %err, "sweep read failed after an order ended; the periodic pass checks again");
+            Protected::NotSettled
         }
     }
-    if let Err(err) = db::mark_swept(&deps.pool, &decided).await {
-        warn!(
-            instrument_id = %w.instrument_id,
-            error = %err,
-            "could not record the sweep rotation; this instrument may lead the next pass again"
-        );
-    }
-    own
 }
 
 /// The broker holds nothing to protect: the position closed between the fill

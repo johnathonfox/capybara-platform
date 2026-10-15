@@ -2125,6 +2125,130 @@ async fn the_fill_trigger_stops_waiting_for_a_list_that_never_catches_up() {
     assert_eq!(s.count("place:"), 0, "{:?}", s.log());
 }
 
+// --------------- F-37: a bracket leg that ended after its entry filled --
+
+/// The OMS row of a bracket leg: an EXTERNAL order (the broker minted its
+/// id), sell side, on AAPL.
+async fn external_leg(pool: &sqlx::PgPool, coid: &str, status: Status) {
+    sqlx::query(
+        "INSERT INTO oms_orders
+           (order_id, broker_order_id, instrument_id, side, status, origin,
+            qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns, updated_at)
+         VALUES ($1, $1, 'AAPL.US', 2, $2, $3, 5, 0, NULL, NULL, '', 1, now())",
+    )
+    .bind(coid)
+    .bind(status as i16)
+    .bind(contracts::proto::orders::Origin::External as i16)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Key the captured group's stop leg as `coid`.
+fn key_stop_leg(book: &Shared, coid: &str) {
+    let mut b = book.lock().unwrap();
+    let leg = b.orders.iter_mut().find(|o| o["type"] == "stop").unwrap();
+    leg["client_order_id"] = json!(coid);
+}
+
+/// `F-37`, three paper runs of five on 2026-10-15: a cancel lost the race to
+/// the entry's last fill. The entry FILLED (its fill trigger rightly trusted
+/// the legs), then Alpaca cancelled both legs 1.1 s later, and the position
+/// waited up to 58.5 s for the periodic pass. Now the stop leg's own
+/// `canceled` event sweeps the instrument at once. Here the order list also
+/// lags (the leg still `held` for 0.6 s), and the sweep waits for it.
+#[tokio::test]
+#[ignore]
+async fn a_leg_cancelled_after_its_entry_filled_is_swept_at_once() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "5", Status::Filled).await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("filled", "5", "5"),
+        "canceled",
+        "held",
+        false,
+    );
+    key_stop_leg(&s.book, "leg-sl");
+    external_leg(&pool, "leg-sl", Status::Canceled).await;
+    position(&s.book, "AAPL", "5", "5");
+    let book = s.book.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut b = book.lock().unwrap();
+        let leg = b
+            .orders
+            .iter_mut()
+            .find(|o| o["client_order_id"] == "leg-sl")
+            .unwrap();
+        leg["status"] = json!("canceled");
+    });
+
+    // The leg's sweep runs in a task of its own (the OMS consumer does not
+    // wait on it): wait for its placement.
+    protect::ensure_protected(&s.deps, "leg-sl").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while s.count("place:") == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        placements(&s),
+        vec![(
+            "capy-b-prot-0".to_string(),
+            "sell".to_string(),
+            "5".to_string(),
+            "311.71".to_string()
+        )],
+        "{:?}",
+        s.log()
+    );
+}
+
+/// The controls. An order that ends on an instrument still guarded (the
+/// filled bracket's take-profit `new` beside its `held` stop) arms nothing;
+/// an order that has not ended, or one the OMS has never seen, costs no
+/// broker call at all.
+#[tokio::test]
+#[ignore]
+async fn an_order_ending_beside_a_guarded_position_arms_nothing() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "5", Status::Filled).await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("filled", "5", "5"),
+        "new",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "5", "0");
+    external_leg(&pool, "ext-1", Status::Canceled).await;
+
+    // Each sweep runs in a task of its own: give it time to finish.
+    let settle = || tokio::time::sleep(Duration::from_millis(1500));
+    protect::ensure_protected(&s.deps, "ext-1").await;
+    settle().await;
+    assert!(
+        s.count("orders:") > 0,
+        "the instrument was swept: {:?}",
+        s.log()
+    );
+    assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+
+    s.book.lock().unwrap().log.clear();
+    external_leg(&pool, "ext-2", Status::Accepted).await;
+    protect::ensure_protected(&s.deps, "ext-2").await;
+    protect::ensure_protected(&s.deps, "never-seen").await;
+    settle().await;
+    assert!(s.log().is_empty(), "no broker call: {:?}", s.log());
+}
+
 /// A bracket entry that FILLED: its legs are active, so the fill trigger
 /// still leaves it alone, without a single broker call.
 #[tokio::test]

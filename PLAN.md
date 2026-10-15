@@ -1634,12 +1634,15 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       for the order list to show the entry ended (`await_list_catch_up`,
       `plan::listed_live`). Two `protect_sweep_it` cases; the mutation is
       caught.
+- [x] `F-37` (found by the paper runs; 3 of 5 cancelled partials): a cancel
+      that loses the race to the entry's last fill leaves a complete position
+      whose legs Alpaca cancels 0.19-1.1 s later (unguarded 42.0, 18.4, 58.5
+      s). An order with no protection row that ends cancelled or expired now
+      sweeps its instrument at once, in a task of its own
+      (`protect_after_order_ended`). Two `protect_sweep_it` cases; mutations
+      caught.
 - [ ] Paper, after that deploy: the stop placed within a few seconds of the
-      cancel.
-- [ ] `F-37` (found by the paper runs): a cancel that loses the race to the
-      entry's last fill leaves a complete position whose legs Alpaca then
-      cancels; 42 s unguarded on paper. Proposed: sweep on a leg's own
-      `canceled` event. Operator's call.
+      cancel, whichever way the race goes.
 - [ ] Decide the remaining `F-26` window (a resting part-filled limit
       bracket's filled shares, the operator's or the service token's):
       a stop for the filled part, an automatic cancel of the remainder, or

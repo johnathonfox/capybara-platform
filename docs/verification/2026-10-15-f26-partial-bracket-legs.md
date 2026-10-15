@@ -218,6 +218,48 @@ only because the next periodic pass happened to be close.
     bounded at 600 ms, nothing armed.
 - All 57 sweep ITs pass.
 
-### After the second fix
+### After the second fix (`9951d05`, deployed 14:36:16Z): two more lost races
+
+Both runs caught a partial fill, and both cancels lost the race to the
+entry's last fill. So neither reached the part-filled path.
+
+| Run | Partial | Entry complete | Legs cancelled by Alpaca | Periodic sweep's stop | Unguarded |
+|---|---|---|---|---|---|
+| [38752948265](https://github.com/johnathonfox/capybara-platform/actions/runs/38752948265) | 2 of 5, 14:38:20.057 | 14:38:21.293 | 14:38:21.481 / .486 | 14:38:39.88, 5 at 310.20 | 18.4 s |
+| [38753556708](https://github.com/johnathonfox/capybara-platform/actions/runs/38753556708) | (attempt 4) | 14:42:51.814 | 14:42:52.935 / .938 | 14:43:51.41, 5 at 310.32 | 58.5 s |
+
+**What the day's five cancelled partials show:**
+- The cancel won twice (runs 38744285239 and 38750008791).
+- It lost three times (38749340707, and the two above). Each time the
+  entry completed, and Alpaca then cancelled its legs 0.19 to 1.1 s later.
+- So `F-37` is not a corner case. It is the commoner outcome of the very
+  act `F-26` is about.
+
+### The third fix: an ended leg sweeps its instrument (`F-37`)
+
+- **What starts it.** Every OMS transition calls `protect::ensure_protected`.
+  A bracket leg has no protection row (the broker mints its id), so the call
+  used to stop there. Now, when such an order has ended without filling
+  (`plan::ended_unfilled`: cancelled or expired), its instrument is swept at
+  once (`protect_after_order_ended`, `db::order_brief`).
+- **The same sweep as `F-26`'s.** It waits for the order list to show the
+  order ended, then judges with the broker read, so a position still
+  guarded reads covered.
+- **Spawned, not awaited.** It is only an earlier look than the periodic
+  sweep, which stays the backstop. Awaited inline, a burst of cancels (a
+  panic flatten) could stall the OMS consumer behind the list wait.
+
+**Tests (`protect_sweep_it`):**
+- `a_leg_cancelled_after_its_entry_filled_is_swept_at_once`: the entry
+  filled 5/5, its stop leg cancelled, and the list lags 0.6 s; it arms 5 at
+  311.71.
+- `an_order_ending_beside_a_guarded_position_arms_nothing`: a cancel beside
+  a guarded position sweeps but places nothing. A working order, and one
+  the OMS has not seen, cost no broker call.
+
+Both fail without the new branch. Letting a working order through fails
+the control. All 59 pass.
+
+### After the third fix
 
 To be added.

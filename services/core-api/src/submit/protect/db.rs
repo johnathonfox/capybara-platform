@@ -225,6 +225,20 @@ pub async fn sweep_group(
     Ok(groups.into_iter().find(|g| !g.rows.is_empty()))
 }
 
+/// `F-37`. The instrument and status the OMS projection holds for `order_id`,
+/// any origin: a bracket leg the broker minted is an EXTERNAL row. `None`
+/// when the OMS has not seen it.
+pub async fn order_brief(
+    pool: &PgPool,
+    order_id: &str,
+) -> Result<Option<(String, i16)>, sqlx::Error> {
+    let row = sqlx::query("SELECT instrument_id, status FROM oms_orders WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| (r.get("instrument_id"), r.get("status"))))
+}
+
 /// Each of `instruments`' windows of rows (see [`sweep_page`]), in that order.
 async fn groups_for(
     pool: &PgPool,

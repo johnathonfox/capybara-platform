@@ -256,6 +256,13 @@ pub fn attached_entry_ended_part_filled(status: Status, filled_qty: Decimal) -> 
     should_protect(status, filled_qty) && status != Status::Filled
 }
 
+/// `F-37`. Whether an order with no protection row of its own ended without
+/// filling: cancelled or expired. Such an order may have been guarding a
+/// position (a bracket's leg), so the fill trigger sweeps its instrument.
+pub fn ended_unfilled(status: Status) -> bool {
+    matches!(status, Status::Canceled | Status::Expired)
+}
+
 /// `F-26`. How the broker's order list shows the order `client_order_id`:
 /// `Some(true)` live, `Some(false)` ended, `None` not on the page.
 ///
@@ -2924,6 +2931,23 @@ mod tests {
         ));
         assert_eq!(coverage(&orders, "buy"), Some(Coverage::default()));
         assert_eq!(armable_qty(&orders, d("3"), "buy"), d("3"));
+    }
+
+    /// `F-37`: which ended orders send the fill trigger to sweep their
+    /// instrument.
+    #[test]
+    fn only_a_cancelled_or_expired_order_sends_the_trigger_to_sweep() {
+        assert!(ended_unfilled(Status::Canceled));
+        assert!(ended_unfilled(Status::Expired));
+        for s in [
+            Status::Filled,
+            Status::Rejected,
+            Status::Accepted,
+            Status::PartiallyFilled,
+            Status::New,
+        ] {
+            assert!(!ended_unfilled(s), "{s:?}");
+        }
     }
 
     /// `F-26`: where the broker's list shows an order, by client order id.
