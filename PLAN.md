@@ -938,8 +938,14 @@ narrower sweeps.
       (`docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`).
 - [ ] The operator confirms that the "Risk checks degraded" banner is gone
       and that the gap strip counts 5 of 5.
-- [ ] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
-      resume about a day.
+- [x] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
+      resume about a day. **Done:** the four weeknight runs through
+      2026-10-14 all succeeded (the 10-09 run left the job history as the
+      fourth success, and no failed run is kept). The newest,
+      `gap-stats-29867080`, resumed from a day before its newest
+      backfill-written minute, ran 11 s and wrote all 5 equities (752
+      sessions, 751 gaps each)
+      (`docs/verification/2026-10-14-f25-live-sip-bars.md`).
 
 ### Realized P&L per version, gap #34 (S14, 2026-10-09)
 
@@ -1536,13 +1542,25 @@ moves to SIP.
       feeds panel calls a retired tape "not armed", not "stalled"; golden
       bars regenerated from the unchanged capture.
 - [x] `ALPACA_DATA_FEED=sip` in the devbox overlay.
-- [ ] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream.
+- [x] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream
+      (every devbox deploy since `7709032`, 2026-10-14; e.g. run
+      38653410912: SIP authenticated and subscribed, 1,442 trades).
 - [x] `backfill` compares each SIP page, read-only, with the live bars
       stored for those minutes and logs the tally (`compare::Tally`), so the
       nightly gap-stats run reports how far live bars are from Alpaca's.
 - [ ] Paper host: live SIP bars compared with Alpaca's REST bars for the
       same minutes (the gap-stats run after the deploy); record in
-      `docs/verification/`.
+      `docs/verification/`. **First night, 2026-10-14: not equal.** 2,000 of
+      2,158 minutes exact, `live_only` 0, and every differing minute logged
+      short of prints, never long: BACKLOG `F-36`
+      (`docs/verification/2026-10-14-f25-live-sip-bars.md`).
+- [x] The comparison classes each differing minute (short, long, price
+      only, mixed; md_trades holding more volume prints than the live bar
+      folded, as many, or fewer) and lists them by time, so a night's log
+      says why bars are apart (2026-10-15; Postgres test and mutation
+      checks; `-p backfill` joins CI's Postgres-gated step).
+- [ ] The 2026-10-15 run's classes for the 14th's and 15th's minutes, then
+      `F-36`'s fix.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 

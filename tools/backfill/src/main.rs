@@ -440,6 +440,38 @@ async fn live_bars(
         .collect())
 }
 
+/// For one differing minute ([`compare::Tally::attribute`]): the volume
+/// prints md_trades holds for it, counted as a stored bar counts them
+/// (consolidator `corrections.rs`: a delivered print, not a correction's
+/// replacement, that may add volume; a NULL flag is a row from before
+/// migration 0005 and counts), and how many the live bar folded when it was
+/// emitted. Bounded on `ts_event` to the minute, so TimescaleDB opens one
+/// chunk.
+const Q_STORED_PRINTS: &str = "SELECT \
+       (SELECT count(*) FROM md_trades \
+         WHERE instrument_id = $1 AND source = $2 AND ts_event >= $3 AND ts_event < $4 \
+           AND replaces_seq IS NULL AND COALESCE(bar_volume, TRUE)), \
+       (SELECT COALESCE(emitted_trade_count, trade_count) FROM md_bars_1m \
+         WHERE instrument_id = $1 AND span = $5 AND source = $2 AND ts_open = $3)";
+
+async fn stored_prints(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    ts_open_ns: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    let open = chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(ts_open_ns);
+    let (stored, folded): (i64, Option<i64>) = sqlx::query_as(Q_STORED_PRINTS)
+        .bind(instrument_id)
+        .bind(source)
+        .bind(open)
+        .bind(open + chrono::Duration::minutes(1))
+        .bind(SPAN_1M)
+        .fetch_one(pool)
+        .await?;
+    Ok((stored, folded.unwrap_or(0)))
+}
+
 /// Take [`RUN_LOCK_KEY`] on a connection detached from the pool (so holding
 /// it never starves the inserts), waiting while another run holds it. The
 /// lock goes when that connection closes: dropped at the end of main, or the
@@ -516,7 +548,12 @@ async fn backfill_one(
                 let live = live_bars(pool, instrument_id, feed.source, &page.bars)
                     .await
                     .with_context(|| format!("reading live bars of {instrument_id}"))?;
-                tally.add(&page.bars, &live);
+                for minute in tally.add(&page.bars, &live) {
+                    let (stored, folded) = stored_prints(pool, instrument_id, feed.source, minute)
+                        .await
+                        .with_context(|| format!("reading stored prints of {instrument_id}"))?;
+                    tally.attribute(stored, folded);
+                }
             }
             written += insert_bars(pool, instrument_id, feed.source, &page.bars).await?;
         } else {
@@ -547,6 +584,14 @@ async fn backfill_one(
             differed = tally.differed,
             rest_only = tally.rest_only,
             live_only = tally.live_only,
+            short = tally.short,
+            long = tally.long,
+            price_only = tally.price_only,
+            mixed = tally.mixed,
+            stored_beyond_bar = tally.stored_beyond_bar,
+            stored_as_bar = tally.stored_as_bar,
+            stored_below_bar = tally.stored_below_bar,
+            minutes = ?tally.minutes_utc(),
             examples = ?tally.examples,
             "backfill: live bars vs Alpaca REST bars (F-25)"
         );
@@ -703,30 +748,108 @@ mod tests {
         assert!(cli.crypto && !cli.equities);
     }
 
+    /// A pool on `TIMESCALE_TEST_URL` with the consolidator's own migrations
+    /// applied: the schema this tool writes into. The real migrations, never
+    /// a minimal stand-in: CI runs these tests beside the consolidator's in
+    /// one database, and a stand-in table made first would make its
+    /// migrations fail.
+    async fn migrated_pool() -> sqlx::PgPool {
+        let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        sqlx::migrate!("../../services/consolidator/migrations")
+            .run(&pool)
+            .await
+            .expect("consolidator migrations");
+        pool
+    }
+
+    /// The per-minute attribution query (`F-25`) against a real database:
+    /// md_trades counted as a stored bar counts them, inside the minute only,
+    /// against the live bar's emitted count.
+    #[tokio::test]
+    #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
+    async fn stored_prints_counts_a_minute_as_a_bar_counts_it() {
+        let pool = migrated_pool().await;
+        let id = format!("ZZSTORED{}.US", std::process::id());
+        let minute = at("2026-10-14T16:32:00Z");
+        let ns = |t: DateTime<Utc>| t.timestamp_nanos_opt().unwrap();
+        // (offset s, seq, source, replaces_seq, amended_kind, bar_volume)
+        type Print = (i64, i64, i16, Option<i64>, Option<i16>, Option<bool>);
+        let prints: [Print; 9] = [
+            (1, 1, SOURCE_ALPACA_SIP, None, None, Some(true)),
+            (2, 2, SOURCE_ALPACA_SIP, None, None, Some(true)),
+            (59, 3, SOURCE_ALPACA_SIP, None, None, Some(true)),
+            // Amended later: still a print the bar was made of.
+            (3, 4, SOURCE_ALPACA_SIP, None, Some(2), Some(true)),
+            // Stored before migration 0005: counts.
+            (4, 5, SOURCE_ALPACA_SIP, None, None, None),
+            // Adds no volume (an official close, say): not counted.
+            (5, 6, SOURCE_ALPACA_SIP, None, None, Some(false)),
+            // A correction's replacement: not delivered.
+            (6, 7, SOURCE_ALPACA_SIP, Some(4), None, Some(true)),
+            // The next minute, and another source: not this minute's.
+            (60, 8, SOURCE_ALPACA_SIP, None, None, Some(true)),
+            (7, 9, 9, None, None, Some(true)),
+        ];
+        for (secs, seq, source, replaces, amended, bar_volume) in prints {
+            let ts = minute + chrono::Duration::seconds(secs);
+            sqlx::query(
+                "INSERT INTO md_trades (ts_event, instrument_id, source, ts_event_ns, \
+                 ts_recv_ns, price, size, seq, replaces_seq, amended_kind, bar_volume) \
+                 VALUES ($1, $2, $3, $4, $4, 1, 1, $5, $6, $7, $8)",
+            )
+            .bind(ts)
+            .bind(&id)
+            .bind(source)
+            .bind(ns(ts))
+            .bind(rust_decimal::Decimal::from(seq))
+            .bind(replaces.map(rust_decimal::Decimal::from))
+            .bind(amended)
+            .bind(bar_volume)
+            .execute(&pool)
+            .await
+            .expect("insert print");
+        }
+        // The live bar folded three of them before it closed.
+        sqlx::query(
+            "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
+             open, high, low, close, volume, trade_count, emitted_trade_count) \
+             VALUES ($1, $2, '1m', $3, $4, 1, 1, 1, 1, 3, 3, 3)",
+        )
+        .bind(minute)
+        .bind(&id)
+        .bind(SOURCE_ALPACA_SIP)
+        .bind(ns(minute))
+        .execute(&pool)
+        .await
+        .expect("insert bar");
+
+        let got = stored_prints(&pool, &id, SOURCE_ALPACA_SIP, ns(minute)).await;
+        assert_eq!(got.unwrap(), (5, 3));
+        // A minute with nothing stored reads as zero on both sides.
+        let empty = stored_prints(
+            &pool,
+            &id,
+            SOURCE_ALPACA_SIP,
+            ns(at("2026-10-14T18:00:00Z")),
+        );
+        assert_eq!(empty.await.unwrap(), (0, 0));
+
+        for table in ["md_trades", "md_bars_1m"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
     /// The resume query and the run lock against a real database. The range
     /// is the asked source's only, bounded by the window on both sides.
-    /// Creates a minimal `md_bars_1m` when the database has none (a migrated
-    /// one keeps its own).
     #[tokio::test]
     #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
     async fn stored_range_reads_only_its_own_source_inside_the_window() {
-        let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
-        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS md_bars_1m (ts_open timestamptz NOT NULL, \
-             instrument_id text NOT NULL, span text NOT NULL, source smallint NOT NULL, \
-             ts_open_ns bigint NOT NULL, open numeric NOT NULL, high numeric NOT NULL, \
-             low numeric NOT NULL, close numeric NOT NULL, volume numeric NOT NULL, \
-             trade_count bigint NOT NULL, emitted_trade_count bigint, \
-             UNIQUE (ts_open, instrument_id, span, source))",
-        )
-        .execute(&pool)
-        .await
-        .expect("create");
-        sqlx::query("ALTER TABLE md_bars_1m ADD COLUMN IF NOT EXISTS emitted_trade_count bigint")
-            .execute(&pool)
-            .await
-            .expect("alter");
+        let pool = migrated_pool().await;
         let id = format!("ZZRESUME{}.US", std::process::id());
         let row = |ts: &str| bars::BarRow {
             ts_open_ns: at(ts).timestamp_nanos_opt().unwrap(),
