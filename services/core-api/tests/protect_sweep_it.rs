@@ -1892,6 +1892,180 @@ async fn the_manual_reduce_partial_arms_only_what_the_leg_will_not_cover() {
     }
 }
 
+// ------------------------- F-26: a bracket entry that ended part filled --
+
+/// An equity bracket BUY entry for `qty` AAPL (stop leg at 311.71, as on
+/// paper 2026-10-15), recorded ATTACHED, that reached `status` with `filled`
+/// shares filled.
+async fn bracket_entry(pool: &sqlx::PgPool, coid: &str, qty: &str, filled: &str, status: Status) {
+    let req = OrderRequest {
+        instrument_id: "AAPL.US".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        limit_price: Some("346.34".into()),
+        order_class: "bracket".into(),
+        qty: Some(qty.into()),
+        time_in_force: "day".into(),
+        take_profit: Some(core_api::risk::request::TakeProfit {
+            limit_price: "380.97".into(),
+        }),
+        stop_loss: Some(core_api::risk::request::StopLoss {
+            stop_price: "311.71".into(),
+            limit_price: None,
+        }),
+        ..Default::default()
+    };
+    db::write_ahead(pool, coid, &req, None, None).await.unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders
+           (order_id, broker_order_id, instrument_id, side, status, origin,
+            qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns, updated_at)
+         VALUES ($1, $1, 'AAPL.US', 1, $2, 1, $3, $4, NULL, NULL, '', 1, now())",
+    )
+    .bind(coid)
+    .bind(status as i16)
+    .bind(qty.parse::<Decimal>().unwrap())
+    .bind(filled.parse::<Decimal>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `F-26`, as measured on paper: a bracket entry filled 3 of 5 and was
+/// cancelled, and Alpaca cancelled both legs with it. The fill trigger used
+/// to skip every attached entry, trusting the bracket to rest, so the 3
+/// shares waited for the next sweep pass (24.6 s on paper). It now runs the
+/// sweep's judgement on the instrument at once and arms 3 at the bracket's
+/// level.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_protects_a_bracket_entry_cancelled_part_filled() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "3", Status::Canceled).await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("canceled", "5", "3"),
+        "canceled",
+        "canceled",
+        false,
+    );
+    position(&s.book, "AAPL", "3", "3");
+
+    let out = protect::ensure_protected(&s.deps, "capy-b").await;
+
+    assert!(
+        matches!(out, protect::Protected::Placed(_)),
+        "{out:?} {:?}",
+        s.log()
+    );
+    assert_eq!(
+        placements(&s),
+        vec![(
+            "capy-b-prot-0".to_string(),
+            "sell".to_string(),
+            "3".to_string(),
+            "311.71".to_string()
+        )],
+        "{:?}",
+        s.log()
+    );
+}
+
+/// The 2 ms before the legs' own cancel (or an expiry nobody has measured):
+/// the parent is dead, its legs still `held`. Never activated, they guard
+/// nothing, and the fill trigger arms the 3 shares. Before `F-26` the stop
+/// leg read as active: `BrokerHolds`, and nothing was placed.
+#[tokio::test]
+#[ignore]
+async fn held_legs_under_a_dead_parent_do_not_hold_the_fill_trigger_back() {
+    for status in [Status::Canceled, Status::Expired] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        bracket_entry(&pool, "capy-b", "5", "3", status).await;
+        let parent = if status == Status::Canceled {
+            "canceled"
+        } else {
+            "expired"
+        };
+        captured_bracket(
+            &s.book,
+            AAPL_GROUP,
+            "AAPL",
+            (parent, "5", "3"),
+            "held",
+            "held",
+            false,
+        );
+        position(&s.book, "AAPL", "3", "3");
+
+        protect::ensure_protected(&s.deps, "capy-b").await;
+
+        assert_eq!(
+            placements(&s)
+                .iter()
+                .map(|p| p.2.as_str())
+                .collect::<Vec<_>>(),
+            vec!["3"],
+            "{status:?} {:?}",
+            s.log()
+        );
+    }
+}
+
+/// The control for a dead parent: legs that had moved past `held` (the
+/// take-profit `new` beside its stop, the active OCO shape) still guard.
+/// The fill trigger's sweep finds them and places nothing.
+#[tokio::test]
+#[ignore]
+async fn a_dead_parent_s_activated_legs_still_hold() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "3", Status::Canceled).await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("canceled", "5", "3"),
+        "new",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "3", "0");
+
+    let out = protect::ensure_protected(&s.deps, "capy-b").await;
+
+    assert_eq!(out, protect::Protected::BrokerHolds, "{:?}", s.log());
+    assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+}
+
+/// A bracket entry that FILLED: its legs are active, so the fill trigger
+/// still leaves it alone, without a single broker call.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_still_leaves_a_filled_bracket_entry_alone() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    bracket_entry(&pool, "capy-b", "5", "5", Status::Filled).await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("filled", "5", "5"),
+        "new",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "5", "0");
+
+    let out = protect::ensure_protected(&s.deps, "capy-b").await;
+
+    assert_eq!(out, protect::Protected::NotSettled);
+    assert!(s.log().is_empty(), "no broker call: {:?}", s.log());
+}
+
 /// Recorded stops that have fallen off the symbol's newest-orders page and
 /// together cover the position, found live by id in DIFFERENT read epochs:
 /// every call outlasts the epoch budget, so the first row's lookup spends the

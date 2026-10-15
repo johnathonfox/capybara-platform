@@ -246,6 +246,16 @@ pub fn should_protect(status: Status, filled_qty: Decimal) -> bool {
     is_terminal(status) && filled_qty > Decimal::ZERO
 }
 
+/// `F-26`. Whether the fill trigger must judge an ATTACHED (bracket/OTO)
+/// entry from the broker instead of trusting its legs: it settled with
+/// shares filled ([`should_protect`]) but did not fill completely, because
+/// it was cancelled or expired part way. Alpaca cancels a bracket's legs
+/// with its parent (paper, 2026-10-15: the legs 2 ms after it), so nothing
+/// rests for the shares it did fill.
+pub fn attached_entry_ended_part_filled(status: Status, filled_qty: Decimal) -> bool {
+    should_protect(status, filled_qty) && status != Status::Filled
+}
+
 /// Whether the broker itself currently guards this position.
 ///
 /// This is the predicate `F-7` turned on. The sweep used to ask our OWN
@@ -361,6 +371,12 @@ impl OpenOrderShape {
     /// status (an opposite-side advanced order's legs), never a parent's.
     fn is_live_parent(&self, entry_side: &str) -> bool {
         self.side == entry_side && self.is_live() && self.status.as_deref() != Some("held")
+    }
+
+    /// An advanced ENTRY on `entry_side` that ended without filling
+    /// completely and never will: cancelled or expired (`F-26`).
+    fn is_dead_parent(&self, entry_side: &str) -> bool {
+        self.side == entry_side && matches!(self.status.as_deref(), Some("canceled" | "expired"))
     }
 }
 
@@ -496,7 +512,8 @@ pub struct Coverage {
     pub active: Decimal,
     /// Stop legs of advanced entries (bracket, OTO) that have not completely
     /// filled. Alpaca keeps them inactive until the parent fills, so they
-    /// guard nothing yet.
+    /// guard nothing yet. Also legs still all `held` under an entry that was
+    /// cancelled or expired, which never will (`F-26`).
     pub dormant: Decimal,
     /// Of the position, what those entries have ALREADY filled and their legs
     /// will cover once the entry completes. Arming it too would leave more
@@ -544,7 +561,17 @@ impl Coverage {
 ///   every live stop-shaped member on the reducing side dormant, WHATEVER the
 ///   leg's own status: `dormant += min(Σ legs remaining, Σ parents' qty)`, and
 ///   `pending_fill += min(Σ parents' filled, that dormant)`;
-/// - a filled or cancelled parent leaves its legs active.
+/// - a filled parent leaves its legs active;
+/// - a cancelled or expired parent (`F-26`) leaves them active only once one
+///   has moved past `held`. An active bracket reads take-profit `new`, stop
+///   `held` (the OCO pair), and an active OTO's stop reads `new`, both
+///   captured (`tests/fixtures/F20_ORDERS_PROVENANCE.md`). Live legs that
+///   are ALL `held` were never activated, and a dead parent will not fill
+///   again, so they guard nothing: `dormant += Σ their stop legs`, with
+///   nothing pending. On paper (2026-10-15, `F26_ORDERS_PROVENANCE.md`),
+///   Alpaca cancelled a partly filled bracket's legs 2 ms after its parent,
+///   so this shape is that instant, or an expiry nobody has measured.
+///   Counted active, it read a position covered while nothing guarded it.
 ///
 /// **Unpaired fallback.** Every other advanced order -- no readable
 /// `created_at`, or no mate on the other side (a parent missing from the page,
@@ -598,6 +625,18 @@ pub fn coverage(
             .filter(|o| o.is_live_parent(entry_side))
             .collect();
         if parents.is_empty() {
+            let dead_parent = members.iter().any(|o| o.is_dead_parent(entry_side));
+            let never_activated = members
+                .iter()
+                .filter(|o| o.side == reducing && o.is_live())
+                .all(|o| o.status.as_deref() == Some("held"));
+            if dead_parent && never_activated {
+                cov.dormant += members
+                    .iter()
+                    .filter(|o| o.is_reducing_stop(reducing))
+                    .map(|o| o.remaining_qty())
+                    .sum::<Decimal>();
+            }
             continue;
         }
         let legs: Decimal = members
@@ -2788,6 +2827,101 @@ mod tests {
         }
     }
 
+    // --- F-26: legs left under a cancelled or expired entry ---
+
+    /// The shape between a partly filled parent's cancel and its legs' (2 ms
+    /// on paper, 2026-10-15), and the unmeasured expiry: the parent is dead
+    /// with 3 of 5 filled, both legs still `held`. They were never activated
+    /// and never will be, so they guard nothing and nothing is pending: the
+    /// 3 filled shares are armable. Before `F-26` the stop leg counted as
+    /// active and the position read covered while nothing guarded it.
+    #[test]
+    fn a_dead_parent_s_held_legs_guard_nothing() {
+        for dead in ["canceled", "expired"] {
+            let long = bracket(TQQQ, (dead, "5", "3"), "held", "held");
+            let short: Vec<_> = long.iter().cloned().map(mirrored).collect();
+            for (orders, side, pos) in [(long, "buy", d("3")), (short, "sell", d("-3"))] {
+                let orders = page(&orders);
+                let cov = coverage(&orders, side).unwrap();
+                assert_eq!(
+                    (cov.active, cov.dormant, cov.pending_fill),
+                    (d("0"), d("5"), d("0")),
+                    "{dead} {side}"
+                );
+                assert_eq!(
+                    protection_state(&orders, pos, side, TOL),
+                    ProtectionState::Unprotected,
+                    "{dead} {side}"
+                );
+                assert_eq!(armable_qty(&orders, pos, side), d("3"), "{dead} {side}");
+            }
+        }
+    }
+
+    /// The same for an OTO's lone stop leg (the group without its
+    /// take-profit), which `coverage` pairs the same way.
+    #[test]
+    fn a_dead_parent_s_held_oto_leg_guards_nothing() {
+        let [p, _tp, sl] = captured_group(TQQQ);
+        let orders = page(&[rekey(p, "canceled", "5", "3"), rekey(sl, "held", "5", "0")]);
+        let cov = coverage(&orders, "buy").unwrap();
+        assert_eq!((cov.active, cov.dormant), (d("0"), d("5")));
+        assert_eq!(armable_qty(&orders, d("3"), "buy"), d("3"));
+    }
+
+    /// The controls. Legs that moved past `held` under a dead parent are the
+    /// active shapes captured live: a bracket's take-profit `new` beside its
+    /// `held` stop (the OCO pair), an OTO's stop `new`. Both still guard, so
+    /// had Alpaca activated them for the filled shares, nothing is doubled.
+    /// A FILLED parent's `held`/`held` legs are untouched by `F-26`.
+    #[test]
+    fn a_dead_parent_s_activated_legs_still_guard() {
+        let orders = page(&bracket(TQQQ, ("canceled", "5", "3"), "new", "held"));
+        assert_eq!(coverage(&orders, "buy").unwrap().active, d("5"));
+        assert_eq!(armable_qty(&orders, d("3"), "buy"), Decimal::ZERO);
+
+        let [p, _tp, sl] = captured_group(TQQQ);
+        let orders = page(&[rekey(p, "expired", "5", "3"), rekey(sl, "new", "5", "0")]);
+        assert_eq!(coverage(&orders, "buy").unwrap().active, d("5"));
+
+        let orders = page(&bracket(TQQQ, ("filled", "5", "5"), "held", "held"));
+        assert_eq!(coverage(&orders, "buy").unwrap().active, d("5"));
+    }
+
+    /// What paper measured: the legs cancelled with their parent. Nothing is
+    /// live, so the filled shares are uncovered and armable in full.
+    #[test]
+    fn a_dead_parent_s_cancelled_legs_leave_its_fill_armable() {
+        let orders = page(&bracket(
+            TQQQ,
+            ("canceled", "5", "3"),
+            "canceled",
+            "canceled",
+        ));
+        assert_eq!(coverage(&orders, "buy"), Some(Coverage::default()));
+        assert_eq!(armable_qty(&orders, d("3"), "buy"), d("3"));
+    }
+
+    /// `F-26`'s fill-trigger rule: an ATTACHED entry the trigger must look at
+    /// is one that settled with shares filled but did not fill completely.
+    #[test]
+    fn an_attached_entry_ended_part_filled_only_when_settled_short() {
+        for (status, filled, want) in [
+            (Status::Canceled, "3", true),
+            (Status::Expired, "3", true),
+            (Status::Filled, "5", false),
+            (Status::Canceled, "0", false),
+            (Status::PartiallyFilled, "3", false),
+            (Status::Accepted, "0", false),
+        ] {
+            assert_eq!(
+                attached_entry_ended_part_filled(status, d(filled)),
+                want,
+                "{status:?} {filled}"
+            );
+        }
+    }
+
     /// The long's group judged from the short side: the captured buy parent
     /// is on the REDUCING side there, so nothing is dormant or pending.
     #[test]
@@ -2876,13 +3010,14 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        const PARENT_STATUSES: [&str; 6] = [
+        const PARENT_STATUSES: [&str; 7] = [
             "new",
             "accepted",
             "partially_filled",
             "filled",
             "canceled",
             "held",
+            "expired",
         ];
         const LEG_STATUSES: [&str; 5] = ["held", "new", "canceled", "filled", "expired"];
 
@@ -2989,12 +3124,14 @@ mod tests {
             /// dropped, plain stops, long or short:
             /// * active + dormant is every live reducing stop's remaining
             ///   quantity: nothing is dropped or counted twice;
-            /// * dormant never exceeds the live parents' quantity, and
-            ///   pending never exceeds dormant or what they filled;
+            /// * dormant is the held stop legs of dead parents (`F-26`) plus
+            ///   at most the live parents' quantity, and pending never
+            ///   exceeds dormant or what the live parents filled;
             /// * arming never leaves more stop than position once the live
             ///   parents complete and their dormant legs activate, which grows
             ///   the position by what they have not yet filled: whenever
-            ///   anything is armable,
+            ///   anything is armable, with a dead parent's legs left out
+            ///   because they never activate,
             ///   active + armable + dormant <= |pos| + Σ(parent qty - parent filled);
             /// * the answer does not depend on the page's order.
             #[test]
@@ -3036,7 +3173,31 @@ mod tests {
                     .iter()
                     .map(|o| d(o["filled_qty"].as_str().unwrap()))
                     .sum();
-                prop_assert!(cov.dormant <= parents_qty, "{cov:?} parents {parents_qty}");
+                // `F-26`: a group's stop leg still `held`, paired, under a
+                // cancelled or expired parent on this side with no member of
+                // the group past `held` on the reducing side, is dormant and
+                // never activates. Modelled here from the generator's inputs.
+                let parent_on_side = short != entry_buy;
+                let dead_dormant: Decimal = groups
+                    .iter()
+                    .filter(|(included, _, _, p, tp, sl)| {
+                        let kept = |m: &Member| m.0 && m.2;
+                        let tp_activated = kept(tp) && LEG_STATUSES[tp.1] == "new";
+                        *included
+                            && parent_on_side
+                            && kept(p)
+                            && matches!(PARENT_STATUSES[p.1], "canceled" | "expired")
+                            && kept(sl)
+                            && LEG_STATUSES[sl.1] == "held"
+                            && !tp_activated
+                    })
+                    .map(|(_, qty, _, _, _, _)| Decimal::from(*qty))
+                    .sum();
+                prop_assert!(cov.dormant >= dead_dormant, "{cov:?} dead {dead_dormant}");
+                prop_assert!(
+                    cov.dormant - dead_dormant <= parents_qty,
+                    "{cov:?} parents {parents_qty} dead {dead_dormant}"
+                );
                 prop_assert!(cov.pending_fill <= cov.dormant, "{cov:?}");
                 prop_assert!(cov.pending_fill <= parents_filled, "{cov:?}");
 
@@ -3052,7 +3213,7 @@ mod tests {
                     // parents have not yet filled. Fails if either
                     // `pending_fill` accumulation in `coverage` is dropped.
                     prop_assert!(
-                        cov.active + armable + cov.dormant
+                        cov.active + armable + (cov.dormant - dead_dormant)
                             <= position.abs() + (parents_qty - parents_filled),
                         "{cov:?} armable {armable} position {position} parents {parents_qty}/{parents_filled}"
                     );

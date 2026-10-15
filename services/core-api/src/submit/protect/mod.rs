@@ -1146,7 +1146,7 @@ async fn sweep_row(
             position_qty = %position.qty,
             active_qty = %coverage.active,
             dormant_qty = %coverage.dormant,
-            "a bracket/OTO entry is still filling: its stop leg is dormant and does not protect the position, so this row re-arms what it can"
+            "a bracket/OTO entry's stop leg is dormant (the entry is still filling, or ended part filled before it activated) and does not protect the position, so this row re-arms what it can"
         );
         metrics::counter!(
             "protective_stop_dormant_leg_discounted_total",
@@ -1358,7 +1358,16 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // on top of the bracket's own leg and sell the position twice on the way
     // down. Only the sweep re-examines an attached row, and only because the
     // broker can stop holding those legs (`close_position` cancels them).
+    //
+    // `F-26`: not when the entry ended part filled. Alpaca cancels a
+    // bracket's legs with its parent, so its filled shares have nothing
+    // resting; on paper the sweep found them 24.6 s later. Run the sweep's
+    // own judgement on the instrument now: it reads the broker, so legs that
+    // did survive still count and nothing is doubled.
     if w.shape == ProtectionShape::Attached {
+        if plan::attached_entry_ended_part_filled(status, w.filled_qty) {
+            return sweep_now(deps, w).await;
+        }
         return Protected::NotSettled;
     }
 
@@ -1442,6 +1451,45 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // short entries on one symbol can each place a stop sized to their own
     // fill. Bounded by `protective_qty` (never more than this entry filled).
     place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt, &market).await
+}
+
+/// `F-26`. One sweep pass over `w`'s instrument, run by the fill trigger, and
+/// `w`'s own outcome from it. The same judgement as the periodic sweep
+/// ([`sweep_instrument`]): the broker's orders and position under the
+/// instrument lock, every row on the instrument judged together. A busy lock
+/// or a failed read leaves `w` to the next periodic pass, as there.
+async fn sweep_now(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
+    let group =
+        match db::sweep_group(&deps.pool, &w.instrument_id, db::SWEEP_ROWS_PER_INSTRUMENT).await {
+            Ok(Some(group)) => group,
+            Ok(None) => return Protected::NotSettled,
+            Err(err) => return fail(w, format!("sweep read failed: {err}")),
+        };
+    info!(
+        client_order_id = %w.client_order_id,
+        instrument_id = %w.instrument_id,
+        filled_qty = %w.filled_qty,
+        "a bracket entry ended part filled, so its legs may be gone; sweeping its instrument now"
+    );
+    let (results, _uncovered) = sweep_instrument(deps, &group).await;
+    let mut own = Protected::NotSettled;
+    let mut decided = Vec::new();
+    for (row, (outcome, done)) in group.rows.iter().zip(results) {
+        if done {
+            decided.push(row.clone());
+        }
+        if row.client_order_id == w.client_order_id {
+            own = outcome;
+        }
+    }
+    if let Err(err) = db::mark_swept(&deps.pool, &decided).await {
+        warn!(
+            instrument_id = %w.instrument_id,
+            error = %err,
+            "could not record the sweep rotation; this instrument may lead the next pass again"
+        );
+    }
+    own
 }
 
 /// The broker holds nothing to protect: the position closed between the fill

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2f605abb3f087f21380e20f95adc84591032a465a2be870280697db414cf89ca # shrinks to groups = [(false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (true, 1, 0, (true, 4, true), (false, 0, false), (true, 0, true)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false))], plain = [], short = false, entry_buy = true, pos_mag = 0, facing = false, seed = 0
+cc 702f3eb5c18a6a2ba690888bc5f36694b133f5d8dbdd26e24d7e0dd8f1ddaf3c # shrinks to groups = [(false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (true, 1, 0, (true, 4, true), (false, 0, false), (true, 0, true)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false))], plain = [], short = true, entry_buy = false, pos_mag = 0, facing = false, seed = 0
+cc 8cb355ce0ce9006acbe5eaa55de474f3b20c5941d7b00038b292c4e6747074ba # shrinks to groups = [(true, 1, 0, (true, 6, true), (false, 0, false), (true, 1, true)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false)), (false, 1, 0, (false, 0, false), (false, 0, false), (false, 0, false))], plain = [], short = false, entry_buy = true, pos_mag = 0, facing = false, seed = 0

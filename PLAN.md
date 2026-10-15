@@ -1609,11 +1609,29 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       ConfigMap differs, instead of the literal name kustomize never creates.
       Units, each failing without its change. Live proof waits for an
       activated strategy.
-- [ ] `F-26` measure first: `deploy/runners/paper-run/f26.sh` rests a
-      bracket buy limit at the bid until one fills in part, then records the
-      legs (`nested=true`), core-api's protection view, and what
-      `cancel-orders` leaves. Scheduled for the 2026-10-15 regular session.
-      The fix is decided from what it shows.
+- [x] `F-26` measure first (2026-10-15, run 38744285239): a bracket buy
+      limit for 5 AAPL filled 3, both legs `held` for 5; cancelling the parent
+      cancelled both legs 2 ms later; the sweep armed the 3 shares 24.6 s
+      after that. Frames stored as fixtures
+      (`services/core-api/tests/fixtures/F26_ORDERS_PROVENANCE.md`). Record:
+      `docs/verification/2026-10-15-f26-partial-bracket-legs.md`.
+
+### Part-filled bracket entries, `F-26` (operator request 2026-10-15: "work on f-26")
+
+- [x] The fill trigger runs the sweep's own pass over the instrument when an
+      ATTACHED entry ends cancelled or expired part filled
+      (`plan::attached_entry_ended_part_filled`, `protect::sweep_now`), instead
+      of waiting a pass for it.
+- [x] `plan::coverage`: live legs all `held` under a cancelled or expired
+      parent are dormant (never activated); legs past `held` still guard.
+      Goldens on the captured frames, units, the proptest's model, four
+      `protect_sweep_it` cases; three mutations caught.
+- [ ] Paper, after the deploy: the same scenario's stop placed within about a
+      second of the cancel (`protected` at the 3 s read).
+- [ ] Decide the remaining `F-26` window (a resting part-filled limit
+      bracket's filled shares, the operator's or the service token's):
+      a stop for the filled part, an automatic cancel of the remainder, or
+      accept it as visible. Operator's call.
 
 ### Dollar-sized bot buys are gap-checked, `F-29` (operator request 2026-10-15: "fix the overnight gap check for f-29")
 
