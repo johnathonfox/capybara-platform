@@ -1641,8 +1641,11 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       sweeps its instrument at once, in a task of its own
       (`protect_after_order_ended`). Two `protect_sweep_it` cases; mutations
       caught.
-- [ ] Paper, after that deploy: the stop placed within a few seconds of the
-      cancel, whichever way the race goes.
+- [x] Paper on `80c33ea` (run 38757072258): a cancelled 4-of-5 entry got its
+      4-share stop 2.1 s after the fill trigger (24.6 s before the fixes); the
+      legs' own cancels swept and found it covered; the scenario's cancel of
+      the stop was re-armed in 1.8 s, and the close still cancelled it first.
+      Account left flat.
 - [ ] Decide the remaining `F-26` window (a resting part-filled limit
       bracket's filled shares, the operator's or the service token's):
       a stop for the filled part, an automatic cancel of the remainder, or

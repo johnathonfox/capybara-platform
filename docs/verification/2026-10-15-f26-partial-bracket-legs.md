@@ -18,8 +18,12 @@ unguarded for 27.3 s:
 - 24.6 s after the cancel, waiting for the next sweep pass, because the fill
   trigger skips every bracket entry.
 
-The fix closes the second gap, and guards the third outcome (c) in case
+The fixes close the second gap, and guard the third outcome (c) in case
 Alpaca ever leaves a leg behind. The first gap is narrowed and stays open.
+Verifying them found two more defects, both fixed here: the order list lags
+the trade stream, and a cancel that loses the race to the last fill (`F-37`).
+After all three fixes, a part-filled cancel was protected in about 2 s
+(run 38757072258).
 
 ## What was measured
 
@@ -260,6 +264,37 @@ entry's last fill. So neither reached the part-filled path.
 Both fail without the new branch. Letting a working order through fails
 the control. All 59 pass.
 
-### After the third fix
+### After the third fix (`80c33ea`, deployed 15:03:36Z): verified
 
-To be added.
+Run [38757072258](https://github.com/johnathonfox/capybara-platform/actions/runs/38757072258).
+This time the cancel won. On the fifth attempt, a bracket buy limit for 5
+filled 4, and the scenario cancelled it.
+
+| UTC | core-api |
+|---|---|
+| 15:06:07.000 | "a bracket entry ended part filled, so its legs may be gone; sweeping its instrument now" (filled 4) |
+| 15:06:09.144 | **"protective stop placed": sell 4 at 310.29** (the bracket's level), 2.1 s later, the list catch-up included |
+| 15:06:09.759, .766 | Each leg's own `canceled`: "an order ended on an instrument that may want protection; sweeping it now". Those sweeps found the position covered (the next periodic pass counted `broker_holds: 2`) or the lock held, and placed nothing more |
+
+- **The 4 shares were unguarded for about 2 s.** The same case was 24.6 s
+  before the fixes, and 18.2 s on the first fix alone.
+- **The cancelled no-fill attempts** before it also swept on their legs'
+  cancels, and placed nothing (no position).
+
+**Seen in the teardown: an operator-visible change.**
+- The scenario's own `POST /positions/AAPL.US/cancel-orders` cancelled the
+  protective stop at 15:07:17.93.
+- Its leg-ended sweep placed a new one (`…-prot-1`) at 15:07:19.74, 1.8 s
+  later. Before `F-37` the periodic sweep re-armed it within 60 s, as that
+  route's own doc intends ("forget it, so the sweep re-arms the position it
+  guarded"). Now it is within seconds.
+- `POST /positions/AAPL.US/close` was unaffected. Under the instrument lock
+  it cancelled the new stop ("position is fully reserved by a resting order;
+  cancelling it before closing"), and the sweep that cancel started found
+  the instrument busy. The close filled.
+- **So an operator who cancels a bot position's orders to sell it some other
+  way meets the re-armed stop almost at once.** The close route remains the
+  way to exit.
+
+Account left flat: 0 positions, 0 open orders, and no AAPL order live
+afterwards, `held` included.

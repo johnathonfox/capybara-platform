@@ -488,7 +488,7 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-37` — FIXED in code 2026-10-15 — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
+## `F-37` — FIXED 2026-10-15, swept on paper — a cancel that lost the race to a bracket entry's last fill left the position without legs until the next sweep
 
 **Found by `F-26`'s paper runs** (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`). Three of the five part-filled bracket entries cancelled on 2026-10-15 completed before the cancel landed. Alpaca then cancelled the completed entry's legs, 0.19 to 1.1 s after the fill; core-api sent no cancel for them. The entry's fill trigger had already run at the fill and rightly trusted the then-live legs. So the 5 shares waited for the periodic sweep (`RECONCILE_INTERVAL_SECS`, 60 s by default): unguarded for 42.0 s, 18.4 s and 58.5 s. Reached by any cancel of a resting bracket entry that races its fill: the operator's cancel, `POST /positions/{id}/cancel-orders`, a bot's `POST /orders/working/cancel`.
 
@@ -498,9 +498,9 @@ is left".
 - It runs in a task of its own, so a burst of cancels cannot stall the OMS consumer; the periodic sweep stays the backstop.
 - A position still guarded reads covered, so nothing is doubled.
 
-**Tests:** two `protect_sweep_it` cases (a leg cancelled after its entry filled, with a lagging list, arms 5; a cancel beside a guarded position places nothing, and a working order costs no broker call). Each fails under its mutation. **Paper:** in the record.
+**Tests:** two `protect_sweep_it` cases (a leg cancelled after its entry filled, with a lagging list, arms 5; a cancel beside a guarded position places nothing, and a working order costs no broker call). Each fails under its mutation. **Paper (run 38757072258, `80c33ea`):** both legs' cancels swept the instrument within a second and found it covered; the scenario's own cancel of the protective stop was re-armed in 1.8 s (an operator who cancels a bot position's orders meets the re-armed stop almost at once; the close route cancels it under the lock, unaffected).
 
-## `F-26` (cancel and expiry half) — FIXED in code 2026-10-15 — a bracket entry cancelled part filled waited a sweep pass for its stop
+## `F-26` (cancel and expiry half) — FIXED and verified on paper 2026-10-15 — a bracket entry cancelled part filled waited a sweep pass for its stop
 
 **Measured on paper 2026-10-15** (`docs/verification/2026-10-15-f26-partial-bracket-legs.md`, run 38744285239, frames in `services/core-api/tests/fixtures/F26_ORDERS_PROVENANCE.md`). A bracket BUY LIMIT for 5 AAPL filled 3 and was cancelled. Alpaca cancelled both legs 2 ms after the parent, so the 3 shares had nothing resting. **The fill trigger skipped every ATTACHED entry**, on the premise that its bracket rests the instant it fills. That premise is false for an entry cancelled or expired part way. So the sweep armed the 3 on its next pass, 24.6 s later. **Also latent:** `plan::coverage` counted any live leg of a dead parent as active. Legs still `held` under a cancelled or expired parent are what a read sees in the 2 ms between the two cancels, or after an expiry nobody has measured. They read as covering, so the sweep answered `BrokerHolds` while nothing guarded the shares.
 
@@ -515,7 +515,7 @@ is left".
 - units and the extended coverage proptest in `plan.rs`;
 - six `protect_sweep_it` cases, two of them for the list's lag.
 
-Each mutation fails at least one of them. A further race, a cancel that loses to the entry's last fill, is `F-37`. **Paper after the deploy:** in the record.
+Each mutation fails at least one of them. A further race, a cancel that loses to the entry's last fill, is `F-37`. **Verified on paper** (run 38757072258, `80c33ea`): a bracket buy limit for 5 that filled 4 and was cancelled had a 4-share stop at the bracket's level 2.1 s after the fill trigger, against 24.6 s before the fixes. **Paper after the deploy:** in the record.
 
 ## `F-29` — FIXED and verified on paper 2026-10-15 — a bot's dollar-sized buy was not gap-checked
 
