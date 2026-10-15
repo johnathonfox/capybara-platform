@@ -25,6 +25,10 @@ on:
         description: "UTC day (YYYY-MM-DD): live SIP bars against the prints stored for them (F-36). Empty = skip."
         required: false
         default: ""
+      bots:
+        description: "yes = which strategies are active, their runners' heartbeats, and the orders and refusals each strategy produced over 30 days. Empty = skip."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -39,6 +43,7 @@ jobs:
       SERVICE: ${{ inputs.service }}
       TAIL: ${{ inputs.tail }}
       BARS_DAY: ${{ inputs.bars_day }}
+      BOTS: ${{ inputs.bots }}
     steps:
       - name: Validate inputs
         run: |
@@ -51,6 +56,7 @@ jobs:
           if [ -n "$BARS_DAY" ] && ! printf '%s' "$BARS_DAY" | grep -qxE '[0-9]{4}-[0-9]{2}-[0-9]{2}'; then
             echo "::error::bars_day must be YYYY-MM-DD"; exit 1
           fi
+          case "$BOTS" in ""|yes) ;; *) echo "::error::bots must be empty or yes"; exit 1 ;; esac
 
       - name: Cluster summary
         run: |
@@ -171,6 +177,50 @@ jobs:
           echo "::group::live SIP bar span of the day, per instrument (first, last)"
           q "$CTE SELECT instrument_id, to_char(min(ts_open) AT TIME ZONE 'UTC', 'HH24:MI'),
                    to_char(max(ts_open) AT TIME ZONE 'UTC', 'HH24:MI') FROM bars GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
+
+      - name: Strategies, their runners and what they traded
+        if: ${{ inputs.bots == 'yes' }}
+        run: |
+          set -u
+          # "Are the bots trading?" from the trading database: SELECTs only,
+          # bounded to 30 days. A strategy's orders are the order_submissions
+          # rows carrying its strategy_id (0006); `paper-run` is this repo's
+          # own scenario harness, not a bot.
+          q() { kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d trading -At -F ' | ' -c "$1" 2>&1 || true; }
+          echo "::group::active now (id | version | since UTC | timeframe | side | symbols | sessions)"
+          q "SELECT a.id, a.version, to_char(a.activated_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
+                    s.spec->'schedule'->>'timeframe', s.spec->>'side', s.spec->'universe'->>'symbols',
+                    coalesce(s.spec->'schedule'->>'sessions', 'regular')
+               FROM strategy_active_versions a JOIN strategies s USING (id, version) ORDER BY 1"
+          echo "::endgroup::"
+          echo "::group::each active spec's signals and entry (id | signals | entry)"
+          q "SELECT a.id, left((s.spec->'signals')::text, 400), left((s.spec->'entry')::text, 200)
+               FROM strategy_active_versions a JOIN strategies s USING (id, version) ORDER BY 1"
+          echo "::endgroup::"
+          echo "::group::activations and deactivations, 30 days (UTC | id | version, empty = off | actor)"
+          q "SELECT to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), id, coalesce(version::text, ''), actor
+               FROM strategy_activation_events WHERE created_at > now() - interval '30 days' ORDER BY event_id"
+          echo "::endgroup::"
+          echo "::group::runner heartbeats (strategy | running version, empty = idle | last seen UTC)"
+          q "SELECT strategy_id, coalesce(running_version::text, ''), to_char(received_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI:SS')
+               FROM strategy_heartbeats ORDER BY received_at DESC LIMIT 20"
+          echo "::endgroup::"
+          echo "::group::orders per strategy per day, 30 days (UTC day | strategy | status | count)"
+          q "SELECT to_char(date_trunc('day', updated_at AT TIME ZONE 'UTC'), 'MM-DD'), coalesce(strategy_id, '(manual)'), status, count(*)
+               FROM order_submissions WHERE updated_at > now() - interval '30 days'
+              GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+          echo "::endgroup::"
+          echo "::group::last 15 bot orders (UTC | strategy | instrument | side 1=buy | status)"
+          q "SELECT to_char(updated_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), strategy_id, instrument_id, side, status
+               FROM order_submissions WHERE strategy_id IS NOT NULL AND strategy_id <> 'paper-run'
+              ORDER BY updated_at DESC LIMIT 15"
+          echo "::endgroup::"
+          echo "::group::refusals per strategy, 30 days (strategy | codes | count | last UTC)"
+          q "SELECT coalesce(request->>'strategy_id', '(manual)'), array_to_string(codes, ','), count(*),
+                    to_char(max(created_at) AT TIME ZONE 'UTC', 'MM-DD HH24:MI')
+               FROM order_rejections WHERE created_at > now() - interval '30 days'
+              GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20"
           echo "::endgroup::"
 
       - name: HTTP path (host -> Traefik -> web-ui)
