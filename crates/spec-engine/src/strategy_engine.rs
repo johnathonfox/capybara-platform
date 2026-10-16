@@ -76,6 +76,15 @@ impl StrategyEngine {
         }
     }
 
+    /// Each signal's part in the last decision on `symbol`
+    /// ([`Interpreter::readings`]); a DCA spec has no signals.
+    pub fn readings(&self, symbol: &str) -> Vec<crate::SignalReading> {
+        match self {
+            StrategyEngine::SignalBased(interp) => interp.readings(symbol),
+            StrategyEngine::Dca(_) => Vec::new(),
+        }
+    }
+
     /// When an order decided on `bar` is submitted, in the bar clock: at the
     /// bar's CLOSE (`ts_ns` is its start). The backtester stamps a queued
     /// entry's [`crate::WorkingOrder::submitted_ns`] with this, where live

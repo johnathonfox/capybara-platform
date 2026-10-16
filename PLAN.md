@@ -1712,6 +1712,22 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [ ] After a deploy inside a session, that night's comparison lists no
       short minute at the deploy.
 
+### The runner says what each bar decided (operator request 2026-10-16)
+
+An RSI(2) strategy sent no order for a day and its log could not say whether
+it had decided not to trade or seen nothing.
+
+- [x] Each signal reports what it last computed (`spec_engine::Reading`:
+      RSI and its thresholds, SMA fast/slow, z, news score, funding). The
+      interpreter keeps each symbol's last flags (`Interpreter::readings`).
+      No decision reads either, and the backtester runs the same code.
+- [x] bot-runtime logs one INFO line per live decision, "bar closed:
+      decision": the bar, close, the position seen, each signal's reading
+      and verdict, and the order asked for or "no order". Units at each
+      layer. On the golden parity sequence the real `on_closed_bar` logged
+      all six bars, entries, exits and holds alike.
+- [ ] Paper host: a runner's log shows the line on a live bar close.
+
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
 - [x] `F-19`: `register` refuses a spec id that is a static route under

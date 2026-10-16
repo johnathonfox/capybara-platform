@@ -17,6 +17,89 @@ pub struct SignalState {
     pub exit: bool,
 }
 
+/// What a signal computed on the last bar it saw, for the runner's per-bar
+/// decision log line (bot-runtime `driver::decision_log`). Never read by a
+/// decision: [`Signal::update`]'s [`SignalState`] is the decision, and this
+/// only says why, so "decided not to trade" and "saw nothing" no longer look
+/// the same from outside.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reading {
+    /// Not enough bars for the indicator yet, or no data to read (no news,
+    /// no funding, a flat window for a z-score).
+    NotReady,
+    Sma {
+        fast: Decimal,
+        slow: Decimal,
+    },
+    Rsi {
+        period: u32,
+        value: Decimal,
+        enter_below: Decimal,
+        exit_above: Option<Decimal>,
+    },
+    Zscore {
+        z: Decimal,
+        entry_z: Decimal,
+        exit_z: Option<Decimal>,
+    },
+    News {
+        score: Decimal,
+        min_score: Decimal,
+    },
+    Funding {
+        rate_bps: Decimal,
+        threshold_bps: Decimal,
+    },
+}
+
+impl std::fmt::Display for Reading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dp = |d: &Decimal| d.round_dp(2).normalize();
+        match self {
+            Reading::NotReady => write!(f, "warming up"),
+            Reading::Sma { fast, slow } => {
+                write!(f, "fast SMA {} / slow SMA {}", dp(fast), dp(slow))
+            }
+            Reading::Rsi {
+                period,
+                value,
+                enter_below,
+                exit_above,
+            } => {
+                write!(
+                    f,
+                    "RSI({period}) {} (enter below {}",
+                    dp(value),
+                    dp(enter_below)
+                )?;
+                if let Some(x) = exit_above {
+                    write!(f, ", exit above {}", dp(x))?;
+                }
+                write!(f, ")")
+            }
+            Reading::Zscore { z, entry_z, exit_z } => {
+                write!(f, "z {} (enter at or below {}", dp(z), dp(entry_z))?;
+                if let Some(x) = exit_z {
+                    write!(f, ", exit at or above {}", dp(x))?;
+                }
+                write!(f, ")")
+            }
+            Reading::News { score, min_score } => {
+                write!(f, "news score {} (enter at {})", dp(score), dp(min_score))
+            }
+            Reading::Funding {
+                rate_bps,
+                threshold_bps,
+            } => write!(
+                f,
+                "funding {} bps (threshold {} bps)",
+                dp(rate_bps),
+                dp(threshold_bps)
+            ),
+        }
+    }
+}
+
 /// Evaluated once per bar per symbol; owns whatever indicator state it
 /// needs. `Send`-bound so `Box<dyn Signal>` (held inside `Interpreter`,
 /// held inside `StrategyEngine`) can cross an `.await` point inside a
@@ -25,6 +108,8 @@ pub struct SignalState {
 /// this is a free, always-satisfiable bound, not a real constraint.
 pub trait Signal: Send {
     fn update(&mut self, bar: &Bar, ctx: &EvalCtx) -> SignalState;
+    /// What the last `update` computed ([`Reading`]); `NotReady` before any.
+    fn reading(&self) -> Reading;
 }
 
 /// Entry when the fast SMA crosses above the slow SMA; exit on cross below.
@@ -34,6 +119,7 @@ pub struct SmaCross {
     fast: Sma,
     slow: Sma,
     prev_above: Option<bool>,
+    last: Reading,
 }
 
 impl SmaCross {
@@ -42,6 +128,7 @@ impl SmaCross {
             fast: Sma::new(fast as usize),
             slow: Sma::new(slow as usize),
             prev_above: None,
+            last: Reading::NotReady,
         }
     }
 }
@@ -50,11 +137,13 @@ impl Signal for SmaCross {
     fn update(&mut self, bar: &Bar, _ctx: &EvalCtx) -> SignalState {
         let (Some(fast), Some(slow)) = (self.fast.update(bar.close), self.slow.update(bar.close))
         else {
+            self.last = Reading::NotReady;
             return SignalState {
                 entry: false,
                 exit: false,
             };
         };
+        self.last = Reading::Sma { fast, slow };
         let above_now = fast > slow;
         let prev_above = self.prev_above.replace(above_now);
         match prev_above {
@@ -72,21 +161,29 @@ impl Signal for SmaCross {
             },
         }
     }
+
+    fn reading(&self) -> Reading {
+        self.last.clone()
+    }
 }
 
 /// Entry when RSI < `enter_below`; exit when RSI > `exit_above` (if set).
 pub struct RsiThreshold {
     rsi: Rsi,
+    period: u32,
     enter_below: Decimal,
     exit_above: Option<Decimal>,
+    last: Reading,
 }
 
 impl RsiThreshold {
     fn new(period: u32, enter_below: Decimal, exit_above: Option<Decimal>) -> Self {
         Self {
             rsi: Rsi::new(period),
+            period,
             enter_below,
             exit_above,
+            last: Reading::NotReady,
         }
     }
 }
@@ -94,15 +191,26 @@ impl RsiThreshold {
 impl Signal for RsiThreshold {
     fn update(&mut self, bar: &Bar, _ctx: &EvalCtx) -> SignalState {
         let Some(value) = self.rsi.update(bar.close) else {
+            self.last = Reading::NotReady;
             return SignalState {
                 entry: false,
                 exit: false,
             };
         };
+        self.last = Reading::Rsi {
+            period: self.period,
+            value,
+            enter_below: self.enter_below,
+            exit_above: self.exit_above,
+        };
         SignalState {
             entry: value < self.enter_below,
             exit: self.exit_above.is_some_and(|threshold| value > threshold),
         }
+    }
+
+    fn reading(&self) -> Reading {
+        self.last.clone()
     }
 }
 
@@ -113,6 +221,7 @@ pub struct ZscoreReversion {
     stats: RollingStats,
     entry_z: Decimal,
     exit_z: Option<Decimal>,
+    last: Reading,
 }
 
 impl ZscoreReversion {
@@ -121,12 +230,15 @@ impl ZscoreReversion {
             stats: RollingStats::new(lookback_bars as usize),
             entry_z,
             exit_z,
+            last: Reading::NotReady,
         }
     }
 }
 
 impl Signal for ZscoreReversion {
     fn update(&mut self, bar: &Bar, _ctx: &EvalCtx) -> SignalState {
+        // Every early return below is "no z this bar".
+        self.last = Reading::NotReady;
         let Some((mean, stddev)) = self.stats.update(bar.close) else {
             return SignalState {
                 entry: false,
@@ -149,10 +261,19 @@ impl Signal for ZscoreReversion {
                 exit: false,
             };
         };
+        self.last = Reading::Zscore {
+            z,
+            entry_z: self.entry_z,
+            exit_z: self.exit_z,
+        };
         SignalState {
             entry: z <= self.entry_z,
             exit: self.exit_z.is_some_and(|threshold| z >= threshold),
         }
+    }
+
+    fn reading(&self) -> Reading {
+        self.last.clone()
     }
 }
 
@@ -163,6 +284,7 @@ impl Signal for ZscoreReversion {
 pub struct NewsSentiment {
     min_score: Decimal,
     lookback_hours: Option<u32>,
+    last: Reading,
 }
 
 impl NewsSentiment {
@@ -170,12 +292,15 @@ impl NewsSentiment {
         Self {
             min_score,
             lookback_hours,
+            last: Reading::NotReady,
         }
     }
 }
 
 impl Signal for NewsSentiment {
     fn update(&mut self, bar: &Bar, ctx: &EvalCtx) -> SignalState {
+        // Every early return below is "no reading in the window this bar".
+        self.last = Reading::NotReady;
         let Some(news) = ctx.news else {
             return SignalState {
                 entry: false,
@@ -209,10 +334,18 @@ impl Signal for NewsSentiment {
                 };
             }
         }
+        self.last = Reading::News {
+            score: news.score,
+            min_score: self.min_score,
+        };
         SignalState {
             entry: news.score >= self.min_score,
             exit: false,
         }
+    }
+
+    fn reading(&self) -> Reading {
+        self.last.clone()
     }
 }
 
@@ -222,6 +355,7 @@ impl Signal for NewsSentiment {
 pub struct FundingRateExtreme {
     threshold_bps: Decimal,
     direction: FundingDirection,
+    last: Reading,
 }
 
 impl FundingRateExtreme {
@@ -229,6 +363,7 @@ impl FundingRateExtreme {
         Self {
             threshold_bps,
             direction,
+            last: Reading::NotReady,
         }
     }
 }
@@ -236,16 +371,25 @@ impl FundingRateExtreme {
 impl Signal for FundingRateExtreme {
     fn update(&mut self, _bar: &Bar, ctx: &EvalCtx) -> SignalState {
         let Some(funding) = ctx.funding else {
+            self.last = Reading::NotReady;
             return SignalState {
                 entry: false,
                 exit: false,
             };
+        };
+        self.last = Reading::Funding {
+            rate_bps: funding.rate_bps,
+            threshold_bps: self.threshold_bps,
         };
         let entry = match self.direction {
             FundingDirection::LongCrowded => funding.rate_bps >= self.threshold_bps,
             FundingDirection::ShortCrowded => funding.rate_bps <= -self.threshold_bps,
         };
         SignalState { entry, exit: false }
+    }
+
+    fn reading(&self) -> Reading {
+        self.last.clone()
     }
 }
 
@@ -428,6 +572,59 @@ mod tests {
             news: None,
             funding: None,
         }
+    }
+
+    /// The reading is what `update` computed, and says so before there is
+    /// anything to compute: RSI(2) of 20, 19, 18 is 0 (every move down).
+    #[test]
+    fn an_rsi_reading_is_the_value_update_decided_on() {
+        let mut signal = RsiThreshold::new(2, Decimal::from(10), Some(Decimal::from(60)));
+        let none: Vec<crate::Position> = Vec::new();
+        assert_eq!(signal.reading(), Reading::NotReady);
+        signal.update(&bar(20), &ctx(&none));
+        signal.update(&bar(19), &ctx(&none));
+        let state = signal.update(&bar(18), &ctx(&none));
+        assert!(state.entry);
+        assert_eq!(
+            signal.reading(),
+            Reading::Rsi {
+                period: 2,
+                value: Decimal::ZERO,
+                enter_below: Decimal::from(10),
+                exit_above: Some(Decimal::from(60)),
+            }
+        );
+        assert_eq!(
+            signal.reading().to_string(),
+            "RSI(2) 0 (enter below 10, exit above 60)"
+        );
+    }
+
+    /// A z-score whose window went flat reads NotReady again, rather than
+    /// keeping an old z that no longer decides anything.
+    #[test]
+    fn a_reading_that_stops_existing_is_not_kept() {
+        let mut signal = ZscoreReversion::new(2, Decimal::from(-1), None);
+        let none: Vec<crate::Position> = Vec::new();
+        signal.update(&bar(10), &ctx(&none));
+        signal.update(&bar(12), &ctx(&none));
+        assert!(matches!(signal.reading(), Reading::Zscore { .. }));
+        signal.update(&bar(12), &ctx(&none));
+        assert_eq!(
+            signal.reading(),
+            Reading::NotReady,
+            "a flat window has no z"
+        );
+        assert_eq!(Reading::NotReady.to_string(), "warming up");
+    }
+
+    #[test]
+    fn readings_print_rounded_to_two_places() {
+        let r = Reading::Sma {
+            fast: "101.23456".parse().unwrap(),
+            slow: "99.5".parse().unwrap(),
+        };
+        assert_eq!(r.to_string(), "fast SMA 101.23 / slow SMA 99.5");
     }
 
     // fast=1 (== close), slow=2. Closes 10,10,12,12,8:
