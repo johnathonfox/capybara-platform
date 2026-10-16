@@ -74,6 +74,10 @@ pub struct StreamParams {
     /// `decode_trade_batch`.
     pub source: i32,
     pub symbols: Vec<String>,
+    /// Marked on the first frame read after subscribing, which is what lets
+    /// the pod read ready (BACKLOG `F-36`, `ready`). `None` in tests and for
+    /// a stream nothing waits on.
+    pub subscribed: Option<crate::ready::Subscribed>,
 }
 
 /// Run one Alpaca stream forever: reconnect-with-backoff around a single
@@ -151,7 +155,11 @@ pub async fn run_stream(
 
 /// The equities entry point (unchanged behavior): build `StreamParams` from the
 /// equity `FeedConfig`, wire the REST backfiller when enabled, and run.
-pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<()> {
+pub async fn run(
+    config: FeedConfig,
+    registry: Arc<Registry>,
+    subscribed: Option<crate::ready::Subscribed>,
+) -> anyhow::Result<()> {
     let backfiller = config.backfill_enabled.then(|| {
         info!("REST gap backfill enabled");
         RestBackfiller::new(
@@ -171,6 +179,7 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
         capture_source: CAPTURE_SOURCE.to_string(),
         source: config.feed.source() as i32,
         symbols: demanded_symbols(&registry),
+        subscribed,
     };
     run_stream(params, registry, backfiller).await
 }
@@ -291,6 +300,7 @@ async fn session(
         &params.capture_source,
         params.source,
         gaps,
+        params.subscribed.as_ref(),
     )
     .await
 }
@@ -339,6 +349,7 @@ impl Probed for AlpacaDataSocket<'_> {
 /// The steady-state read loop: capture (if enabled), decode each text frame,
 /// produce trades, answer pings, and return when the server closes so the
 /// caller reconnects.
+#[allow(clippy::too_many_arguments)]
 async fn stream_frames(
     socket: &mut AlpacaDataSocket<'_>,
     registry: &Registry,
@@ -347,11 +358,18 @@ async fn stream_frames(
     capture_source: &str,
     source: i32,
     gaps: &mut GapTracker,
+    subscribed: Option<&crate::ready::Subscribed>,
 ) -> anyhow::Result<()> {
     // A silent socket is probed, and one that stays silent ends the session
     // with an error, so the caller reconnects instead of waiting forever.
     let liveness = socket.liveness;
     while let Some(raw) = liveness::next_frame(socket, liveness, "alpaca_data").await? {
+        // The first frame after the subscribe is Alpaca's answer to it (or a
+        // print, which comes later still): the socket is live, so a deploy
+        // may now stop the old pod (`ready`, BACKLOG `F-36`).
+        if let Some(subscribed) = subscribed {
+            subscribed.mark();
+        }
         if let Some(writer) = capture {
             // One frame is a BATCH of messages; capture it once, verbatim.
             let frame = CapturedFrame {
@@ -472,5 +490,88 @@ mod f15_tests {
         assert!(!is_connection_limit(
             "websocket connect/authenticate: insufficient subscription"
         ));
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use contracts::registry::Registry;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{run_stream, StreamParams};
+    use crate::ready;
+
+    /// BACKLOG `F-36`: against a stand-in Alpaca socket, the stream is not
+    /// ready when its subscribe has been sent, only when Alpaca's answer to
+    /// it has been read. A deploy that stopped the old pod at the send lost
+    /// the prints of the moment until the answer.
+    #[tokio::test]
+    async fn a_stream_is_ready_on_alpacas_answer_to_its_subscribe_not_before() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = oneshot::channel::<String>();
+        let (answer_tx, answer_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let say = |s: &str| Message::Text(s.to_string());
+            ws.send(say(r#"[{"T":"success","msg":"connected"}]"#))
+                .await
+                .unwrap();
+            let _auth = ws.next().await;
+            ws.send(say(r#"[{"T":"success","msg":"authenticated"}]"#))
+                .await
+                .unwrap();
+            let subscribe = ws.next().await.unwrap().unwrap();
+            sent_tx.send(subscribe.to_string()).unwrap();
+            answer_rx.await.unwrap();
+            ws.send(say(
+                r#"[{"T":"subscription","trades":["AAPL"],"quotes":[],"bars":[]}]"#,
+            ))
+            .await
+            .unwrap();
+            while ws.next().await.is_some() {}
+        });
+
+        let (subscribed, pending) = ready::pair("alpaca_equities");
+        let params = StreamParams {
+            ws_url: format!("ws://{addr}"),
+            api_key: "key".into(),
+            api_secret: "secret".into(),
+            // Never reached: no print is produced here.
+            brokers: "127.0.0.1:1".into(),
+            capture_path: None,
+            capture_source: "alpaca".into(),
+            source: 1,
+            symbols: vec!["AAPL".into()],
+            subscribed: Some(subscribed),
+        };
+        let registry = Arc::new(Registry::load_default().unwrap());
+        let stream = tokio::spawn(run_stream(params, registry, None));
+        let wait = tokio::spawn(ready::wait_all(vec![pending], Duration::from_secs(30)));
+
+        let subscribe = tokio::time::timeout(Duration::from_secs(10), sent_rx)
+            .await
+            .expect("the stream subscribes")
+            .unwrap();
+        assert!(subscribe.contains(r#""action":"subscribe""#), "{subscribe}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !wait.is_finished(),
+            "a subscribe sent but unanswered is not ready"
+        );
+
+        answer_tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("ready once the answer is read")
+            .unwrap();
+        assert_eq!(outcome.subscribed, ["alpaca_equities"]);
+        stream.abort();
     }
 }

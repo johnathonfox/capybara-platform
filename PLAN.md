@@ -1701,6 +1701,15 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [ ] Paper host: the first nightly run with the repair (2026-10-17
       00:40Z) logs `replaced` for the 14th–16th, and the next night's
       comparison counts no differing minute in that overlap.
+- [x] Deploy handover (operator request 2026-10-16): feed-handlers reads
+      ready only once each armed Alpaca market-data stream has read Alpaca's
+      answer to its subscribe (bounded, `FEED_READY_MAX_WAIT_SECS`), and the
+      old pod streams 5 s more (`preStop`). Units, a stand-in-socket test
+      (two mutations fail it), the real binary three ways.
+- [ ] Paper host: the new pod's log orders "feed authenticated and
+      subscribed" before "every armed Alpaca market-data stream is live;
+      ready"; and after a deploy inside a session, that night's comparison
+      lists no short minute at the deploy.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

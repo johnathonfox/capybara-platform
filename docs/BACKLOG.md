@@ -639,7 +639,19 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
   - `the_cronjob_args_parse_and_repair_live_bars`: fails without the flag in the manifest.
   - The consolidator's `a_rest_backfilled_bar_is_never_rebuilt_or_dropped` and `a_rest_bar_is_never_rebuilt_from_late_prints` already pin that a row without `emitted_trade_count` is never rebuilt.
 - **First host run tonight** (2026-10-17 00:40Z). Its window starts at 10-13 19:57Z, so it covers every live SIP minute since the switch on the 14th.
-- Not addressed: the deploy handover itself. A `preStop` delay plus readiness that waits for the subscription would stop those few prints being lost at all; the nightly repair now covers them.
+- **The deploy handover, fixed in code 2026-10-16** (operator: "do the deploy handover fix too"). feed-handlers rolls with a surge pod, and Kubernetes stopped the old pod as soon as the new one read ready, which was as soon as it served, before its Alpaca socket was live.
+  - feed-handlers now boots deferred (`run_service_deferred`). Its feeds start at once, but `/feeds` and `/readyz` wait until each armed Alpaca market-data stream has read its first frame after subscribing (`ready.rs`), which is Alpaca's `subscription` answer and comes out of hours too.
+  - The SDK's `subscribe` only sends the request, so the "feed authenticated and subscribed" line is not proof.
+  - The wait is bounded by `FEED_READY_MAX_WAIT_SECS` (default 60): an outage, or the connection limit refusing the surge pod's socket, must not hold a deploy. A stream task that ends stops being waited for.
+  - The pod spec adds a 5 s `preStop` sleep, so the two pods overlap rather than meet. A print both deliver is kept once (the aggregator per bar by exchange and trade id; md_trades by its unique key). core-api reads `/feeds` through the Service, which routes only to ready pods, so the old pod answers until the new one is ready.
+  - Tests:
+    - `ready` units: bounded, one deadline for every stream, an ended task released, marking idempotent.
+    - `a_stream_is_ready_on_alpacas_answer_to_its_subscribe_not_before`: the real `run_stream` against a stand-in Alpaca socket. Two mutations each fail it: no mark, and marking at the send.
+    - The real binary, run three ways:
+      - unarmed: ready at once;
+      - armed but unreachable: 503 for the 4 s bound, then ready with a warning;
+      - against a stand-in Alpaca socket holding its answer 3 s: subscribe sent at :32.55, ready at :35.55, when the answer came.
+  - **Not yet seen on the host in market hours:** a deploy during a session, then that night's comparison showing no short deploy minute.
 
 **Original entry:**
 

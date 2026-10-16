@@ -383,3 +383,10 @@ fix"). Built as `backfill --repair-live`, passed by the gap-stats CronJob;
 BACKLOG `F-36` has the design and tests. Its first host run is 2026-10-17
 00:40Z, and its window reaches back to 10-13 19:57Z, so the 14th's, 15th's
 and 16th's short minutes are all in it.
+
+**The deploy handover, 2026-10-16** (operator: "do the deploy handover fix
+too"). feed-handlers now reads ready only once each armed Alpaca market-data
+stream has read Alpaca's answer to its subscribe, and the old pod streams
+5 s past that (`preStop`). BACKLOG `F-36` has the design and the tests. It
+can be seen working only on a deploy during a session, by that night's
+comparison.
