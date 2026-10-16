@@ -215,14 +215,19 @@ jobs:
             q "SELECT volume, trade_count, emitted_trade_count FROM md_bars_1m
                WHERE span = '1m' AND source = 1 AND instrument_id = '$inst' AND ts_open = $M"
             echo "::endgroup::"
-            echo "::group::prints $inst $at (STORED ts_event_ns exchange seq size bar_volume replaces conditions recv_lag_ms)"
-            q "SELECT 'STORED', '$inst', ts_event_ns, coalesce(exchange, '-'), seq, size,
-                      coalesce(bar_volume::text, '-'), coalesce(replaces_seq::text, '-'),
-                      coalesce(nullif(array_to_string(conditions, ','), ''), '-'),
-                      round((ts_recv_ns - ts_event_ns) / 1e6)
+            # One line per second of the minute (a job log is read back by its
+            # last 5,000 lines): `;`-separated prints, each
+            # ts_event_ns|exchange|seq|size|bar_volume|replaces_seq|conditions|recv_lag_ms.
+            echo "::group::prints $inst $at (STORED instrument second-of-minute prints)"
+            q "SELECT 'STORED', '$inst', to_char(date_trunc('second', ts_event) AT TIME ZONE 'UTC', 'SS'),
+                      string_agg(ts_event_ns || '|' || coalesce(exchange, '-') || '|' || seq || '|' || size
+                                 || '|' || coalesce(bar_volume::text, '-') || '|' || coalesce(replaces_seq::text, '-')
+                                 || '|' || coalesce(array_to_string(conditions, ','), '')
+                                 || '|' || round((ts_recv_ns - ts_event_ns) / 1e6), ';'
+                                 ORDER BY ts_event_ns, exchange, seq)
                FROM md_trades
                WHERE source = 1 AND instrument_id = '$inst' AND ts_event >= $M AND ts_event < $M + interval '1 minute'
-               ORDER BY ts_event_ns, exchange, seq"
+               GROUP BY date_trunc('second', ts_event) ORDER BY date_trunc('second', ts_event)"
             echo "::endgroup::"
           done
 
