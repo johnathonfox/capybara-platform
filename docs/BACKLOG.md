@@ -42,8 +42,12 @@ how this file grew three contradictory entries in one session.
   - Tests: a daily bar holding the session fills its stop; a Saturday bucket still defers; the 09:00 ET hour
     fills and the 08:00 ET hour defers; a daily bar still pays the extended figure at its open. Reverting the
     predicate fails two of them.
-  - **v2 must be re-judged on the fix** before it trades on its own. Its daily decision first falls at Monday's
-    04:00 ET bar.
+  - **Re-judged on the fix** (paper-run `f3-register`, run 38834249264, core-api `122035f`): promotion 6,
+    Pass. 45 trades, exits signal 26 / stop 12 / take-profit 5 / time 2; Sharpe 0.875, return 6.71%, max
+    drawdown 2.87%. The defective model's run (promotion 5) had 13 trades and no stop or take-profit exit.
+    v2's figures are not v1's (40 trades, Sharpe 0.205): an extended spec's daily bar folds the pre-market
+    and after-hours prints too, so its RSI reads different closes. Its daily decision first falls at
+    Monday's 04:00 ET bar.
 
 <details><summary>The row's text before 2026-10-16</summary>
 
