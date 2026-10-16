@@ -1706,10 +1706,11 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
       answer to its subscribe (bounded, `FEED_READY_MAX_WAIT_SECS`), and the
       old pod streams 5 s more (`preStop`). Units, a stand-in-socket test
       (two mutations fail it), the real binary three ways.
-- [ ] Paper host: the new pod's log orders "feed authenticated and
-      subscribed" before "every armed Alpaca market-data stream is live;
-      ready"; and after a deploy inside a session, that night's comparison
-      lists no short minute at the deploy.
+- [x] Paper host: the new pod's log orders "feed authenticated and
+      subscribed" (02:42:37.154Z) before "every armed Alpaca market-data
+      stream is live; ready" (.227), deploy of `4e7d0c0`.
+- [ ] After a deploy inside a session, that night's comparison lists no
+      short minute at the deploy.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

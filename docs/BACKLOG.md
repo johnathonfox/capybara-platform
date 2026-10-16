@@ -654,7 +654,8 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
       - unarmed: ready at once;
       - armed but unreachable: 503 for the 4 s bound, then ready with a warning;
       - against a stand-in Alpaca socket holding its answer 3 s: subscribe sent at :32.55, ready at :35.55, when the answer came.
-  - **Not yet seen on the host in market hours:** a deploy during a session, then that night's comparison showing no short deploy minute.
+  - **On the paper host** (`4e7d0c0`, deployed 02:43Z 2026-10-16; devbox-diagnostics run 38842375371): the new pod logged "feed authenticated and subscribed" at 02:42:37.154 and "every armed Alpaca market-data stream is live; ready" at 02:42:37.227, on Alpaca's answer. The routes mounted after that.
+  - **Not yet seen in market hours:** a deploy during a session, then that night's comparison showing no short deploy minute.
 
 **Original entry:**
 
