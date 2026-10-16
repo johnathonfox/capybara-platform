@@ -120,23 +120,50 @@ frame() {
   echo
 }
 
-# is_flat: the account holds no position and no open order.
+# FLAT_SCOPE: the symbols a scenario needs flat, space-separated (`SOXL`).
+# Unset, the whole account must be flat, which is every scenario's default.
+# A scenario sets it when bots trade the account beside it (operator choice
+# 2026-10-16 for `f3`: "scope f3 to only require SOXL flat"). Its teardown
+# touches only its own instruments either way, so a bot's position on
+# another symbol is never cancelled or closed.
+FLAT_SCOPE="${FLAT_SCOPE:-}"
+
+# is_flat: no position and no open order, on FLAT_SCOPE's symbols when it is
+# set, else on the whole account.
 is_flat() {
+  if [ -n "$FLAT_SCOPE" ]; then
+    for sym in $FLAT_SCOPE; do
+      broker "/v2/positions/$sym"; [ "$code" = 404 ] || return 1
+      broker "/v2/orders?status=open&symbols=$sym"
+      [ "$(tr -d ' \n' < /tmp/body)" = "[]" ] || return 1
+    done
+    return 0
+  fi
   broker /v2/positions; p=$(tr -d ' \n' < /tmp/body)
   broker '/v2/orders?status=open'; o=$(tr -d ' \n' < /tmp/body)
   [ "$p" = "[]" ] && [ "$o" = "[]" ]
 }
 
-# The account must be flat before anything is sent, so a run can never touch
-# the operator's own positions or orders, and the market must be open.
+# What is_flat covers, for the log.
+flat_scope() { if [ -n "$FLAT_SCOPE" ]; then echo "$FLAT_SCOPE"; else echo "the account"; fi; }
+
+# Flat before anything is sent (the whole account, or FLAT_SCOPE's symbols),
+# so a run never touches positions or orders it did not make, and the market
+# open unless NEEDS_OPEN=0.
 preflight() {
+  # Printed either way: with a scope, what else the account holds is the
+  # record of what the run left alone.
+  broker /v2/positions; echo "positions: $(cat /tmp/body)"
+  broker '/v2/orders?status=open'; echo "open orders: $(cat /tmp/body)"
   if ! is_flat; then
-    broker /v2/positions; echo "positions: $(cat /tmp/body)"
-    broker '/v2/orders?status=open'; echo "open orders: $(cat /tmp/body)"
-    echo "ABORT: the account is not flat; nothing was sent"
+    echo "ABORT: $(flat_scope) is not flat; nothing was sent"
     exit 3
   fi
-  echo "preflight: the account is flat (0 positions, 0 open orders)"
+  if [ -n "$FLAT_SCOPE" ]; then
+    echo "preflight: $FLAT_SCOPE flat (no position, no open order); the rest of the account is not this run's"
+  else
+    echo "preflight: the account is flat (0 positions, 0 open orders)"
+  fi
   broker /v2/clock
   echo "clock: $(cat /tmp/body)"
   if [ "${NEEDS_OPEN:-1}" = 1 ] && ! grep -q '"is_open":true' /tmp/body; then
@@ -168,14 +195,19 @@ teardown() {
   n=60
   while [ "$n" -gt 0 ]; do
     if is_flat; then
-      echo "Account left flat: 0 positions, 0 open orders"
+      if [ -n "$FLAT_SCOPE" ]; then
+        echo "$FLAT_SCOPE left flat: no position, no open order"
+        broker /v2/positions; echo "the rest of the account, untouched: positions $(cat /tmp/body)"
+      else
+        echo "Account left flat: 0 positions, 0 open orders"
+      fi
       return 0
     fi
     sleep 1; n=$((n - 1))
   done
   broker /v2/positions; echo "positions: $(cat /tmp/body)"
   broker '/v2/orders?status=open'; echo "open orders: $(cat /tmp/body)"
-  echo "NOT FLAT after teardown: the operator must check the account"
+  echo "NOT FLAT after teardown ($(flat_scope)): the operator must check the account"
   failures=$((failures + 1))
 }
 

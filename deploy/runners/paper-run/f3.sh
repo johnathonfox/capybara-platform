@@ -26,8 +26,13 @@
 # Teardown is the scenario's own: if a missed exit leaves the share held, it
 # is left guarded by the re-armed stop rather than cancelled into another
 # unguarded resting limit, and reported NOT FLAT.
+#
+# Only SOXL must be flat (operator choice 2026-10-16: "scope f3 to only require
+# SOXL flat"): bots trade this account, and an AAPL bot's position must not
+# stop the run. Everything this sends or closes is SOXL.
 # paper-run-deadline: 1500
 NEEDS_OPEN=0
+FLAT_SCOPE=SOXL
 preflight
 SYM=SOXL
 ID=SOXL.US

@@ -19,7 +19,8 @@
 #     sends orders only through core-api's own routes, as the service
 #     principal, and only READS Alpaca (paper trading URL hard-coded below).
 #     Each scenario aborts unless the account is flat first, and tears down to
-#     flat after;
+#     flat after (or only its own symbols, when it sets FLAT_SCOPE because
+#     bots trade the account beside it);
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
 #     SELECT).
