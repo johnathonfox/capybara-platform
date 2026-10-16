@@ -20,7 +20,36 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
+| `F-3` | **Re-stated 2026-10-16.** All of the code has shipped (R1, R2, R3/R7 and R6 in `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`). What has never run is the BOT half on a live extended session. Three items: a bot entry sent as a marketable extended limit, with its PostFill stop placed; the expiry sweep cancelling a stale bot order by id (`ours > 0`); and the stale-exit reclaim and re-arm after a missed exit. Also found 2026-10-16 and fixed in code: R7's deferral judged a bar by its open, so an extended DAILY spec was gated on years in which no stop or take-profit ever filled (below). | Activate an `extended` spec and let it trade out of hours. |
+
+**2026-10-16: the plan, and a backtest defect it found.**
+- **Authorization.** A bot's out-of-hours order is routed only while an active `sessions: extended` spec covers the
+  symbol. By the operator's choice, `soxl-us-c48c` v2 is v1 with only `schedule.sessions: extended` changed
+  (paper-run `f3-register`, run 38831898370). core-api's gate approved it.
+- **The run.** Paper-run `f3` drives the three items as the service principal, in the after-hours session. It
+  sends a 1-share SOXL entry and the bot's close, and watches the expiry, reclaim and re-arm if anything misses.
+  A bot's extended price is always at or through the touch, so a miss cannot be forced; the record says whether
+  that branch ran.
+- **The defect.** v2's gate run showed 13 trades with 0 stop and 0 take-profit exits, against 23 of 40 for v1.
+  - Cause: `defers_to_the_regular_session` asked whether a bar's OPEN was in regular hours. A daily bucket
+    opens at 00:00 UTC, so every daily bar of an extended spec deferred its broker-held legs, though it holds
+    that day's regular session, where the live stop fires. An hour bar opening at 09:00 ET was wrong the same
+    way.
+  - Fix: `FillConfig.bar_width_ns`, set from the spec's timeframe by `run_backtest`. A leg defers only when no
+    part of the bar is regular session (`common::session::us_regular_secs_between`).
+  - Unchanged on purpose: a fill at the open (an entry or a runtime exit) still pays the extended figure at that
+    instant, which is where the live order goes out too.
+  - Tests: a daily bar holding the session fills its stop; a Saturday bucket still defers; the 09:00 ET hour
+    fills and the 08:00 ET hour defers; a daily bar still pays the extended figure at its open. Reverting the
+    predicate fails two of them.
+  - **v2 must be re-judged on the fix** before it trades on its own. Its daily decision first falls at Monday's
+    04:00 ET bar.
+
+<details><summary>The row's text before 2026-10-16</summary>
+
+> | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
+
+</details>
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET

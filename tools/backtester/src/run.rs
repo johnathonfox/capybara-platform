@@ -141,6 +141,9 @@ pub fn run_backtest(
         extended_slippage_bps: (any_spec.equity_sessions()
             == Some(contracts::spec::Sessions::Extended))
         .then_some(cfg.extended_slippage_bps),
+        // The bars below are rolled to this width; a broker-held leg is judged
+        // over the whole of it (`F-3`).
+        bar_width_ns: spec_engine::timeframe::bucket_width_ns(inputs.timeframe),
     };
     let output = crate::engine::run(
         &mut engine,
@@ -312,6 +315,7 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         };
         let output = engine::run(
             &mut engine,
@@ -500,6 +504,7 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         };
         let output = engine::run(
             &mut engine,
