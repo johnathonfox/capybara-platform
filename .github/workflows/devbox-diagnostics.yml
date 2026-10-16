@@ -226,9 +226,15 @@ jobs:
                FROM latest l LEFT JOIN promo p USING (id, version) LEFT JOIN strategy_active_versions a ON a.id = l.id
               ORDER BY l.status = 1 DESC, l.created_at DESC LIMIT 80"
           echo "::endgroup::"
-          echo "::group::each active spec's signals and entry (id | signals | entry)"
-          q "SELECT a.id, left((s.spec->'signals')::text, 400), left((s.spec->'entry')::text, 200)
+          # In full, with the version's newest promotion report: what a
+          # re-version (F-3's extended copy) is built from, byte for byte.
+          echo "::group::each active spec in full, then its newest promotion report (id | version | json)"
+          q "SELECT a.id, a.version, s.spec::text
                FROM strategy_active_versions a JOIN strategies s USING (id, version) ORDER BY 1"
+          q "SELECT a.id, a.version,
+                    (SELECT p.report::text FROM strategy_promotions p
+                      WHERE p.id = a.id AND p.version = a.version ORDER BY p.promotion_id DESC LIMIT 1)
+               FROM strategy_active_versions a ORDER BY 1"
           echo "::endgroup::"
           echo "::group::activations and deactivations, 30 days (UTC | id | version, empty = off | actor)"
           q "SELECT to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), id, coalesce(version::text, ''), actor
