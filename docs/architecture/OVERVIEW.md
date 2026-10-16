@@ -5,8 +5,10 @@ this file holds the shape and the reasoning. Companion: DECISIONS.md.
 
 ## The system in one paragraph
 
-Four planes. Clients (React web/mobile) talk to a trading core (gateway →
-OMS → risk engine → Alpaca) that owns every order regardless of origin. A
+Four planes. Clients (the Dioxus web app, the MCP server) talk to a trading
+core (gateway → OMS → risk engine → Alpaca) that owns every order regardless
+of origin, and a settlement layer keeps that core's ledger reconciled against
+the broker. A
 strategy-automation lane runs beside it: a multi-agent LLM strategy factory
 emits machine-readable strategy specs, validation gates (backtest → paper →
 optional human approval) promote them into a versioned registry, and a
@@ -44,6 +46,80 @@ carries broker-side bracket/OCO protection, so a dead platform leaves no
 naked position. Crypto orders are tagged by asset class: GTC time-in-force,
 venue-deviation checks against the consolidated mid, protective closes sized
 by broker qty_available (fee-shave lesson).
+
+## Settlement & reconciliation
+
+The order path decides what to send; this layer decides what is *true* — what
+the account actually holds and owes after every fill, fee and cancel — and
+proves the platform's ledger matches the broker's. It lives in `core-api`
+beside the OMS and is the part of the platform most of the verification
+corpus exercises.
+
+**The ledger.** `oms_orders` is the authoritative per-order state, written by
+one fold (`oms/state.rs`, pure, no I/O) inside one transaction that dedups and
+persists each broker update (`oms/db.rs`) — the Kafka offset is committed only
+after the row is durable, so a crash replays and the ledger dedups. Every
+order that moved the account is kept, including ones the platform never
+placed (`origin = 3`): it is broker truth. `position_adjustments` holds
+corrections the broker reports after the fact; `order_submissions` is the
+submit arm's write-ahead record. Positions are never stored as a number: net
+position is a sum over fills, and realized P&L is a FIFO lot walk over the
+same stream (`leaderboard::fetch_fills` → `fifo::*`), so a bracket leg that
+carries no `strategy_id` still lands its P&L on whichever strategy opened the
+lot. The account P&L view (`account_pnl.rs`) is a second fold of that one
+walk, deliberately not a second ingest of Alpaca's activity history.
+
+**Four things reconcile it against the broker**, all in
+`services/core-api/src/reconcile/` and `submit/protect/`:
+
+1. *Order sweep* (`reconcile/sweep.rs`, every `RECONCILE_INTERVAL_SECS`):
+   fetches broker REST order truth and emits `RECONCILE`-tagged
+   `BrokerOrderUpdate` synthetics onto `broker.order_updates.v1`, keyed
+   `recon:` content-addressed. It **never writes `oms_orders` directly** — the
+   OMS fold projects and dedups synthetics exactly as it does stream events
+   (one interpreter, the same reason `spec-engine` is one crate). Stale
+   `pending` submissions are resolved the same pass (`reconcile/pending.rs`):
+   present at the broker ⇒ the submit landed; absent past a grace window ⇒
+   it never did.
+2. *Activity ingest* (`reconcile/activities.rs`): Alpaca shaves crypto buys
+   0.25% in kind and reports the shave as a first-class `CFEE` activity with a
+   stable id, so fee dust is identified **by name**, not by a magnitude
+   threshold a real divergence could hide under. Ingest is idempotent on
+   `broker_activity_id`; the USD cash leg (no symbol) is recorded as an
+   account-level cost and never guessed onto an instrument.
+3. *Position check* (`admin/panic.rs::naked_broker_positions`): compares
+   broker-held **quantity** against the ledger for every resolved position,
+   enumerated or not. The earlier presence-only check passed while an
+   under-counted ledger closed "cleanly" against its own wrong target; live
+   verification (I9) found it.
+4. *Protection sweep* (`submit/protect/`): re-enumerates every filled entry
+   that wants a broker-held stop and asks the broker what it holds, not the
+   platform's metadata what it intended. Place first, record second — a claim
+   recorded before the broker call would mark a position protected while
+   nothing rests at the broker. A recorded stop the broker no longer holds is
+   re-armed on a fresh key.
+
+Every pass writes a `PassRecord` (`reconcile/beat.rs`) that
+`GET /system/order-path` serves — fetch failures, uncovered instruments,
+produce errors, pending rows it knew the fate of but could not write — so
+"reconcile is running" and "reconcile is succeeding" are different answers.
+
+**Where the proof is.** `docs/verification/` holds the live-paper records;
+the ones to read for this layer are
+`2026-08-06-b5-bl9-ledger-true-up.md` (the fee shave measured from real
+activity history, 81 real `CFEE` payloads parsed, idempotency proven on real
+ids), `2026-09-16-protection-sweep-truth.md` (both bracket legs and then the
+recorded stop cancelled at the broker; re-armed each time, no stray stop
+left), `2026-09-16-superseded-fill-exposure-covered.md` (two fills on one
+side; the older one's quantity still gets a stop), and
+`2026-10-14-f23-cancel-after-partial.md` (a partial fill that was then
+cancelled, previously invisible to the FIFO book, now timed by its fill event
+rather than its cancel). The one accepted gap is `F-26`'s resting half in
+`docs/BACKLOG.md`: a part-filled bracket entry that keeps resting has no
+active stop for its filled shares until it completes or is cancelled. It is
+counted (`protective_stop_uncovered_positions_total{reason="entry_still_filling"}`),
+visible on `GET /positions/protection`, reachable only by an operator's limit
+bracket, and left as an operator decision rather than papered over.
 
 ## Data platform
 
@@ -118,7 +194,7 @@ AWS us-east-1, because Alpaca lives there (~1–2ms broker RTT) and so does
 most US market infrastructure; a regional outage likely takes Alpaca down
 too, so resilience is broker-side brackets + IaC redeployability +
 cross-region backups rather than active-active. Current footprint: ONE EC2
-m7g.xlarge running k3s with everything on it — Caddy edge (TLS), the six
+m7g.xlarge running k3s with everything on it — Caddy edge (TLS), the twelve
 services, single-node Redpanda, Postgres+TimescaleDB (one instance serves
 relational + ticks), Redis — public IP (no NAT charges), 300GB gp3,
 continuous WAL archive + nightly snapshots to S3, per-container resource
