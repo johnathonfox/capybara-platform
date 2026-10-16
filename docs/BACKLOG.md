@@ -20,7 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-3` | **Re-stated 2026-10-16.** All of the code has shipped (R1, R2, R3/R7 and R6 in `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`). What has never run is the BOT half on a live extended session. Three items: a bot entry sent as a marketable extended limit, with its PostFill stop placed; the expiry sweep cancelling a stale bot order by id (`ours > 0`); and the stale-exit reclaim and re-arm after a missed exit. Also found 2026-10-16 and fixed in code: R7's deferral judged a bar by its open, so an extended DAILY spec was gated on years in which no stop or take-profit ever filled (below). | Activate an `extended` spec and let it trade out of hours. |
+| `F-3` | **Re-stated 2026-10-16.** All of the code has shipped (R1, R2, R3/R7 and R6 in `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`). What had never run was the BOT half on a live extended session. Three items: a bot entry sent as a marketable extended limit, with its PostFill stop placed; the expiry sweep cancelling a stale bot order by id (`ours > 0`); and the stale-exit reclaim and re-arm after a missed exit. **Item 1 VERIFIED live 2026-10-16 after-hours**, with the bot's extended exit (`docs/verification/2026-10-16-f3-bot-extended-path.md`). **Items 2 and 3 are still unproven live:** both need a miss, and a bot's price is at or through the touch, so nothing missed. Also found 2026-10-16 and fixed in code: R7's deferral judged a bar by its open, so an extended DAILY spec was gated on years in which no stop or take-profit ever filled (below). | Activate an `extended` spec and let it trade out of hours. |
 
 **2026-10-16: the plan, and a backtest defect it found.**
 - **Authorization.** A bot's out-of-hours order is routed only while an active `sessions: extended` spec covers the
@@ -51,6 +51,15 @@ how this file grew three contradictory entries in one session.
     entries "stay in the regular session" (`driver::may_open_position`). That function is long gone,
     and out of hours a bot entry goes as an extended-hours limit with its stop placed after the fill.
     The warning and its comment now say so.
+- **The run, 2026-10-16 16:30 ET** (paper-run `f3`, run 38962705047, core-api `9905225`). It was
+  SOXL-scoped by the operator's choice, so the AAPL bot's 34 shares were neither a blocker nor touched.
+  - Entry: a market buy of 1 SOXL with `protective_stop_px` 86.71 got 202. It went out as limit 94.42
+    (ask 94.28 + 15 bps), `extended_hours`, TIF day, and filled.
+  - The PostFill stop (GTC, 86.71) was placed about a second later, and Alpaca accepted it out of hours.
+  - Exit: the bot's close got 202. It cancelled the reserving stop and re-armed the position for the
+    sweep, and the sweep held off while the close owned SOXL ("instrument busy").
+  - The exit went out as limit 94.12, `extended_hours`, and filled in 0.23 s at 94.27.
+  - SOXL was left flat. Items 2 and 3 did not run because neither order missed.
 
 <details><summary>The row's text before 2026-10-16</summary>
 
