@@ -607,7 +607,7 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 |---|---|---|
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
-## `F-36` — FIXED 2026-10-15, held on the live stream (REST comparison pending) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
+## `F-36` — slow-client loss FIXED 2026-10-15; about 2% of live minutes still short (REST comparison 2026-10-16) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
 
 **Cause, from the paper host's own data for 2026-10-14** (`docs/verification/2026-10-15-f36-slow-client.md`): every live bar folded exactly the prints md_trades holds, so no print arrived late; the missing prints never reached the bus. feed-handlers produced one print at a time and awaited each acknowledgement, 161 prints a second against Redpanda; the closing hour carried 153 a second on average, receive lag reached 175 s, and 23 stream-wide silences of 2–177 s each ended in a fresh print. Alpaca drops a client that slow (`407 slow client`), and with `BACKFILL_ENABLED` unset the backlog was lost.
 
@@ -615,7 +615,20 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 - The closing hour's p99 receive lag was 1.65 s, against 152 s on the 14th, on 25% more prints.
 - No stream silence inside the regular session except Alpaca's own 75-minute outage (16:56:33–18:11:45Z), against 23 on the 14th.
 - No bar holds fewer prints than storage does. The four pre-market minutes with late prints were all rebuilt by `rebuild_late`.
-- Still open: p99 passes a second in the open and closing hours. That night's REST comparison is the confirmation against Alpaca.
+- p99 passes a second in the open and closing hours.
+
+**REST comparison, 2026-10-16 00:40Z** (same record): **not equal yet.**
+- 11–16 minutes per equity on the 15th were short, against 31–34 on the 14th: about 2% of live minutes. `stored_beyond_bar` was 0, so the rebuild left nothing behind.
+- MSFT's two correction minutes and the four rebuilt pre-market minutes equal Alpaca's.
+- Ten minutes diffed print by print against Alpaca's REST trades: every stored print is one of Alpaca's (exchange and trade id), so the shortfall is only prints that never arrived. Two causes:
+  - **Deploy handovers.** Every deploy of the day shows up as a short minute. The 14:34 and 18:13Z controls lost 5 and 3 prints in a quarter second inside the rollout. feed-handlers has no `preStop` delay, its `/readyz` does not wait for the subscription, and a new pod has no gap tracker to backfill from.
+  - **Whole frames never delivered.** Runs of 2–282 consecutive prints were lost in bursts: the open (SOXS 13:30 lost 16% of its prints), 13:39, 13:46, 16:35, the closing ten minutes (SOXS 19:59 lost 23% of its volume), and the closing cross (SOXS 20:00 lost NYSE Arca's 56,978-share closing print, 81% of the minute).
+    - Most runs fall when receive lag exceeds a second, but some come at 40–97 ms.
+    - feed-handlers logged no produce failure, parse error or reconnect for the evening minutes, so the prints did not reach its socket reader. Where Alpaca drops them is not visible from here.
+- **Next, operator's choice.** A live stream cannot recover what Alpaca does not send, so only a REST repair makes stored bars Alpaca's:
+  - (a) the nightly backfill replaces a differing live SIP bar with Alpaca's;
+  - or the same replacement shortly after each minute closes.
+  - Either way, a `preStop` delay plus a subscription-aware readiness would close the handover.
 
 **Original entry:**
 

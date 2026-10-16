@@ -1560,7 +1560,11 @@ moves to SIP.
       says why bars are apart (2026-10-15; Postgres test and mutation
       checks; `-p backfill` joins CI's Postgres-gated step).
 - [ ] The 2026-10-15 run's classes for the 14th's and 15th's minutes, then
-      `F-36`'s fix.
+      `F-36`'s fix. **Classes read 2026-10-16:** every differing minute
+      short and `stored_as_bar`; the 15th's are deploy handovers and frames
+      Alpaca never delivered (open, closing minutes, the cross), about 2% of
+      minutes against 6% on the 14th. The repair (REST replacement) is the
+      operator's decision; BACKLOG `F-36`.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 
@@ -1684,7 +1688,11 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [ ] Paper host, 2026-10-15 session: receive lag in milliseconds all day,
       no stream silences, stored = folded or rebuilt; then that night's
       comparison of live bars with Alpaca's. Record:
-      `docs/verification/2026-10-15-f36-slow-client.md`.
+      `docs/verification/2026-10-15-f36-slow-client.md`. **Session held**
+      (closing-hour p99 1.65 s against 152 s; no silence but Alpaca's
+      outage; every late minute rebuilt). **Comparison not equal:** 11–16
+      short minutes per equity, from deploy handovers and frames Alpaca
+      never delivered.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
