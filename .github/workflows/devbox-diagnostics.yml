@@ -25,6 +25,10 @@ on:
         description: "UTC day (YYYY-MM-DD): live SIP bars against the prints stored for them (F-36). Empty = skip."
         required: false
         default: ""
+      prints:
+        description: "Space-separated INSTRUMENT@YYYY-MM-DDTHH:MM (up to 8, e.g. SOXS.US@2026-10-15T13:39): every print md_trades holds for that minute, and its stored bar (F-36). Empty = skip."
+        required: false
+        default: ""
       bots:
         description: "yes = every registered strategy (newest version, timeframe, gate result), which are active, their runners' heartbeats, and the orders and refusals each strategy produced over 30 days. Empty = skip."
         required: false
@@ -44,6 +48,7 @@ jobs:
       TAIL: ${{ inputs.tail }}
       BARS_DAY: ${{ inputs.bars_day }}
       BOTS: ${{ inputs.bots }}
+      PRINTS: ${{ inputs.prints }}
     steps:
       - name: Validate inputs
         run: |
@@ -57,6 +62,13 @@ jobs:
             echo "::error::bars_day must be YYYY-MM-DD"; exit 1
           fi
           case "$BOTS" in ""|yes) ;; *) echo "::error::bots must be empty or yes"; exit 1 ;; esac
+          n=0
+          for m in $PRINTS; do
+            printf '%s' "$m" | grep -qxE '[A-Z0-9-]{1,16}\.(US|X)@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}' \
+              || { echo "::error::prints entries must be INSTRUMENT@YYYY-MM-DDTHH:MM"; exit 1; }
+            n=$((n + 1))
+          done
+          [ "$n" -le 8 ] || { echo "::error::prints is capped at 8 minutes"; exit 1; }
 
       - name: Cluster summary
         run: |
@@ -183,6 +195,36 @@ jobs:
           q "$CTE SELECT instrument_id, to_char(min(ts_open) AT TIME ZONE 'UTC', 'HH24:MI'),
                    to_char(max(ts_open) AT TIME ZONE 'UTC', 'HH24:MI') FROM bars GROUP BY 1 ORDER BY 1"
           echo "::endgroup::"
+
+      - name: Every stored print of a few minutes (F-36)
+        if: ${{ inputs.prints != '' }}
+        run: |
+          set -u
+          # For a minute the nightly comparison found short of Alpaca's REST
+          # bar: each print md_trades holds for it, one per line, to be diffed
+          # by exchange and trade id against Alpaca's REST trades for the same
+          # minute (paper-run `md-prints`). Which prints are missing, and when,
+          # tells a dropped stretch of the stream from a class of print the
+          # stream never carries. SELECTs only; each entry is validated above
+          # before it is put in the SQL.
+          q() { kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d marketdata -At -F ' ' -c "$1" 2>&1 || true; }
+          for m in $PRINTS; do
+            inst="${m%@*}"; at="${m#*@}"
+            M="'${at}:00Z'::timestamptz"
+            echo "::group::stored bar $inst $at (volume | trade_count | emitted_trade_count)"
+            q "SELECT volume, trade_count, emitted_trade_count FROM md_bars_1m
+               WHERE span = '1m' AND source = 1 AND instrument_id = '$inst' AND ts_open = $M"
+            echo "::endgroup::"
+            echo "::group::prints $inst $at (STORED ts_event_ns exchange seq size bar_volume replaces conditions recv_lag_ms)"
+            q "SELECT 'STORED', '$inst', ts_event_ns, coalesce(exchange, '-'), seq, size,
+                      coalesce(bar_volume::text, '-'), coalesce(replaces_seq::text, '-'),
+                      coalesce(nullif(array_to_string(conditions, ','), ''), '-'),
+                      round((ts_recv_ns - ts_event_ns) / 1e6)
+               FROM md_trades
+               WHERE source = 1 AND instrument_id = '$inst' AND ts_event >= $M AND ts_event < $M + interval '1 minute'
+               ORDER BY ts_event_ns, exchange, seq"
+            echo "::endgroup::"
+          done
 
       - name: Strategies, their runners and what they traded
         if: ${{ inputs.bots == 'yes' }}
