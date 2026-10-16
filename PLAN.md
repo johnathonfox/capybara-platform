@@ -1733,6 +1733,12 @@ it had decided not to trade or seen nothing.
       50) -> no signal`, decision "no order". The warm-up replay logged no
       decision lines, as intended. The session's earlier bars predate the
       line, so why that bot sent no order before 15:15Z is not shown by it.
+      A docs push to `main` (`c821caf`) deployed `main` at 15:35Z, which
+      dropped this branch's code from the host (this line, the F-36
+      handover, `--repair-live`) until `9b4ebe6` (this branch with `main`
+      merged in) was deployed at 16:16Z. The line was back at 16:31Z: RSI(14)
+      57.26, flat, no order. Until this branch merges, any push to `main`
+      does the same.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
