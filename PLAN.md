@@ -1726,7 +1726,13 @@ it had decided not to trade or seen nothing.
       and verdict, and the order asked for or "no order". Units at each
       layer. On the golden parity sequence the real `on_closed_bar` logged
       all six bars, entries, exits and holds alike.
-- [ ] Paper host: a runner's log shows the line on a live bar close.
+- [x] Paper host: a runner's log shows the line on a live bar close.
+      Deployed `e94c02c` 2026-10-16 15:21Z; `bot-runtime-aapl-us-f1fd` (15m,
+      enters on RSI(14) < 50) logged at 15:31:00.875Z for the 15:15Z bar:
+      close 345.54, position flat, `rsi_soft_dip: RSI(14) 60.24 (enter below
+      50) -> no signal`, decision "no order". The warm-up replay logged no
+      decision lines, as intended. The session's earlier bars predate the
+      line, so why that bot sent no order before 15:15Z is not shown by it.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
