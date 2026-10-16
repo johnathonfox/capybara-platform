@@ -46,8 +46,11 @@ how this file grew three contradictory entries in one session.
     Pass. 45 trades, exits signal 26 / stop 12 / take-profit 5 / time 2; Sharpe 0.875, return 6.71%, max
     drawdown 2.87%. The defective model's run (promotion 5) had 13 trades and no stop or take-profit exit.
     v2's figures are not v1's (40 trades, Sharpe 0.205): an extended spec's daily bar folds the pre-market
-    and after-hours prints too, so its RSI reads different closes. Its daily decision first falls at
-    Monday's 04:00 ET bar.
+    and after-hours prints too, so its RSI reads different closes.
+  - **v2 activated by the operator 2026-10-16 02:44:48Z.** core-api's activation WARN told them its
+    entries "stay in the regular session" (`driver::may_open_position`). That function is long gone,
+    and out of hours a bot entry goes as an extended-hours limit with its stop placed after the fill.
+    The warning and its comment now say so.
 
 <details><summary>The row's text before 2026-10-16</summary>
 
