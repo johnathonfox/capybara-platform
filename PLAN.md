@@ -1693,6 +1693,14 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
       outage; every late minute rebuilt). **Comparison not equal:** 11–16
       short minutes per equity, from deploy handovers and frames Alpaca
       never delivered.
+- [x] Nightly repair (operator choice 2026-10-16, fix (a)): `backfill
+      --repair-live` replaces each differing live SIP bar with Alpaca's and
+      clears `emitted_trade_count`, so the consolidator never rebuilds it
+      short again; the gap-stats CronJob passes it. Postgres test (four
+      mutations fail it) and a manifest test.
+- [ ] Paper host: the first nightly run with the repair (2026-10-17
+      00:40Z) logs `replaced` for the 14th–16th, and the next night's
+      comparison counts no differing minute in that overlap.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

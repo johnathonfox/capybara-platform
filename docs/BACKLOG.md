@@ -607,7 +607,7 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 |---|---|---|
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
-## `F-36` — slow-client loss FIXED 2026-10-15; about 2% of live minutes still short (REST comparison 2026-10-16) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
+## `F-36` — slow-client loss FIXED 2026-10-15; short minutes repaired from REST nightly, FIXED in code 2026-10-16 (first host run 2026-10-17 00:40Z) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
 
 **Cause, from the paper host's own data for 2026-10-14** (`docs/verification/2026-10-15-f36-slow-client.md`): every live bar folded exactly the prints md_trades holds, so no print arrived late; the missing prints never reached the bus. feed-handlers produced one print at a time and awaited each acknowledgement, 161 prints a second against Redpanda; the closing hour carried 153 a second on average, receive lag reached 175 s, and 23 stream-wide silences of 2–177 s each ended in a fresh print. Alpaca drops a client that slow (`407 slow client`), and with `BACKFILL_ENABLED` unset the backlog was lost.
 
@@ -625,10 +625,21 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
   - **Whole frames never delivered.** Runs of 2–282 consecutive prints were lost in bursts: the open (SOXS 13:30 lost 16% of its prints), 13:39, 13:46, 16:35, the closing ten minutes (SOXS 19:59 lost 23% of its volume), and the closing cross (SOXS 20:00 lost NYSE Arca's 56,978-share closing print, 81% of the minute).
     - Most runs fall when receive lag exceeds a second, but some come at 40–97 ms.
     - feed-handlers logged no produce failure, parse error or reconnect for the evening minutes, so the prints did not reach its socket reader. Where Alpaca drops them is not visible from here.
-- **Next, operator's choice.** A live stream cannot recover what Alpaca does not send, so only a REST repair makes stored bars Alpaca's:
-  - (a) the nightly backfill replaces a differing live SIP bar with Alpaca's;
-  - or the same replacement shortly after each minute closes.
-  - Either way, a `preStop` delay plus a subscription-aware readiness would close the handover.
+- Alpaca's own outage (16:56–18:11Z on the 15th) is not in its REST bars either: the run wrote no bar for any minute of it.
+
+**Fixed in code 2026-10-16: the nightly repair** (operator choice: "go with (a), the nightly fix"). A live stream cannot recover what Alpaca does not send, so the nightly backfill now replaces each differing live SIP bar with Alpaca's (`backfill --repair-live`, passed by the gap-stats CronJob).
+- `compare_page` counts a REST page against the live bars as before, then `replace_live_bars` writes REST's open, high, low, close, volume and trade count over each differing minute.
+- It clears `emitted_trade_count`, and that is what keeps the repair. The consolidator rebuilds a stored bar from md_trades only while that column is set, and md_trades holds just the short live fold, so a later correction would otherwise put the short bar back.
+- A cleared row also counts as the tool's own: the next night's overlap does not count it as live again, and `--resume` may anchor on it.
+- Only a row still carrying `emitted_trade_count` is touched, so a second run changes nothing. It works on a compressed chunk (TimescaleDB 2.17.2, checked by hand).
+- The bus bar a live strategy saw is unchanged; storage converges the next night.
+- The log line's `replaced` says how many bars were replaced per equity.
+- Tests:
+  - `repair_live_replaces_only_a_differing_live_bar_once` (Postgres): counted first, with the attribution still reading the live fold; only the short live bar becomes REST's; a matching live bar and a backfill-written bar are left alone; the next night writes nothing. Four mutations each fail it: keeping `emitted_trade_count`, dropping the guard, replacing before attributing, ignoring the flag.
+  - `the_cronjob_args_parse_and_repair_live_bars`: fails without the flag in the manifest.
+  - The consolidator's `a_rest_backfilled_bar_is_never_rebuilt_or_dropped` and `a_rest_bar_is_never_rebuilt_from_late_prints` already pin that a row without `emitted_trade_count` is never rebuilt.
+- **First host run tonight** (2026-10-17 00:40Z). Its window starts at 10-13 19:57Z, so it covers every live SIP minute since the switch on the 14th.
+- Not addressed: the deploy handover itself. A `preStop` delay plus readiness that waits for the subscription would stop those few prints being lost at all; the nightly repair now covers them.
 
 **Original entry:**
 

@@ -284,8 +284,10 @@ the 120 it can hold) splits them by date.
   - Nor are the four pre-market minutes the rebuild repaired (08:00 and 08:04Z,
     AAPL and MSFT).
   - Alpaca's outage, 16:56–18:11Z, has no live bars, so it cannot count as
-    differed. Whatever REST holds for it counts under `rest_only`, which the
-    log does not split by date.
+    differed. Nor does Alpaca's REST hold bars for it. The run wrote 0 SIP
+    bars over a window from 10-13 19:57Z. Any REST minute with no stored row
+    would have been inserted, so Alpaca's own bars have the same 75-minute
+    gap.
 - AAPL's and MSFT's logged examples show one long minute each, both the 14th's
   (17:19Z). Every 15th minute probed below is short.
 
@@ -375,3 +377,9 @@ only a repair from REST makes stored bars Alpaca's:
 
 Either leaves the bus bar a live strategy saw as it was. Separately, a `preStop` delay
 and a readiness gate on the subscription would close the deploy handover.
+
+**Chosen 2026-10-16: (a), the nightly repair** ("go with (a), the nightly
+fix"). Built as `backfill --repair-live`, passed by the gap-stats CronJob;
+BACKLOG `F-36` has the design and tests. Its first host run is 2026-10-17
+00:40Z, and its window reaches back to 10-13 19:57Z, so the 14th's, 15th's
+and 16th's short minutes are all in it.

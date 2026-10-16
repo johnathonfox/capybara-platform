@@ -37,11 +37,19 @@
 //! bars APIs return an identical payload shape, so `bars::decode_page` is
 //! shared verbatim. See [`Feed`].
 //!
-//! # What it will not do
+//! # What it will not do, and the one exception
 //!
 //! It never updates an existing row (`ON CONFLICT DO NOTHING`). A minute
 //! already recorded — by a previous run or by the live consolidator under the
 //! same source — is left exactly as it was, so re-running is safe and boring.
+//!
+//! Except with `--repair-live` (BACKLOG `F-36`, operator choice 2026-10-16:
+//! "go with (a), the nightly fix"). On SIP equities a live bar the
+//! consolidator built that differs from Alpaca's REST bar for the same minute
+//! is replaced with Alpaca's. The live stream loses prints Alpaca never
+//! delivers, in bursts at the open and the close and at every feed-handlers
+//! deploy, and nothing live can recover them; Alpaca's bar is the one the
+//! platform claims to store. The bus bar a live strategy saw is untouched.
 
 mod bars;
 mod compare;
@@ -164,6 +172,12 @@ struct Cli {
     /// Decode and report, writing nothing.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+    /// SIP equities: replace every live bar the comparison finds apart from
+    /// Alpaca's REST bar with Alpaca's (BACKLOG `F-36`), and mark it no
+    /// longer the consolidator's ([`Q_REPLACE_LIVE_BAR`]). What the
+    /// `gap-stats` CronJob passes. Without it the comparison only reports.
+    #[arg(long, default_value_t = false)]
+    repair_live: bool,
 }
 
 #[tokio::main]
@@ -273,6 +287,7 @@ async fn main() -> anyhow::Result<()> {
             &feed,
             start,
             end,
+            cli.repair_live,
         )
         .await?;
         total += written;
@@ -472,6 +487,91 @@ async fn stored_prints(
     Ok((stored, folded.unwrap_or(0)))
 }
 
+/// Replace one live SIP bar with Alpaca's REST bar for its minute (BACKLOG
+/// `F-36`), clearing `emitted_trade_count`.
+///
+/// Clearing it is what keeps the repair. The consolidator rebuilds a stored
+/// bar from md_trades only while `emitted_trade_count` is set (a correction's
+/// re-derivation when md_trades holds at least that many delivered prints,
+/// `rebuild_late` when it holds more; migration 0004: "a NULL here means
+/// never"). md_trades holds exactly the short live fold, so a correction for
+/// the minute would otherwise put the short bar back. A NULL also files the
+/// row with this tool's own: `--resume` may anchor on it, the next night's
+/// comparison does not count it as live again, and the consolidator reports a
+/// correction it cannot apply there as `not_a_consolidator_bar`.
+///
+/// Only a row still carrying `emitted_trade_count` is touched, so a repaired
+/// or backfill-written bar is never rewritten and a second run changes
+/// nothing. Bounded on `ts_open` to the minute, so TimescaleDB opens one
+/// chunk (a compressed one is decompressed for the update, TimescaleDB 2.11+).
+const Q_REPLACE_LIVE_BAR: &str = "UPDATE md_bars_1m \
+     SET open = $5, high = $6, low = $7, close = $8, volume = $9, trade_count = $10, \
+         emitted_trade_count = NULL \
+     WHERE instrument_id = $1 AND span = $2 AND source = $3 AND ts_open = $4 \
+       AND emitted_trade_count IS NOT NULL";
+
+/// [`Q_REPLACE_LIVE_BAR`] for each REST bar of `rest` whose minute is in
+/// `minutes` (the differing minutes [`compare::Tally::add`] returned for the
+/// same page). Returns how many stored bars it replaced.
+async fn replace_live_bars(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    rest: &[bars::BarRow],
+    minutes: &[i64],
+) -> Result<u64, sqlx::Error> {
+    let mut replaced = 0u64;
+    for r in rest.iter().filter(|r| minutes.contains(&r.ts_open_ns)) {
+        let open = chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(r.ts_open_ns);
+        replaced += sqlx::query(Q_REPLACE_LIVE_BAR)
+            .bind(instrument_id)
+            .bind(SPAN_1M)
+            .bind(source)
+            .bind(open)
+            .bind(r.open)
+            .bind(r.high)
+            .bind(r.low)
+            .bind(r.close)
+            .bind(r.volume)
+            .bind(r.trade_count)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    }
+    Ok(replaced)
+}
+
+/// One REST page against the live bars stored over its span: counted into
+/// `tally` (`F-25`) and, with `repair_live`, each differing live bar replaced
+/// with REST's (`F-36`). Returns how many it replaced.
+async fn compare_page(
+    pool: &sqlx::PgPool,
+    tally: &mut compare::Tally,
+    instrument_id: &str,
+    source: i16,
+    page: &[bars::BarRow],
+    repair_live: bool,
+) -> anyhow::Result<u64> {
+    let live = live_bars(pool, instrument_id, source, page)
+        .await
+        .with_context(|| format!("reading live bars of {instrument_id}"))?;
+    let differing = tally.add(page, &live);
+    for &minute in &differing {
+        let (stored, folded) = stored_prints(pool, instrument_id, source, minute)
+            .await
+            .with_context(|| format!("reading stored prints of {instrument_id}"))?;
+        tally.attribute(stored, folded);
+    }
+    // Only after the attribution, which reads the emitted count the
+    // replacement clears.
+    if !repair_live || differing.is_empty() {
+        return Ok(0);
+    }
+    replace_live_bars(pool, instrument_id, source, page, &differing)
+        .await
+        .with_context(|| format!("replacing live bars of {instrument_id}"))
+}
+
 /// Take [`RUN_LOCK_KEY`] on a connection detached from the pool (so holding
 /// it never starves the inserts), waiting while another run holds it. The
 /// lock goes when that connection closes: dropped at the end of main, or the
@@ -503,6 +603,7 @@ async fn backfill_one(
     feed: &Feed,
     from: chrono::DateTime<chrono::Utc>,
     to: chrono::DateTime<chrono::Utc>,
+    repair_live: bool,
 ) -> anyhow::Result<u64> {
     let mut page_token: Option<String> = None;
     let mut written = 0u64;
@@ -510,6 +611,8 @@ async fn backfill_one(
     // F-25: SIP equities are compared with the live bars already stored.
     let compare = feed.feed_param == Some("sip");
     let mut tally = compare::Tally::default();
+    // F-36: and, with --repair-live, a differing one is replaced with REST's.
+    let mut replaced = 0u64;
 
     loop {
         let mut req = http
@@ -545,15 +648,15 @@ async fn backfill_one(
 
         if let Some(pool) = pool {
             if compare {
-                let live = live_bars(pool, instrument_id, feed.source, &page.bars)
-                    .await
-                    .with_context(|| format!("reading live bars of {instrument_id}"))?;
-                for minute in tally.add(&page.bars, &live) {
-                    let (stored, folded) = stored_prints(pool, instrument_id, feed.source, minute)
-                        .await
-                        .with_context(|| format!("reading stored prints of {instrument_id}"))?;
-                    tally.attribute(stored, folded);
-                }
+                replaced += compare_page(
+                    pool,
+                    &mut tally,
+                    instrument_id,
+                    feed.source,
+                    &page.bars,
+                    repair_live,
+                )
+                .await?;
             }
             written += insert_bars(pool, instrument_id, feed.source, &page.bars).await?;
         } else {
@@ -593,6 +696,7 @@ async fn backfill_one(
             stored_below_bar = tally.stored_below_bar,
             minutes = ?tally.minutes_utc(),
             examples = ?tally.examples,
+            replaced,
             "backfill: live bars vs Alpaca REST bars (F-25)"
         );
     }
@@ -748,6 +852,26 @@ mod tests {
         assert!(cli.crypto && !cli.equities);
     }
 
+    /// The gap-stats CronJob's own arguments parse, and they repair live
+    /// bars (`F-36`). A plain run only reports.
+    #[test]
+    fn the_cronjob_args_parse_and_repair_live_bars() {
+        let manifest = include_str!("../../../deploy/k8s/base/jobs.yaml");
+        let line = manifest
+            .lines()
+            .skip_while(|l| !l.contains("/usr/local/bin/backfill"))
+            .find(|l| l.trim_start().starts_with("args:"))
+            .expect("the backfill container's args");
+        let args: Vec<String> =
+            serde_json::from_str(line.trim_start().trim_start_matches("args:").trim())
+                .expect("args are a JSON list");
+        let cli = Cli::try_parse_from(std::iter::once("backfill".to_string()).chain(args))
+            .expect("the CronJob's args parse");
+        assert!(cli.equities && cli.crypto && cli.resume && cli.repair_live);
+        let plain = Cli::try_parse_from(["backfill", "--equities"]).expect("parses");
+        assert!(!plain.repair_live, "repairing is opt-in");
+    }
+
     /// A pool on `TIMESCALE_TEST_URL` with the consolidator's own migrations
     /// applied: the schema this tool writes into. The real migrations, never
     /// a minimal stand-in: CI runs these tests beside the consolidator's in
@@ -834,6 +958,165 @@ mod tests {
             ns(at("2026-10-14T18:00:00Z")),
         );
         assert_eq!(empty.await.unwrap(), (0, 0));
+
+        for table in ["md_trades", "md_bars_1m"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// `F-36`'s repair against a real database: a page is counted first, then
+    /// the one differing live bar becomes REST's and stops being a
+    /// consolidator bar; a matching live bar and a backfill-written bar are
+    /// left alone, and a second night changes nothing.
+    #[tokio::test]
+    #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
+    async fn repair_live_replaces_only_a_differing_live_bar_once() {
+        let pool = migrated_pool().await;
+        let id = format!("ZZREPAIR{}.US", std::process::id());
+        let ns = |t: DateTime<Utc>| t.timestamp_nanos_opt().unwrap();
+        let short = at("2026-10-15T19:59:00Z");
+        let same = at("2026-10-15T20:00:00Z");
+        let filed = at("2026-10-15T20:01:00Z");
+        let d = |v: &str| v.parse::<rust_decimal::Decimal>().unwrap();
+        let row =
+            |t: DateTime<Utc>, o: &str, h: &str, l: &str, c: &str, v: &str, n: i64| bars::BarRow {
+                ts_open_ns: ns(t),
+                open: d(o),
+                high: d(h),
+                low: d(l),
+                close: d(c),
+                volume: d(v),
+                trade_count: n,
+            };
+        // (minute, bar, emitted_trade_count): two live bars, then one this
+        // tool wrote on an earlier night.
+        let stored = [
+            (
+                short,
+                row(short, "43.80", "43.95", "43.70", "43.90", "467777", 1823),
+                Some(1823),
+            ),
+            (
+                same,
+                row(same, "43.90", "43.90", "43.85", "43.88", "27276", 216),
+                Some(216),
+            ),
+            (
+                filed,
+                row(filed, "43.88", "43.88", "43.88", "43.88", "100", 1),
+                None,
+            ),
+        ];
+        for (t, b, emitted) in &stored {
+            sqlx::query(
+                "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
+                 open, high, low, close, volume, trade_count, emitted_trade_count) \
+                 VALUES ($1, $2, '1m', $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            )
+            .bind(t)
+            .bind(&id)
+            .bind(SOURCE_ALPACA_SIP)
+            .bind(b.ts_open_ns)
+            .bind(b.open)
+            .bind(b.high)
+            .bind(b.low)
+            .bind(b.close)
+            .bind(b.volume)
+            .bind(b.trade_count)
+            .bind(emitted)
+            .execute(&pool)
+            .await
+            .expect("insert bar");
+        }
+        // The short minute's 1,823 folded prints are all stored, 30 ms apart:
+        // the rest never arrived.
+        sqlx::query(
+            "INSERT INTO md_trades (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, \
+             price, size, seq, bar_volume) \
+             SELECT $1 + g * interval '30 milliseconds', $2, $3, $4 + g * 30000000::bigint, \
+                    $4 + g * 30000000::bigint, 1, 1, g, TRUE \
+             FROM generate_series(1, 1823) AS g",
+        )
+        .bind(short)
+        .bind(&id)
+        .bind(SOURCE_ALPACA_SIP)
+        .bind(ns(short))
+        .execute(&pool)
+        .await
+        .expect("insert prints");
+        let rest = [
+            row(short, "43.80", "43.99", "43.70", "43.95", "608626", 2305),
+            stored[1].1.clone(),
+            row(filed, "43.88", "43.89", "43.88", "43.89", "250", 2),
+        ];
+        let read = |t: DateTime<Utc>| {
+            let pool = pool.clone();
+            let id = id.clone();
+            async move {
+                let got: (
+                    rust_decimal::Decimal,
+                    rust_decimal::Decimal,
+                    i64,
+                    Option<i64>,
+                ) = sqlx::query_as(
+                    "SELECT close, volume, trade_count, emitted_trade_count FROM md_bars_1m \
+                         WHERE instrument_id = $1 AND source = $2 AND ts_open = $3",
+                )
+                .bind(&id)
+                .bind(SOURCE_ALPACA_SIP)
+                .bind(t)
+                .fetch_one(&pool)
+                .await
+                .expect("read bar");
+                got
+            }
+        };
+
+        // Without the flag: counted, nothing written.
+        let mut tally = compare::Tally::default();
+        let replaced = compare_page(&pool, &mut tally, &id, SOURCE_ALPACA_SIP, &rest, false);
+        assert_eq!(replaced.await.unwrap(), 0);
+        assert_eq!(
+            (
+                tally.compared,
+                tally.matched,
+                tally.short,
+                tally.rest_only,
+                tally.stored_as_bar
+            ),
+            (2, 1, 1, 1, 1)
+        );
+        assert_eq!(
+            read(short).await,
+            (d("43.90"), d("467777"), 1823, Some(1823))
+        );
+
+        // With it: the attribution still reads the live fold (stored as
+        // bar), and only the short live bar becomes REST's.
+        let mut tally = compare::Tally::default();
+        let replaced = compare_page(&pool, &mut tally, &id, SOURCE_ALPACA_SIP, &rest, true);
+        assert_eq!(replaced.await.unwrap(), 1);
+        assert_eq!((tally.differed, tally.stored_as_bar), (1, 1));
+        assert_eq!(read(short).await, (d("43.95"), d("608626"), 2305, None));
+        assert_eq!(read(same).await, (d("43.88"), d("27276"), 216, Some(216)));
+        assert_eq!(read(filed).await, (d("43.88"), d("100"), 1, None));
+
+        // The next night: the repaired bar is no longer live, so nothing
+        // differs and nothing is written.
+        let mut tally = compare::Tally::default();
+        let replaced = compare_page(&pool, &mut tally, &id, SOURCE_ALPACA_SIP, &rest, true);
+        assert_eq!(replaced.await.unwrap(), 0);
+        assert_eq!((tally.compared, tally.matched, tally.rest_only), (1, 1, 2));
+
+        // Named directly, a bar that is not the consolidator's is not touched.
+        let named = [ns(filed), ns(short)];
+        let direct = replace_live_bars(&pool, &id, SOURCE_ALPACA_SIP, &rest, &named);
+        assert_eq!(direct.await.unwrap(), 0);
+        assert_eq!(read(filed).await, (d("43.88"), d("100"), 1, None));
 
         for table in ["md_trades", "md_bars_1m"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
