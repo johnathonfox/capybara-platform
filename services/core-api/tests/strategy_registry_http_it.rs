@@ -814,11 +814,11 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
     }
 }
 
-/// An extended-sessions spec is activatable now that the runtime enforces the
-/// half that matters: exits may route outside regular hours, entries may not
-/// (`bot_runtime::driver::may_open_position`, because nothing broker-side can
-/// guard a position opened out there). This asserts the grant; the entry rule
-/// itself is tested where it lives.
+/// An extended-sessions spec is activatable: its entries and exits may go out
+/// in the extended sessions, an entry as an extended-hours limit whose stop is
+/// placed once it fills (`submit::http::route_entry_to_extended_session`,
+/// bot-runtime `sink::entry_protection`). This asserts the grant; the
+/// routing is tested where it lives.
 ///
 /// Approved by direct SQL for the same reason the test above does it: what is
 /// under test is the SESSION rule, not how a version came to be approved.

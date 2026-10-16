@@ -16,7 +16,7 @@
 
 use rust_decimal::Decimal;
 
-use spec_engine::{Bar, EvalCtx, Intent, StrategyEngine};
+use spec_engine::{Bar, EvalCtx, Intent, Position, SignalReading, StrategyEngine};
 
 use crate::bars::{in_universe, proto_to_bar};
 use crate::core_api_client::{CoreApiClient, OwnWorkingOrder};
@@ -335,6 +335,19 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     };
 
     let intents = engine.on_bar(symbol, bar, &ctx);
+    // One line per live decision, trade or not: without it "decided not to
+    // trade" and "saw nothing" looked the same from outside (2026-10-16, an
+    // RSI(2) strategy with no order for a day and nothing to say why).
+    let log = decision_log(symbol, &positions, &engine.readings(symbol), &intents);
+    tracing::info!(
+        symbol,
+        bar_open = %common::time::unix_ns_to_rfc3339(bar.ts_ns),
+        close = %bar.close,
+        position = %log.position,
+        signals = %log.signals,
+        decision = %log.decision,
+        "bar closed: decision"
+    );
 
     for intent in &intents {
         if let Intent::Halt { .. } = intent {
@@ -396,6 +409,82 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
             );
             sink.submit(action).await;
         }
+    }
+}
+
+/// The decision a closed bar produced, as `on_closed_bar` logs it.
+#[derive(Debug, PartialEq)]
+pub struct DecisionLog {
+    /// `flat`, or the held quantity (negative for a short).
+    pub position: String,
+    /// Each signal: `id: reading -> entry | exit | no signal`, `; `-joined.
+    pub signals: String,
+    /// `no order`, or what the intents asked for, `, `-joined.
+    pub decision: String,
+}
+
+/// What `symbol`'s closed bar decided, and why, for the log: the position the
+/// decision saw, each signal's reading and verdict, and the intents. Pure, so
+/// the wording is tested without a subscriber.
+pub fn decision_log(
+    symbol: &str,
+    positions: &[Position],
+    readings: &[SignalReading],
+    intents: &[Intent],
+) -> DecisionLog {
+    let position = positions
+        .iter()
+        .find(|p| p.symbol == symbol)
+        .map_or_else(|| "flat".to_string(), |p| p.qty.normalize().to_string());
+    let signals = if readings.is_empty() {
+        "none".to_string()
+    } else {
+        readings
+            .iter()
+            .map(|r| {
+                let verdict = match (r.entry, r.exit) {
+                    (true, true) => "entry and exit",
+                    (true, false) => "entry",
+                    (false, true) => "exit",
+                    (false, false) => "no signal",
+                };
+                format!("{}: {} -> {verdict}", r.id, r.reading)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let decision = if intents.is_empty() {
+        "no order".to_string()
+    } else {
+        intents
+            .iter()
+            .map(|i| match i {
+                Intent::Enter {
+                    side,
+                    target_fraction,
+                    ..
+                } => format!(
+                    "enter {} at {}% of equity",
+                    match side {
+                        spec_engine::Side::Long => "long",
+                        spec_engine::Side::Short => "short",
+                    },
+                    (*target_fraction * Decimal::ONE_HUNDRED)
+                        .round_dp(2)
+                        .normalize()
+                ),
+                Intent::Exit { reason, .. } => format!("exit ({reason:?})"),
+                Intent::Buy { notional, .. } => format!("buy {} notional", notional.normalize()),
+                Intent::Halt { reason } => format!("halt ({reason:?})"),
+                Intent::CancelEntry { .. } => "cancel the resting entry".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    DecisionLog {
+        position,
+        signals,
+        decision,
     }
 }
 
@@ -1435,5 +1524,72 @@ mod tests {
         let mut sink = RecordingSink::default();
         drive_bar(&mut engine, &broker, &mut sink, 20).await;
         assert_eq!(*broker.reads.lock().unwrap(), vec!["positions"]);
+    }
+
+    /// The line a no-trade bar logs: the position it saw, the RSI against its
+    /// thresholds, and that nothing was ordered (2026-10-16: a day of no
+    /// orders from an RSI(2) strategy, and nothing in its log to say why).
+    #[test]
+    fn a_bar_that_trades_nothing_still_says_why() {
+        let readings = [SignalReading {
+            id: "rsi2_washout".to_string(),
+            entry: false,
+            exit: false,
+            reading: spec_engine::Reading::Rsi {
+                period: 2,
+                value: "41.2573".parse().unwrap(),
+                enter_below: Decimal::from(10),
+                exit_above: Some(Decimal::from(60)),
+            },
+        }];
+        assert_eq!(
+            decision_log("SOXL.US", &[], &readings, &[]),
+            DecisionLog {
+                position: "flat".to_string(),
+                signals: "rsi2_washout: RSI(2) 41.26 (enter below 10, exit above 60) -> no signal"
+                    .to_string(),
+                decision: "no order".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_bar_that_trades_names_the_order_and_the_position_it_saw() {
+        let held = [Position {
+            symbol: "SOXL.US".to_string(),
+            qty: "12.000".parse().unwrap(),
+            avg_price: Decimal::from(40),
+        }];
+        let readings = [SignalReading {
+            id: "rsi2_washout".to_string(),
+            entry: false,
+            exit: true,
+            reading: spec_engine::Reading::NotReady,
+        }];
+        let exit = [Intent::Exit {
+            symbol: "SOXL.US".to_string(),
+            reason: spec_engine::ExitReason::Signal,
+        }];
+        let log = decision_log("SOXL.US", &held, &readings, &exit);
+        assert_eq!(log.position, "12");
+        assert_eq!(log.signals, "rsi2_washout: warming up -> exit");
+        assert_eq!(log.decision, "exit (Signal)");
+
+        let enter = [Intent::Enter {
+            symbol: "SOXL.US".to_string(),
+            side: spec_engine::Side::Long,
+            target_fraction: "0.05".parse().unwrap(),
+        }];
+        assert_eq!(
+            decision_log("SOXL.US", &[], &[], &enter).decision,
+            "enter long at 5% of equity"
+        );
+        // Another symbol's position is not this one's; a DCA spec has no
+        // signals to read.
+        let other = decision_log("AAPL.US", &held, &[], &[]);
+        assert_eq!(
+            (other.position.as_str(), other.signals.as_str()),
+            ("flat", "none")
+        );
     }
 }

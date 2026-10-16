@@ -1,7 +1,11 @@
 //! Live-built bars against Alpaca's REST bars for the same minutes (BACKLOG
-//! `F-25`). Read-only: the backfill writes with `ON CONFLICT DO NOTHING`, so
-//! a minute the consolidator already built keeps its live bar, and this is
-//! the one place the two are seen side by side.
+//! `F-25`). This module only counts: the backfill writes with `ON CONFLICT DO
+//! NOTHING`, so a minute the consolidator already built keeps its live bar,
+//! and this is the one place the two are seen side by side. With
+//! `--repair-live` the backfill then replaces each differing minute this
+//! returns with REST's bar (`F-36`, `main::replace_live_bars`); a replaced
+//! bar is no longer counted as live, so the next night's overlap does not
+//! count it again.
 //!
 //! A live bar applies Alpaca's own minute-bar condition rules
 //! (`marketdata::eligibility`), so the two should agree. Expected exceptions

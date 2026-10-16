@@ -20,7 +20,43 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
+| `F-3` | **Re-stated 2026-10-16.** All of the code has shipped (R1, R2, R3/R7 and R6 in `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`). What has never run is the BOT half on a live extended session. Three items: a bot entry sent as a marketable extended limit, with its PostFill stop placed; the expiry sweep cancelling a stale bot order by id (`ours > 0`); and the stale-exit reclaim and re-arm after a missed exit. Also found 2026-10-16 and fixed in code: R7's deferral judged a bar by its open, so an extended DAILY spec was gated on years in which no stop or take-profit ever filled (below). | Activate an `extended` spec and let it trade out of hours. |
+
+**2026-10-16: the plan, and a backtest defect it found.**
+- **Authorization.** A bot's out-of-hours order is routed only while an active `sessions: extended` spec covers the
+  symbol. By the operator's choice, `soxl-us-c48c` v2 is v1 with only `schedule.sessions: extended` changed
+  (paper-run `f3-register`, run 38831898370). core-api's gate approved it.
+- **The run.** Paper-run `f3` drives the three items as the service principal, in the after-hours session. It
+  sends a 1-share SOXL entry and the bot's close, and watches the expiry, reclaim and re-arm if anything misses.
+  A bot's extended price is always at or through the touch, so a miss cannot be forced; the record says whether
+  that branch ran.
+- **The defect.** v2's gate run showed 13 trades with 0 stop and 0 take-profit exits, against 23 of 40 for v1.
+  - Cause: `defers_to_the_regular_session` asked whether a bar's OPEN was in regular hours. A daily bucket
+    opens at 00:00 UTC, so every daily bar of an extended spec deferred its broker-held legs, though it holds
+    that day's regular session, where the live stop fires. An hour bar opening at 09:00 ET was wrong the same
+    way.
+  - Fix: `FillConfig.bar_width_ns`, set from the spec's timeframe by `run_backtest`. A leg defers only when no
+    part of the bar is regular session (`common::session::us_regular_secs_between`).
+  - Unchanged on purpose: a fill at the open (an entry or a runtime exit) still pays the extended figure at that
+    instant, which is where the live order goes out too.
+  - Tests: a daily bar holding the session fills its stop; a Saturday bucket still defers; the 09:00 ET hour
+    fills and the 08:00 ET hour defers; a daily bar still pays the extended figure at its open. Reverting the
+    predicate fails two of them.
+  - **Re-judged on the fix** (paper-run `f3-register`, run 38834249264, core-api `122035f`): promotion 6,
+    Pass. 45 trades, exits signal 26 / stop 12 / take-profit 5 / time 2; Sharpe 0.875, return 6.71%, max
+    drawdown 2.87%. The defective model's run (promotion 5) had 13 trades and no stop or take-profit exit.
+    v2's figures are not v1's (40 trades, Sharpe 0.205): an extended spec's daily bar folds the pre-market
+    and after-hours prints too, so its RSI reads different closes.
+  - **v2 activated by the operator 2026-10-16 02:44:48Z.** core-api's activation WARN told them its
+    entries "stay in the regular session" (`driver::may_open_position`). That function is long gone,
+    and out of hours a bot entry goes as an extended-hours limit with its stop placed after the fill.
+    The warning and its comment now say so.
+
+<details><summary>The row's text before 2026-10-16</summary>
+
+> | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
+
+</details>
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -574,7 +610,7 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 |---|---|---|
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
-## `F-36` — FIXED 2026-10-15, held on the live stream (REST comparison pending) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
+## `F-36` — slow-client loss FIXED 2026-10-15; short minutes repaired from REST nightly, FIXED in code 2026-10-16 (first host run 2026-10-17 00:40Z) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
 
 **Cause, from the paper host's own data for 2026-10-14** (`docs/verification/2026-10-15-f36-slow-client.md`): every live bar folded exactly the prints md_trades holds, so no print arrived late; the missing prints never reached the bus. feed-handlers produced one print at a time and awaited each acknowledgement, 161 prints a second against Redpanda; the closing hour carried 153 a second on average, receive lag reached 175 s, and 23 stream-wide silences of 2–177 s each ended in a fresh print. Alpaca drops a client that slow (`407 slow client`), and with `BACKFILL_ENABLED` unset the backlog was lost.
 
@@ -582,7 +618,44 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 - The closing hour's p99 receive lag was 1.65 s, against 152 s on the 14th, on 25% more prints.
 - No stream silence inside the regular session except Alpaca's own 75-minute outage (16:56:33–18:11:45Z), against 23 on the 14th.
 - No bar holds fewer prints than storage does. The four pre-market minutes with late prints were all rebuilt by `rebuild_late`.
-- Still open: p99 passes a second in the open and closing hours. That night's REST comparison is the confirmation against Alpaca.
+- p99 passes a second in the open and closing hours.
+
+**REST comparison, 2026-10-16 00:40Z** (same record): **not equal yet.**
+- 11–16 minutes per equity on the 15th were short, against 31–34 on the 14th: about 2% of live minutes. `stored_beyond_bar` was 0, so the rebuild left nothing behind.
+- MSFT's two correction minutes and the four rebuilt pre-market minutes equal Alpaca's.
+- Ten minutes diffed print by print against Alpaca's REST trades: every stored print is one of Alpaca's (exchange and trade id), so the shortfall is only prints that never arrived. Two causes:
+  - **Deploy handovers.** Every deploy of the day shows up as a short minute. The 14:34 and 18:13Z controls lost 5 and 3 prints in a quarter second inside the rollout. feed-handlers has no `preStop` delay, its `/readyz` does not wait for the subscription, and a new pod has no gap tracker to backfill from.
+  - **Whole frames never delivered.** Runs of 2–282 consecutive prints were lost in bursts: the open (SOXS 13:30 lost 16% of its prints), 13:39, 13:46, 16:35, the closing ten minutes (SOXS 19:59 lost 23% of its volume), and the closing cross (SOXS 20:00 lost NYSE Arca's 56,978-share closing print, 81% of the minute).
+    - Most runs fall when receive lag exceeds a second, but some come at 40–97 ms.
+    - feed-handlers logged no produce failure, parse error or reconnect for the evening minutes, so the prints did not reach its socket reader. Where Alpaca drops them is not visible from here.
+- Alpaca's own outage (16:56–18:11Z on the 15th) is not in its REST bars either: the run wrote no bar for any minute of it.
+
+**Fixed in code 2026-10-16: the nightly repair** (operator choice: "go with (a), the nightly fix"). A live stream cannot recover what Alpaca does not send, so the nightly backfill now replaces each differing live SIP bar with Alpaca's (`backfill --repair-live`, passed by the gap-stats CronJob).
+- `compare_page` counts a REST page against the live bars as before, then `replace_live_bars` writes REST's open, high, low, close, volume and trade count over each differing minute.
+- It clears `emitted_trade_count`, and that is what keeps the repair. The consolidator rebuilds a stored bar from md_trades only while that column is set, and md_trades holds just the short live fold, so a later correction would otherwise put the short bar back.
+- A cleared row also counts as the tool's own: the next night's overlap does not count it as live again, and `--resume` may anchor on it.
+- Only a row still carrying `emitted_trade_count` is touched, so a second run changes nothing. It works on a compressed chunk (TimescaleDB 2.17.2, checked by hand).
+- The bus bar a live strategy saw is unchanged; storage converges the next night.
+- The log line's `replaced` says how many bars were replaced per equity.
+- Tests:
+  - `repair_live_replaces_only_a_differing_live_bar_once` (Postgres): counted first, with the attribution still reading the live fold; only the short live bar becomes REST's; a matching live bar and a backfill-written bar are left alone; the next night writes nothing. Four mutations each fail it: keeping `emitted_trade_count`, dropping the guard, replacing before attributing, ignoring the flag.
+  - `the_cronjob_args_parse_and_repair_live_bars`: fails without the flag in the manifest.
+  - The consolidator's `a_rest_backfilled_bar_is_never_rebuilt_or_dropped` and `a_rest_bar_is_never_rebuilt_from_late_prints` already pin that a row without `emitted_trade_count` is never rebuilt.
+- **First host run tonight** (2026-10-17 00:40Z). Its window starts at 10-13 19:57Z, so it covers every live SIP minute since the switch on the 14th.
+- **The deploy handover, fixed in code 2026-10-16** (operator: "do the deploy handover fix too"). feed-handlers rolls with a surge pod, and Kubernetes stopped the old pod as soon as the new one read ready, which was as soon as it served, before its Alpaca socket was live.
+  - feed-handlers now boots deferred (`run_service_deferred`). Its feeds start at once, but `/feeds` and `/readyz` wait until each armed Alpaca market-data stream has read its first frame after subscribing (`ready.rs`), which is Alpaca's `subscription` answer and comes out of hours too.
+  - The SDK's `subscribe` only sends the request, so the "feed authenticated and subscribed" line is not proof.
+  - The wait is bounded by `FEED_READY_MAX_WAIT_SECS` (default 60): an outage, or the connection limit refusing the surge pod's socket, must not hold a deploy. A stream task that ends stops being waited for.
+  - The pod spec adds a 5 s `preStop` sleep, so the two pods overlap rather than meet. A print both deliver is kept once (the aggregator per bar by exchange and trade id; md_trades by its unique key). core-api reads `/feeds` through the Service, which routes only to ready pods, so the old pod answers until the new one is ready.
+  - Tests:
+    - `ready` units: bounded, one deadline for every stream, an ended task released, marking idempotent.
+    - `a_stream_is_ready_on_alpacas_answer_to_its_subscribe_not_before`: the real `run_stream` against a stand-in Alpaca socket. Two mutations each fail it: no mark, and marking at the send.
+    - The real binary, run three ways:
+      - unarmed: ready at once;
+      - armed but unreachable: 503 for the 4 s bound, then ready with a warning;
+      - against a stand-in Alpaca socket holding its answer 3 s: subscribe sent at :32.55, ready at :35.55, when the answer came.
+  - **On the paper host** (`4e7d0c0`, deployed 02:43Z 2026-10-16; devbox-diagnostics run 38842375371): the new pod logged "feed authenticated and subscribed" at 02:42:37.154 and "every armed Alpaca market-data stream is live; ready" at 02:42:37.227, on Alpaca's answer. The routes mounted after that.
+  - **Not yet seen in market hours:** a deploy during a session, then that night's comparison showing no short deploy minute.
 
 **Original entry:**
 

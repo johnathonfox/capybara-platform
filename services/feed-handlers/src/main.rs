@@ -24,15 +24,23 @@ mod crypto;
 mod crypto_trades;
 mod liveness;
 mod publish;
+mod ready;
 mod status;
 mod stream;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bus::Producer;
 use contracts::feeds::{flag, kind, name, reason, FeedStatus};
 use contracts::registry::{AssetClass, Registry};
 use status::{Board, ExitGuard};
+
+/// How long the pod may wait for its Alpaca market-data streams to subscribe
+/// before it reads ready anyway (`FEED_READY_MAX_WAIT_SECS`; `ready`). Long
+/// enough for a connect, the handshake and Alpaca's answer, with retries;
+/// short enough that an outage does not stall a deploy's rollout check.
+const DEFAULT_READY_MAX_WAIT_SECS: u64 = 60;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -60,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // What readiness waits on (BACKLOG `F-36`): each armed Alpaca market-data
+    // stream's first frame after subscribing.
+    let mut pending = Vec::new();
     if alpaca_market_data {
         match config::FeedConfig::from_env() {
             Ok(config) => {
@@ -73,9 +84,11 @@ async fn main() -> anyhow::Result<()> {
                 });
                 let guard = ExitGuard::new(board.clone(), row);
                 let registry = registry.clone();
+                let (subscribed, waiting) = ready::pair(name::ALPACA_EQUITIES);
+                pending.push(waiting);
                 tokio::spawn(async move {
                     let mut guard = guard;
-                    if let Err(err) = stream::run(config, registry).await {
+                    if let Err(err) = stream::run(config, registry, Some(subscribed)).await {
                         guard.failed();
                         tracing::error!(error = %err, "feed task exited");
                     }
@@ -100,10 +113,36 @@ async fn main() -> anyhow::Result<()> {
     // `none`.
     spawn_crypto_venues(&registry, &board, config::CryptoConfig::from_env());
     if alpaca_market_data {
-        spawn_crypto_trades(&registry, &board);
+        pending.extend(spawn_crypto_trades(&registry, &board));
     }
 
-    common::run_service("feed-handlers", status::router(board)).await
+    // Not ready, so a rolling deploy keeps the old pod streaming, until every
+    // armed Alpaca market-data stream is live (`ready`, BACKLOG `F-36`). The
+    // feeds above already run; only the routes and `/readyz` wait.
+    let max_wait = Duration::from_secs(common::config::env_parse(
+        "FEED_READY_MAX_WAIT_SECS",
+        DEFAULT_READY_MAX_WAIT_SECS,
+    ));
+    common::server::run_service_deferred("feed-handlers", move || async move {
+        let outcome = ready::wait_all(pending, max_wait).await;
+        if outcome.late.is_empty() {
+            tracing::info!(
+                subscribed = ?outcome.subscribed,
+                ended = ?outcome.ended,
+                "every armed Alpaca market-data stream is live; ready"
+            );
+        } else {
+            tracing::warn!(
+                late = ?outcome.late,
+                subscribed = ?outcome.subscribed,
+                max_wait_secs = max_wait.as_secs(),
+                "an Alpaca market-data stream did not subscribe in time; ready anyway, so a \
+                 vendor outage or a refused socket cannot hold a deploy"
+            );
+        }
+        Ok(status::router(board))
+    })
+    .await
 }
 
 /// The Alpaca market-data sockets `DATA_SOURCE` governs (`F-15`), as recorded
@@ -241,7 +280,7 @@ fn spec_name(venue: &str) -> &'static str {
 /// Spawn the Alpaca crypto market-data feed when enabled (`ALPACA_CRYPTO_ENABLED`)
 /// and credentialed. Disabled by default so an operator stop survives a restart
 /// (LESSONS §2); enabled-but-uncredentialed is logged and skipped, not a crash.
-fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
+fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) -> Option<ready::Pending> {
     match config::CryptoTradesConfig::from_env() {
         Ok(Some(config)) => {
             let row = board.record(FeedStatus::armed(
@@ -251,13 +290,15 @@ fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
             ));
             let guard = ExitGuard::new(board.clone(), row);
             let registry = registry.clone();
+            let (subscribed, waiting) = ready::pair(name::ALPACA_CRYPTO_TRADES);
             tokio::spawn(async move {
                 let mut guard = guard;
-                if let Err(err) = crypto_trades::run(config, registry).await {
+                if let Err(err) = crypto_trades::run(config, registry, Some(subscribed)).await {
                     guard.failed();
                     tracing::error!(error = %err, "crypto trades feed task exited");
                 }
             });
+            Some(waiting)
         }
         Ok(None) => {
             board.record(FeedStatus::disarmed(
@@ -266,7 +307,8 @@ fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
                 reason::FLAG_OFF,
                 Some(flag::ALPACA_CRYPTO_ENABLED),
             ));
-            tracing::info!("ALPACA_CRYPTO_ENABLED off; crypto trades feed disabled")
+            tracing::info!("ALPACA_CRYPTO_ENABLED off; crypto trades feed disabled");
+            None
         }
         Err(disarm) => {
             board.record(FeedStatus::disarmed(
@@ -275,7 +317,8 @@ fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
                 disarm.reason,
                 Some(disarm.flag),
             ));
-            tracing::warn!(%disarm, "crypto trades feed enabled but credentials absent; disabled")
+            tracing::warn!(%disarm, "crypto trades feed enabled but credentials absent; disabled");
+            None
         }
     }
 }

@@ -386,6 +386,7 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         }
     }
 

@@ -233,3 +233,160 @@ prints would have been refused by the aggregator and left out of storage's bar.
 **Still to come:** tonight's REST comparison of the 15th's live minutes. Its
 expected misses are the 75-minute outage, if Alpaca's REST holds prints for it,
 and the MSFT correction minutes above.
+
+## REST comparison (gap-stats, 2026-10-16 00:40Z)
+
+**Verdict: the 15th is better than the 14th but not equal to Alpaca.** On the
+15th, 11–16 minutes per equity are still short of prints, against 31–34 on the
+14th. That is about 2% of the day's live minutes, against about 6%. Every
+short minute has one of two causes, and neither is the slow-client disconnect
+fixed here:
+
+- **A deploy's pod handover.** Each deploy loses a few prints in a fraction of
+  a second.
+- **Frames Alpaca never delivered.** Whole runs of consecutive prints vanish
+  in bursts: at the open, in the closing ten minutes, and while the stream
+  runs a second or more behind.
+
+`F-36` stays open; the repair is the operator's decision (below).
+
+**Read:**
+- the gap-stats run's backfill log: devbox-diagnostics
+  [38833361209](https://github.com/johnathonfox/capybara-platform/actions/runs/38833361209),
+  image `25d2074`;
+- deploy times: `ci.yml` runs on `main` and `devbox/web-ui-redesign`, the
+  `deploy-devbox` job's "Apply" and "Wait for rollout" steps;
+- each probed minute print by print, diffed by exchange and trade id. Alpaca's
+  side came from paper-run `md-prints`, which reads Alpaca's REST trades
+  (runs 38834125145 and 38835207299). Ours came from devbox-diagnostics
+  `prints`, which reads md_trades (runs 38834111515 and 38835207546).
+
+### The tally
+
+The comparison resumed a day before the newest backfill-written minute, so it
+covers the 14th and the 15th together. The minutes list (complete; fewer than
+the 120 it can hold) splits them by date.
+
+| Instrument | compared | matched | differed | short | long | price only | stored as bar | 10-14 | 10-15 |
+|---|---|---|---|---|---|---|---|---|---|
+| AAPL.US | 1,230 | 1,185 | 45 | 43 | 2 | 0 | 45 | 32 | 13 |
+| MSFT.US | 1,132 | 1,087 | 45 | 44 | 1 | 0 | 45 | 32 | 13 |
+| SOXL.US | 1,333 | 1,283 | 50 | 50 | 0 | 0 | 50 | 34 | 16 |
+| SOXS.US | 1,333 | 1,288 | 45 | 43 | 1 | 1 | 45 | 34 | 11 |
+| SPY.US | 1,280 | 1,235 | 45 | 45 | 0 | 0 | 45 | 31 | 14 |
+
+- `live_only` 0 everywhere, and `stored_beyond_bar` 0: no differing minute has
+  prints in md_trades that its bar missed. The late-print rebuild left nothing
+  behind.
+- **The expected misses did not appear.**
+  - MSFT's two correction minutes, 19:42 and 19:43Z, are not listed, so they
+    equal Alpaca's.
+  - Nor are the four pre-market minutes the rebuild repaired (08:00 and 08:04Z,
+    AAPL and MSFT).
+  - Alpaca's outage, 16:56–18:11Z, has no live bars, so it cannot count as
+    differed. Nor does Alpaca's REST hold bars for it. The run wrote 0 SIP
+    bars over a window from 10-13 19:57Z. Any REST minute with no stored row
+    would have been inserted, so Alpaca's own bars have the same 75-minute
+    gap.
+- AAPL's and MSFT's logged examples show one long minute each, both the 14th's
+  (17:19Z). Every 15th minute probed below is short.
+
+### The 15th's minutes, by cause
+
+The 15th's minutes, split by cause:
+
+| Minute (UTC) | Equities | Cause |
+|---|---|---|
+| 12:57 | SOXL | deploy `b56def3` (applied 12:57:32) |
+| 13:06 | AAPL, SPY, SOXL | deploy `d2ae466` (13:06:39) |
+| 13:30 | all five | lost frames: the open |
+| 13:39, 13:46 | all five | lost frames |
+| 14:11 | all five | deploy `b8fb731` (14:11:30) |
+| 14:34 | all five | deploy `9951d05` (14:34:20) |
+| 15:02 | all five | deploy `80c33ea` (15:02:25) |
+| 16:35 | SOXL, MSFT | lost frames |
+| 18:13 | all five | deploy `ec981fd` (18:13:50) |
+| 18:24 | AAPL, SPY, SOXL, MSFT | deploy `262059f` (18:24:49) |
+| 19:50, 19:55, 19:59 | all five | lost frames: the closing ten minutes |
+| 20:00 | all five | lost frames: the closing cross |
+| 21:13 | SPY, SOXL | deploy `25d2074` (21:13:34) |
+
+Every deploy of the day appears in at least one equity's list, except main's
+`6fd1a70` at 17:08:51, which fell inside Alpaca's outage with no prints to
+lose. The handover lasts a fraction of a second, which a thinner symbol can
+pass without a print.
+
+### The probed minutes, print by print
+
+Every stored print in all ten minutes is one of Alpaca's REST trades, matched
+by exchange and trade id ("stored, not in REST" is 0 in each). So the bars are
+short only by prints that never arrived.
+
+| Minute | REST trades | missing | missing volume (of the minute) | longest receive lag that minute |
+|---|---|---|---|---|
+| SOXS 13:30 | 13,698 | 2,202 (16.1%) | 329,379 (10.8%) | 2,208 ms |
+| SOXS 13:39 | 5,543 | 142 (2.6%) | 25,663 (3.3%) | 1,116 ms |
+| SOXS 13:46 | 5,288 | 95 (1.8%) | 12,525 (1.4%) | 1,521 ms |
+| SOXS 14:34 (deploy) | 974 | 5 | 155 (0.1%) | 188 ms |
+| SOXL 16:35 | 2,635 | 10 | 583 (0.2%) | 1,060 ms |
+| SOXS 18:13 (deploy) | 575 | 3 | 111 (0.1%) | 51 ms |
+| SOXS 19:50 | 2,026 | 127 (6.3%) | 21,013 (5.2%) | 1,673 ms |
+| SOXS 19:55 | 2,591 | 115 (4.4%) | 21,421 (4.8%) | 2,192 ms |
+| SOXS 19:59 | 2,305 | 482 (20.9%) | 140,849 (23.1%) | 4,018 ms |
+| SOXS 20:00 | 220 | 4 | 114,060 (80.7%) | 616 ms |
+
+- **Deploy minutes lose a handful of prints, inside the rollout.**
+  - 14:34: 5 prints, from 14:34:26.88 to 14:34:27.08. The rollout ran 14:34:22–30.
+  - 18:13: 3 prints, from 18:13:57.60 to 18:13:57.86. The rollout ran 18:13:52–14:01.
+  - Lag stayed under 55 ms, so this is the gap between the old pod's last print
+    and the new pod's subscription.
+  - feed-handlers rolls with a surge pod but has no `preStop` delay, and its
+    readiness (the shared `/readyz`: boot gate and clock) says nothing of the
+    subscription. A new pod also starts with no
+    gap tracker, so nothing backfills (the "Not covered" restart case in BACKLOG).
+- **The rest are runs of consecutive prints**, in Alpaca's time order, of
+  2–282 prints each: whole frames.
+  - 19:59 lost 35 runs between :36 and :59, while the stream ran 1.5–4.0 s behind.
+  - 20:00 lost the closing cross itself. NYSE Arca's 56,978-share print with
+    condition `6` is a bar print; its `M` twin is not. That is 81% of the
+    minute's volume.
+  - Most runs fall in seconds when receive lag was above a second, but not all.
+    At the open the lag was back to 40–97 ms by 13:30:07, yet runs went on to
+    13:30:10.8, one of them 282 prints in 80 ms. A burst loses frames even when
+    the stream keeps up.
+- **Not lost inside feed-handlers.** Its publish path waits instead of
+  dropping, and logs and counts any produce failure; the SDK errors on a frame
+  it cannot parse, which forces a reconnect. The pod that streamed 18:24–21:13Z
+  logged none of these, and no reconnect (Live check above). So the evening
+  minutes' prints never reached its socket reader. The morning pods' logs went
+  with them, but those minutes carry the same signature.
+- **Where Alpaca drops them is not visible from here.** Its documentation says
+  only that the server buffers outgoing messages and that a slow client may be
+  disconnected when its buffer is full.
+
+### What it means
+
+Pipelined produce removed the disconnects and the multi-minute silences; that
+part of `F-36` held. Storage still is not Alpaca's tape at the open, the close
+and every deploy. A live stream cannot recover what Alpaca does not send, so
+only a repair from REST makes stored bars Alpaca's:
+- (a) the nightly backfill replaces a differing live SIP bar with Alpaca's
+  (storage converges the next night);
+- or the same replacement run shortly after each minute closes (storage
+  converges within minutes; a few REST calls a minute).
+
+Either leaves the bus bar a live strategy saw as it was. Separately, a `preStop` delay
+and a readiness gate on the subscription would close the deploy handover.
+
+**Chosen 2026-10-16: (a), the nightly repair** ("go with (a), the nightly
+fix"). Built as `backfill --repair-live`, passed by the gap-stats CronJob;
+BACKLOG `F-36` has the design and tests. Its first host run is 2026-10-17
+00:40Z, and its window reaches back to 10-13 19:57Z, so the 14th's, 15th's
+and 16th's short minutes are all in it.
+
+**The deploy handover, 2026-10-16** (operator: "do the deploy handover fix
+too"). feed-handlers now reads ready only once each armed Alpaca market-data
+stream has read Alpaca's answer to its subscribe, and the old pod streams
+5 s past that (`preStop`). BACKLOG `F-36` has the design and the tests. It
+can be seen working only on a deploy during a session, by that night's
+comparison.

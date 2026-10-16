@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use crate::exit::{evaluate_exit, ExitParams, PositionTrack};
 use crate::indicators::RealizedVol;
 use crate::risk::{can_open_position, check_kill_switches, existing_gross_exposure, RiskParams};
-use crate::signals::{combine, Signal, SignalConfig};
+use crate::signals::{combine, Reading, Signal, SignalConfig, SignalState};
 use crate::sizing::{target_fraction, SizingParams};
 use crate::{Bar, EngineError, EvalCtx, Intent, OrderSide, Side};
 
@@ -63,6 +63,9 @@ pub fn bars_rested(bar_ts_ns: i64, width_ns: i64, submitted_ns: i64) -> i64 {
 
 struct SymbolState {
     signals: Vec<Box<dyn Signal>>,
+    /// Each signal's flags from the last `on_bar`, for [`Interpreter::readings`]
+    /// only; empty until the first.
+    last_states: Vec<SignalState>,
     realized_vol: Option<RealizedVol>,
     position_track: Option<PositionTrack>,
     /// An entry of ours was decided or seen working and has not yet shown up
@@ -76,6 +79,7 @@ impl SymbolState {
     fn new(signal_configs: &[SignalConfig], uses_vol_target: bool) -> Self {
         Self {
             signals: signal_configs.iter().map(SignalConfig::build).collect(),
+            last_states: Vec::new(),
             realized_vol: if uses_vol_target {
                 Some(RealizedVol::new(REALIZED_VOL_LOOKBACK_BARS))
             } else {
@@ -103,9 +107,23 @@ enum Flat {
     Unknown,
 }
 
+/// One signal's part in the last decision on a symbol, for the runner's
+/// decision log (bot-runtime `driver::decision_log`). Read-only: nothing in a
+/// decision reads it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalReading {
+    /// The spec's id for the signal (`rsi2_washout`).
+    pub id: String,
+    pub entry: bool,
+    pub exit: bool,
+    pub reading: Reading,
+}
+
 /// THE strategy-spec interpreter. See the crate's top-level docs.
 pub struct Interpreter {
     signal_configs: Vec<SignalConfig>,
+    /// The spec's signal ids, in `signal_configs` order.
+    signal_ids: Vec<String>,
     entry_rule: contracts::spec::EntryRule,
     sizing: SizingParams,
     exit_params: ExitParams,
@@ -147,6 +165,7 @@ impl Interpreter {
             .iter()
             .map(SignalConfig::from_spec)
             .collect::<Result<_, _>>()?;
+        let signal_ids = spec.signals.iter().map(signal_id).collect();
 
         let exit_params = ExitParams {
             stop_loss_pct: crate::f64_to_decimal("exit.stop_loss_pct", spec.exit.stop_loss_pct)?,
@@ -247,6 +266,7 @@ impl Interpreter {
 
         Ok(Self {
             signal_configs,
+            signal_ids,
             entry_rule: spec.entry.rule,
             sizing,
             exit_params,
@@ -291,6 +311,27 @@ impl Interpreter {
         for signal in state.signals.iter_mut() {
             signal.update(bar, &ctx);
         }
+    }
+
+    /// Each signal's flags and [`Reading`] from the last `on_bar` for
+    /// `symbol`, in spec order; empty before the first (or on a Halt bar,
+    /// which advances no signal). For a log line; no decision reads it.
+    pub fn readings(&self, symbol: &str) -> Vec<SignalReading> {
+        let Some(state) = self.symbols.get(symbol) else {
+            return Vec::new();
+        };
+        state
+            .last_states
+            .iter()
+            .zip(&state.signals)
+            .zip(&self.signal_ids)
+            .map(|((s, signal), id)| SignalReading {
+                id: id.clone(),
+                entry: s.entry,
+                exit: s.exit,
+                reading: signal.reading(),
+            })
+            .collect()
     }
 
     /// The bar-clock instant an order decided on `bar` is submitted: the
@@ -431,10 +472,12 @@ impl Interpreter {
 
         let mut entry_flags = Vec::with_capacity(state.signals.len());
         let mut exit_flags = Vec::with_capacity(state.signals.len());
+        state.last_states.clear();
         for signal in state.signals.iter_mut() {
             let s = signal.update(bar, ctx);
             entry_flags.push(s.entry);
             exit_flags.push(s.exit);
+            state.last_states.push(s);
         }
         let combined_entry = combine(self.entry_rule, &entry_flags);
         // Design: "exit-signal: any signal's exit flag true (OR — regardless
@@ -503,6 +546,18 @@ impl Interpreter {
         }
 
         intents
+    }
+}
+
+/// The spec's id for a signal.
+fn signal_id(signal: &contracts::spec::Signal) -> String {
+    use contracts::spec::Signal as S;
+    match signal {
+        S::SmaCross { id, .. }
+        | S::RsiThreshold { id, .. }
+        | S::ZscoreReversion { id, .. }
+        | S::NewsSentiment { id, .. }
+        | S::FundingRateExtreme { id, .. } => id.clone(),
     }
 }
 
@@ -992,6 +1047,37 @@ mod tests {
             side,
             target_fraction: Decimal::new(25, 2),
         }
+    }
+
+    /// `readings` reports, per signal and under its spec id, the flags the
+    /// last `on_bar` decided on and what the signal computed.
+    #[test]
+    fn readings_report_the_last_decision_per_signal() {
+        let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        assert!(interp.readings("AAPL.US").is_empty(), "nothing decided yet");
+        let none: Vec<Position> = Vec::new();
+        interp.on_bar("AAPL.US", &bar(20, 0), &healthy_ctx(&none));
+        assert_eq!(
+            interp.readings("AAPL.US"),
+            vec![SignalReading {
+                id: "rsi".to_string(),
+                entry: false,
+                exit: false,
+                reading: Reading::NotReady,
+            }]
+        );
+        interp.on_bar("AAPL.US", &bar(19, DAY), &healthy_ctx(&none));
+        let intents = interp.on_bar("AAPL.US", &bar(18, 2 * DAY), &healthy_ctx(&none));
+        assert_eq!(intents, vec![enter(Side::Long)]);
+        let readings = interp.readings("AAPL.US");
+        assert_eq!(readings.len(), 1);
+        assert!(readings[0].entry && !readings[0].exit);
+        assert!(
+            matches!(readings[0].reading, Reading::Rsi { value, .. } if value == Decimal::ZERO),
+            "{:?}",
+            readings[0].reading
+        );
+        assert!(interp.readings("MSFT.US").is_empty());
     }
 
     /// Feed 20, 19, 18 flat: RSI(2) reaches 0 on the third bar and enters.

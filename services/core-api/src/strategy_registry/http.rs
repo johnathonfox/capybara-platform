@@ -588,29 +588,38 @@ async fn activate(
 ) -> axum::response::Response {
     let actor = user.username;
 
-    // An extended-sessions spec IS activatable now, and it is worth being
-    // exact about what that grants, because the two halves differ:
+    // An extended-sessions spec IS activatable, and it is worth being exact
+    // about what that grants: the bot's orders for the spec's symbols may go
+    // out in the pre-market and after-hours sessions, entries included.
     //
-    // - EXITS may route outside regular hours, as extended-hours limit orders
-    //   priced through the touch (`submit::http::extended_close_leg`). An exit
-    //   only ever reduces exposure and cannot create an unguarded position.
-    // - ENTRIES may not. Nothing broker-side can guard a position opened out
-    //   there — bracket, stop and stop_limit are all refused with
-    //   `extended_hours`, and a stop resting from the regular session does not
-    //   trigger on those prints — so principle #6 cannot be honoured and
-    //   `bot-runtime` declines the intent (`driver::may_open_position`).
+    // - EXITS go as extended-hours limits priced through the touch
+    //   (`submit::http::extended_close_leg`); a stale one is cancelled and the
+    //   position re-armed (`protect::reclaim_stale_extended_exit`).
+    // - ENTRIES go as extended-hours limits too
+    //   (`submit::http::route_entry_to_extended_session`), and only while an
+    //   active extended spec covers the symbol. No bracket exists out there
+    //   (Alpaca refuses an order class with `extended_hours`), so the bot
+    //   sends the entry bare and its stop is placed once it fills
+    //   (`bot-runtime` `sink::entry_protection`, PostFill). A resting entry
+    //   is cancelled by `submit::extended_expiry`.
+    //
+    // This comment and the WARN below said until 2026-10-16 that entries
+    // "stay in the regular session" (`driver::may_open_position`); that
+    // function is long gone, and the operator activating soxl-us-c48c v2 was
+    // told the opposite of what it does (BACKLOG `F-3`).
     //
     // Logged at WARN rather than passed over: activating one of these turns on
     // out-of-hours order flow, and an operator reading the record afterwards
     // should find the moment it was switched on. Design:
-    // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
+    // `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`.
     match extended_sessions_spec(&st.pool, &id, version).await {
         Ok(true) => tracing::warn!(
             id,
             version,
             %actor,
-            "activating an EXTENDED-SESSIONS strategy: exits may route outside regular hours; \
-             entries stay in the regular session"
+            "activating an EXTENDED-SESSIONS strategy: its entries and exits may go out in the \
+             pre-market and after-hours sessions as extended-hours limits; an entry's stop is \
+             placed once it fills"
         ),
         Ok(false) => {}
         Err(e) => {

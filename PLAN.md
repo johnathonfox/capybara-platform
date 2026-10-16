@@ -1560,7 +1560,11 @@ moves to SIP.
       says why bars are apart (2026-10-15; Postgres test and mutation
       checks; `-p backfill` joins CI's Postgres-gated step).
 - [ ] The 2026-10-15 run's classes for the 14th's and 15th's minutes, then
-      `F-36`'s fix.
+      `F-36`'s fix. **Classes read 2026-10-16:** every differing minute
+      short and `stored_as_bar`; the 15th's are deploy handovers and frames
+      Alpaca never delivered (open, closing minutes, the cross), about 2% of
+      minutes against 6% on the 14th. The repair (REST replacement) is the
+      operator's decision; BACKLOG `F-36`.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 
@@ -1684,7 +1688,57 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [ ] Paper host, 2026-10-15 session: receive lag in milliseconds all day,
       no stream silences, stored = folded or rebuilt; then that night's
       comparison of live bars with Alpaca's. Record:
-      `docs/verification/2026-10-15-f36-slow-client.md`.
+      `docs/verification/2026-10-15-f36-slow-client.md`. **Session held**
+      (closing-hour p99 1.65 s against 152 s; no silence but Alpaca's
+      outage; every late minute rebuilt). **Comparison not equal:** 11–16
+      short minutes per equity, from deploy handovers and frames Alpaca
+      never delivered.
+- [x] Nightly repair (operator choice 2026-10-16, fix (a)): `backfill
+      --repair-live` replaces each differing live SIP bar with Alpaca's and
+      clears `emitted_trade_count`, so the consolidator never rebuilds it
+      short again; the gap-stats CronJob passes it. Postgres test (four
+      mutations fail it) and a manifest test.
+- [ ] Paper host: the first nightly run with the repair (2026-10-17
+      00:40Z) logs `replaced` for the 14th–16th, and the next night's
+      comparison counts no differing minute in that overlap.
+- [x] Deploy handover (operator request 2026-10-16): feed-handlers reads
+      ready only once each armed Alpaca market-data stream has read Alpaca's
+      answer to its subscribe (bounded, `FEED_READY_MAX_WAIT_SECS`), and the
+      old pod streams 5 s more (`preStop`). Units, a stand-in-socket test
+      (two mutations fail it), the real binary three ways.
+- [x] Paper host: the new pod's log orders "feed authenticated and
+      subscribed" (02:42:37.154Z) before "every armed Alpaca market-data
+      stream is live; ready" (.227), deploy of `4e7d0c0`.
+- [ ] After a deploy inside a session, that night's comparison lists no
+      short minute at the deploy.
+
+### The runner says what each bar decided (operator request 2026-10-16)
+
+An RSI(2) strategy sent no order for a day and its log could not say whether
+it had decided not to trade or seen nothing.
+
+- [x] Each signal reports what it last computed (`spec_engine::Reading`:
+      RSI and its thresholds, SMA fast/slow, z, news score, funding). The
+      interpreter keeps each symbol's last flags (`Interpreter::readings`).
+      No decision reads either, and the backtester runs the same code.
+- [x] bot-runtime logs one INFO line per live decision, "bar closed:
+      decision": the bar, close, the position seen, each signal's reading
+      and verdict, and the order asked for or "no order". Units at each
+      layer. On the golden parity sequence the real `on_closed_bar` logged
+      all six bars, entries, exits and holds alike.
+- [x] Paper host: a runner's log shows the line on a live bar close.
+      Deployed `e94c02c` 2026-10-16 15:21Z; `bot-runtime-aapl-us-f1fd` (15m,
+      enters on RSI(14) < 50) logged at 15:31:00.875Z for the 15:15Z bar:
+      close 345.54, position flat, `rsi_soft_dip: RSI(14) 60.24 (enter below
+      50) -> no signal`, decision "no order". The warm-up replay logged no
+      decision lines, as intended. The session's earlier bars predate the
+      line, so why that bot sent no order before 15:15Z is not shown by it.
+      A docs push to `main` (`c821caf`) deployed `main` at 15:35Z, which
+      dropped this branch's code from the host (this line, the F-36
+      handover, `--repair-live`) until `9b4ebe6` (this branch with `main`
+      merged in) was deployed at 16:16Z. The line was back at 16:31Z: RSI(14)
+      57.26, flat, no order. Until this branch merges, any push to `main`
+      does the same.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

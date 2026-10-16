@@ -17,7 +17,11 @@ use crate::stream::{run_stream, StreamParams};
 /// resolution still uses the `alpaca` venue key inside `decode_trade_batch`.
 const CAPTURE_SOURCE: &str = "alpaca_crypto";
 
-fn build_params(config: CryptoTradesConfig, registry: &Registry) -> StreamParams {
+fn build_params(
+    config: CryptoTradesConfig,
+    registry: &Registry,
+    subscribed: Option<crate::ready::Subscribed>,
+) -> StreamParams {
     StreamParams {
         ws_url: config.ws_url,
         api_key: config.api_key,
@@ -27,14 +31,19 @@ fn build_params(config: CryptoTradesConfig, registry: &Registry) -> StreamParams
         capture_source: CAPTURE_SOURCE.to_string(),
         source: Source::AlpacaCrypto as i32,
         symbols: crypto_symbols(registry, "alpaca"),
+        subscribed,
     }
 }
 
 /// Run the crypto feed forever (reconnect-with-backoff via `run_stream`). No
 /// REST backfill today — crypto REST backfill is a separate endpoint (noted
 /// follow-up), so the shared core is called with `None`.
-pub async fn run(config: CryptoTradesConfig, registry: Arc<Registry>) -> anyhow::Result<()> {
-    let params = build_params(config, &registry);
+pub async fn run(
+    config: CryptoTradesConfig,
+    registry: Arc<Registry>,
+    subscribed: Option<crate::ready::Subscribed>,
+) -> anyhow::Result<()> {
+    let params = build_params(config, &registry, subscribed);
     run_stream(params, registry, None).await
 }
 
@@ -55,7 +64,7 @@ mod tests {
     #[test]
     fn build_params_demands_the_alpaca_crypto_symbols_and_crypto_url() {
         let registry = Registry::load_default().unwrap();
-        let params = build_params(cfg(), &registry);
+        let params = build_params(cfg(), &registry, None);
         assert_eq!(
             params.ws_url,
             "wss://stream.data.alpaca.markets/v1beta3/crypto/us"

@@ -24,9 +24,22 @@ spec:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
             periodSeconds: 10
+          # BACKLOG F-36: a rolling deploy stops the old pod once this one
+          # reads ready, and `/readyz` reads ready only after each armed
+          # Alpaca market-data socket has answered its subscribe
+          # (src/ready.rs). Before that, every deploy lost the prints between
+          # the old pod's last read and the new pod's first.
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
+          # ...and the old pod streams a few seconds past that, so the two
+          # overlap rather than meet. A print both deliver is kept once: the
+          # aggregator drops it per bar by exchange and trade id, and
+          # md_trades by its unique key. SIGTERM follows the sleep; the shared
+          # drain (SHUTDOWN_DRAIN_SECS, 20 s) still fits the 30 s grace.
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "5"] }
           resources:
             requests: { cpu: 25m, memory: 32Mi }
             limits: { cpu: "1", memory: 256Mi }

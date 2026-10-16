@@ -19,7 +19,8 @@
 #     sends orders only through core-api's own routes, as the service
 #     principal, and only READS Alpaca (paper trading URL hard-coded below).
 #     Each scenario aborts unless the account is flat first, and tears down to
-#     flat after;
+#     flat after (or only its own symbols, when it sets FLAT_SCOPE because
+#     bots trade the account beside it);
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
 #     SELECT).
@@ -99,7 +100,14 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
   start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "::group::scenario $s (pod $pod, from $start)"
   kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" --overrides="$overrides" >/dev/null
-  deadline=$(( $(date +%s) + 420 ))
+  # 420 s unless the scenario declares more with a `# paper-run-deadline: N`
+  # line (F-3's missed-exit path waits out a 300 s age bound and a sweep).
+  # Capped well inside the job's 30-minute timeout, so the pod's own teardown
+  # always has time to run and this loop always gets to print its log.
+  secs="$(sed -n 's/^# paper-run-deadline: \([0-9][0-9]*\)$/\1/p' "$DIR/$s.sh" | head -1)"
+  secs="${secs:-420}"
+  [ "$secs" -le 1500 ] || secs=1500
+  deadline=$(( $(date +%s) + secs ))
   phase=""
   while :; do
     phase="$(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"

@@ -636,6 +636,7 @@ fn backtest(spec: &StrategySpec, bars: &[Bar]) -> backtester::engine::BacktestOu
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         },
     )
 }

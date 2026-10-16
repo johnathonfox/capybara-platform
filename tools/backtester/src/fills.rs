@@ -41,6 +41,15 @@ pub struct FillConfig {
     /// is the objection `F-3` recorded against judging extended strategies at
     /// all, and this is the answer to it.
     pub extended_slippage_bps: Option<Decimal>,
+    /// How long one bar spans: the spec's timeframe, set by `run_backtest`.
+    ///
+    /// A broker-held leg resolves anywhere INSIDE a bar, so whether it could
+    /// have triggered is a question about the bar's whole span, not its open
+    /// (`defers_to_the_regular_session`). A daily bucket opens at 00:00 UTC,
+    /// outside regular hours, while most of what it holds is the regular
+    /// session (`F-3`, found 2026-10-16). `0` reads the bar as the instant it
+    /// opens, which is what a 1-minute bar effectively is.
+    pub bar_width_ns: i64,
 }
 
 impl FillConfig {
@@ -49,6 +58,11 @@ impl FillConfig {
     /// Only an extended-session equity run has `extended_slippage_bps` set, so
     /// crypto — which trades through the same wall-clock hours without a
     /// session — is never charged the extended figure.
+    ///
+    /// Judged at the OPEN, unlike a broker-held leg: an entry or a runtime
+    /// exit fills at the bar's open, at that instant. For a daily bar of an
+    /// extended spec that is the first pre-market print, which is where the
+    /// live bot's order goes out too.
     pub fn for_bar(&self, ts_ns: i64) -> FillConfig {
         let Some(extended) = self.extended_slippage_bps else {
             return *self;
@@ -309,10 +323,38 @@ fn is_broker_held_leg(reason: ExitReason) -> bool {
 /// Gated on `extended_slippage_bps` being set, which is true only for an
 /// extended-session EQUITY run — crypto has no session and a regular-session
 /// spec never evaluates an out-of-hours bar, so both are untouched.
+///
+/// **A bar defers only if NONE of it is regular session** (`F-3`, found
+/// 2026-10-16). This used to ask about the bar's open alone. A daily bucket
+/// opens at 00:00 UTC, so every daily bar of an extended spec deferred its
+/// legs: core-api's gate judged `soxl-us-c48c` v2 on three years in which no
+/// stop and no take-profit ever filled (0 of 13 exits, against 23 of 40 for
+/// the regular v1), while the live bot's broker-held stop fires on the first
+/// regular-session print through it. An hour bar opening at 09:00 ET was
+/// wrong the same way.
 fn defers_to_the_regular_session(reason: ExitReason, bar_ts_ns: i64, config: &FillConfig) -> bool {
     config.extended_slippage_bps.is_some()
         && is_broker_held_leg(reason)
-        && !common::session::is_us_regular_hours(bar_ts_ns)
+        && !bar_holds_regular_session(bar_ts_ns, config.bar_width_ns)
+}
+
+/// Whether any of the bar opening at `ts_ns` and spanning `width_ns` lies in
+/// the US regular session. A width of 0 asks about the open alone.
+fn bar_holds_regular_session(ts_ns: i64, width_ns: i64) -> bool {
+    // A 1d bucket spans two Eastern dates (00:00 UTC is the evening before);
+    // a week bounds anything a timeframe can be.
+    const MAX_BAR_DAYS: u32 = 7;
+    if width_ns <= 0 {
+        return common::session::is_us_regular_hours(ts_ns);
+    }
+    match common::session::us_regular_secs_between(
+        ts_ns,
+        ts_ns.saturating_add(width_ns),
+        MAX_BAR_DAYS,
+    ) {
+        Some(secs) => secs > 0,
+        None => common::session::is_us_regular_hours(ts_ns),
+    }
 }
 
 pub fn resolve_exit(
@@ -393,6 +435,7 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         }
     }
 
@@ -422,6 +465,7 @@ mod tests {
     fn extended_config() -> FillConfig {
         FillConfig {
             extended_slippage_bps: Some(Decimal::from(25)),
+            bar_width_ns: 0,
             ..frictionless()
         }
     }
@@ -501,6 +545,94 @@ mod tests {
             );
             assert!(fill.is_some(), "a non-extended run must fill at any hour");
         }
+    }
+
+    const DAY_NS: i64 = 86_400_000_000_000;
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    /// 2026-08-17 00:00 UTC, a Monday: the daily bucket holds Monday's
+    /// 09:30-16:00 ET session though it opens at 20:00 ET on Sunday.
+    const MONDAY_BUCKET_NS: i64 = 1_786_924_800_000_000_000;
+    /// 2026-08-22 00:00 UTC, a Saturday: no regular session anywhere in it.
+    const SATURDAY_BUCKET_NS: i64 = 1_787_356_800_000_000_000;
+    /// 2026-08-17 13:00 UTC = 09:00 ET (EDT): the hour that reaches the open.
+    const HOUR_REACHING_OPEN_NS: i64 = 1_786_971_600_000_000_000;
+    /// 2026-08-17 12:00 UTC = 08:00 ET: an hour wholly in the pre-market.
+    const PRE_MARKET_HOUR_NS: i64 = 1_786_968_000_000_000_000;
+
+    fn extended_config_of_width(bar_width_ns: i64) -> FillConfig {
+        FillConfig {
+            bar_width_ns,
+            ..extended_config()
+        }
+    }
+
+    /// `F-3`, found 2026-10-16. A daily bucket opens at 00:00 UTC, outside
+    /// regular hours, so asking about the open deferred EVERY daily bar's
+    /// legs: the gate judged an extended daily spec on years in which no stop
+    /// ever filled. The day's regular session is inside the bar, and the live
+    /// broker-held stop fires there.
+    #[test]
+    fn a_daily_bar_holding_the_regular_session_fills_its_stop() {
+        assert!(!common::session::is_us_regular_hours(MONDAY_BUCKET_NS));
+        let fill = resolve_exit(
+            "SOXL.US",
+            ExitReason::StopLoss,
+            &position(100, 100),
+            &exit_spec(10.0, None, None),
+            &stop_through_bar(MONDAY_BUCKET_NS),
+            &extended_config_of_width(DAY_NS),
+        );
+        assert!(fill.is_some(), "a daily bar holds the regular session");
+    }
+
+    /// The control: a daily bucket with no regular session in it (a Saturday)
+    /// still defers, so the rule above keys on the session and not on width.
+    #[test]
+    fn a_daily_bar_without_a_regular_session_still_defers() {
+        assert_eq!(
+            resolve_exit(
+                "SOXL.US",
+                ExitReason::StopLoss,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(SATURDAY_BUCKET_NS),
+                &extended_config_of_width(DAY_NS),
+            ),
+            None
+        );
+    }
+
+    /// An hour bar opening at 09:00 ET holds 09:30-10:00, so its stop fills;
+    /// the 08:00 ET hour holds none of the session, so its stop defers.
+    #[test]
+    fn an_hour_bar_reaching_the_open_fills_and_a_pre_market_hour_defers() {
+        let at = |ts| {
+            resolve_exit(
+                "SOXL.US",
+                ExitReason::StopLoss,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(ts),
+                &extended_config_of_width(HOUR_NS),
+            )
+        };
+        assert!(at(HOUR_REACHING_OPEN_NS).is_some());
+        assert_eq!(at(PRE_MARKET_HOUR_NS), None);
+    }
+
+    /// The span reaches the leg rule only: an entry or a runtime exit fills at
+    /// the bar's open, so a daily extended bar's fill still pays the
+    /// extended figure, charged at that pre-market instant.
+    #[test]
+    fn a_daily_bar_still_pays_the_extended_figure_at_its_open() {
+        let cfg = FillConfig {
+            slippage_bps: Decimal::from(5),
+            ..extended_config_of_width(DAY_NS)
+        };
+        assert_eq!(
+            cfg.for_bar(MONDAY_BUCKET_NS).slippage_bps,
+            Decimal::from(25)
+        );
     }
 
     /// A trailing stop is documented by the venue as not triggering outside
@@ -684,6 +816,7 @@ mod tests {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
             extended_slippage_bps: None,
+            bar_width_ns: 0,
             fee_bps: Decimal::from(50),       // 0.5%
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -743,6 +876,7 @@ mod tests {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
             extended_slippage_bps: None,
+            bar_width_ns: 0,
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -1026,6 +1160,7 @@ mod tests {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
             extended_slippage_bps: None,
+            bar_width_ns: 0,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -1222,6 +1357,7 @@ mod tests {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
             extended_slippage_bps: None,
+            bar_width_ns: 0,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -1257,6 +1393,7 @@ mod tests {
             fee_bps: Decimal::from(5),
             slippage_bps: Decimal::from(5),
             extended_slippage_bps: Some(Decimal::from(40)),
+            bar_width_ns: 0,
         };
         // 2026-08-17 is a Monday. 07:00 ET = 11:00 UTC (EDT), pre-market.
         let pre_market = 1_786_964_400_000_000_000i64;
@@ -1282,6 +1419,7 @@ mod tests {
             fee_bps: Decimal::from(5),
             slippage_bps: Decimal::from(5),
             extended_slippage_bps: None,
+            bar_width_ns: 0,
         };
         for ts in [1_786_964_400_000_000_000i64, 1_786_989_600_000_000_000i64] {
             assert_eq!(cfg.for_bar(ts).slippage_bps, Decimal::from(5));
