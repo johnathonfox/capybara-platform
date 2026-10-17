@@ -100,3 +100,15 @@ END {
   for (c in cross_list) packed_pairs("CROSS_" c, cross_list[c], 8)
   print raw["W"] raw["U"] raw["R"]
 }' /tmp/assets.lines
+
+# The scanner's universe tests read these objects as captured (sha256 of the
+# object's own bytes, so a copy can be checked): each kind the rule excludes,
+# the odd-suffix warrants only a name shows, and the equities whose names
+# say "units" or "right" that must survive.
+KEEP="CDIOW MOBXW OPENZ NE.WSA ZKPW PSNYW DNMXU ZKPU FVNNR XFLH.RT AMPGZ
+AAPL BRK.B MNR ET UNG AMX WDH"
+for s in $KEEP; do
+  line=$(grep -F "\"symbol\":\"$s\"," /tmp/assets.lines | head -1)
+  if [ -z "$line" ]; then echo "KEEP $s absent"; continue; fi
+  echo "KEEP $s $(printf '%s' "$line" | sha256sum | cut -c1-64) $line"
+done
