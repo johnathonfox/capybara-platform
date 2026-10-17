@@ -1750,6 +1750,39 @@ it had decided not to trade or seen nothing.
       57.26, flat, no order. Until this branch merges, any push to `main`
       does the same.
 
+### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
+
+Eleven issues in dependency order (#225–#235); one small PR each. The epic's
+order holds: `universe_facts` (#226) is the join table every later fact
+source adds to.
+
+- [x] #225 code: the scanner's universe leaves out warrants, units and
+      rights, and the board publishes `dropped_non_equity`. The issue's
+      proposed check, `is_equity_symbol`, is grammar only and accepts
+      `CDIOW`, so the rule was chosen from Alpaca's own asset list instead
+      (paper-run `assets-census`, 2026-10-17): the symbol's suffix (Nasdaq's
+      fifth letter W/U/R, NYSE's `.WS`/`.U`/`.RT`) found 840 of 13,209, all
+      warrants, units or rights; "warrant" in the name adds 11 and a
+      trailing "right(s)" 1, with no share caught. "Units" and "right" in a
+      name are NOT used: they name partnerships (ET, PAA, MNR) and ADSs (AMX).
+      One known miss: ZKPU, a unit on a three-letter base, until #226's asset
+      type. Tests read 18 captured asset objects; three mutations each fail
+      them. The web-ui board shows the count beside "Unrankable".
+- [ ] #225 paper host: one pre-market pass (Monday 2026-10-19 from 04:00
+      ET) logs about 850 left out, `scanned` falls by about that, and no
+      warrant, unit or right is in the top 50.
+- [ ] #226 `universe-facts` nightly reference data (cap tier, shares, ADV20,
+      asset class).
+- [ ] #227 After-hours and regular-session windows, change vs today's close.
+- [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
+- [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
+- [ ] #230 A scanner row pre-fills the order ticket (`SYM.US`).
+- [ ] #231 Relative volume: `vol_x_adv20` now, time-of-day RVOL later.
+- [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
+- [ ] #233 Trading halts feed; halted/resumed state per row.
+- [ ] #234 Short interest, float, days-to-cover, squeeze score.
+- [ ] #235 idea-scout reads `universe_facts` and the scanner boards (last).
+
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
 - [x] `F-19`: `register` refuses a spec id that is a static route under

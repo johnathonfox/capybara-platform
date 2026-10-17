@@ -326,6 +326,11 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
             // Published so "nothing gapped" and "we could not tell" stay
             // distinguishable for the board as a whole, not just per row.
             span { "Unrankable {doc.unrankable}" }
+            // Left out before the scan, by choice: a warrant or unit tops a
+            // gap board without being a move anyone can act on (#225).
+            span { title: "Warrants, units and rights are not scanned",
+                "Excluded {doc.dropped_non_equity} warrants, units, rights"
+            }
             span { class: "font-medium text-slate-600", "Showing {shown.len()}" }
         }
 
@@ -411,6 +416,20 @@ mod tests {
             min_gap_abs: Some(Decimal::from_str(v).unwrap()),
             ..Default::default()
         }
+    }
+
+    /// A board published before #225 has no exclusion count. It must still
+    /// render, reading zero, rather than fail to decode.
+    #[test]
+    fn a_board_from_before_the_exclusion_count_still_decodes() {
+        let before = r#"{"generated_at_ns":1,"feed":"sip","full_tape":true,"scanned":13104,"ranked":0,"unrankable":41,"rows":[]}"#;
+        let after = r#"{"generated_at_ns":1,"feed":"sip","full_tape":true,"scanned":12300,"ranked":0,"unrankable":41,"dropped_non_equity":905,"rows":[]}"#;
+
+        let before: ScanDocument = serde_json::from_str(before).unwrap();
+        let after: ScanDocument = serde_json::from_str(after).unwrap();
+
+        assert_eq!(before.dropped_non_equity, 0);
+        assert_eq!(after.dropped_non_equity, 905);
     }
 
     #[test]

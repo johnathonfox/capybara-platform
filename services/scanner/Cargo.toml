@@ -25,3 +25,5 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 common = { workspace = true }
 marketdata = { path = "../../crates/marketdata" }
+# `registry::is_equity_symbol`, the order path's own symbol grammar (#225).
+contracts = { path = "../../crates/contracts", default-features = false }

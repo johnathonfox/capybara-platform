@@ -44,11 +44,13 @@ async fn one_real_scan_pass_over_the_whole_universe() {
     println!("today {today} is a session day: {is_session}");
 
     let assets = trading.assets().await.expect("asset list");
-    let symbols = scannable(&assets);
+    let universe = scannable(&assets);
+    let symbols = universe.symbols;
     println!(
-        "assets returned {}, scannable {}",
+        "assets returned {}, scannable {}, left out as non-equity {:?}",
         assets.len(),
-        symbols.len()
+        symbols.len(),
+        universe.dropped
     );
     assert!(
         symbols.len() > 5_000,

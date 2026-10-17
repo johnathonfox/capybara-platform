@@ -622,6 +622,11 @@ pub struct ScanDocument {
     pub scanned: usize,
     pub ranked: usize,
     pub unrankable: usize,
+    /// Warrants, units and rights the scanner left out of its universe
+    /// (#225). Absent from a board published before that change, hence the
+    /// default.
+    #[serde(default)]
+    pub dropped_non_equity: usize,
     pub rows: Vec<ScanRow>,
 }
 
