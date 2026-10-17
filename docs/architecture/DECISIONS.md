@@ -153,3 +153,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Rationale: the operator could not create a strategy at all; briefs
       lived in a repo YAML read once at boot (operator, 2026-10-09: "there
       isn't really a workflow to create strategies"). (2026-10-09)
+
+23. **Bots may trade followed US equities.** A `SYM.US` id outside the
+    registry may be followed: core-api checks Alpaca's asset (active,
+    tradable, us_equity) and a cap of 20, then the platform streams, stores
+    and measures it like a registry equity. A bot or service principal may
+    open a position only in a registry instrument or a followed equity,
+    behind the same cached asset lookup, failing closed, and only where
+    `BOT_FOLLOWED_EQUITIES` is armed (paper only). A bot entry on a followed
+    equity with no known gap statistic is refused. The promotion gate
+    refuses a pass on under one year of stored history.
+    - What it amends: decision 20's "never bot or service principals".
+      Human orders keep 20's any-`SYM.US` rule, crypto stays registry-only,
+      and closes, flatten and panic never consult the set.
+    - What stands: principles 1, 2, 6 and 7; the registry's ids.
+    - Built in slices (epic #254). Until S6 (#261) ships, the order path
+      still refuses a bot's `SYM.US` open, and activation is held for a
+      non-registry instrument.
+    - Rationale: the operator wants to author and run strategies on any
+      stock (2026-10-17: "search for tickers to make a strategy on"); the
+      seven registry instruments were the whole tradable set for bots.
+      Design: `docs/superpowers/specs/2026-10-17-strategies-on-any-us-stock-design.md`.
+      (2026-10-17)

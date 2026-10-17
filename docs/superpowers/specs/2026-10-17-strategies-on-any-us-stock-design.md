@@ -1,8 +1,10 @@
 # Strategies on any US stock: design
 
-**Status:** design 2026-10-17, **awaiting the operator's sign-off**. Nothing in
-it is built. Signing it off amends DECISIONS 20 (decision 23 below) and the
-CLAUDE.md conventions line that cites it.
+**Status:** design 2026-10-17. **Approved by the operator the same day, all
+five decisions as recommended** ("approved as recommended"). Recorded as
+DECISIONS 23. Epic #254, tickets #255 (S0) to #261 (S6). Nothing is built
+yet. The CLAUDE.md conventions line changes with S6, when the order path
+does, so it never states a rule the code does not hold.
 
 **Prompted by:** the operator, 2026-10-17: "update the instrument picker in the
 strategy page so i can search for tickers to make a strategy on, as opposed to
