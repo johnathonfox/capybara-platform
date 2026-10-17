@@ -612,6 +612,13 @@ pub struct ScanRow {
     pub window_vol: Option<u64>,
     #[serde(default)]
     pub vol_frac_prev_day: Option<String>,
+    /// The symbol's 20-session average daily volume (#226), as published.
+    #[serde(default)]
+    pub adv20: Option<String>,
+    /// Window volume ÷ ADV20 (#231). Not RVOL: a partial window against a
+    /// whole average day.
+    #[serde(default)]
+    pub vol_x_adv20: Option<String>,
     #[serde(default)]
     pub spread_pct: Option<String>,
     /// Which bar the reference close came from (`prev_daily` or `daily`).
@@ -639,6 +646,10 @@ pub struct ScanDocument {
     /// default.
     #[serde(default)]
     pub dropped_non_equity: usize,
+    /// The session the rows' ADV20 was computed to, or `None` when no
+    /// universe facts were read (#231).
+    #[serde(default)]
+    pub facts_as_of: Option<String>,
     pub rows: Vec<ScanRow>,
 }
 

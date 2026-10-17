@@ -19,7 +19,7 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 redis = { workspace = true }
 rust_decimal = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
@@ -27,3 +27,6 @@ common = { workspace = true }
 marketdata = { path = "../../crates/marketdata" }
 # `registry::is_equity_symbol`, the order path's own symbol grammar (#225).
 contracts = { path = "../../crates/contracts", default-features = false }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }

@@ -127,6 +127,21 @@ pub struct ScanRow {
     /// what it is, is the whole point.
     #[serde(with = "opt_dec_str")]
     pub vol_frac_prev_day: Option<Decimal>,
+    /// The symbol's mean daily volume over the 20 sessions ending the
+    /// facts' `as_of` (`universe_facts`, #226). Published so a row's ratio
+    /// can be checked by hand against the table.
+    #[serde(with = "opt_dec_str")]
+    pub adv20: Option<Decimal>,
+    /// `window_vol / adv20` (#231): this window's volume so far as a
+    /// multiple of an average whole day.
+    ///
+    /// **Not relative volume, and never labelled RVOL.** A true RVOL compares
+    /// against the same time of day on prior sessions (#231's stage 2); this
+    /// compares a partial window against a full day, so 0.3 at 07:00 and 0.3
+    /// at 15:30 mean different things. `None` when either side is unknown or
+    /// the ADV20 is zero.
+    #[serde(with = "opt_dec_str")]
+    pub vol_x_adv20: Option<Decimal>,
     #[serde(with = "opt_dec_str")]
     pub spread_pct: Option<Decimal>,
     pub reference: Reference,
@@ -215,6 +230,8 @@ pub fn row_from(f: &SnapshotFacts, window: Window) -> Option<ScanRow> {
         chg_vs_close_pct,
         window_vol: None,
         vol_frac_prev_day: None,
+        adv20: None,
+        vol_x_adv20: None,
         spread_pct: spread_pct(f.bid, f.ask),
         reference,
         reference_volume,
@@ -231,8 +248,25 @@ pub fn row_from(f: &SnapshotFacts, window: Window) -> Option<ScanRow> {
 /// therefore fetched only for the rows that will be shown.
 pub fn apply_window_volume(row: &mut ScanRow, volume: u64) {
     row.window_vol = Some(volume);
-    row.vol_frac_prev_day = match row.reference_volume {
-        Some(base) if base > 0 => Some(pct(Decimal::from(volume) / Decimal::from(base))),
+    refresh_volume_ratios(row);
+}
+
+/// Fill in the symbol's ADV20 from the universe facts, and the ratio that
+/// depends on it. Either this or [`apply_window_volume`] may come first: each
+/// recomputes both ratios from what the row holds.
+pub fn apply_adv20(row: &mut ScanRow, adv20: Option<Decimal>) {
+    row.adv20 = adv20;
+    refresh_volume_ratios(row);
+}
+
+fn refresh_volume_ratios(row: &mut ScanRow) {
+    let volume = row.window_vol.map(Decimal::from);
+    row.vol_frac_prev_day = match (volume, row.reference_volume) {
+        (Some(v), Some(base)) if base > 0 => Some(pct(v / Decimal::from(base))),
+        _ => None,
+    };
+    row.vol_x_adv20 = match (volume, row.adv20) {
+        (Some(v), Some(adv)) if adv > Decimal::ZERO => Some(pct(v / adv)),
         _ => None,
     };
 }
@@ -616,6 +650,68 @@ mod tests {
         assert!(json.contains(r#""spread_pct":null"#), "{json}");
         assert!(json.contains(r#""chg_vs_close_pct":null"#), "{json}");
         assert!(json.contains(r#""session_close":null"#), "{json}");
+    }
+
+    // ---- #231: volume against the 20-session average ----------------------
+
+    /// The hand-check the issue asks for: the ratio is the published window
+    /// volume over the published ADV20.
+    #[test]
+    fn vol_x_adv20_is_the_window_volume_over_the_adv20() {
+        let mut row = pre(&rolled()).unwrap();
+        apply_window_volume(&mut row, 1_500_000);
+        apply_adv20(&mut row, Some(dec("6000000")));
+
+        assert_eq!(row.vol_x_adv20, Some(dec("0.25")));
+        assert_eq!(row.adv20, Some(dec("6000000")));
+    }
+
+    /// The facts and the volume come from different reads; whichever lands
+    /// first, the ratio is the same.
+    #[test]
+    fn the_ratio_does_not_depend_on_which_input_arrives_first() {
+        let mut a = pre(&rolled()).unwrap();
+        apply_window_volume(&mut a, 2_000);
+        apply_adv20(&mut a, Some(dec("3000")));
+        let mut b = pre(&rolled()).unwrap();
+        apply_adv20(&mut b, Some(dec("3000")));
+        apply_window_volume(&mut b, 2_000);
+
+        assert_eq!(a.vol_x_adv20, b.vol_x_adv20);
+        assert_eq!(a.vol_x_adv20, Some(dec("0.6667")));
+        assert_eq!(a.vol_frac_prev_day, b.vol_frac_prev_day);
+    }
+
+    /// Unknown on either side is unknown, never zero: a symbol without 20
+    /// sessions of prints has no average to compare against, and a window
+    /// with no volume read has nothing to compare.
+    #[test]
+    fn an_unknown_side_leaves_the_ratio_unknown() {
+        let mut no_adv = pre(&rolled()).unwrap();
+        apply_window_volume(&mut no_adv, 2_000);
+        apply_adv20(&mut no_adv, None);
+        assert_eq!(no_adv.vol_x_adv20, None);
+
+        let mut no_vol = pre(&rolled()).unwrap();
+        apply_adv20(&mut no_vol, Some(dec("3000")));
+        assert_eq!(no_vol.vol_x_adv20, None);
+
+        let mut zero_adv = pre(&rolled()).unwrap();
+        apply_window_volume(&mut zero_adv, 2_000);
+        apply_adv20(&mut zero_adv, Some(Decimal::ZERO));
+        assert_eq!(zero_adv.vol_x_adv20, None, "refused, not divided by");
+    }
+
+    #[test]
+    fn the_ratio_and_its_base_are_published_as_decimal_strings() {
+        let mut row = pre(&rolled()).unwrap();
+        apply_window_volume(&mut row, 1_500_000);
+        apply_adv20(&mut row, Some(dec("6000000")));
+
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains(r#""adv20":"6000000""#), "{json}");
+        assert!(json.contains(r#""vol_x_adv20":"0.25""#), "{json}");
+        assert!(!json.contains("rvol"), "not RVOL: {json}");
     }
 
     // ---- #227: the regular and after-hours boards -------------------------
