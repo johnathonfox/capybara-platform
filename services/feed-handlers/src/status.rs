@@ -32,6 +32,15 @@ impl Board {
         feeds.len() - 1
     }
 
+    /// What the equities stream's socket now carries besides the registry's
+    /// symbols (DECISIONS 23): the followed equities, as `SYM.US` ids.
+    pub fn set_followed(&self, row: usize, followed_ids: Vec<String>) {
+        let mut feeds = self.feeds.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = feeds.get_mut(row) {
+            f.followed_ids = followed_ids;
+        }
+    }
+
     fn stopped(&self, row: usize, how: &str) {
         let mut feeds = self.feeds.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(f) = feeds.get_mut(row) {

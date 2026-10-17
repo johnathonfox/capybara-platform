@@ -36,14 +36,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Context;
-use contracts::registry::Registry;
 use tracing::warn;
 
 use crate::config::EquityFeed;
 use crate::publish::{Kind, Publisher, M_BACKFILL_ERRORS, M_BACKFILL_TRADES};
 use common::rate::RateGate;
 use common::time::now_unix_ns;
-use marketdata::alpaca::normalize_rest_trade;
+use marketdata::alpaca::{normalize_rest_trade_with, Resolver};
 
 const M_BACKFILL_REQUESTS: &str = "feed_backfill_requests_total";
 
@@ -235,18 +234,29 @@ impl RestBackfiller {
     /// remaining pages for this symbol and returns `Err` (the caller logs and
     /// moves on to the next symbol — one symbol's backfill failure must not
     /// block the others).
+    ///
+    /// `deadline` bounds a followed equity's backfill (DECISIONS 23): no new
+    /// page is asked for past it, and the window is truncated as at
+    /// `MAX_PAGES`. A registry symbol passes `None` and pages as before.
+    #[allow(clippy::too_many_arguments)]
     pub async fn backfill_symbol(
         &mut self,
         alpaca_symbol: &str,
         start_ns: i64,
         end_ns: i64,
-        registry: &Registry,
+        resolver: Resolver<'_>,
+        deadline: Option<tokio::time::Instant>,
         publisher: &Publisher,
         tracker: &mut GapTracker,
     ) -> anyhow::Result<u64> {
         let mut produced: u64 = 0;
         let mut page_token: Option<String> = None;
         for _ in 0..MAX_PAGES {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                warn!(symbol = %alpaca_symbol, "backfill stopped at the followed symbols' budget; window truncated");
+                metrics::counter!(M_BACKFILL_ERRORS).increment(1);
+                return Ok(produced);
+            }
             // Paced BEFORE every request, including page 2..n. This is the
             // reason the single-page accessor exists: `trades_for_symbol`
             // would issue those follow-ups itself, behind this gate's back.
@@ -272,10 +282,10 @@ impl RestBackfiller {
             for t in &page.trades {
                 // Prices are `Decimal` on the SDK's REST models since 0.3.0, so
                 // this is a formatting step, not a parse — no f64 anywhere.
-                let trade = match normalize_rest_trade(
+                let trade = match normalize_rest_trade_with(
                     t,
                     alpaca_symbol,
-                    registry,
+                    resolver,
                     now_unix_ns(),
                     self.feed.source() as i32,
                 ) {

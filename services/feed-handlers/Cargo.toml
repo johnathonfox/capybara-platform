@@ -11,6 +11,8 @@ common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 marketdata = { path = "../../crates/marketdata", features = ["alpaca"] }
 bus = { path = "../../crates/bus" }
+followed-store = { path = "../../crates/followed-store" }
+sqlx = { workspace = true }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { workspace = true }
 serde = { workspace = true }

@@ -22,6 +22,7 @@ mod broker_stream;
 mod config;
 mod crypto;
 mod crypto_trades;
+mod followed;
 mod liveness;
 mod publish;
 mod ready;
@@ -86,9 +87,25 @@ async fn main() -> anyhow::Result<()> {
                 let registry = registry.clone();
                 let (subscribed, waiting) = ready::pair(name::ALPACA_EQUITIES);
                 pending.push(waiting);
+                // DECISIONS 23: the followed equities ride the same socket,
+                // and `GET /feeds` lists the ones it subscribes now.
+                let followed_board = board.clone();
+                let followed = stream::followed_feed(
+                    registry.clone(),
+                    followed::FollowedConfig::from_env(),
+                    Arc::new(move |symbols: &std::collections::BTreeSet<String>| {
+                        let ids = symbols
+                            .iter()
+                            .filter_map(|s| contracts::registry::synthetic_equity_id(s))
+                            .collect();
+                        followed_board.set_followed(row, ids);
+                    }),
+                );
                 tokio::spawn(async move {
                     let mut guard = guard;
-                    if let Err(err) = stream::run(config, registry, Some(subscribed)).await {
+                    if let Err(err) =
+                        stream::run(config, registry, Some(subscribed), Some(followed)).await
+                    {
                         guard.failed();
                         tracing::error!(error = %err, "feed task exited");
                     }
