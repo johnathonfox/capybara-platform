@@ -16,6 +16,12 @@ order submission must run the `gap-stats` CronJob, which base keeps
 suspended. Without it every equity's statistic is missing and the gap gate
 allows bot entries unchecked. `local`, the operator's laptop, is exempt.
 
+And the followed equities' history loader (DECISIONS 23, #257): the
+`history-loader` CronJob calls Alpaca with the host's keys every 10 minutes
+whenever an equity is followed, so it runs only where an overlay below names
+it (devbox today). livebox, the host meant to become real-money, never runs it
+until a decision says so.
+
 And DATA_SOURCE (BACKLOG F-15): every overlay declares one of the five labels
 feed-handlers accepts (it refuses to boot on anything else), and at most one
 overlay holds each live label. An Alpaca account allows two market-data
@@ -100,6 +106,22 @@ def gap_stats_failures(configs: dict, gap_stats_on: dict) -> list:
     return failures
 
 
+# DECISIONS 23 / #257: the only overlays that may run the history loader.
+HISTORY_LOADER_OVERLAYS = {"devbox"}
+
+
+def history_loader_failures(loader_on: dict) -> list:
+    """#257: the history-loader CronJob renders unsuspended only in
+    HISTORY_LOADER_OVERLAYS."""
+    return [
+        f"{o}: the history-loader CronJob is unsuspended, but only "
+        f"{sorted(HISTORY_LOADER_OVERLAYS)} may load followed equities' history "
+        "(DECISIONS 23)"
+        for o, on in sorted(loader_on.items())
+        if on and o not in HISTORY_LOADER_OVERLAYS
+    ]
+
+
 # F-15: the labels feed-handlers' `DataSource::parse` accepts, and the ones
 # that open Alpaca market-data sockets.
 DATA_SOURCES = {"live", "live_paper", "replay", "golden_replay", "none"}
@@ -148,18 +170,24 @@ def trading_config(overlay: str, docs: list) -> dict:
     raise SystemExit(f"{overlay}: no trading-config ConfigMap rendered")
 
 
-def gap_stats_enabled(docs: list) -> bool:
-    """Whether the overlay renders the gap-stats CronJob unsuspended."""
+def cronjob_enabled(docs: list, name: str) -> bool:
+    """Whether the overlay renders the CronJob `name` unsuspended."""
     return any(
-        doc.get("kind") == "CronJob" and doc["metadata"]["name"] == "gap-stats"
+        doc.get("kind") == "CronJob" and doc["metadata"]["name"] == name
         and not (doc.get("spec") or {}).get("suspend", False)
         for doc in docs)
+
+
+def gap_stats_enabled(docs: list) -> bool:
+    """Whether the overlay renders the gap-stats CronJob unsuspended."""
+    return cronjob_enabled(docs, "gap-stats")
 
 
 def main() -> int:
     rendered = {o: render(o) for o in OVERLAYS}
     configs = {o: trading_config(o, rendered[o]) for o in OVERLAYS}
     gap_stats_on = {o: gap_stats_enabled(rendered[o]) for o in OVERLAYS}
+    loader_on = {o: cronjob_enabled(rendered[o], "history-loader") for o in OVERLAYS}
     failures = []
     for key in POLICY_KEYS:
         values = {o: configs[o].get(key) for o in OVERLAYS}
@@ -175,6 +203,7 @@ def main() -> int:
             failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
     failures.extend(data_source_failures(configs))
     failures.extend(gap_stats_failures(configs, gap_stats_on))
+    failures.extend(history_loader_failures(loader_on))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":
@@ -191,7 +220,8 @@ def main() -> int:
         return 1
     print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea and brief workers off outside devbox; "
           "DATA_SOURCE valid everywhere, each live label held once; gap-stats runs wherever "
-          "submission is armed (local exempt)")
+          "submission is armed (local exempt); the history loader runs only in "
+          f"{', '.join(sorted(HISTORY_LOADER_OVERLAYS))}")
     return 0
 
 

@@ -5,7 +5,9 @@
 //! Bots, agents and the web never reach a vendor, and this does not run in a
 //! service — it is invoked by an operator, or by the `gap-stats` CronJob
 //! (`deploy/k8s/base/jobs.yaml`, F-21) as `--equities --resume` before it
-//! recomputes the overnight-gap statistics.
+//! recomputes the overnight-gap statistics, or by the `history-loader`
+//! CronJob as `--load-followed` (#257) for a newly followed equity
+//! (DECISIONS 23; see `followed`).
 //!
 //! # Why this exists
 //!
@@ -53,9 +55,11 @@
 
 mod bars;
 mod compare;
+mod followed;
 
 use anyhow::{bail, Context};
 use clap::Parser;
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// `contracts/proto/market.proto`: `ALPACA_CRYPTO = 2`.
@@ -137,14 +141,31 @@ const RUN_LOCK_KEY: i64 = 0x6261_636b_6669_6c00;
     about = "Load historical 1m bars from Alpaca into md_bars_1m"
 )]
 struct Cli {
-    /// Registry instrument id, e.g. `BTC-USD.X`. Repeatable.
-    #[arg(long = "instrument", required_unless_present_any = ["equities", "crypto"])]
+    /// Registry instrument id, e.g. `BTC-USD.X`, or a followed equity's
+    /// `SYM.US` id (DECISIONS 23). Repeatable.
+    #[arg(long = "instrument", required_unless_present_any = ["equities", "crypto", "load_followed"])]
     instruments: Vec<String>,
-    /// Every US equity in the registry, after any `--instrument`s (duplicates
-    /// dropped). What the `gap-stats` CronJob passes, so an equity added to
-    /// the registry is backfilled without anyone editing a manifest.
+    /// Every US equity in the registry, then every followed equity, after any
+    /// `--instrument`s (duplicates dropped). What the `gap-stats` CronJob
+    /// passes, so an equity added to the registry or followed is backfilled
+    /// without anyone editing a manifest.
     #[arg(long, default_value_t = false)]
     equities: bool,
+    /// The history loader (#257): claim up to `--max-equities` followed
+    /// equities whose history is missing, load each, measure its overnight
+    /// gaps, and mark it loaded (or missing again, to retry). What the
+    /// `history-loader` CronJob runs. Takes no other selector.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["instruments", "equities", "crypto", "dry_run"])]
+    load_followed: bool,
+    /// `--load-followed`: at most this many equities per run, so one run
+    /// stays inside its Job's deadline.
+    #[arg(long, default_value_t = 3)]
+    max_equities: i64,
+    /// `--load-followed`: a claim left `loading` for longer than this (a run
+    /// that died) is taken again. Must exceed the loader Job's own deadline,
+    /// or a live run's claim would be taken twice.
+    #[arg(long, default_value_t = 3600)]
+    stale_after_secs: u64,
     /// Every crypto pair in the registry, after the equities. The gate needs
     /// stored history to judge a crypto strategy (DECISIONS 22), and a host
     /// that does not stream crypto has none.
@@ -203,7 +224,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let from = to - chrono::Duration::days(cli.days);
     let now = chrono::Utc::now();
-    let instruments = selected_instruments(&registry, &cli.instruments, cli.equities, cli.crypto);
 
     let pool = if cli.dry_run {
         None
@@ -228,24 +248,181 @@ async fn main() -> anyhow::Result<()> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
+    let run = Run {
+        http: &http,
+        pool: pool.as_ref(),
+        key_id: &key_id,
+        secret: &secret,
+        from,
+        to,
+        now,
+        resume: cli.resume,
+        repair_live: cli.repair_live,
+    };
+
+    if cli.load_followed {
+        let pool = pool
+            .as_ref()
+            .context("--load-followed writes, so it never runs dry")?;
+        return load_followed(
+            &run,
+            &registry,
+            pool,
+            cli.max_equities,
+            cli.stale_after_secs,
+        )
+        .await;
+    }
+
+    let followed = followed_for(&registry, &cli.instruments, cli.equities).await?;
+    let mut instruments =
+        selected_instruments(&registry, &cli.instruments, cli.equities, cli.crypto);
+    if cli.equities {
+        // The followed set after the registry's equities, as gap-stats
+        // measures them.
+        for id in followed_store::equities(&registry, &followed) {
+            if !instruments.contains(&id) {
+                instruments.push(id);
+            }
+        }
+    }
+    let followed: HashSet<String> = followed.into_iter().collect();
 
     let mut total = 0u64;
     for instrument_id in &instruments {
-        let instrument = registry
-            .get(instrument_id)
-            .with_context(|| format!("{instrument_id} is not in the instrument registry"))?;
         // Venue symbol mapping happens here and nowhere downstream — the rows
         // we write are keyed by our own instrument id (CLAUDE.md: instrument
-        // ids come only from the registry).
-        let venue_symbol = instrument
-            .venues
-            .get("alpaca")
-            .map(|v| v.symbol.clone())
-            .with_context(|| format!("{instrument_id} has no alpaca venue symbol"))?;
+        // ids come only from the registry, or decision 20's rule for a
+        // followed equity).
+        let target =
+            followed::target(&registry, &followed, instrument_id).map_err(anyhow::Error::msg)?;
+        total += run.one(instrument_id, &target).await?;
+    }
 
-        let feed = feed_for(&instrument.asset_class);
+    tracing::info!(
+        bars = total,
+        dry_run = cli.dry_run,
+        from = %from.to_rfc3339(),
+        to = %to.to_rfc3339(),
+        "backfill: done"
+    );
+    Ok(())
+}
+
+/// The followed set, read only when the run needs it: for `--equities`, or
+/// to vet an `--instrument` outside the registry. Unreadable under
+/// `--equities` alone, the registry's equities still load (they guard the
+/// order path); a followed equity keeps what is stored and catches up on the
+/// next run. Unreadable when a named id needs it, the run fails: the id
+/// cannot be vetted.
+async fn followed_for(
+    registry: &contracts::registry::Registry,
+    named: &[String],
+    equities: bool,
+) -> anyhow::Result<Vec<String>> {
+    let needs = named.iter().any(|id| registry.get(id).is_none());
+    if !needs && !equities {
+        return Ok(Vec::new());
+    }
+    let read = async {
+        let pool = followed_store::connect().await?;
+        followed_store::followed_ids(&pool).await
+    };
+    match read.await {
+        Ok(ids) => Ok(ids),
+        Err(e) if !needs => {
+            tracing::error!(error = %e, "backfill: cannot read the followed equities; loading the registry's only");
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e).context("reading the followed equities to vet a named --instrument"),
+    }
+}
+
+/// The history loader (#257). Claims up to `max` followed equities whose
+/// history is missing, oldest follow first, and for each: loads its window,
+/// measures its overnight gaps, and marks it `loaded`. A failure marks it
+/// `none` again (counted on the row) and the loader moves on to the next;
+/// the run then exits non-zero so the Job shows it. The run lock is taken
+/// before claiming (in `main`), so a loader waiting behind the nightly run
+/// holds no claim it could not work on.
+async fn load_followed(
+    run: &Run<'_>,
+    registry: &contracts::registry::Registry,
+    md_pool: &sqlx::PgPool,
+    max: i64,
+    stale_after_secs: u64,
+) -> anyhow::Result<()> {
+    let trading = followed_store::connect()
+        .await
+        .context("connecting to the trading database")?;
+    let claimed =
+        followed_store::claim_missing(&trading, max, Duration::from_secs(stale_after_secs))
+            .await
+            .context("claiming followed equities")?;
+    if claimed.is_empty() {
+        tracing::info!("history loader: no followed equity is missing its history");
+        return Ok(());
+    }
+    // What was claimed is followed by definition; vetting it the same way as
+    // a named id keeps one rule for what may reach a vendor URL.
+    let followed: HashSet<String> = claimed.iter().cloned().collect();
+    let mut failed = 0usize;
+    for id in &claimed {
+        let loaded = async {
+            let target = followed::target(registry, &followed, id).map_err(anyhow::Error::msg)?;
+            let bars = run.one(id, &target).await?;
+            let measured = gap_stats::measure::measure_and_write(
+                md_pool,
+                id,
+                run.now.timestamp_nanos_opt().unwrap_or(i64::MAX),
+            )
+            .await?;
+            anyhow::Ok((bars, measured))
+        };
+        match loaded.await {
+            Ok((bars, measured)) => {
+                let marked = followed_store::mark_loaded(&trading, id).await?;
+                tracing::info!(instrument_id = %id, bars, measured = ?measured, marked, "history loader: loaded");
+            }
+            Err(e) => {
+                failed += 1;
+                let marked = followed_store::mark_failed(&trading, id).await?;
+                tracing::error!(instrument_id = %id, error = format!("{e:#}"), marked, "history loader: load failed; it will be retried");
+            }
+        }
+    }
+    tracing::info!(claimed = claimed.len(), failed, "history loader: done");
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} of {} followed equities failed to load",
+            claimed.len()
+        );
+    }
+    Ok(())
+}
+
+/// What every instrument of one run shares.
+struct Run<'a> {
+    http: &'a reqwest::Client,
+    pool: Option<&'a sqlx::PgPool>,
+    key_id: &'a str,
+    secret: &'a str,
+    from: Ts,
+    to: Ts,
+    now: Ts,
+    resume: bool,
+    repair_live: bool,
+}
+
+impl Run<'_> {
+    /// Load one instrument's window (or, with `--resume`, what it lacks) and
+    /// return the bars written.
+    async fn one(&self, instrument_id: &str, target: &followed::Target) -> anyhow::Result<u64> {
+        let (pool, from, to, now) = (self.pool, self.from, self.to, self.now);
+        let venue_symbol = &target.venue_symbol;
+        let feed = feed_for(&target.asset_class);
         let end = window_end(&feed, to, now);
-        let start = match (&pool, cli.resume) {
+        let start = match (pool, self.resume) {
             (Some(pool), true) => {
                 let stored = stored_range(pool, instrument_id, feed.source, from, end)
                     .await
@@ -275,22 +452,21 @@ async fn main() -> anyhow::Result<()> {
                 end = %end.to_rfc3339(),
                 "backfill: nothing to fetch"
             );
-            continue;
+            return Ok(0);
         }
         let written = backfill_one(
-            &http,
-            pool.as_ref(),
-            &key_id,
-            &secret,
+            self.http,
+            pool,
+            self.key_id,
+            self.secret,
             instrument_id,
-            &venue_symbol,
+            venue_symbol,
             &feed,
             start,
             end,
-            cli.repair_live,
+            self.repair_live,
         )
         .await?;
-        total += written;
         tracing::info!(
             instrument_id = %instrument_id,
             venue_symbol = %venue_symbol,
@@ -300,16 +476,8 @@ async fn main() -> anyhow::Result<()> {
             end = %end.to_rfc3339(),
             "backfill: instrument complete"
         );
+        Ok(written)
     }
-
-    tracing::info!(
-        bars = total,
-        dry_run = cli.dry_run,
-        from = %from.to_rfc3339(),
-        to = %to.to_rfc3339(),
-        "backfill: done"
-    );
-    Ok(())
 }
 
 /// The instruments a run fetches: each `--instrument` in the order given,
@@ -870,6 +1038,56 @@ mod tests {
         assert!(cli.equities && cli.crypto && cli.resume && cli.repair_live);
         let plain = Cli::try_parse_from(["backfill", "--equities"]).expect("parses");
         assert!(!plain.repair_live, "repairing is opt-in");
+    }
+
+    /// The history-loader CronJob's own arguments parse as the loader with a
+    /// stale bound longer than its Job's deadline (#257).
+    #[test]
+    fn the_history_loader_args_parse_as_the_loader() {
+        let manifest = include_str!("../../../deploy/k8s/base/jobs.yaml");
+        let job = manifest
+            .split("\n---\n")
+            .find(|doc| doc.contains("name: history-loader"))
+            .expect("the history-loader CronJob");
+        let args_line = job
+            .lines()
+            .find(|l| l.trim_start().starts_with("args:"))
+            .expect("its args");
+        let args: Vec<String> =
+            serde_json::from_str(args_line.trim_start().trim_start_matches("args:").trim())
+                .expect("args are a JSON list");
+        let cli = Cli::try_parse_from(std::iter::once("backfill".to_string()).chain(args))
+            .expect("the loader's args parse");
+        assert!(cli.load_followed && cli.resume && !cli.equities && !cli.crypto);
+        assert_eq!(cli.days, 1095);
+        let deadline: u64 = job
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("activeDeadlineSeconds:"))
+            .expect("a deadline")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            cli.stale_after_secs > deadline,
+            "a live run's claim must not be taken again: {} <= {deadline}",
+            cli.stale_after_secs
+        );
+    }
+
+    /// The loader picks its own equities: it takes no other selector, and it
+    /// writes, so it never runs dry.
+    #[test]
+    fn the_loader_takes_no_other_selector() {
+        assert!(Cli::try_parse_from(["backfill", "--load-followed"]).is_ok());
+        for other in [
+            &["--equities"][..],
+            &["--crypto"],
+            &["--instrument", "AAPL.US"],
+            &["--dry-run"],
+        ] {
+            let args = ["backfill", "--load-followed"].iter().chain(other.iter());
+            assert!(Cli::try_parse_from(args).is_err(), "{other:?}");
+        }
     }
 
     /// A pool on `TIMESCALE_TEST_URL` with the consolidator's own migrations

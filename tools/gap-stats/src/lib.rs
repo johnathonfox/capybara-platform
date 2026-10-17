@@ -6,4 +6,5 @@
 //! in five. This crate measures by how much, so the order path can bound it.
 
 pub mod gap;
+pub mod measure;
 pub mod sessions;

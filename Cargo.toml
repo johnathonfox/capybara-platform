@@ -6,6 +6,7 @@ members = [
     "crates/bus",
     "crates/marketdata",
     "crates/marketdata-store",
+    "crates/followed-store",
     "crates/common",
     "crates/promotion",
     "crates/llm",
