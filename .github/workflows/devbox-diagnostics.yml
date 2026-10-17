@@ -356,11 +356,13 @@ jobs:
           # and print its newest run's logs, init containers included. Its jobs
           # and pods carry `app=<name>` (deploy/k8s/base/jobs.yaml).
           #
-          # The pod is picked explicitly (newest attempt of the newest job):
-          # `kubectl logs job/X` would choose the OLDEST pod after a retry. Each
-          # container is read on its own: with --all-containers one container
-          # that has not started (gap-stats while backfill runs or after it
-          # failed) ends the whole read, in random order, hiding the other.
+          # Every attempt of the newest job is read, oldest first, each pod by
+          # name: `kubectl logs job/X` would choose only the OLDEST pod after a
+          # retry, and reading only the newest hides why the first one failed
+          # (universe-facts' first run, 2026-10-17). Each container is read on
+          # its own: with --all-containers one container that has not started
+          # (gap-stats while backfill runs or after it failed) ends the whole
+          # read, in random order, hiding the other.
           if kubectl -n "$NS" get cronjob "$SERVICE" >/dev/null 2>&1; then
             echo "::group::describe cronjob/$SERVICE"; kubectl -n "$NS" describe cronjob "$SERVICE" 2>&1 | grep -vE '^\s+[A-Z_]+:\s' || true; echo "::endgroup::"
             echo "::group::runs (oldest first)"
@@ -371,12 +373,16 @@ jobs:
             echo "::group::pod state ($JOB, every attempt)"
             kubectl -n "$NS" describe pod -l "job-name=${JOB#job.batch/}" 2>&1 | grep -A8 -E '^\s*(State|Last State|Ready|Restart Count|Events):' || true
             echo "::endgroup::"
-            POD=$(kubectl -n "$NS" get pod -l "job-name=${JOB#job.batch/}" --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -1)
-            if [ -z "$POD" ]; then echo "no pod for $JOB yet"; exit 0; fi
-            for c in $(kubectl -n "$NS" get "$POD" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}'); do
-              echo "::group::logs ($POD, newest attempt of $JOB, container $c)"
-              kubectl -n "$NS" logs "$POD" -c "$c" --tail="$TAIL" 2>&1 || true
-              echo "::endgroup::"
+            PODS=$(kubectl -n "$NS" get pod -l "job-name=${JOB#job.batch/}" --sort-by=.metadata.creationTimestamp -o name 2>/dev/null)
+            if [ -z "$PODS" ]; then echo "no pod for $JOB yet"; exit 0; fi
+            n=0
+            for POD in $PODS; do
+              n=$((n + 1))
+              for c in $(kubectl -n "$NS" get "$POD" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}'); do
+                echo "::group::logs ($POD, attempt $n of $JOB, container $c)"
+                kubectl -n "$NS" logs "$POD" -c "$c" --tail="$TAIL" 2>&1 || true
+                echo "::endgroup::"
+              done
             done
             exit 0
           fi
