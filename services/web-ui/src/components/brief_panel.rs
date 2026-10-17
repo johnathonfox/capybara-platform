@@ -13,11 +13,13 @@
 //! states and never look alike.
 
 use contracts::brief_ops::{BriefBudget, BriefRunView, BriefView, BriefWorkerReport};
+use contracts::followed::UniverseHit;
 use dioxus::prelude::*;
 
 use crate::api::{self, BriefActionOutcome};
 use crate::components::ui::{chip_class, use_tick, Tone, BTN_PRIMARY, BTN_ROW, CARD, MICRO_LABEL};
 use crate::factory::briefs;
+use crate::factory::universe::{self, Instrument, ListState};
 use crate::screens::factory::strategy_detail_href;
 
 /// Briefs take minutes; 15s is fresh enough to watch one move.
@@ -149,13 +151,11 @@ fn NewBriefForm(
     on_queued: EventHandler<()>,
 ) -> Element {
     let csrf = crate::csrf::use_csrf_state();
-    let instruments = use_hook(briefs::instruments);
-    let mut instrument = use_signal(|| {
-        instruments
-            .first()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_default()
-    });
+    // #259: any US stock or registry instrument, searched as typed. The
+    // registry list is the ticket's own, for text submitted without a pick.
+    let choices = use_hook(crate::order::ticket::instrument_choices);
+    let text = use_signal(String::new);
+    let picked = use_signal(|| Option::<UniverseHit>::None);
     let mut objective = use_signal(String::new);
     let mut long_only = use_signal(|| true);
     let mut lineage = use_signal(String::new);
@@ -166,7 +166,9 @@ fn NewBriefForm(
         .as_ref()
         .map(|b| (b.objective_min_chars, b.objective_max_chars))
         .unwrap_or((OBJECTIVE_MIN, OBJECTIVE_MAX));
-    let crypto = instruments.iter().any(|(id, c)| *c && *id == instrument());
+    let chosen = universe::resolve(&choices, picked().as_ref(), &text());
+    let crypto = chosen.is_crypto();
+    let chosen_id = chosen.id().map(str::to_string);
     let (count, fits) = briefs::objective_count(&objective(), min, max);
     // core-api's own words for a bad name (reserved, a double dash, ...).
     let lineage_refusal = {
@@ -180,7 +182,8 @@ fn NewBriefForm(
     let lineage_bad = lineage_refusal.is_some();
     let too_short = (objective().trim().chars().count() as i64) < min;
     let token = csrf.token().map(str::to_string);
-    let can_submit = fits && !lineage_bad && worker_ok && !busy() && !csrf.is_pending();
+    let can_submit =
+        chosen_id.is_some() && fits && !lineage_bad && worker_ok && !busy() && !csrf.is_pending();
 
     rsx! {
         form {
@@ -191,7 +194,8 @@ fn NewBriefForm(
                 busy.set(true);
                 notice.set(None);
                 let token = token.clone();
-                let (inst, obj, lo) = (instrument(), objective(), long_only() || crypto);
+                let Some(inst) = chosen_id.clone() else { return; };
+                let (obj, lo) = (objective(), long_only() || crypto);
                 let lin = Some(lineage().trim().to_string()).filter(|s| !s.is_empty());
                 spawn(async move {
                     match api::create_brief(inst, obj, lo, lin, token).await {
@@ -218,17 +222,7 @@ fn NewBriefForm(
                 });
             },
             div { class: "flex flex-wrap items-end gap-3",
-                label { class: "flex flex-col text-xs font-medium text-slate-500",
-                    "Instrument"
-                    select {
-                        class: "mt-1 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-800",
-                        value: "{instrument}",
-                        onchange: move |e| instrument.set(e.value()),
-                        for (id, _) in instruments.iter() {
-                            option { key: "{id}", value: "{id}", "{id}" }
-                        }
-                    }
-                }
+                InstrumentPicker { text, picked, chosen: chosen.clone() }
                 label { class: "flex items-center gap-1 text-xs text-slate-600",
                     input {
                         r#type: "checkbox",
@@ -306,6 +300,174 @@ fn NewBriefForm(
                 }
             }
         }
+    }
+}
+
+/// The brief's instrument: a search box over every US stock and the
+/// registry (#259). Hits come from core-api's `GET /universe/search` once the
+/// text has held still; each says what a brief on it will do. Text submitted
+/// without a pick is resolved by the ticket's rule, and the line under the
+/// box always says which instrument the brief will be for.
+#[component]
+fn InstrumentPicker(
+    mut text: Signal<String>,
+    mut picked: Signal<Option<UniverseHit>>,
+    chosen: Instrument,
+) -> Element {
+    let mut open = use_signal(|| false);
+    let mut highlight = use_signal(|| Option::<usize>::None);
+    let query = use_memo(move || universe::search_query(&text()));
+    let settled = crate::components::ui::use_settled(query, universe::SETTLE_MS);
+    let results = use_resource(move || async move {
+        let q = settled()?;
+        let answer = api::universe_search(q.clone()).await;
+        Some((q, answer))
+    });
+
+    // Only an answer for the text as it is now is shown; anything older, or
+    // a query still settling, is "searching".
+    let current = query();
+    let (hits, state): (Vec<UniverseHit>, ListState) = match (&current, results()) {
+        (None, _) => (Vec::new(), ListState::Hits),
+        (Some(q), Some(Some((asked, answer)))) if asked == *q => match answer {
+            Ok(api::UniverseSearchOutcome::Hits(s)) if s.hits.is_empty() => {
+                (Vec::new(), ListState::NoMatch(q.clone()))
+            }
+            Ok(api::UniverseSearchOutcome::Hits(s)) => (s.hits, ListState::Hits),
+            Ok(api::UniverseSearchOutcome::BadQuery(m)) => (Vec::new(), ListState::BadQuery(m)),
+            Ok(api::UniverseSearchOutcome::Unavailable) | Err(_) => {
+                (Vec::new(), ListState::Unavailable)
+            }
+        },
+        (Some(_), _) => (Vec::new(), ListState::Searching),
+    };
+    let shown = open() && current.is_some();
+    let active = highlight().filter(|i| *i < hits.len());
+    let active_id = active.map(universe::option_id).unwrap_or_default();
+    // The picked hit first: once picked, its symbol is searched again, and
+    // the line must not lose its label while that answer is on its way.
+    let known: Vec<UniverseHit> = picked().into_iter().chain(hits.iter().cloned()).collect();
+    let answered = matches!(state, ListState::Hits | ListState::NoMatch(_)) && current.is_some();
+    let line = universe::resolution_line(&chosen, &known, answered);
+
+    let pick_hits = hits.clone();
+    let mut pick = move |h: UniverseHit| {
+        text.set(universe::picked_text(&h));
+        picked.set(Some(h));
+        open.set(false);
+        highlight.set(None);
+    };
+
+    rsx! {
+        div { class: "relative flex flex-col text-xs font-medium text-slate-500",
+            label { r#for: "brief-instrument", "Instrument" }
+            input {
+                id: "brief-instrument",
+                r#type: "text",
+                role: "combobox",
+                autocomplete: "off",
+                spellcheck: "false",
+                class: "mt-1 w-56 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-sm text-slate-800",
+                placeholder: "NVDA, brk.b, BTC-USD.X",
+                "aria-autocomplete": "list",
+                "aria-expanded": if shown { "true" } else { "false" },
+                "aria-controls": "brief-instrument-list",
+                "aria-activedescendant": "{active_id}",
+                "aria-describedby": "brief-instrument-line",
+                value: "{text}",
+                oninput: move |e| {
+                    text.set(e.value());
+                    picked.set(None);
+                    open.set(true);
+                    highlight.set(None);
+                },
+                onfocus: move |_| open.set(true),
+                onblur: move |_| open.set(false),
+                onkeydown: move |e| match e.key() {
+                    Key::ArrowDown | Key::ArrowUp => {
+                        e.prevent_default();
+                        open.set(true);
+                        highlight.set(universe::move_highlight(
+                            active,
+                            pick_hits.len(),
+                            e.key() == Key::ArrowDown,
+                        ));
+                    }
+                    // Enter on a highlighted hit picks it; otherwise it
+                    // submits the form with the text as typed.
+                    Key::Enter => {
+                        if let Some(h) = active.filter(|_| shown).and_then(|i| pick_hits.get(i)) {
+                            e.prevent_default();
+                            pick(h.clone());
+                        }
+                    }
+                    Key::Escape => {
+                        open.set(false);
+                        highlight.set(None);
+                    }
+                    _ => {}
+                },
+            }
+            if shown {
+                ul {
+                    id: "brief-instrument-list",
+                    role: "listbox",
+                    "aria-label": "Instruments",
+                    class: "absolute left-0 top-full z-20 mt-1 max-h-80 w-[30rem] max-w-[90vw] overflow-auto rounded-md border border-slate-200 bg-white py-1 shadow-lg",
+                    // Keeps the input focused, so a click picks before blur
+                    // closes the list.
+                    onmousedown: move |e| e.prevent_default(),
+                    for (i, h) in hits.iter().cloned().enumerate() {
+                        li {
+                            key: "{h.instrument_id}",
+                            id: universe::option_id(i),
+                            role: "option",
+                            "aria-selected": if active == Some(i) { "true" } else { "false" },
+                            class: if active == Some(i) { "cursor-pointer bg-brand-dim px-3 py-2" } else { "cursor-pointer px-3 py-2 hover:bg-slate-50" },
+                            onclick: {
+                                let h = h.clone();
+                                move |_| pick(h.clone())
+                            },
+                            {
+                                let (tone, label) = universe::hit_label(&h);
+                                rsx! {
+                                    div { class: "flex items-baseline justify-between gap-3",
+                                        span { class: "font-mono text-sm font-semibold text-slate-900", "{h.symbol}" }
+                                        span { class: "text-[11px] text-slate-500", "{universe::hit_detail(&h)}" }
+                                    }
+                                    div { class: "mt-1 text-[11px] font-normal",
+                                        span { class: "{universe_tone_text(tone)}", "{label}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(m) = universe::list_message(&state) {
+                        li { role: "presentation", class: "px-3 py-2 font-normal text-slate-500", "{m}" }
+                    }
+                }
+            }
+            p {
+                id: "brief-instrument-line",
+                class: "mt-1 max-w-md font-normal",
+                role: "status",
+                "aria-live": "polite",
+                if let Some((tone, l)) = line {
+                    span { class: "{universe_tone_text(tone)}", "{l}" }
+                }
+            }
+        }
+    }
+}
+
+/// Text colour for a picker label's tone.
+fn universe_tone_text(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Good => "text-emerald-700",
+        Tone::Info => "text-brand-strong",
+        Tone::Warn => "text-amber-800",
+        Tone::Bad | Tone::Alarm => "text-red-700",
+        _ => "text-slate-600",
     }
 }
 
