@@ -3917,6 +3917,71 @@ pub async fn brief_worker() -> Result<contracts::brief_ops::BriefWorkerReport, S
     .await
 }
 
+/// One search of the stock universe and the registry, for the brief form's
+/// picker (#259). A refused query and an unreachable list are different
+/// answers: an outage must never read as "no such stock".
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum UniverseSearchOutcome {
+    Hits(contracts::followed::UniverseSearch),
+    /// The query was refused, with the words to show.
+    BadQuery(String),
+    /// core-api, or its stock list, could not answer.
+    Unavailable,
+}
+
+/// `GET /universe/search` for `q`, at most `factory::universe::SHOWN` hits.
+/// A query core-api would refuse is answered here without a call.
+#[server]
+pub async fn universe_search(q: String) -> Result<UniverseSearchOutcome, ServerFnError> {
+    use crate::factory::universe;
+    let Some(q) = universe::search_query(&q) else {
+        return Ok(UniverseSearchOutcome::BadQuery(format!(
+            "Search for 1 to {} letters, digits, dots or dashes.",
+            universe::QUERY_MAX_CHARS
+        )));
+    };
+    // `q` is allow-listed to [A-Z0-9.-], so it needs no URL encoding.
+    let path = format!("/universe/search?q={q}&limit={}", universe::SHOWN);
+    let resp = match crate::server::proxy::forward_get(&path).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/universe/search",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(UniverseSearchOutcome::Unavailable);
+        }
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        #[derive(Deserialize)]
+        struct Refusal {
+            message: String,
+        }
+        let message = resp
+            .json::<Refusal>()
+            .await
+            .map(|r| r.message)
+            .unwrap_or_else(|_| "That search was refused.".into());
+        return Ok(UniverseSearchOutcome::BadQuery(message));
+    }
+    if !status.is_success() {
+        return Ok(UniverseSearchOutcome::Unavailable);
+    }
+    match resp.json::<contracts::followed::UniverseSearch>().await {
+        Ok(s) => Ok(UniverseSearchOutcome::Hits(s)),
+        Err(e) => {
+            tracing::warn!(
+                path = "/universe/search",
+                kind = safe_error_kind(&e),
+                "failed to parse core-api response"
+            );
+            Ok(UniverseSearchOutcome::Unavailable)
+        }
+    }
+}
+
 /// What a create or cancel did.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub enum BriefActionOutcome {

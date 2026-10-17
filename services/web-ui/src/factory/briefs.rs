@@ -6,13 +6,23 @@
 use contracts::brief_ops::{
     brief_status, run_error, worker_state, BriefView, BriefWorkerReport, RegistryVerdictView,
 };
-use contracts::registry::{AssetClass, Registry};
 
 use crate::components::ui::Tone;
 
 /// A brief's status chip: tone, label, and a title explaining it.
 pub fn status_chip(b: &BriefView) -> (Tone, &'static str, String) {
     match b.status.as_str() {
+        // DECISIONS 23: a brief on a stock just followed waits for its
+        // history; without this it would look stuck at QUEUED.
+        brief_status::QUEUED
+            if b.waiting_for.as_deref() == Some(contracts::brief_ops::waiting_for::HISTORY) =>
+        {
+            (
+                Tone::Info,
+                "WAITING FOR HISTORY",
+                "Its stock was just followed. The history loader is storing about 3 years of minute bars; the brief worker picks it up once that is done.".into(),
+            )
+        }
         brief_status::QUEUED => (
             Tone::Info,
             "QUEUED",
@@ -178,19 +188,6 @@ pub fn cost_text(b: &BriefView) -> String {
     s
 }
 
-/// The registry instruments a brief may name: `(id, crypto)`, equities first.
-pub fn instruments() -> Vec<(String, bool)> {
-    let Ok(r) = Registry::load_default() else {
-        return Vec::new();
-    };
-    let mut v: Vec<(String, bool)> = r
-        .iter()
-        .map(|i| (i.id.clone(), i.asset_class == AssetClass::Crypto))
-        .collect();
-    v.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-    v
-}
-
 /// The brief worker in one line: tone and words. `Err` is unknown, never off.
 pub fn worker_line(r: Option<&Result<BriefWorkerReport, String>>) -> (Tone, String) {
     let r = match r {
@@ -331,6 +328,20 @@ mod tests {
         }
     }
 
+    /// A queued brief on a stock just followed says what it waits for, so
+    /// it does not look stuck (DECISIONS 23).
+    #[test]
+    fn a_queued_brief_waiting_for_history_says_so() {
+        let mut b = brief("queued", None);
+        b.waiting_for = Some(contracts::brief_ops::waiting_for::HISTORY.into());
+        let (_, label, title) = status_chip(&b);
+        assert_eq!(label, "WAITING FOR HISTORY");
+        assert!(title.contains("history loader"), "{title}");
+        // Only a queued brief waits.
+        b.status = "authoring".into();
+        assert_eq!(status_chip(&b).1, "AUTHORING");
+    }
+
     #[test]
     fn a_done_brief_reads_core_apis_verdict() {
         assert_eq!(status_chip(&brief("done", Some("Pass"))).1, "APPROVED");
@@ -385,15 +396,6 @@ mod tests {
     fn only_a_queued_brief_can_be_cancelled() {
         assert!(can_cancel(&brief("queued", None)));
         assert!(!can_cancel(&brief("authoring", None)));
-    }
-
-    #[test]
-    fn the_instrument_list_is_the_registry_equities_first() {
-        let v = instruments();
-        assert!(v.iter().any(|(id, c)| id == "MSFT.US" && !c));
-        assert!(v.iter().any(|(id, c)| id == "BTC-USD.X" && *c));
-        let first_crypto = v.iter().position(|(_, c)| *c).unwrap();
-        assert!(v[first_crypto..].iter().all(|(_, c)| *c));
     }
 
     fn report(state: &str) -> BriefWorkerReport {
