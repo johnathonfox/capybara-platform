@@ -81,6 +81,57 @@ pub struct VerifyConfig {
     /// `BacktestConfig::equity_fee_bps` for what the single global knob cost.
     pub equity_fee_bps: Decimal,
     pub equity_slippage_bps: Decimal,
+    /// The fewest calendar days of stored history, first bar to last, a pass
+    /// may rest on (DECISIONS 23, D4). Below it the run still happens and is
+    /// recorded, but it does not pass: a stock listed last year would
+    /// otherwise get a verdict over a few months, silently, beside lineages
+    /// judged over three years.
+    ///
+    /// 0 here, so the 30-day default window can still pass at all; the
+    /// deployment sets 365 beside its 1095-day lookback (base
+    /// `kustomization.yaml`), as it sets the lookback itself.
+    pub min_history_days: i64,
+}
+
+/// The stored history a verdict was judged on: the first and last bar of
+/// the window actually fetched (after the session filter), and how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistorySpan {
+    pub first_ns: i64,
+    pub last_ns: i64,
+    pub bars: usize,
+}
+
+impl HistorySpan {
+    const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+    /// `None` for no bars.
+    pub fn of(bars: &[spec_engine::Bar]) -> Option<Self> {
+        Some(Self {
+            first_ns: bars.first()?.ts_ns,
+            last_ns: bars.last()?.ts_ns,
+            bars: bars.len(),
+        })
+    }
+
+    /// Whole calendar days from the first bar to the last.
+    pub fn days(&self) -> i64 {
+        (self.last_ns - self.first_ns).max(0) / Self::DAY_NS
+    }
+
+    /// The `history_span` the stored report carries on every verdict.
+    pub fn to_json(&self) -> serde_json::Value {
+        let ts = |ns: i64| {
+            chrono::DateTime::from_timestamp_nanos(ns)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        serde_json::json!({
+            "first_bar": ts(self.first_ns),
+            "last_bar": ts(self.last_ns),
+            "days": self.days(),
+            "bars": self.bars,
+        })
+    }
 }
 
 impl Default for VerifyConfig {
@@ -103,6 +154,7 @@ impl Default for VerifyConfig {
             // the spread, which `equity_slippage_bps` carries.
             equity_fee_bps: Decimal::ZERO,
             equity_slippage_bps: Decimal::from(2),
+            min_history_days: 0,
         }
     }
 }
@@ -133,6 +185,10 @@ impl VerifyConfig {
                 "PROMOTION_BACKTEST_EQUITY_SLIPPAGE_BPS",
                 d.equity_slippage_bps,
             ),
+            min_history_days: common::config::env_parse(
+                "PROMOTION_MIN_HISTORY_DAYS",
+                d.min_history_days,
+            ),
         }
     }
 }
@@ -150,9 +206,19 @@ pub enum BacktestOutcome {
         /// serde serialises as externally-tagged objects — so anything else
         /// here puts two shapes in one array (`F-4`).
         violations: Vec<Violation>,
+        /// The history the run used (D4).
+        span: HistorySpan,
+        /// The fewest days of it a pass may rest on
+        /// ([`VerifyConfig::min_history_days`]).
+        required_days: i64,
     },
     /// Fewer than `min_bars` bars available (often zero). **Not a pass.**
-    InsufficientBars { found: usize, required: usize },
+    InsufficientBars {
+        found: usize,
+        required: usize,
+        /// What there was, if anything.
+        span: Option<HistorySpan>,
+    },
     /// The bar fetch or the run itself failed. **Not a pass.**
     Unavailable(String),
 }
@@ -182,7 +248,9 @@ impl BacktestOutcome {
     pub fn as_violation_value(&self) -> Option<serde_json::Value> {
         match self {
             BacktestOutcome::Ran { .. } => None,
-            BacktestOutcome::InsufficientBars { found, required } => Some(serde_json::json!({
+            BacktestOutcome::InsufficientBars {
+                found, required, ..
+            } => Some(serde_json::json!({
                 "InsufficientBars": { "found": found, "required": required }
             })),
             BacktestOutcome::Unavailable(_) => Some(serde_json::json!({
@@ -192,8 +260,9 @@ impl BacktestOutcome {
     }
 
     /// Whether this outcome permits a `Pass`. Only a run whose own gates
-    /// passed does — every other variant means core-api could not establish
-    /// the claim, which is not the same as the claim being true.
+    /// passed, over enough history (D4), does — every other variant means
+    /// core-api could not establish the claim, which is not the same as the
+    /// claim being true.
     pub fn permits_pass(&self) -> bool {
         matches!(
             self,
@@ -201,7 +270,33 @@ impl BacktestOutcome {
                 verdict: Verdict::Pass,
                 ..
             }
-        )
+        ) && self.history_violation().is_none()
+    }
+
+    /// The history this outcome was judged on, if there was any.
+    pub fn span(&self) -> Option<&HistorySpan> {
+        match self {
+            BacktestOutcome::Ran { span, .. } => Some(span),
+            BacktestOutcome::InsufficientBars { span, .. } => span.as_ref(),
+            BacktestOutcome::Unavailable(_) => None,
+        }
+    }
+
+    /// A run over less stored history than a pass may rest on (D4), in the
+    /// externally-tagged shape of the violations beside it; `None` otherwise.
+    /// A run's own reasons are its `violations`; this is the one reason that
+    /// is about its input rather than its result.
+    pub fn history_violation(&self) -> Option<serde_json::Value> {
+        match self {
+            BacktestOutcome::Ran {
+                span,
+                required_days,
+                ..
+            } if span.days() < *required_days => Some(serde_json::json!({
+                "InsufficientHistory": { "days": span.days(), "required": required_days }
+            })),
+            _ => None,
+        }
     }
 }
 
@@ -357,12 +452,14 @@ pub async fn recompute(
             return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
         }
     };
-    if bars.len() < verify.min_bars {
+    let span = HistorySpan::of(&bars);
+    let Some(span) = span.filter(|_| bars.len() >= verify.min_bars) else {
         return BacktestOutcome::InsufficientBars {
             found: bars.len(),
             required: verify.min_bars,
+            span,
         };
-    }
+    };
 
     let cfg = backtester::BacktestConfig {
         capital: verify.capital,
@@ -398,6 +495,8 @@ pub async fn recompute(
         summary,
         verdict,
         violations,
+        span,
+        required_days: verify.min_history_days,
     }
 }
 
@@ -507,12 +606,25 @@ mod tests {
     /// own gates passed must refuse a `Pass`. "We could not establish it" is
     /// not "it is true" — the same category error B4-BL6 was about, here on
     /// the promotion path.
+    const DAY: i64 = 86_400 * 1_000_000_000;
+
+    /// `days` calendar days of history, first bar to last.
+    fn span(days: i64) -> HistorySpan {
+        HistorySpan {
+            first_ns: 1_700_000_000 * 1_000_000_000,
+            last_ns: 1_700_000_000 * 1_000_000_000 + days * DAY,
+            bars: 600,
+        }
+    }
+
     #[test]
     fn only_a_passing_run_permits_a_pass() {
         assert!(BacktestOutcome::Ran {
             summary: summary(2, 5, 40),
             verdict: Verdict::Pass,
             violations: vec![],
+            span: span(400),
+            required_days: 365,
         }
         .permits_pass());
 
@@ -524,16 +636,78 @@ mod tests {
                 ceiling: Decimal::from(25),
                 enforce: true,
             }],
+            span: span(400),
+            required_days: 365,
         }
         .permits_pass());
 
         assert!(!BacktestOutcome::InsufficientBars {
             found: 0,
-            required: 500
+            required: 500,
+            span: None,
         }
         .permits_pass());
 
         assert!(!BacktestOutcome::Unavailable("db down".into()).permits_pass());
+    }
+
+    /// D4: a run that passed its own gates over less than the required
+    /// history is recorded, but does not pass; at or above it, it does.
+    #[test]
+    fn a_pass_needs_the_required_history() {
+        let ran = |days, required_days| BacktestOutcome::Ran {
+            summary: summary(2, 5, 40),
+            verdict: Verdict::Pass,
+            violations: vec![],
+            span: span(days),
+            required_days,
+        };
+        assert!(!ran(364, 365).permits_pass());
+        assert_eq!(
+            ran(364, 365).history_violation(),
+            Some(serde_json::json!({"InsufficientHistory": {"days": 364, "required": 365}}))
+        );
+        assert!(ran(365, 365).permits_pass());
+        assert_eq!(ran(365, 365).history_violation(), None);
+        // The default enforces nothing: the 30-day default window could
+        // never hold a year.
+        assert_eq!(VerifyConfig::default().min_history_days, 0);
+        assert!(ran(0, VerifyConfig::default().min_history_days).permits_pass());
+    }
+
+    /// The span is the window actually fetched: first bar to last, in whole
+    /// calendar days, as every verdict records it.
+    #[test]
+    fn the_span_is_first_bar_to_last_in_whole_days() {
+        let bar = |ts_ns| spec_engine::Bar {
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ONE,
+            ts_ns,
+        };
+        assert_eq!(HistorySpan::of(&[]), None);
+        let t0 = 1_767_225_600 * 1_000_000_000; // 2026-01-01T00:00:00Z
+        let s =
+            HistorySpan::of(&[bar(t0), bar(t0 + 60_000_000_000), bar(t0 + 400 * DAY - 1)]).unwrap();
+        assert_eq!((s.days(), s.bars), (399, 3));
+        assert_eq!(
+            s.to_json(),
+            serde_json::json!({
+                "first_bar": "2026-01-01T00:00:00Z",
+                "last_bar": "2027-02-04T23:59:59Z",
+                "days": 399,
+                "bars": 3,
+            })
+        );
+        let insufficient = BacktestOutcome::InsufficientBars {
+            found: 3,
+            required: 500,
+            span: Some(s),
+        };
+        assert_eq!(insufficient.span(), Some(&s));
+        assert_eq!(BacktestOutcome::Unavailable("x".into()).span(), None);
     }
 
     #[test]

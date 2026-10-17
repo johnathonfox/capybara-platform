@@ -127,6 +127,14 @@ configMapGenerator:
       # it: ~400 rejections and the handful of passes were all measured over a
       # year, and so were the prior-rejection reasons fed back to the architect.
       - PROMOTION_BACKTEST_LOOKBACK_NS=94608000000000000
+      # DECISIONS 23, D4: a pass needs at least a year of that window stored
+      # (first bar to last). A followed stock listed last year would otherwise
+      # get a verdict over a few months, silently — the equal-depth problem
+      # above, for every stock outside the registry. The run still happens and
+      # is recorded; it just does not pass. Every verdict stores the span it
+      # used (`report->'history_span'`). The code default is 0 because the
+      # code's own 30-day window could never hold a year.
+      - PROMOTION_MIN_HISTORY_DAYS=365
       # Charged PER SIDE (`portfolio.rs` takes a fee on entry and again on
       # exit), so 25 bps here is 50 bps round trip — Alpaca's ~0.25% in-kind
       # crypto shave. KNOWN LIMITATION: one global knob cannot model two asset

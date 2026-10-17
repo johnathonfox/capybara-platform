@@ -105,7 +105,9 @@ pub mod run_error {
 /// Why a new brief was refused (`error` of a 4xx from `POST /briefs`).
 pub mod refusal {
     pub const UNKNOWN_INSTRUMENT: &str = "unknown_instrument";
-    /// A `SYM.US` id outside the registry: bots never trade those (DECISIONS 20).
+    /// A `SYM.US` id outside the registry. No longer sent: since DECISIONS 23
+    /// such a brief follows its equity. Kept so an older reader still decodes
+    /// it (additive-only).
     pub const SYNTHETIC_INSTRUMENT: &str = "synthetic_instrument";
     pub const OBJECTIVE_TOO_SHORT: &str = "objective_too_short";
     pub const OBJECTIVE_TOO_LONG: &str = "objective_too_long";
@@ -130,6 +132,13 @@ pub mod long_only_reason {
     /// The operator asked for shorts and the broker will not short the
     /// equity; core-api made the brief long-only at create (BACKLOG `SB-2`).
     pub const NOT_SHORTABLE: &str = "not_shortable";
+}
+
+/// [`BriefView::waiting_for`]: why a queued brief is not claimed yet.
+pub mod waiting_for {
+    /// Its equity is followed and its history is still loading (DECISIONS
+    /// 23): the gate could not backtest it yet, so no run is spent on it.
+    pub const HISTORY: &str = "history";
 }
 
 /// [`BriefWorkerReport::state`].
@@ -181,6 +190,9 @@ pub struct BriefLimits {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedBrief {
     pub instrument_id: String,
+    /// `false` for a `SYM.US` equity outside the registry: core-api follows it
+    /// before queueing the brief (DECISIONS 23).
+    pub in_registry: bool,
     pub objective: String,
     pub long_only: bool,
     pub long_only_reason: &'static str,
@@ -252,8 +264,13 @@ pub fn strategy_id_shape(id: &str) -> Result<(), Refusal> {
 /// Check a new brief against the registry and the limits. Pure: core-api
 /// runs it on every create, web-ui runs it before sending.
 ///
-/// - The instrument must be in the registry itself: bots trade only
-///   registry instruments (DECISIONS 20), so a `SYM.US` id is refused.
+/// - The instrument is a registry instrument, or a US stock outside the
+///   registry, which the brief follows (DECISIONS 23). A stock comes as a
+///   bare symbol in any case (`nvda`) or a `SYM.US` id; a registry equity
+///   named by its symbol (`aapl`) is the registry's own id. Crypto outside
+///   the registry is refused: only stocks are followed. Whether the broker
+///   lists the stock as tradable, and the followed set's cap, are core-api's
+///   to check ([`crate::followed::check_follow`] is the pure half).
 /// - The objective is trimmed with line endings normalised to `\n`; other
 ///   control characters are refused. It goes into the agents' prompt as the
 ///   operator's own words, so it is bounded, never trusted to be short.
@@ -264,19 +281,8 @@ pub fn check_new_brief(
     brief: &NewBrief,
     limits: &BriefLimits,
 ) -> Result<CheckedBrief, Refusal> {
-    let id = brief.instrument_id.trim();
-    let Some(instrument) = registry.get(id) else {
-        if id.ends_with(crate::registry::EQUITY_ID_SUFFIX) {
-            return Err(refuse(
-                refusal::SYNTHETIC_INSTRUMENT,
-                format!("{id} is not in the instrument registry; a strategy can trade only registry instruments."),
-            ));
-        }
-        return Err(refuse(
-            refusal::UNKNOWN_INSTRUMENT,
-            format!("{id} is not in the instrument registry."),
-        ));
-    };
+    let (instrument_id, asset_class, in_registry) =
+        resolve_instrument(registry, &brief.instrument_id)?;
     let objective = brief.objective.replace("\r\n", "\n").replace('\r', "\n");
     let objective = objective.trim().to_string();
     if objective
@@ -314,17 +320,55 @@ pub fn check_new_brief(
             Some(s.to_string())
         }
     };
-    let (long_only, long_only_reason) = match instrument.asset_class {
+    let (long_only, long_only_reason) = match asset_class {
         AssetClass::Crypto => (true, long_only_reason::CRYPTO),
         AssetClass::UsEquity => (brief.long_only.unwrap_or(true), long_only_reason::OPERATOR),
     };
     Ok(CheckedBrief {
-        instrument_id: instrument.id.clone(),
+        instrument_id,
+        in_registry,
         objective,
         long_only,
         long_only_reason,
         strategy_id,
     })
+}
+
+/// The instrument a brief names: `(id, asset class, in the registry)`.
+/// A registry id as written, a registry equity by its symbol, or a stock
+/// outside the registry as its `SYM.US` id ([`crate::followed::check_follow`]).
+fn resolve_instrument(
+    registry: &Registry,
+    raw: &str,
+) -> Result<(String, AssetClass, bool), Refusal> {
+    let t = raw.trim();
+    if let Some(i) = registry
+        .get(t)
+        .or_else(|| registry.get(&t.to_ascii_uppercase()))
+    {
+        return Ok((i.id.clone(), i.asset_class, true));
+    }
+    match crate::followed::check_follow(registry, t) {
+        Ok(id) => Ok((id, AssetClass::UsEquity, false)),
+        // A registry equity by its bare symbol (`aapl`): `check_follow`
+        // names the registry id it found.
+        Err(r) if r.code == crate::followed::refusal::IN_REGISTRY => {
+            let upper = t.to_ascii_uppercase();
+            let symbol = crate::registry::equity_symbol_of_id(&upper).unwrap_or(&upper);
+            crate::registry::synthetic_equity_id(symbol)
+                .and_then(|id| registry.get(&id))
+                .map(|i| (i.id.clone(), i.asset_class, true))
+                .ok_or_else(|| unknown(t))
+        }
+        Err(_) => Err(unknown(t)),
+    }
+}
+
+fn unknown(t: &str) -> Refusal {
+    refuse(
+        refusal::UNKNOWN_INSTRUMENT,
+        format!("{t} is not a registry instrument or a US stock symbol."),
+    )
 }
 
 /// core-api's own verdict on a registered version: the registry's status for
@@ -422,6 +466,10 @@ pub struct BriefView {
     /// ever) it reports what it really spent.
     #[serde(default)]
     pub cost_estimated: bool,
+    /// What a queued brief waits on before the worker may claim it
+    /// ([`waiting_for`]); `None` when nothing holds it back.
+    #[serde(default)]
+    pub waiting_for: Option<String>,
 }
 
 /// `GET /briefs/{id}`.
@@ -584,20 +632,58 @@ mod tests {
         assert_eq!(c.long_only_reason, long_only_reason::CRYPTO);
     }
 
+    /// DECISIONS 23: a stock outside the registry is briefed as its `SYM.US`
+    /// id, to be followed; it is never mistaken for a registry instrument.
     #[test]
-    fn instruments_outside_the_registry_are_refused() {
-        assert_eq!(
-            check(&brief("NVDA.US", "anything long enough"))
-                .unwrap_err()
-                .code,
-            refusal::SYNTHETIC_INSTRUMENT
+    fn a_stock_outside_the_registry_is_briefed_as_its_followed_id() {
+        for raw in ["NVDA.US", "nvda", " NVDA ", "nvda.us"] {
+            let c = check(&brief(raw, "anything long enough")).unwrap();
+            assert_eq!(c.instrument_id, "NVDA.US", "{raw:?}");
+            assert!(!c.in_registry, "{raw:?}");
+            assert!(c.long_only, "an equity defaults to long-only");
+            assert_eq!(c.long_only_reason, long_only_reason::OPERATOR);
+        }
+        let mut b = brief("BRK.B", "anything long enough");
+        b.long_only = Some(false);
+        let c = check(&b).unwrap();
+        assert_eq!(c.instrument_id, "BRK.B.US");
+        assert!(!c.long_only, "the operator's side rule stands");
+    }
+
+    /// A registry equity by its symbol is the registry instrument, so it is
+    /// never followed.
+    #[test]
+    fn a_registry_equity_by_its_symbol_is_the_registry_instrument() {
+        for raw in ["MSFT.US", "msft", "MSFT", "msft.us"] {
+            let c = check(&brief(raw, "anything long enough")).unwrap();
+            assert_eq!(c.instrument_id, "MSFT.US", "{raw:?}");
+            assert!(c.in_registry, "{raw:?}");
+        }
+        assert!(
+            check(&brief("BTC-USD.X", "anything long enough"))
+                .unwrap()
+                .in_registry
         );
-        assert_eq!(
-            check(&brief("DOGE-USD.X", "anything long enough"))
-                .unwrap_err()
-                .code,
-            refusal::UNKNOWN_INSTRUMENT
-        );
+    }
+
+    /// Only stocks are followed: crypto outside the registry, a crypto
+    /// pair's symbol, and anything malformed are refused.
+    #[test]
+    fn crypto_outside_the_registry_and_malformed_ids_are_refused() {
+        for raw in [
+            "DOGE-USD.X",
+            "BTCUSD",
+            "BTCUSD.US",
+            "",
+            "AB CD",
+            "TOOLONGSYMBOL",
+        ] {
+            assert_eq!(
+                check(&brief(raw, "anything long enough")).unwrap_err().code,
+                refusal::UNKNOWN_INSTRUMENT,
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

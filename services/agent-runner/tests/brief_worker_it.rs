@@ -84,7 +84,8 @@ async fn queue(pool: &sqlx::PgPool, instrument: &str) -> (String, String) {
         max_open: 100,
         expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
     };
-    match core_api::briefs::db::create(pool, &checked, &sid, "derived", "it", &lim)
+    // A registry instrument: nothing to follow (DECISIONS 23).
+    match core_api::briefs::db::create(pool, &checked, &sid, "derived", "it", &lim, None)
         .await
         .unwrap()
     {

@@ -99,7 +99,10 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str, instrument: &str) {
 }
 
 async fn get_pnl(pool: &sqlx::PgPool, id: &str) -> (StatusCode, serde_json::Value) {
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
     let res = app
         .oneshot(
             Request::builder()

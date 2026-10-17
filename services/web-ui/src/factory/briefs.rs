@@ -327,6 +327,7 @@ mod tests {
             latest_brief_check: None,
             latest_error_class: None,
             cost_estimated: false,
+            waiting_for: None,
         }
     }
 

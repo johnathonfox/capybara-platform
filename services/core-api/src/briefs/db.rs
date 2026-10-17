@@ -270,6 +270,17 @@ pub enum Created {
     NotABrief,
     DailyLimit(i64),
     TooManyOpen(i64),
+    /// The brief's equity is not followed and the followed set is at its cap
+    /// (DECISIONS 23): nothing was queued or followed.
+    FollowCapReached(i64),
+}
+
+/// A brief on a stock outside the registry follows it in the same
+/// transaction that queues it (DECISIONS 23), holding the followed set's lock
+/// so an unfollow cannot land between the two.
+pub struct BriefFollow<'a> {
+    pub by: &'a str,
+    pub cap: u32,
 }
 
 /// Queue a checked brief, in the order the design fixes: an open duplicate
@@ -282,12 +293,18 @@ pub async fn create(
     strategy_id_source: &str,
     created_by: &str,
     lim: &CreateLimits,
+    follow: Option<BriefFollow<'_>>,
 ) -> Result<Created, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(CREATE_LOCK)
         .execute(&mut *tx)
         .await?;
+    // Always after CREATE_LOCK, and nothing takes them the other way round:
+    // follow and unfollow take only the set's lock.
+    if follow.is_some() {
+        crate::followed::db::lock(&mut tx).await?;
+    }
     // A queued brief of this lineage past its expiry holds the open-lineage
     // index until the sweep reaches it: expire it here, as the sweep would
     // (`state::next`'s queued + expire arm), rather than hand it back as
@@ -314,6 +331,15 @@ pub async fn create(
     let n = count_open(&mut *tx).await?;
     if n >= lim.max_open {
         return Ok(Created::TooManyOpen(n));
+    }
+    if let Some(f) = follow {
+        let reason = contracts::followed::reason::BRIEF;
+        match crate::followed::db::follow_locked(&mut tx, &b.instrument_id, f.by, reason, f.cap)
+            .await?
+        {
+            crate::followed::db::Follow::CapReached(n) => return Ok(Created::FollowCapReached(n)),
+            crate::followed::db::Follow::New | crate::followed::db::Follow::Existing => {}
+        }
     }
     let id = new_id();
     sqlx::query(
@@ -400,9 +426,15 @@ pub async fn claim(
             cap: daily_cap,
         });
     }
+    // A brief on a followed equity waits until its history is loaded
+    // (DECISIONS 23): the gate could not backtest it before, so a run would
+    // be spent for nothing. A registry instrument is never in the set.
     let Some(row) = sqlx::query(&format!(
-        "SELECT {COLS} FROM strategy_briefs \
+        "SELECT {COLS} FROM strategy_briefs b \
           WHERE status = 'queued' AND expires_at > now() \
+            AND NOT EXISTS (SELECT 1 FROM followed_equities f \
+                            WHERE f.instrument_id = b.instrument_id \
+                              AND f.history_state <> 'loaded') \
           ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"
     ))
     .fetch_optional(&mut *tx)
