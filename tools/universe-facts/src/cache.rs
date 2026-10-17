@@ -142,4 +142,76 @@ mod tests {
             assert!(v[k].is_null(), "{k} is null, not defaulted");
         }
     }
+
+    fn fact(symbol: &str, adv20: Option<Decimal>) -> Fact {
+        Fact {
+            symbol: symbol.into(),
+            exchange: "NASDAQ".into(),
+            asset_class: Some("CS".into()),
+            market_cap_usd: None,
+            shares_outstanding: None,
+            cap_tier: None,
+            sic_code: None,
+            adv20,
+        }
+    }
+
+    /// The scanner reads this hash (#231). Both sides name the key, and the
+    /// scanner parses what [`value`] writes: a value it could not read would
+    /// leave every board without its volume ratio, silently.
+    #[test]
+    fn the_scanner_reads_what_this_writes() {
+        assert_eq!(FACTS_KEY, scanner::facts::FACTS_KEY);
+        let as_of = NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+        for adv20 in [Some(dec!(512345.50)), None] {
+            let read = scanner::facts::parse_fact(&value(&fact("X", adv20), as_of));
+            assert_eq!(
+                read,
+                Some(scanner::facts::UniverseFact {
+                    as_of,
+                    adv20: adv20.map(|d| d.normalize())
+                }),
+                "{adv20:?}"
+            );
+        }
+    }
+
+    /// The real round trip through Redis: HSET, EXPIRE and RENAME here, the
+    /// scanner's HMGET there.
+    #[tokio::test]
+    #[ignore = "requires FACTS_TEST_REDIS (a Redis URL)"]
+    async fn the_scanner_reads_back_a_replaced_hash() {
+        let url = std::env::var("FACTS_TEST_REDIS").expect("FACTS_TEST_REDIS");
+        let client = redis::Client::open(url).unwrap();
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let as_of = NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+
+        hydrate(
+            &mut conn,
+            &[fact("AAPL", Some(dec!(55123456.75))), fact("THIN", None)],
+            as_of,
+            600,
+        )
+        .await
+        .unwrap();
+
+        let symbols: Vec<String> = ["AAPL", "THIN", "NOTHERE"].map(String::from).to_vec();
+        let read = scanner::facts::read_facts(&mut conn, &symbols)
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 2, "a symbol with no field is absent");
+        assert_eq!(read["AAPL"].adv20, Some(dec!(55123456.75)));
+        assert_eq!(read["AAPL"].as_of, as_of);
+        assert_eq!(read["THIN"].adv20, None);
+
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(FACTS_KEY)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            (1..=600).contains(&ttl),
+            "the TTL survives the RENAME: {ttl}"
+        );
+    }
 }
