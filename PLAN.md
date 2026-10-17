@@ -1804,9 +1804,13 @@ source adds to.
         mutations each fail them.
       - A Postgres-gated test covers the write.
       - Runbook: `docs/runbooks/universe-facts.md`.
-- [ ] #226 paper host: the deploy's first run (or the 20:15 ET slot) writes
+- [x] #226 paper host: the deploy's first run (or the 20:15 ET slot) writes
       ≥ 12k rows with `as_of` = the last session; verification record under
-      `docs/verification/`.
+      `docs/verification/`. Done 2026-10-17 16:14Z, on the Job's retry:
+      13,209 rows, `as_of` 2026-10-16 on every row, `facts:universe` 13,209
+      fields (`docs/verification/2026-10-17-universe-facts-first-run.md`).
+      378 NYSE preferreds get no vendor facts (Massive spells them
+      differently; BACKLOG `F-39`).
       - First run (2026-10-17, `a1adda7`) did all of its reading: 13,209
         symbols, a 20-session baseline to `as_of` 2026-10-16, and 12,831
         details calls with none failing. It then failed at the write:
@@ -1820,9 +1824,9 @@ source adds to.
         caller without one. Reproduced locally: a new migration file left the
         consolidator `Fresh` before the build.rs and `Dirty` after it.
         Diagnostics now prints every attempt of a CronJob run.
-      - The deploy of that fix rebuilds the consolidator (0006 applied at its
-        start) and CI's "Run universe-facts once where it never has" starts a
-        new first run.
+      - That fix deployed at 16:02:56Z while the Job's retry was still
+        reading; the rebuilt consolidator applied 0006 at its start, and the
+        retry wrote at 16:14:26Z.
 - [x] #227 probe (paper-run `scanner-windows`, 2026-10-17, read-only, on
       Friday's data):
       - after the close, the snapshot's `dailyBar.c` is the official closing
