@@ -133,9 +133,9 @@ Two settings pick an equity tape. On the paper host:
   deploy double-counted a few seconds of prints, and `backfill --resume`
   anchored on live rows. All three are fixed. The deploy's last step
   (`deploy/runners/check-trade-stream.sh`) turns red if Alpaca refuses the
-  SIP stream; the fix is deleting the line (unset means IEX). The scanner
-  would follow it (it is disabled here: no `SCANNER_ENABLED`); idea-scout
-  already uses sip.
+  SIP stream; the fix is deleting the line (unset means IEX). The scanner,
+  armed here since 2026-10-17, does not follow it: it reads its own
+  `SCANNER_DATA_FEED=sip`. idea-scout already uses sip.
 
 Both live in the overlay. The deploy never reads either name from the
 GitHub environment: the only GitHub variables it reads are

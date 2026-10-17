@@ -27,8 +27,9 @@ path.
    errors. Saturday and Sunday never scan.
 2. **As each idea reaches `ready`:** the committee claims and analyzes it on
    Anthropic. It reads its own scoped settings (`IDEA_LLM_PROVIDER`,
-   `IDEA_LLM_LIVE_ENABLED`, `IDEA_LLM_PRICE_*`). The strategy factory in the
-   same agent-runner reads the shared `LLM_*` keys and stays on mock.
+   `IDEA_LLM_LIVE_ENABLED`, `IDEA_LLM_PRICE_*`, `IDEA_LLM_TOKEN_FLOOR_*`).
+   The strategy factory in the same agent-runner reads the shared `LLM_*`
+   keys; it is live on Anthropic on the paper host since 2026-10-17.
 3. **Results:** around the 09:30 ET open the Ideas screen on the devbox UI
    shows each idea as `analyzed`, with core-api's gate report, or `rejected`,
    with the committee's reasons. An idea still being analysed at the open
