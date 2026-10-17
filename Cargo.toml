@@ -29,6 +29,7 @@ members = [
     "tools/backtester",
     "tools/backfill",
     "tools/promote",
+    "tools/universe-facts",
 ]
 
 [workspace.package]

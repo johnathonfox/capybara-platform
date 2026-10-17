@@ -182,6 +182,21 @@ pub trait AssetSource {
     fn asset(&self, symbol: &str) -> impl Future<Output = SourceResult<AssetInfo>> + Send;
 }
 
+/// Every active US equity the broker lists (#226's universe).
+pub trait AssetListSource {
+    fn assets(&self) -> impl Future<Output = SourceResult<Vec<ListedAsset>>> + Send;
+}
+
+/// Every active stock ticker in a vendor's reference list, with its type.
+pub trait TickerListSource {
+    fn tickers(&self) -> impl Future<Output = SourceResult<Vec<ListedTicker>>> + Send;
+}
+
+/// Reference facts for one ticker: size and industry.
+pub trait TickerFactsSource {
+    fn ticker_facts(&self, symbol: &str) -> impl Future<Output = SourceResult<TickerFacts>> + Send;
+}
+
 /// Earnings announcements between two New York dates, inclusive.
 pub trait EarningsSource {
     fn earnings(

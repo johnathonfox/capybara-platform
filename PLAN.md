@@ -1774,8 +1774,39 @@ source adds to.
       the paper host when #225 deployed (`SCANNER_ENABLED` was set only in
       `local`). It is armed there from 2026-10-17 (operator: "arm the scanner
       and workers on the dev box"), together with the strategy factory.
-- [ ] #226 `universe-facts` nightly reference data (cap tier, shares, ADV20,
-      asset class).
+- [x] #226 probe (paper-run `massive-reference`, 2026-10-17): the Massive
+      plan serves the ticker list (13,255 active stocks, 14 pages in 13 s),
+      ticker details (~0.19 s, with cap, shares and SIC) and the #228
+      snapshot. 12,813 of Alpaca's 13,209 scannable symbols join by exact
+      symbol. The 396 that do not are almost all NYSE preferreds and rights,
+      which the vendors spell differently. Massive's type is a fact, not a
+      verdict:
+      - `UNIT` covers partnership units (MNR, $1.8B) as well as SPAC units
+        (ZKPU); SIC 6770 marks the SPACs;
+      - it types HAVAR (a right) and OIMAU (a unit) `CS`;
+      - #225's rule agrees with it on 828 symbols and misses only ZKPU among
+        the real non-equities.
+      Six bodies kept as golden fixtures in `crates/context-sources`.
+- [x] #226 code: `tools/universe-facts`, a weekday 20:15 ET CronJob (devbox
+      on, base suspended). It runs after the extended close, so the day's bar
+      is final; a run started mid-session stops its baseline at yesterday.
+      - It writes `universe_facts` (marketdata DB, the consolidator's
+        migration 0006) and the Redis hash `facts:universe` (RENAMEd into
+        place, 5-day TTL).
+      - Each row holds the type, market cap, share-class shares, SIC, cap
+        tier, and ADV20 (NULL unless the symbol printed in all 20
+        sessions).
+      - A fact the vendor does not send is NULL, never zero. A details
+        record from another market (`ET`'s OTC line) is not used.
+      - Nothing is written unless every step got its data.
+      - Goldens decode the captured bodies.
+      - Units cover the cap bands, the baseline and the join, and four
+        mutations each fail them.
+      - A Postgres-gated test covers the write.
+      - Runbook: `docs/runbooks/universe-facts.md`.
+- [ ] #226 paper host: the deploy's first run (or the 20:15 ET slot) writes
+      ≥ 12k rows with `as_of` = the last session; verification record under
+      `docs/verification/`.
 - [ ] #227 After-hours and regular-session windows, change vs today's close.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.

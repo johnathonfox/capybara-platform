@@ -241,7 +241,8 @@ jobs:
       # on its own (LESSONS: goldens are captured deliberately, never derived).
       - name: Postgres-gated integration tests
         run: |
-          cargo test -p core-api -p consolidator -p gateway -p bank-sync -p backfill -- \
+          cargo test -p core-api -p consolidator -p gateway -p bank-sync -p backfill \
+            -p universe-facts -- \
             --ignored --test-threads=1 \
             --skip capture_gateway_ws_frames
 
@@ -741,6 +742,40 @@ jobs:
           kubectl -n trading create job "$name" --from=cronjob/gap-stats
           echo "started $name"
 
+      # #226: the same for universe-facts. Without it, a host where the job is
+      # newly on has no `universe_facts` rows and no `facts:universe` hash
+      # until its 20:15 ET weekday slot. The same guards as above: one run per
+      # deployed commit, none while one runs, none once one has succeeded.
+      # Its logs: devbox-diagnostics with service=universe-facts.
+      - name: Run universe-facts once where it never has
+        if: steps.guard.outputs.deploy == 'true'
+        run: |
+          set -eu
+          cj() { kubectl -n trading get cronjob universe-facts -o "jsonpath=$1"; }
+          if [ "$(cj '{.spec.suspend}')" = "true" ]; then
+            echo "universe-facts is suspended by this overlay; nothing to start"; exit 0
+          fi
+          last="$(cj '{.status.lastSuccessfulTime}')"
+          if [ -n "$last" ]; then
+            echo "universe-facts last succeeded at $last; the schedule keeps it current"; exit 0
+          fi
+          succeeded="$(kubectl -n trading get job -l app=universe-facts \
+            -o jsonpath='{range .items[?(@.status.succeeded)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$succeeded" ]; then
+            echo "universe-facts has succeeded before ($succeeded); the schedule keeps it current"; exit 0
+          fi
+          running="$(kubectl -n trading get job -l app=universe-facts \
+            -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$running" ]; then
+            echo "universe-facts is already running ($running); not starting another"; exit 0
+          fi
+          name="universe-facts-first-run-$(printf '%s' "${{ github.sha }}" | cut -c1-7)"
+          if kubectl -n trading get job "$name" >/dev/null 2>&1; then
+            echo "$name already ran for this commit"; exit 0
+          fi
+          kubectl -n trading create job "$name" --from=cronjob/universe-facts
+          echo "started $name"
+
       - name: Restart bank-sync if its credentials changed
         if: steps.guard.outputs.deploy == 'true' && steps.banking.outputs.changed == 'true'
         run: |
@@ -888,10 +923,11 @@ jobs:
           - service: web-ui
             dockerfile: services/web-ui/Dockerfile
           # Adds a key to the existing consolidator entry (no new image): its
-          # image also carries the `gap-stats` CronJob's tools (F-21). Mirrors
-          # TOOLS/TOOLS_IMAGE in deploy/build/Dockerfile.services.
+          # image also carries the CronJobs' tools (gap-stats, F-21;
+          # universe-facts, #226). Mirrors TOOLS/TOOLS_IMAGE in
+          # deploy/build/Dockerfile.services.
           - service: consolidator
-            tools: gap-stats backfill
+            tools: gap-stats backfill universe-facts
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3

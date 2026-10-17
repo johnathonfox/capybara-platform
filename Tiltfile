@@ -23,10 +23,11 @@ services = [
     'strategy-controller', 'scanner', 'idea-scout', 'bank-sync',
 ]
 
-# The consolidator image also carries the batch tools its `gap-stats` CronJob
-# runs (deploy/k8s/base/jobs.yaml, F-21; suspended in the local overlay, so
-# they are there for `kubectl create job --from=cronjob/gap-stats`).
-tools = {'consolidator': 'gap-stats backfill'}
+# The consolidator image also carries the batch tools its CronJobs run
+# (deploy/k8s/base/jobs.yaml: gap-stats, F-21; universe-facts, #226; both
+# suspended in the local overlay, so they are there for
+# `kubectl create job --from=cronjob/<name>`).
+tools = {'consolidator': 'gap-stats backfill universe-facts'}
 for s in services:
     docker_build('capybara/' + s, '.', dockerfile='Dockerfile',
                  build_args={'SERVICE': s, 'TOOLS': tools.get(s, '')})

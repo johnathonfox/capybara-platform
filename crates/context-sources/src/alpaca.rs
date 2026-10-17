@@ -1,5 +1,6 @@
 //! Alpaca: movers, snapshots, daily bars and news from the data host; asset
-//! facts from the trading host (paper unless the overlay says otherwise).
+//! facts and the active US equity list from the trading host (paper unless
+//! the overlay says otherwise).
 
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use alpaca_rs_client::data::requests::{
 };
 use alpaca_rs_client::data::{NewsClient, ScreenerClient, StockHistoricalDataClient};
 use alpaca_rs_client::rest::{Credentials, HttpOptions};
-use alpaca_rs_client::trading::enums::{AssetClass, AssetStatus};
+use alpaca_rs_client::trading::enums::{AssetClass, AssetExchange, AssetStatus};
 use alpaca_rs_client::trading::models::Asset;
+use alpaca_rs_client::trading::requests::GetAssetsRequest;
 use alpaca_rs_client::trading::TradingClient;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -20,8 +22,8 @@ use crate::pace::Pacer;
 use crate::text::{clean, clean_opt, TextLimits};
 use crate::types::*;
 use crate::{
-    AssetSource, DailyBarSource, FailureKind, MoversSource, NewsSource, SnapshotSource,
-    SourceError, SourceResult, Vendor,
+    AssetListSource, AssetSource, DailyBarSource, FailureKind, MoversSource, NewsSource,
+    SnapshotSource, SourceError, SourceResult, Vendor,
 };
 
 /// Everything the Alpaca adapter needs; idea-scout fills it from env.
@@ -192,6 +194,19 @@ impl AssetSource for Alpaca {
     }
 }
 
+impl AssetListSource for Alpaca {
+    async fn assets(&self) -> SourceResult<Vec<ListedAsset>> {
+        self.pacer.slot().await;
+        let req = GetAssetsRequest {
+            status: Some(AssetStatus::Active),
+            asset_class: Some(AssetClass::UsEquity),
+            ..Default::default()
+        };
+        let raw = self.trading.get_assets(&req).await.map_err(vendor_err)?;
+        Ok(raw.iter().map(map_listed_asset).collect())
+    }
+}
+
 /// Calendar days that comfortably hold `limit` sessions (weekends, holidays).
 pub(crate) fn bars_window(limit: u32) -> chrono::Duration {
     chrono::Duration::days(i64::from(limit) * 3 / 2 + 15)
@@ -304,6 +319,31 @@ pub fn map_news(a: &am::NewsArticle, limits: TextLimits) -> Option<NewsItem> {
         published_at: a.created_at,
         symbols: a.symbols.clone(),
     })
+}
+
+/// One entry of the active US equity list.
+pub fn map_listed_asset(a: &Asset) -> ListedAsset {
+    ListedAsset {
+        symbol: a.symbol.clone(),
+        exchange: exchange_name(&a.exchange).to_string(),
+        tradable: a.tradable,
+    }
+}
+
+/// The venue as Alpaca spells it on the wire.
+fn exchange_name(e: &AssetExchange) -> &str {
+    match e {
+        AssetExchange::AMEX => "AMEX",
+        AssetExchange::ARCA => "ARCA",
+        AssetExchange::BATS => "BATS",
+        AssetExchange::NYSE => "NYSE",
+        AssetExchange::NASDAQ => "NASDAQ",
+        AssetExchange::NYSEARCA => "NYSEARCA",
+        AssetExchange::NYSEAMERICAN => "NYSEAMERICAN",
+        AssetExchange::OTC => "OTC",
+        AssetExchange::CRYPTO => "CRYPTO",
+        AssetExchange::Other(other) => other,
+    }
 }
 
 pub fn map_asset(a: &Asset) -> AssetInfo {

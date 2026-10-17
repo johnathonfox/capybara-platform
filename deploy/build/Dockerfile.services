@@ -24,10 +24,10 @@ ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runn
 # Batch tools that run in-cluster as a CronJob rather than a service: built
 # with the services and shipped in ONE image, TOOLS_IMAGE, at
 # /usr/local/bin/<tool>. The consolidator's, because it owns the marketdata
-# database both of them read and write (the `gap-stats` CronJob,
-# deploy/k8s/base/jobs.yaml, F-21). The root `Dockerfile` does the same
-# through its TOOLS arg; keep the two lists in step.
-ARG TOOLS="gap-stats backfill"
+# database both of them read and write (the `gap-stats` CronJob, F-21, and
+# `universe-facts`, #226; deploy/k8s/base/jobs.yaml). The root `Dockerfile`
+# does the same through its TOOLS arg; keep the two lists in step.
+ARG TOOLS="gap-stats backfill universe-facts"
 ARG TOOLS_IMAGE=consolidator
 # The target dir is a cache mount, so binaries are copied to /out to land in
 # the layer. /out/extra/<service>/ is what that service's image gains besides
