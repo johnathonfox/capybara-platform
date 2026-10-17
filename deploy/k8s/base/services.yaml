@@ -20,6 +20,15 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # DECISIONS 23 (#260): the equities stream reads the followed set
+            # (`followed_equities`, trading database) with the PG* settings
+            # trading-config already gives. trading-secrets, already in this
+            # pod whole, holds the password under POSTGRES_PASSWORD; the
+            # reader takes PGPASSWORD. No new secret, grant or network path.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD, optional: true }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3

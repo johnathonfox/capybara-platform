@@ -92,8 +92,23 @@ pub enum RowFeed {
     Stopped,
 }
 
+/// Whether `f` carries `id`: a registry instrument it was armed with, or a
+/// followed equity (DECISIONS 23) its socket subscribes now.
 fn lists(f: &FeedStatus, id: &str) -> bool {
-    f.instrument_ids.iter().any(|i| i == id)
+    f.instrument_ids
+        .iter()
+        .chain(&f.followed_ids)
+        .any(|i| i == id)
+}
+
+/// What a feed row says it carries: `3 instrument(s)`, plus the followed
+/// equities the equities stream holds (`3 instrument(s) + 2 followed`).
+pub fn carries(f: &FeedStatus) -> String {
+    let mut text = format!("{} instrument(s)", f.instrument_ids.len());
+    if !f.followed_ids.is_empty() {
+        text.push_str(&format!(" + {} followed", f.followed_ids.len()));
+    }
+    text
 }
 
 pub fn tape_row_feed(id: &str, is_crypto: bool, report: Option<&FeedsReport>) -> RowFeed {
@@ -257,7 +272,11 @@ pub fn FeedsCard(report: Option<Result<FeedsReport, ()>>) -> Element {
                                             span { class: "text-xs text-slate-500", "{w}" }
                                         }
                                         if f.armed && !f.instrument_ids.is_empty() {
-                                            span { class: "text-xs text-slate-500", "{f.instrument_ids.len()} instrument(s)" }
+                                            span {
+                                                class: "text-xs text-slate-500",
+                                                title: "{f.followed_ids.join(\", \")}",
+                                                "{carries(f)}"
+                                            }
                                         }
                                     }
                                 }
@@ -431,6 +450,29 @@ mod tests {
                 tape: Some("iex".into())
             }
         );
+    }
+
+    /// DECISIONS 23: a followed equity the stream subscribes is carried by
+    /// the equity feed, and the row counts it apart from the registry's.
+    #[test]
+    fn a_followed_equity_on_the_stream_is_carried_and_counted() {
+        let mut feeds = devbox();
+        feeds.feeds[0].followed_ids = vec!["NVDA.US".into(), "TSLA.US".into()];
+        assert_eq!(
+            tape_row_feed("NVDA.US", false, Some(&feeds)),
+            RowFeed::EquityTradesOnly {
+                tape: Some("iex".into())
+            }
+        );
+        assert_eq!(carries(&feeds.feeds[0]), "1 instrument(s) + 2 followed");
+        assert_eq!(
+            tape_row_feed("NVDA.US", false, Some(&devbox())),
+            RowFeed::NotArmed {
+                flag: "not carried by the equity feed".into()
+            },
+            "not followed, not carried"
+        );
+        assert_eq!(carries(&devbox().feeds[0]), "1 instrument(s)");
     }
 
     #[test]

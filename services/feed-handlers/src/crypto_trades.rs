@@ -32,6 +32,8 @@ fn build_params(
         source: Source::AlpacaCrypto as i32,
         symbols: crypto_symbols(registry, "alpaca"),
         subscribed,
+        // Crypto is never followed (DECISIONS 23).
+        followed: None,
     }
 }
 

@@ -8,20 +8,23 @@
 //! never a half-open reuse); backoff resets only after a clean connect; and the
 //! full symbol set is re-subscribed after every reconnect.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use common::time::now_unix_ns;
 use contracts::registry::Registry;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
-use marketdata::alpaca::decode_trade_batch;
+use marketdata::alpaca::{decode_trade_batch_with, Resolver};
 use marketdata::capture::{CaptureWriter, CapturedFrame};
 
 use crate::backfill::{describe_backfill_metrics, GapTracker, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
+use crate::followed::{self, FollowedConfig, FollowedSymbols};
 use crate::liveness::{self, Liveness, Probed};
 use crate::publish::{Kind, Publisher, M_CORRECTIONS, M_PRODUCE_ERR, M_TRADES};
 
@@ -45,6 +48,8 @@ const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
 const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
 const M_BACKFILL_OVERLAP: &str = "feed_backfill_overlap_dropped_total";
 const M_CONNECTION_LIMIT: &str = "feed_connection_limit_refused_total";
+const M_BACKFILL_SKIPPED: &str = "feed_backfill_followed_skipped_total";
+const M_FOLLOWED_CHANGES: &str = "feed_followed_subscription_changes_total";
 
 /// Whether a session's error chain is Alpaca's 406 "connection limit
 /// exceeded" (`F-15`). The SDK keeps the message and drops the numeric code
@@ -78,6 +83,22 @@ pub struct StreamParams {
     /// the pod read ready (BACKLOG `F-36`, `ready`). `None` in tests and for
     /// a stream nothing waits on.
     pub subscribed: Option<crate::ready::Subscribed>,
+    /// The followed equities this stream also carries (DECISIONS 23): the
+    /// equities stream only. `None` carries the registry's symbols alone.
+    pub followed: Option<FollowedFeed>,
+}
+
+/// Told the followed symbols a stream's socket subscribes, whenever that
+/// changes (`GET /feeds`).
+pub type ReportFollowed = Arc<dyn Fn(&BTreeSet<String>) + Send + Sync>;
+
+/// The followed equities for a stream (DECISIONS 23, `followed`): the set to
+/// hold, and who is told what the socket now subscribes (`GET /feeds`).
+pub struct FollowedFeed {
+    pub rx: watch::Receiver<FollowedSymbols>,
+    pub report: ReportFollowed,
+    /// How long a reconnect's backfill may spend on followed symbols.
+    pub backfill_budget: Duration,
 }
 
 /// Run one Alpaca stream forever: reconnect-with-backoff around a single
@@ -85,7 +106,7 @@ pub struct StreamParams {
 /// optional `backfiller` fills the disconnect window once a reconnect is up
 /// (equities only today; the crypto feed passes `None`).
 pub async fn run_stream(
-    params: StreamParams,
+    mut params: StreamParams,
     registry: Arc<Registry>,
     mut backfiller: Option<RestBackfiller>,
 ) -> anyhow::Result<()> {
@@ -111,6 +132,7 @@ pub async fn run_stream(
     // never read, and never drops a live trade (nothing is ever backfilled).
     let mut gaps = GapTracker::default();
 
+    let mut followed = params.followed.take();
     let mut backoff = Backoff::new();
     loop {
         match session(
@@ -121,6 +143,7 @@ pub async fn run_stream(
             &mut capture,
             &mut gaps,
             backfiller.as_mut(),
+            followed.as_mut(),
         )
         .await
         {
@@ -159,6 +182,7 @@ pub async fn run(
     config: FeedConfig,
     registry: Arc<Registry>,
     subscribed: Option<crate::ready::Subscribed>,
+    followed: Option<FollowedFeed>,
 ) -> anyhow::Result<()> {
     let backfiller = config.backfill_enabled.then(|| {
         info!("REST gap backfill enabled");
@@ -180,8 +204,23 @@ pub async fn run(
         source: config.feed.source() as i32,
         symbols: demanded_symbols(&registry),
         subscribed,
+        followed,
     };
     run_stream(params, registry, backfiller).await
+}
+
+/// The followed-equity feed for the equities stream: start polling the set
+/// and hand the stream its receiver.
+pub fn followed_feed(
+    registry: Arc<Registry>,
+    cfg: FollowedConfig,
+    report: ReportFollowed,
+) -> FollowedFeed {
+    FollowedFeed {
+        rx: followed::spawn(registry, cfg),
+        report,
+        backfill_budget: cfg.backfill_budget,
+    }
 }
 
 /// Once a reconnect is subscribed, and before its first live frame is read,
@@ -191,24 +230,50 @@ pub async fn run(
 /// were never covered). A symbol with nothing seen yet is skipped — there is
 /// no window to measure. One symbol's failure is logged and does not block the
 /// others.
+///
+/// The registry's symbols go first and unbounded, exactly as before followed
+/// equities existed. The followed ones (DECISIONS 23) follow within
+/// `followed_budget`: the live socket is not read while this runs, and Alpaca
+/// drops a slow client whose server-side buffer fills (`407`, BACKLOG
+/// `F-36`), so up to 20 more symbols must not hold it unread without bound. A
+/// followed symbol the budget does not reach keeps its window in `gaps`, so
+/// the next reconnect still covers it, and the nightly `--repair-live` run
+/// rebuilds any minute it left short.
+#[allow(clippy::too_many_arguments)]
 async fn backfill_gaps(
     backfiller: &mut RestBackfiller,
-    symbols: &[String],
+    registry_symbols: &[String],
+    followed: &BTreeSet<String>,
+    followed_budget: Duration,
     registry: &Registry,
     publisher: &Publisher,
     gaps: &mut GapTracker,
     end_ns: i64,
 ) {
     gaps.begin_backfill();
-    for symbol in symbols {
-        let Some(instrument_id) = registry.resolve(CAPTURE_SOURCE, symbol) else {
+    let resolver = Resolver::with_followed(registry, followed);
+    let started = tokio::time::Instant::now();
+    let followed_deadline = started + followed_budget;
+    let order = registry_symbols
+        .iter()
+        .map(|s| (s, None))
+        .chain(followed.iter().map(|s| (s, Some(followed_deadline))));
+    for (symbol, deadline) in order {
+        let Some(instrument_id) = resolver.resolve(symbol) else {
             continue;
         };
-        let Some(start_ns) = gaps.window_start(instrument_id) else {
+        let Some(start_ns) = gaps.window_start(&instrument_id) else {
             continue;
         };
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            metrics::counter!(M_BACKFILL_SKIPPED).increment(1);
+            warn!(symbol = %symbol, budget_ms = followed_budget.as_millis() as u64, "REST backfill skipped: the followed symbols' budget is spent; the next reconnect still covers this window");
+            continue;
+        }
         match backfiller
-            .backfill_symbol(symbol, start_ns, end_ns, registry, publisher, gaps)
+            .backfill_symbol(
+                symbol, start_ns, end_ns, resolver, deadline, publisher, gaps,
+            )
             .await
         {
             Ok(count) => info!(symbol = %symbol, trades = count, "REST backfill complete"),
@@ -220,6 +285,7 @@ async fn backfill_gaps(
 /// One connected session: connect, handshake under a timeout, then stream until
 /// the socket drops. The socket is a fresh connect each call — the previous one
 /// is dropped (closed) before we get here, never reused half-open.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     params: &StreamParams,
     registry: &Registry,
@@ -228,7 +294,15 @@ async fn session(
     capture: &mut Option<CaptureWriter>,
     gaps: &mut GapTracker,
     backfiller: Option<&mut RestBackfiller>,
+    mut followed: Option<&mut FollowedFeed>,
 ) -> anyhow::Result<()> {
+    // The followed set as it stands now: this connect subscribes it whole,
+    // and any later change arrives as a diff (`stream_frames`).
+    let mut held: BTreeSet<String> = match followed.as_mut() {
+        Some(f) => (**f.rx.borrow_and_update()).clone(),
+        None => BTreeSet::new(),
+    };
+    let symbols = followed::session_symbols(&params.symbols, &held);
     // Connect + authenticate + subscribe under the handshake timeout, so a
     // silent upstream fails fast rather than hanging a task that looks alive.
     // The SDK's auto-reconnect stays OFF: this loop owns reconnection, because
@@ -247,7 +321,7 @@ async fn session(
         // channels we do not consume would cost bandwidth and invite the
         // gap-detection counters to see streams nothing reads.
         s.subscribe(&alpaca_rs_client::stream::data::Subscription {
-            trades: params.symbols.clone(),
+            trades: symbols.clone(),
             ..Default::default()
         })
         .await
@@ -263,10 +337,14 @@ async fn session(
     // `url` tells the equity and crypto streams apart in the log; the
     // deploy's stream check reads only its own (check-trade-stream.sh).
     info!(
-        symbol_count = params.symbols.len(),
+        symbol_count = symbols.len(),
+        followed = held.len(),
         url = %params.ws_url,
         "feed authenticated and subscribed"
     );
+    if let Some(f) = followed.as_deref() {
+        (f.report)(&held);
+    }
 
     // Subscribed, so the new session's trades are already queueing on the
     // socket: fill the gap up to here BEFORE reading them, so the bus sees the
@@ -276,9 +354,14 @@ async fn session(
     // from the live side by `gaps`.
     if let Some(backfiller) = backfiller {
         let end_ns = now_unix_ns().saturating_add(BACKFILL_END_MARGIN_NS);
+        let budget = followed
+            .as_deref()
+            .map_or(Duration::ZERO, |f| f.backfill_budget);
         backfill_gaps(
             backfiller,
             &params.symbols,
+            &held,
+            budget,
             registry,
             publisher,
             gaps,
@@ -289,7 +372,7 @@ async fn session(
 
     let mut socket = AlpacaDataSocket {
         stream: &mut stream,
-        symbols: &params.symbols,
+        symbols,
         liveness: Liveness::from_env(),
     };
     stream_frames(
@@ -301,8 +384,74 @@ async fn session(
         params.source,
         gaps,
         params.subscribed.as_ref(),
+        Followed {
+            feed: followed,
+            held: &mut held,
+            registry_symbols: &params.symbols,
+        },
     )
     .await
+}
+
+/// A session's followed equities: the feed it listens to, what the socket
+/// holds now, and the registry's symbols that are always held.
+struct Followed<'a> {
+    feed: Option<&'a mut FollowedFeed>,
+    held: &'a mut BTreeSet<String>,
+    registry_symbols: &'a [String],
+}
+
+impl Followed<'_> {
+    /// Apply a change to the set, if one is waiting, as `unsubscribe` and
+    /// `subscribe` messages on the live socket, without reconnecting. A
+    /// failed send ends the session, and the reconnect subscribes the whole
+    /// current set. The poller ending (`Err`) is no change.
+    async fn apply(&mut self, socket: &mut AlpacaDataSocket<'_>) -> anyhow::Result<()> {
+        let Some(feed) = self.feed.as_deref_mut() else {
+            return Ok(());
+        };
+        if !feed.rx.has_changed().unwrap_or(false) {
+            return Ok(());
+        }
+        let wanted = (**feed.rx.borrow_and_update()).clone();
+        let change = followed::diff(self.held, &wanted);
+        if change.is_empty() {
+            return Ok(());
+        }
+        if !change.unsubscribe.is_empty() {
+            socket
+                .stream
+                .unsubscribe(&alpaca_rs_client::stream::data::Subscription {
+                    trades: change.unsubscribe.clone(),
+                    ..Default::default()
+                })
+                .await
+                .context("unsubscribe unfollowed equities")?;
+        }
+        if !change.subscribe.is_empty() {
+            socket
+                .stream
+                .subscribe(&alpaca_rs_client::stream::data::Subscription {
+                    trades: change.subscribe.clone(),
+                    ..Default::default()
+                })
+                .await
+                .context("subscribe followed equities")?;
+        }
+        *self.held = wanted;
+        // The liveness probe re-subscribes the whole set: it must be the set
+        // the socket now holds, or a probe would bring back an unfollowed one.
+        socket.symbols = followed::session_symbols(self.registry_symbols, self.held);
+        metrics::counter!(M_FOLLOWED_CHANGES).increment(1);
+        info!(
+            subscribed = ?change.subscribe,
+            unsubscribed = ?change.unsubscribe,
+            followed = self.held.len(),
+            "followed equities: subscription changed"
+        );
+        (feed.report)(self.held);
+        Ok(())
+    }
 }
 
 /// The SDK stream plus what a liveness probe needs. Alpaca answers a subscribe
@@ -310,7 +459,9 @@ async fn session(
 /// changes nothing, so a repeat subscribe is the probe (#108).
 struct AlpacaDataSocket<'a> {
     stream: &'a mut alpaca_rs_client::stream::data::MarketDataStream,
-    symbols: &'a [String],
+    /// Everything the socket subscribes now: the registry's equities and the
+    /// followed ones.
+    symbols: Vec<String>,
     liveness: Liveness,
 }
 
@@ -338,7 +489,7 @@ impl Probed for AlpacaDataSocket<'_> {
     async fn probe(&mut self) -> anyhow::Result<()> {
         self.stream
             .subscribe(&alpaca_rs_client::stream::data::Subscription {
-                trades: self.symbols.to_vec(),
+                trades: self.symbols.clone(),
                 ..Default::default()
             })
             .await
@@ -359,6 +510,7 @@ async fn stream_frames(
     source: i32,
     gaps: &mut GapTracker,
     subscribed: Option<&crate::ready::Subscribed>,
+    mut followed: Followed<'_>,
 ) -> anyhow::Result<()> {
     // A silent socket is probed, and one that stays silent ends the session
     // with an error, so the caller reconnects instead of waiting forever.
@@ -382,7 +534,11 @@ async fn stream_frames(
                 Err(err) => warn!(error = %err, "capture write failed"),
             }
         }
-        handle_batch(&raw, registry, publisher, source, gaps).await
+        let resolver = Resolver::with_followed(registry, followed.held);
+        handle_batch(&raw, resolver, publisher, source, gaps).await;
+        // A quiet socket still comes round here: liveness probes it every
+        // `FEED_IDLE_PROBE_SECS` of silence and its answer is a frame.
+        followed.apply(socket).await?;
     }
     warn!("server closed the stream");
     Ok(())
@@ -396,12 +552,12 @@ async fn stream_frames(
 /// frames decode.
 async fn handle_batch(
     text: &str,
-    registry: &Registry,
+    resolver: Resolver<'_>,
     publisher: &Publisher,
     source: i32,
     gaps: &mut GapTracker,
 ) {
-    let decoded = decode_trade_batch(text, registry, now_unix_ns(), source);
+    let decoded = decode_trade_batch_with(text, resolver, now_unix_ns(), source);
     if decoded.unknown > 0 {
         metrics::counter!(M_UNKNOWN).increment(decoded.unknown);
     }
@@ -473,6 +629,14 @@ fn describe_metrics() {
     metrics::describe_counter!(
         M_CONNECTION_LIMIT,
         "market-data sessions Alpaca refused at its connection limit (BACKLOG F-15)"
+    );
+    metrics::describe_counter!(
+        M_BACKFILL_SKIPPED,
+        "followed symbols a reconnect's backfill left for the next one, its budget spent"
+    );
+    metrics::describe_counter!(
+        M_FOLLOWED_CHANGES,
+        "followed-equity subscription changes applied to the live socket"
     );
 }
 
@@ -550,6 +714,7 @@ mod ready_tests {
             source: 1,
             symbols: vec!["AAPL".into()],
             subscribed: Some(subscribed),
+            followed: None,
         };
         let registry = Arc::new(Registry::load_default().unwrap());
         let stream = tokio::spawn(run_stream(params, registry, None));
@@ -572,6 +737,192 @@ mod ready_tests {
             .expect("ready once the answer is read")
             .unwrap();
         assert_eq!(outcome.subscribed, ["alpaca_equities"]);
+        stream.abort();
+    }
+}
+
+#[cfg(test)]
+mod followed_tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use contracts::registry::Registry;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{run_stream, FollowedFeed, StreamParams};
+    use crate::followed::FollowedSymbols;
+
+    fn set(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    async fn next(got: &mut mpsc::UnboundedReceiver<serde_json::Value>) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(10), got.recv())
+            .await
+            .expect("a message from the stream")
+            .unwrap()
+    }
+
+    /// A stand-in for Alpaca's REST trades endpoint: an empty page for any
+    /// symbol, recording which symbols were asked for.
+    async fn rest_stub() -> (String, Arc<Mutex<Vec<String>>>) {
+        use axum::extract::{Path, State};
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/v2/stocks/{symbol}/trades",
+                    axum::routing::get(
+                        |State(asked): State<Arc<Mutex<Vec<String>>>>,
+                         Path(symbol): Path<String>| async move {
+                            asked.lock().unwrap().push(symbol.clone());
+                            axum::Json(serde_json::json!({
+                                "trades": [], "symbol": symbol, "next_page_token": null
+                            }))
+                        },
+                    ),
+                )
+                .with_state(asked.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), asked)
+    }
+
+    /// A reconnect backfills the registry's symbols first and unbounded, as
+    /// before; followed symbols only within their budget, so they cannot hold
+    /// the live socket unread without bound. A spent budget skips them, it
+    /// does not touch the registry's.
+    #[tokio::test]
+    async fn a_reconnect_backfills_followed_symbols_only_within_their_budget() {
+        let registry = Registry::load_default().unwrap();
+        let publisher = crate::publish::Publisher::connect("127.0.0.1:1").unwrap();
+        let followed = set(&["NVDA", "TSLA"]);
+        for (budget, want) in [
+            (Duration::ZERO, vec!["AAPL"]),
+            (Duration::from_secs(10), vec!["AAPL", "NVDA", "TSLA"]),
+        ] {
+            let (url, asked) = rest_stub().await;
+            let mut backfiller = crate::backfill::RestBackfiller::new(
+                url,
+                "key".into(),
+                "secret".into(),
+                Duration::from_millis(1),
+                crate::config::EquityFeed::Sip,
+            );
+            let mut gaps = crate::backfill::GapTracker::default();
+            for (i, id) in ["AAPL.US", "NVDA.US", "TSLA.US"].iter().enumerate() {
+                gaps.admit_live(id, 1_000_000_000, "V", i as u64 + 1);
+            }
+            super::backfill_gaps(
+                &mut backfiller,
+                &["AAPL".to_string()],
+                &followed,
+                budget,
+                &registry,
+                &publisher,
+                &mut gaps,
+                2_000_000_000,
+            )
+            .await;
+            assert_eq!(*asked.lock().unwrap(), want, "budget {budget:?}");
+        }
+    }
+
+    /// DECISIONS 23, #260: against a stand-in Alpaca socket, a connect
+    /// subscribes the registry's equities and the followed set; a change to
+    /// the set becomes an `unsubscribe` and a `subscribe` on the SAME socket,
+    /// with no reconnect; and the stream reports what it now holds.
+    #[tokio::test]
+    async fn a_change_to_the_set_is_applied_on_the_live_socket_without_a_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_tx, mut got) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (nudge_tx, mut nudge) = mpsc::unbounded_channel::<()>();
+        let accepts = Arc::new(Mutex::new(0u32));
+        let accepted = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                *accepted.lock().unwrap() += 1;
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let say = |s: &str| Message::Text(s.to_string());
+                ws.send(say(r#"[{"T":"success","msg":"connected"}]"#))
+                    .await
+                    .unwrap();
+                let _auth = ws.next().await;
+                ws.send(say(r#"[{"T":"success","msg":"authenticated"}]"#))
+                    .await
+                    .unwrap();
+                loop {
+                    tokio::select! {
+                        msg = ws.next() => match msg {
+                            Some(Ok(Message::Text(t))) => {
+                                got_tx.send(serde_json::from_str(&t).unwrap()).unwrap();
+                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
+                        },
+                        Some(()) = nudge.recv() => {
+                            // Any frame: the read loop comes round and applies
+                            // a waiting change.
+                            ws.send(say(r#"[{"T":"subscription","trades":[]}]"#)).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = watch::channel::<FollowedSymbols>(Arc::new(set(&["TSLA"])));
+        let reported: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+        let sink = reported.clone();
+        let params = StreamParams {
+            ws_url: format!("ws://{addr}"),
+            api_key: "key".into(),
+            api_secret: "secret".into(),
+            brokers: "127.0.0.1:1".into(),
+            capture_path: None,
+            capture_source: "alpaca".into(),
+            source: 1,
+            symbols: vec!["AAPL".into(), "SPY".into()],
+            subscribed: None,
+            followed: Some(FollowedFeed {
+                rx,
+                report: Arc::new(move |held: &BTreeSet<String>| {
+                    sink.lock().unwrap().push(held.clone())
+                }),
+                backfill_budget: Duration::from_secs(10),
+            }),
+        };
+        let registry = Arc::new(Registry::load_default().unwrap());
+        let stream = tokio::spawn(run_stream(params, registry, None));
+        let first = next(&mut got).await;
+        assert_eq!(first["action"], "subscribe");
+        assert_eq!(
+            first["trades"],
+            serde_json::json!(["AAPL", "SPY", "TSLA"]),
+            "the registry's equities, then the followed set"
+        );
+
+        // TSLA unfollowed, NVDA followed.
+        tx.send(Arc::new(set(&["NVDA"]))).unwrap();
+        nudge_tx.send(()).unwrap();
+        let unsub = next(&mut got).await;
+        assert_eq!(unsub["action"], "unsubscribe");
+        assert_eq!(unsub["trades"], serde_json::json!(["TSLA"]));
+        let sub = next(&mut got).await;
+        assert_eq!(sub["action"], "subscribe");
+        assert_eq!(sub["trades"], serde_json::json!(["NVDA"]));
+
+        assert_eq!(*accepts.lock().unwrap(), 1, "no reconnect");
+        assert_eq!(
+            *reported.lock().unwrap(),
+            vec![set(&["TSLA"]), set(&["NVDA"])],
+            "/feeds hears what the socket holds, at connect and after the change"
+        );
         stream.abort();
     }
 }

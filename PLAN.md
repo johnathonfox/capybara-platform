@@ -1955,6 +1955,22 @@ backtest on any stock; S5 and S6 make it tradable.
         submitted; the paper-host run waits for a deploy.
 - [ ] #260 S5: feed-handlers stream the followed set at runtime. Paper host:
       live bars for a followed equity; reconnect measured at the cap.
+      - Code (PR stacked on #266):
+        - feed-handlers polls `followed_equities` every 60 s and turns a change
+          into `unsubscribe`/`subscribe` on the live SIP socket, with no
+          reconnect. A reconnect subscribes the registry's equities, then the
+          set. A failed read keeps the subscriptions it had, and the cap
+          applies again.
+        - The Alpaca normalizer resolves a followed symbol to its `SYM.US`
+          id; anything else unknown is still dropped and counted.
+        - The real captured IEX frames decode identically for a followed AAPL
+          as for the registry's.
+        - A reconnect's REST backfill takes followed symbols within a 10 s
+          budget, after the registry's.
+        - `GET /feeds` and the dashboard card list the followed ids.
+      - Still open, after a deploy, in regular hours: live bars for a
+        followed equity match Alpaca's, and a reconnect is measured with the
+        set at its cap.
 - [ ] #261 S6: bots open followed equities (`BOT_FOLLOWED_EQUITIES`, gap
       gate fails closed), the CLAUDE.md line. Live paper run: a bot on a
       non-registry stock opens one bracket-protected position, then 0/0.

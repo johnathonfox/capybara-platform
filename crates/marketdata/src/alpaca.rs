@@ -8,18 +8,75 @@
 //! through since `F-25`: they decide which bar fields a print may update
 //! (`crate::eligibility`).
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use thiserror::Error;
 
 use contracts::proto::market::{Trade, TradeCorrection};
-use contracts::registry::Registry;
+use contracts::registry::{AssetClass, Registry};
 
 use crate::decimal::{money_string, MoneyError};
 use crate::time::{rfc3339_to_unix_ns, TimeError};
 
 /// The venue key these frames resolve against in the instrument registry.
 const VENUE: &str = "alpaca";
+
+/// Which venue symbols a decode turns into instruments, and into which.
+///
+/// The registry's symbols resolve exactly as they always have. A stream may
+/// also hold followed equities (DECISIONS 23): `SYM.US` stocks outside the
+/// registry that core-api follows and feed-handlers subscribes at runtime.
+/// Their prints resolve to that `SYM.US` id, the same rule
+/// `Registry::resolve_broker` applies to the broker's order stream. Any other
+/// symbol is still unknown and counted, never guessed at.
+#[derive(Clone, Copy)]
+pub struct Resolver<'a> {
+    registry: &'a Registry,
+    /// Alpaca symbols of the followed equities this stream subscribes.
+    followed: Option<&'a BTreeSet<String>>,
+}
+
+impl<'a> Resolver<'a> {
+    /// The registry's instruments only: what every caller resolved before
+    /// followed equities existed (replay, the crypto feed, the golden tests).
+    pub fn registry(registry: &'a Registry) -> Self {
+        Self {
+            registry,
+            followed: None,
+        }
+    }
+
+    /// The registry's instruments, plus `followed`: the Alpaca symbols of the
+    /// followed equities the stream holds.
+    pub fn with_followed(registry: &'a Registry, followed: &'a BTreeSet<String>) -> Self {
+        Self {
+            registry,
+            followed: Some(followed),
+        }
+    }
+
+    /// The instrument id `alpaca_symbol` stands for, if this resolver knows it.
+    pub fn resolve(&self, alpaca_symbol: &str) -> Option<Cow<'a, str>> {
+        if let Some(id) = self.registry.resolve(VENUE, alpaca_symbol) {
+            return Some(Cow::Borrowed(id));
+        }
+        if !self.followed?.contains(alpaca_symbol) {
+            return None;
+        }
+        let id = contracts::registry::synthetic_equity_id(alpaca_symbol)?;
+        // `instrument` refuses an id whose symbol a registry instrument owns
+        // (a crypto pair's slashless order-stream symbol): that is never a
+        // stock, followed or not.
+        let is_equity = self
+            .registry
+            .instrument(&id)
+            .is_some_and(|i| i.asset_class == AssetClass::UsEquity);
+        is_equity.then_some(Cow::Owned(id))
+    }
+}
 
 /// One trade message (`"T":"t"`) from Alpaca's market-data v2 stream. `price`
 /// and `size` are held as raw JSON so they never pass through f64 before we
@@ -89,7 +146,25 @@ pub fn normalize_rest_trade(
     ts_recv_ns: i64,
     source: i32,
 ) -> Option<Trade> {
-    let instrument_id = registry.resolve(VENUE, alpaca_symbol)?;
+    normalize_rest_trade_with(
+        trade,
+        alpaca_symbol,
+        Resolver::registry(registry),
+        ts_recv_ns,
+        source,
+    )
+}
+
+/// [`normalize_rest_trade`] through `resolver`, so a followed equity's
+/// backfilled prints resolve as its live ones do.
+pub fn normalize_rest_trade_with(
+    trade: &alpaca_rs_client::data::models::Trade,
+    alpaca_symbol: &str,
+    resolver: Resolver<'_>,
+    ts_recv_ns: i64,
+    source: i32,
+) -> Option<Trade> {
+    let instrument_id = resolver.resolve(alpaca_symbol)?;
     Some(Trade {
         instrument_id: instrument_id.to_string(),
         source,
@@ -143,6 +218,19 @@ pub fn decode_trade_batch(
     ts_recv_ns: i64,
     source: i32,
 ) -> BatchDecode {
+    decode_trade_batch_with(text, Resolver::registry(registry), ts_recv_ns, source)
+}
+
+/// [`decode_trade_batch`] through `resolver`: the live equities stream passes
+/// the followed equities it subscribes, so their prints resolve to their
+/// `SYM.US` ids. With [`Resolver::registry`] it is exactly
+/// `decode_trade_batch`.
+pub fn decode_trade_batch_with(
+    text: &str,
+    resolver: Resolver<'_>,
+    ts_recv_ns: i64,
+    source: i32,
+) -> BatchDecode {
     let mut result = BatchDecode::default();
     let batch: Vec<&RawValue> = match serde_json::from_str(text) {
         Ok(batch) => batch,
@@ -162,7 +250,7 @@ pub fn decode_trade_batch(
             continue;
         }
         if t == "c" || t == "x" {
-            match normalize_amendment(t, raw.get(), registry, ts_recv_ns, source) {
+            match normalize_amendment(t, raw.get(), resolver, ts_recv_ns, source) {
                 Ok(Some(correction)) => result.corrections.push(correction),
                 Ok(None) => result.unknown += 1,
                 Err(()) => result.malformed += 1,
@@ -179,7 +267,7 @@ pub fn decode_trade_batch(
                 continue;
             }
         };
-        match normalize_trade(&frame, registry, ts_recv_ns, source) {
+        match normalize_trade_with(&frame, resolver, ts_recv_ns, source) {
             Ok(Some(trade)) => result.trades.push(trade),
             Ok(None) => result.unknown += 1,
             Err(_) => result.malformed += 1,
@@ -228,14 +316,14 @@ struct CancelAction<'a> {
 fn normalize_amendment(
     tag: &str,
     raw: &str,
-    registry: &Registry,
+    resolver: Resolver<'_>,
     ts_recv_ns: i64,
     source: i32,
 ) -> Result<Option<TradeCorrection>, ()> {
     use contracts::proto::market::TradeCorrectionKind as Kind;
     if tag == "c" {
         let c: AlpacaCorrection = serde_json::from_str(raw).map_err(drop)?;
-        let Some(instrument_id) = registry.resolve(VENUE, &c.symbol) else {
+        let Some(instrument_id) = resolver.resolve(&c.symbol) else {
             return Ok(None);
         };
         return Ok(Some(TradeCorrection {
@@ -267,7 +355,8 @@ fn normalize_amendment(
     if frame.exchange.as_deref().unwrap_or_default().is_empty() {
         return Err(());
     }
-    let Some(trade) = normalize_trade(&frame, registry, ts_recv_ns, source).map_err(drop)? else {
+    let Some(trade) = normalize_trade_with(&frame, resolver, ts_recv_ns, source).map_err(drop)?
+    else {
         return Ok(None);
     };
     Ok(Some(TradeCorrection {
@@ -307,7 +396,17 @@ pub fn normalize_trade(
     ts_recv_ns: i64,
     source: i32,
 ) -> Result<Option<Trade>, NormalizeError> {
-    let Some(instrument_id) = registry.resolve(VENUE, &frame.symbol) else {
+    normalize_trade_with(frame, Resolver::registry(registry), ts_recv_ns, source)
+}
+
+/// [`normalize_trade`] through `resolver`.
+pub fn normalize_trade_with(
+    frame: &AlpacaTrade,
+    resolver: Resolver<'_>,
+    ts_recv_ns: i64,
+    source: i32,
+) -> Result<Option<Trade>, NormalizeError> {
+    let Some(instrument_id) = resolver.resolve(&frame.symbol) else {
         return Ok(None);
     };
     Ok(Some(Trade {
@@ -398,6 +497,71 @@ mod tests {
         assert_eq!(trade.instrument_id, "SPY.US");
         assert_eq!(trade.price, "475.30");
         assert_eq!(trade.size, "100");
+    }
+
+    fn followed(symbols: &[&str]) -> BTreeSet<String> {
+        symbols.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// DECISIONS 23: a followed equity's print resolves to its `SYM.US` id;
+    /// the same print for a symbol the stream does not follow is unknown, as
+    /// before; and the registry's own symbols resolve exactly as they did.
+    #[test]
+    fn a_followed_symbol_resolves_to_its_synthetic_id_and_nothing_else_moves() {
+        let r = registry();
+        let set = followed(&["TSLA", "BRK.B"]);
+        let with = Resolver::with_followed(&r, &set);
+        assert_eq!(with.resolve("TSLA").as_deref(), Some("TSLA.US"));
+        assert_eq!(with.resolve("BRK.B").as_deref(), Some("BRK.B.US"));
+        assert_eq!(with.resolve("NVDA"), None, "not followed");
+        assert_eq!(with.resolve("AAPL").as_deref(), Some("AAPL.US"), "registry");
+        assert_eq!(with.resolve("BTC/USD").as_deref(), Some("BTC-USD.X"));
+        let plain = Resolver::registry(&r);
+        assert_eq!(plain.resolve("TSLA"), None, "no followed set, no stock");
+    }
+
+    /// A crypto pair's slashless order-stream symbol, or a symbol outside the
+    /// order path's grammar, never becomes a stock, even if it reached the
+    /// followed set.
+    #[test]
+    fn a_followed_entry_that_is_not_a_stock_symbol_resolves_to_nothing() {
+        let r = registry();
+        let set = followed(&["BTCUSD", "nvda", "TOOLONGSYMBOL"]);
+        let with = Resolver::with_followed(&r, &set);
+        for s in ["nvda", "TOOLONGSYMBOL"] {
+            assert_eq!(with.resolve(s), None, "{s}");
+        }
+        // The registry already owns BTCUSD (BTC-USD.X's order-stream symbol)
+        // and still answers for it; it never becomes the stock BTCUSD.US.
+        assert_eq!(
+            with.resolve("BTCUSD"),
+            Resolver::registry(&r).resolve("BTCUSD")
+        );
+        assert_ne!(with.resolve("BTCUSD").as_deref(), Some("BTCUSD.US"));
+    }
+
+    /// The batch decoder through a resolver: a followed symbol's trade is
+    /// produced under its `SYM.US` id, an unfollowed one is still counted
+    /// unknown.
+    #[test]
+    fn a_batch_through_a_followed_resolver_produces_the_followed_print() {
+        let r = registry();
+        let set = followed(&["TSLA"]);
+        let batch = r#"[{"T":"t","S":"TSLA","i":1,"p":250.0,"s":5,"t":"2024-01-02T09:30:00Z"},{"T":"t","S":"NVDA","i":2,"p":500.0,"s":1,"t":"2024-01-02T09:30:00Z"}]"#;
+        let decoded = decode_trade_batch_with(
+            batch,
+            Resolver::with_followed(&r, &set),
+            1,
+            Source::AlpacaSip as i32,
+        );
+        assert_eq!(decoded.trades.len(), 1);
+        assert_eq!(decoded.trades[0].instrument_id, "TSLA.US");
+        assert_eq!(decoded.trades[0].price, "250.0");
+        assert_eq!(decoded.unknown, 1, "NVDA is not followed");
+        // Without the set, exactly today's answer: both unknown.
+        let plain = decode_trade_batch(batch, &r, 1, Source::AlpacaSip as i32);
+        assert!(plain.trades.is_empty());
+        assert_eq!(plain.unknown, 2);
     }
 
     #[test]
