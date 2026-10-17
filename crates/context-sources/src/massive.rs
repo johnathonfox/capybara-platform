@@ -1,13 +1,16 @@
 //! Massive (formerly Polygon): whole-market grouped daily bars, per-symbol
-//! daily aggregates and ticker news. On the operator's plan aggregates are
-//! served `DELAYED`, which is fine for the post-close scan.
+//! daily aggregates, ticker news, and reference data (the ticker list with
+//! each ticker's type, and per-ticker size facts). On the operator's plan
+//! aggregates are served `DELAYED`, which is fine for the post-close scan; the
+//! reference endpoints answer on the same plan (paper-run
+//! `massive-reference`, 2026-10-17).
 
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use massive::models::aggs::{Agg, GroupedDailyAgg};
-use massive::models::tickers::TickerNews;
+use massive::models::tickers::{Ticker, TickerDetails, TickerNews};
 use massive::{AggsApi, Client, ReferenceApi};
 use rust_decimal::Decimal;
 
@@ -15,8 +18,13 @@ use crate::pace::Pacer;
 use crate::text::{clean, clean_opt, TextLimits};
 use crate::types::*;
 use crate::{
-    DailyBarSource, FailureKind, GroupedDailySource, NewsSource, SourceError, SourceResult, Vendor,
+    DailyBarSource, FailureKind, GroupedDailySource, NewsSource, SourceError, SourceResult,
+    TickerFactsSource, TickerListSource, Vendor,
 };
+
+/// Tickers per reference-list page: the endpoint's maximum, so the ~13k
+/// active stocks take ~14 calls.
+const TICKER_PAGE: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct MassiveConfig {
@@ -145,7 +153,92 @@ impl NewsSource for Massive {
     }
 }
 
+impl TickerListSource for Massive {
+    async fn tickers(&self) -> SourceResult<Vec<ListedTicker>> {
+        // The stream fetches the next page only once the current one is read
+        // out, so a slot taken before each page's first item paces the calls.
+        let mut stream = self.client.list_tickers(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("stocks"),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            Some(TICKER_PAGE as i64),
+            Some("ticker"),
+            Some("asc"),
+            None,
+        );
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        loop {
+            if seen.is_multiple_of(TICKER_PAGE) {
+                self.pacer.slot().await;
+            }
+            let Some(item) = stream.next().await else {
+                break;
+            };
+            seen += 1;
+            if let Some(t) = map_ticker(&item.map_err(vendor_err)?) {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl TickerFactsSource for Massive {
+    async fn ticker_facts(&self, symbol: &str) -> SourceResult<TickerFacts> {
+        self.pacer.slot().await;
+        let raw = self
+            .client
+            .get_ticker_details(symbol, None, None)
+            .await
+            .map_err(vendor_err)?;
+        map_ticker_details(&raw).ok_or_else(|| {
+            SourceError::malformed(
+                Vendor::Massive,
+                format!("{symbol}: details without a ticker"),
+            )
+        })
+    }
+}
+
 // ---------- pure mapping ----------
+
+/// One reference-list entry. An entry without a ticker is skipped: one broken
+/// row in thirteen thousand must not cost the list.
+pub fn map_ticker(t: &Ticker) -> Option<ListedTicker> {
+    let symbol = t.ticker.as_deref().filter(|s| !s.is_empty())?;
+    Some(ListedTicker {
+        symbol: symbol.to_string(),
+        security_type: t.type_.clone(),
+        primary_exchange: t.primary_exchange.clone(),
+    })
+}
+
+/// One ticker's details. Every fact is passed through as the vendor states it
+/// or left `None`; a negative share count (never seen) reads as absent.
+pub fn map_ticker_details(d: &TickerDetails) -> Option<TickerFacts> {
+    let symbol = d.ticker.as_deref().filter(|s| !s.is_empty())?;
+    let count = |n: Option<i64>| n.and_then(|n| u64::try_from(n).ok());
+    Some(TickerFacts {
+        symbol: symbol.to_string(),
+        market: d.market.clone(),
+        security_type: d.type_.clone(),
+        market_cap_usd: d.market_cap,
+        share_class_shares_outstanding: count(d.share_class_shares_outstanding),
+        weighted_shares_outstanding: count(d.weighted_shares_outstanding),
+        sic_code: d.sic_code.clone(),
+    })
+}
 
 fn ms_to_utc(ms: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms)

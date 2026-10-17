@@ -50,6 +50,45 @@ found from `massive-rs` 0.2.
 - Volumes can be fractional (`"v": 98591999.144842`), so they need `Decimal`, not an integer type.
 - `next_url` values carry an opaque cursor only (no key).
 
+### Reference data (issue #226), captured 2026-10-17
+
+Captured on the paper host by paper-run `massive-reference`
+([run 38999203082](https://github.com/johnathonfox/capybara-platform/actions/runs/38999203082),
+2026-10-17T03:33Z), which printed each body with the sha256 of its own bytes.
+Each file below was saved from that log and matches its printed sha256. Same
+auth (`Authorization: Bearer`), same host. Paths from `massive-rs` 0.3.
+
+| File | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|
+| `massive/tickers_page_zkpu.json` | `GET /v3/reference/tickers?market=stocks&active=true&limit=6&ticker.gte=ZKPU` | 200 | 2105 | `38e6203c…` |
+| `massive/ticker_details_aapl.json` | `GET /v3/reference/tickers/AAPL` | 200 | 1756 | `9b392f91…` |
+| `massive/ticker_details_soxl.json` | `GET /v3/reference/tickers/SOXL` | 200 | 438 | `c41c0229…` |
+| `massive/ticker_details_zkpu.json` | `GET /v3/reference/tickers/ZKPU` | 200 | 608 | `30e58dc9…` |
+| `massive/ticker_details_mnr.json` | `GET /v3/reference/tickers/MNR` | 200 | 1620 | `2b8feb67…` |
+| `massive/ticker_details_et.json` | `GET /v3/reference/tickers/ET` | 200 | 295 | `2389fd12…` |
+
+What the run found, for whoever reads these next:
+- **The plan serves the reference endpoints.**
+  - The full active stock list took 14 pages of 1,000 (13,255 tickers) in 13 s.
+  - Ticker details took about 0.19 s per call.
+  - No rate-limit headers came back.
+- **`market_cap` is a JSON number in exponent form** (`4.99120956e+12`), so it
+  is decoded from the token text.
+- **An ETF, a warrant, a unit and a right carry no `market_cap`.** CDIOW (a
+  warrant) still carries a share count.
+- **`type: UNIT` is not only SPAC units.**
+  - Partnership and trust units are typed `UNIT` too (MNR, TXO, GHI, PRT,
+    ...), and MNR has a $1.8B market cap.
+  - ZKPU, a SPAC unit, carries `sic_code` 6770 (blank checks); MNR carries
+    1311.
+- **`ET`'s details are an OTC record.** It has `market: otc`, no
+  `primary_exchange` and no size facts, although `ET` lists on NYSE.
+- **Joined to Alpaca's 13,209 scannable assets by exact symbol, 12,813
+  match.**
+  - The 396 that do not are almost all NYSE preferreds (`BAC.PRL`) and
+    rights (`XFLH.RT`), which the two vendors spell differently.
+  - `NE.WSA` is among them.
+
 ## Finnhub
 
 Auth: `X-Finnhub-Token` header, host `https://finnhub.io/api/v1`. Paths

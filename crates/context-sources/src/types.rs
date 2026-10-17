@@ -95,6 +95,49 @@ pub struct AssetInfo {
     pub fractionable: Option<bool>,
 }
 
+/// One asset in the broker's list of active US equities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedAsset {
+    pub symbol: String,
+    /// The broker's listing venue as it names it (`NASDAQ`, `NYSE`, `ARCA`,
+    /// `BATS`, `AMEX`, `OTC`, or a code newer than the client).
+    pub exchange: String,
+    pub tradable: bool,
+}
+
+/// One ticker in a vendor's reference list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedTicker {
+    pub symbol: String,
+    /// The vendor's security type code as sent (Massive: `CS`, `ETF`, `ADRC`,
+    /// `PFD`, `UNIT`, `WARRANT`, `RIGHT`, ...). A vendor fact, not a verdict:
+    /// Massive's `UNIT` covers SPAC units and partnership common units alike.
+    pub security_type: Option<String>,
+    /// The vendor's primary exchange (Massive: a MIC such as `XNAS`).
+    pub primary_exchange: Option<String>,
+}
+
+/// Size and industry facts for one ticker, each `None` where the vendor sends
+/// none (an ETF has no market cap, a new SPAC unit no share count).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TickerFacts {
+    pub symbol: String,
+    /// The market of the record the vendor answered with (`stocks`, `otc`).
+    /// It can differ from the listing asked about: Massive answers `ET` with
+    /// an OTC record.
+    pub market: Option<String>,
+    pub security_type: Option<String>,
+    /// USD, as the vendor states it.
+    pub market_cap_usd: Option<Decimal>,
+    /// The share class's own count (BRK.B's, not Berkshire's).
+    pub share_class_shares_outstanding: Option<u64>,
+    /// The company's weighted count across classes.
+    pub weighted_shares_outstanding: Option<u64>,
+    /// Standard Industrial Classification code. `6770` is blank-check
+    /// companies, which is what tells a SPAC's unit from a partnership's.
+    pub sic_code: Option<String>,
+}
+
 /// When in the day a company reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

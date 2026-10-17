@@ -182,8 +182,18 @@ configMapGenerator:
 # runs and what it costs. The deploy job starts its first run instead of
 # leaving the host degraded until 20:40 (ci.yml, "Run gap-stats once…").
 # To stop it, delete this patch: the base keeps it suspended.
+# universe-facts ON here too (#226, operator request 2026-10-17: "start work
+# on the tickets for the scanner"). Weekdays at 20:15 ET it rebuilds
+# `universe_facts` and `facts:universe` with this host's Massive and Alpaca
+# keys; deploy/k8s/base/jobs.yaml has what it runs and what it costs. The
+# deploy job starts its first run too.
 patches:
   - target: { kind: CronJob, name: gap-stats }
+    patch: |-
+      - op: replace
+        path: /spec/suspend
+        value: false
+  - target: { kind: CronJob, name: universe-facts }
     patch: |-
       - op: replace
         path: /spec/suspend

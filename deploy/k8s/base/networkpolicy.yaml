@@ -22,8 +22,9 @@
 #   - its in-cluster dependencies, by pod label and port, as below.
 #
 # Not here, because they reach vendors by design: core-api (the broker),
-# feed-handlers, scanner, idea-scout, consolidator, the gap-stats job
-# (market data), agent-runner (LLM providers), bank-sync (Plaid).
+# feed-handlers, scanner, idea-scout, consolidator, the gap-stats and
+# universe-facts jobs (market and reference data), agent-runner (LLM
+# providers), bank-sync (Plaid).
 #
 # Enforced by k3s's embedded kube-router network policy controller (k3s
 # defaults; deploy/runners/provision.sh passes no --disable-network-policy).

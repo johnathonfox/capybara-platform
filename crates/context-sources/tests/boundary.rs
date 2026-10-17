@@ -5,9 +5,10 @@
 //!    clients `massive-rs`, `finnhub-client-rs` and `fred-client-rs`.
 //!    (`alpaca-rs-client` predates this crate and is used by core-api and the
 //!    feed handlers, so it is not policed here.)
-//! 2. Only `services/idea-scout`, the batch job that gathers idea context, may
-//!    depend on `context-sources`. agent-runner in particular must not: it
-//!    reads context from core-api, never from a vendor.
+//! 2. Only the batch jobs `services/idea-scout` (idea context) and
+//!    `tools/universe-facts` (nightly reference data, #226) may depend on
+//!    `context-sources`. agent-runner in particular must not: it reads
+//!    context from core-api, never from a vendor.
 //!
 //! Same deliberately simple line-based parse as `crates/llm/tests/boundary.rs`.
 
@@ -16,7 +17,11 @@ use std::path::Path;
 
 const VENDOR_CRATES: &[&str] = &["massive-rs", "finnhub-client-rs", "fred-client-rs"];
 const VENDOR_ALLOWED: &[&str] = &["crates/context-sources"];
-const SOURCES_ALLOWED: &[&str] = &["crates/context-sources", "services/idea-scout"];
+const SOURCES_ALLOWED: &[&str] = &[
+    "crates/context-sources",
+    "services/idea-scout",
+    "tools/universe-facts",
+];
 
 fn workspace_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

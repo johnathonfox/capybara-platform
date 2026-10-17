@@ -1,0 +1,30 @@
+[package]
+name = "universe-facts"
+version.workspace = true
+edition.workspace = true
+
+# Issue #226: nightly reference data for the scanner's universe. A batch job,
+# so it may call vendors, and only through context-sources (its boundary test
+# lists this crate).
+
+[dependencies]
+context-sources = { path = "../../crates/context-sources" }
+common = { path = "../../crates/common" }
+marketdata-store = { path = "../../crates/marketdata-store" }
+# `universe::MAJOR_EXCHANGES`: the facts cover exactly the venues the scanner
+# scans, by the scanner's own list.
+scanner = { path = "../../services/scanner" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+redis = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rust_decimal_macros = { workspace = true }

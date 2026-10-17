@@ -101,3 +101,79 @@ spec:
               resources:
                 requests: { cpu: 25m, memory: 128Mi }
                 limits: { cpu: "1", memory: 1Gi }
+---
+# universe-facts (#226). Nightly reference data for the scanner's universe:
+# one `universe_facts` row per symbol it may scan (marketdata DB, created by
+# the consolidator's migration 0006), plus the Redis hash `facts:universe`
+# the scanner reads (the scanner stays DB-free). Each row holds:
+# - Massive's security type (CS, ETF, ADRC, UNIT, WARRANT, ...);
+# - market cap, the share class's shares outstanding, and the SIC code;
+# - a cap tier derived from the cap;
+# - the mean daily volume over 20 sessions (ADV20).
+# A fact a vendor does not send is NULL, never zero. tools/universe-facts has
+# the rules.
+#
+# Cost per run:
+# - one Alpaca asset-list read;
+# - ~14 pages of Massive's ticker list;
+# - ~22 Massive grouped daily reads;
+# - ~13k Massive ticker-details calls, paced at MASSIVE_MIN_INTERVAL_MS
+#   (default 250 ms), so about an hour.
+# Nothing is written unless every step got its data: a failed run leaves
+# last night's rows, stamped with their own `as_of`.
+#
+# SUSPENDED here. An overlay turns it on (devbox: yes). It needs
+# MASSIVE_API_KEY and the Alpaca keys from trading-secrets. Runs at 20:15 ET
+# on weekdays, after the 20:00 extended close, so the day's grouped bar is
+# final, and done well before the next 04:00 pre-market scan. A run started
+# earlier in the day (the deploy's first run) stops its baseline at
+# yesterday.
+#
+# Re-run by hand:   kubectl -n trading create job --from=cronjob/universe-facts universe-facts-manual-$(date +%s)
+# Logs:             the devbox-diagnostics workflow with service=universe-facts
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: universe-facts
+  labels: { app: universe-facts }
+spec:
+  suspend: true
+  schedule: "15 20 * * 1-5"
+  timeZone: America/New_York
+  concurrencyPolicy: Forbid
+  # A host that was down at 20:15 still runs it if it is back within 2h.
+  startingDeadlineSeconds: 7200
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: { app: universe-facts }
+    spec:
+      # One retry. A run writes only at its end, in one transaction and one
+      # RENAME, so a retry starts clean.
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels: { app: universe-facts }
+        spec:
+          restartPolicy: Never
+          # No Kubernetes API access: it reads two vendors and writes Postgres
+          # and Redis, nothing else.
+          automountServiceAccountToken: false
+          containers:
+            - name: universe-facts
+              image: capybara/consolidator:dev
+              command: ["/usr/local/bin/universe-facts"]
+              envFrom:
+                - configMapRef: { name: trading-config }
+                - secretRef: { name: trading-secrets, optional: true }
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+              # One grouped daily response (~1.4 MB, ~12.6k bars) is held at
+              # a time; the rest is ~13k small records.
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { cpu: "1", memory: 512Mi }

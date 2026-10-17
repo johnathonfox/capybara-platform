@@ -1,5 +1,5 @@
-//! Golden tests: real vendor responses captured on 2026-10-01 (see
-//! `fixtures/PROVENANCE.md`) decoded with each vendor client's own model
+//! Golden tests: real vendor responses captured on 2026-10-01, and Massive's
+//! reference endpoints on 2026-10-17 (see `fixtures/PROVENANCE.md`), decoded with each vendor client's own model
 //! types, then mapped. This proves both halves against wire truth: the
 //! client's models decode the real body (exactly, no f64), and our mapping
 //! reads the right fields. Fixtures are never edited; the expected values below
@@ -27,6 +27,12 @@ fn fixture<T: DeserializeOwned>(path: &str) -> T {
 #[derive(Deserialize)]
 struct Results<T> {
     results: Vec<T>,
+}
+
+/// A single-object answer (ticker details) is wrapped the same way.
+#[derive(Deserialize)]
+struct One<T> {
+    results: T,
 }
 
 const LIMITS: TextLimits = TextLimits {
@@ -154,6 +160,47 @@ fn alpaca_assets() {
     assert_eq!(cs::alpaca::map_asset(&soxl).shortable, Some(true));
 }
 
+/// The list endpoint returns the same object per asset as the single read.
+#[test]
+fn alpaca_listed_assets() {
+    let nvda: alpaca_rs_client::trading::models::Asset = fixture("alpaca/asset_nvda.json");
+    let soxl: alpaca_rs_client::trading::models::Asset = fixture("alpaca/asset_soxl.json");
+    let row = |a| {
+        let l = cs::alpaca::map_listed_asset(a);
+        (l.symbol, l.exchange, l.tradable)
+    };
+    assert_eq!(row(&nvda), ("NVDA".into(), "NASDAQ".into(), true));
+    assert_eq!(row(&soxl), ("SOXL".into(), "ARCA".into(), true));
+}
+
+/// #226 decodes Alpaca's whole active list (~13k objects) with the client's
+/// model, so one object it cannot read would cost the job its universe. The
+/// scanner keeps 18 real objects from that list (#225's census: warrants,
+/// units, rights, dotted classes, partnerships, ADSs); read in place, not
+/// copied, so there is one capture.
+#[test]
+fn alpaca_listed_assets_decode_every_kind_in_the_census() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../services/scanner/tests/fixtures/alpaca/assets_census_2026-10-17.ndjson"
+    );
+    let text = std::fs::read_to_string(path).expect("census fixture");
+    let rows: Vec<(String, String, bool)> = text
+        .lines()
+        .map(|l| {
+            let a: alpaca_rs_client::trading::models::Asset =
+                serde_json::from_str(l).unwrap_or_else(|e| panic!("decode {l}: {e}"));
+            let l = cs::alpaca::map_listed_asset(&a);
+            (l.symbol, l.exchange, l.tradable)
+        })
+        .collect();
+    assert_eq!(rows.len(), 18);
+    let find = |s: &str| rows.iter().find(|r| r.0 == s).cloned().unwrap();
+    assert_eq!(find("CDIOW"), ("CDIOW".into(), "NASDAQ".into(), true));
+    assert_eq!(find("NE.WSA"), ("NE.WSA".into(), "NYSE".into(), true));
+    assert_eq!(find("BRK.B"), ("BRK.B".into(), "NYSE".into(), true));
+}
+
 // ---------------- Massive ----------------
 
 #[test]
@@ -231,6 +278,97 @@ fn massive_news() {
     );
     assert!(first.symbols.iter().any(|s| s == "NVDA"));
     assert!(items.iter().all(|n| n.vendor == Vendor::Massive));
+}
+
+/// One page of the reference list (`limit=6`, from `ZKPU`): each ticker's
+/// type and primary exchange as Massive sends them.
+#[test]
+fn massive_ticker_list_page() {
+    let raw: Results<massive::models::tickers::Ticker> = fixture("massive/tickers_page_zkpu.json");
+    let rows: Vec<(String, Option<String>, Option<String>)> = raw
+        .results
+        .iter()
+        .filter_map(cs::massive::map_ticker)
+        .map(|t| (t.symbol, t.security_type, t.primary_exchange))
+        .collect();
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(
+        rows,
+        vec![
+            ("ZKPU".into(), s("UNIT"), s("XNAS")),
+            ("ZKPW".into(), s("WARRANT"), s("XNAS")),
+            ("ZLAB".into(), s("ADRC"), s("XNAS")),
+            ("ZM".into(), s("CS"), s("XNAS")),
+            ("ZMAR".into(), s("ETF"), s("BATS")),
+            ("ZMAY".into(), s("ETF"), s("BATS")),
+        ]
+    );
+}
+
+fn details(file: &str) -> cs::TickerFacts {
+    let raw: One<massive::models::tickers::TickerDetails> =
+        fixture(&format!("massive/ticker_details_{file}.json"));
+    cs::massive::map_ticker_details(&raw.results).expect("a ticker")
+}
+
+#[test]
+fn massive_ticker_details_common_stock() {
+    let aapl = details("aapl");
+    assert_eq!(aapl.symbol, "AAPL");
+    assert_eq!(aapl.market.as_deref(), Some("stocks"));
+    assert_eq!(aapl.security_type.as_deref(), Some("CS"));
+    // Sent as `4.99120956e+12`: decoded from the token text, never via f64.
+    assert_eq!(aapl.market_cap_usd, Some(dec!(4991209560000)));
+    assert_eq!(aapl.share_class_shares_outstanding, Some(14_594_180_000));
+    assert_eq!(aapl.weighted_shares_outstanding, Some(14_594_180_000));
+    assert_eq!(aapl.sic_code.as_deref(), Some("3571"));
+}
+
+#[test]
+fn massive_ticker_details_send_no_cap_for_a_fund() {
+    let soxl = details("soxl");
+    assert_eq!(soxl.security_type.as_deref(), Some("ETF"));
+    assert_eq!(soxl.market_cap_usd, None);
+    assert_eq!(soxl.share_class_shares_outstanding, Some(153_900_060));
+    assert_eq!(soxl.weighted_shares_outstanding, None);
+    assert_eq!(soxl.sic_code, None);
+}
+
+/// Massive types a SPAC's unit and a partnership's common units alike as
+/// `UNIT`; the SIC code (6770, blank checks) is what tells them apart.
+#[test]
+fn massive_ticker_details_tell_a_spac_unit_from_a_partnership_by_sic() {
+    let zkpu = details("zkpu");
+    assert_eq!(zkpu.security_type.as_deref(), Some("UNIT"));
+    assert_eq!(zkpu.sic_code.as_deref(), Some("6770"));
+    assert_eq!(
+        (zkpu.market_cap_usd, zkpu.share_class_shares_outstanding),
+        (None, None)
+    );
+
+    let mnr = details("mnr");
+    assert_eq!(mnr.security_type.as_deref(), Some("UNIT"));
+    assert_eq!(mnr.sic_code.as_deref(), Some("1311"));
+    assert_eq!(mnr.market_cap_usd, Some(dec!(1809717338.96)));
+    assert_eq!(mnr.share_class_shares_outstanding, Some(166_948_094));
+}
+
+/// Asked for `ET` (NYSE), Massive answered with an OTC record holding no size
+/// facts. `market` says so, so a caller can refuse to take it for the listing.
+#[test]
+fn massive_ticker_details_can_answer_with_another_market() {
+    let et = details("et");
+    assert_eq!(et.symbol, "ET");
+    assert_eq!(et.market.as_deref(), Some("otc"));
+    assert_eq!(et.security_type.as_deref(), Some("CS"));
+    assert_eq!(
+        (
+            et.market_cap_usd,
+            et.share_class_shares_outstanding,
+            et.sic_code
+        ),
+        (None, None, None)
+    );
 }
 
 // ---------------- Finnhub ----------------
