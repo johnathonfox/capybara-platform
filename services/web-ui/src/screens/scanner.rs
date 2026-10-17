@@ -1,7 +1,11 @@
-//! The pre-market scanner screen.
+//! The scanner screen: three boards, one per window of the session day (#227).
 //!
-//! Ranks the whole tradable US equity universe by gap between 04:00 and 09:30
-//! ET. The server ranks; this screen filters. That split is deliberate — the
+//! - **Pre-market** (04:00–09:30 ET) and **regular** (09:30–16:00 ET) rank
+//!   the whole tradable US equity universe by its gap from yesterday's close.
+//! - **After-hours** (16:00–20:00 ET) ranks it by the move since TODAY's
+//!   close, a different number shown in its own column beside the gap.
+//!
+//! The server ranks; this screen filters. That split is deliberate — the
 //! thresholds an operator wants change by the morning, and keeping them client
 //! side means changing one costs a keystroke rather than a redeploy.
 //!
@@ -11,7 +15,8 @@
 //! - **Failed** — core-api answered `503`; we cannot tell whether anything
 //!   gapped. Rendered as an error, alone, never above a table.
 //! - **No scan** — core-api answered `200` with `scan: null`. There genuinely
-//!   is no current board, which is the normal state for twenty hours a day.
+//!   is no current board for that window, which is its normal state outside
+//!   its hours.
 //!
 //! Collapsing the second into the third would print "nothing is gapping" over
 //! an outage — the shape of the SP3 finding where an empty list *with* errors
@@ -24,7 +29,109 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
-use crate::api::{premarket_scan, ScanDocument, ScanRow};
+use crate::api::{scan_board, ScanDocument, ScanRow};
+
+/// One board. The scanner service publishes each under its own key, and
+/// core-api serves it at `/scanner/{name}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanWindow {
+    PreMarket,
+    Regular,
+    AfterHours,
+}
+
+impl ScanWindow {
+    pub const ALL: [ScanWindow; 3] = [
+        ScanWindow::PreMarket,
+        ScanWindow::Regular,
+        ScanWindow::AfterHours,
+    ];
+
+    /// The wire name: core-api's path segment and the document's `window`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScanWindow::PreMarket => "premarket",
+            ScanWindow::Regular => "regular",
+            ScanWindow::AfterHours => "afterhours",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ScanWindow::PreMarket => "Pre-market",
+            ScanWindow::Regular => "Regular",
+            ScanWindow::AfterHours => "After-hours",
+        }
+    }
+
+    /// A full session day's hours for this window, in minutes after midnight
+    /// Eastern. The scanner follows the exchange calendar, so on an early
+    /// close (13:00) its windows move and these do not; the screen says so
+    /// wherever it relies on them.
+    fn minutes(self) -> (u32, u32) {
+        match self {
+            ScanWindow::PreMarket => (4 * 60, 9 * 60 + 30),
+            ScanWindow::Regular => (9 * 60 + 30, 16 * 60),
+            ScanWindow::AfterHours => (16 * 60, 20 * 60),
+        }
+    }
+
+    fn hours_text(self) -> &'static str {
+        match self {
+            ScanWindow::PreMarket => "04:00–09:30 ET",
+            ScanWindow::Regular => "09:30–16:00 ET",
+            ScanWindow::AfterHours => "16:00–20:00 ET",
+        }
+    }
+
+    /// The window a full weekday session is in at `ts_ns`, by the clock alone.
+    pub fn at(ts_ns: i64) -> Option<ScanWindow> {
+        let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
+        if !(1..=5).contains(&weekday) {
+            return None;
+        }
+        ScanWindow::ALL.into_iter().find(|w| {
+            let (open, close) = w.minutes();
+            (open..close).contains(&minutes)
+        })
+    }
+
+    /// The figure the board ranks by: the gap before and during the session,
+    /// the change since the close after it.
+    pub fn ranked_move(self, row: &ScanRow) -> Option<&str> {
+        match self {
+            ScanWindow::PreMarket | ScanWindow::Regular => Some(&row.gap_pct),
+            ScanWindow::AfterHours => row.chg_vs_close_pct.as_deref(),
+        }
+    }
+}
+
+/// Which tab an arrow/Home/End keypress moves to from `current`, or `None`
+/// for any other key (left alone, so Tab and Enter keep working). Left/Right
+/// wrap, per the ARIA Authoring Practices tabs pattern `screens::factory`
+/// follows.
+fn next_window(key: &Key, current: ScanWindow) -> Option<ScanWindow> {
+    let all = ScanWindow::ALL;
+    let n = all.len();
+    let i = all.iter().position(|w| *w == current)?;
+    let next = match key {
+        Key::ArrowRight => (i + 1) % n,
+        Key::ArrowLeft => (i + n - 1) % n,
+        Key::Home => 0,
+        Key::End => n - 1,
+        _ => return None,
+    };
+    Some(all[next])
+}
+
+fn tab_class(active: bool) -> &'static str {
+    if active {
+        "border-b-2 border-slate-800 px-3 py-2 text-sm font-semibold text-slate-800"
+    } else {
+        "border-b-2 border-transparent px-3 py-2 text-sm font-medium text-slate-500 \
+         transition hover:text-slate-700"
+    }
+}
 
 /// How often the board re-fetches, in milliseconds. Matches the scanner
 /// service's own 60s cadence — polling faster would re-render the same
@@ -40,7 +147,8 @@ const REFRESH_MS: u32 = 60_000;
 /// not zero.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filters {
-    pub min_gap_abs: Option<Decimal>,
+    /// On the board's ranked move ([`ScanWindow::ranked_move`]).
+    pub min_move_abs: Option<Decimal>,
     pub min_vol: Option<u64>,
     pub min_price: Option<Decimal>,
     pub max_price: Option<Decimal>,
@@ -73,17 +181,20 @@ fn vol_bound(raw: &str) -> Option<u64> {
 /// fields would make it invisible with nothing to say so; showing it puts the
 /// oddity in front of the operator, which is the legacy "optional upstream
 /// data fails open" lesson applied to a view.
-pub fn passes(row: &ScanRow, f: &Filters) -> bool {
-    if let (Some(min), Some(gap)) = (f.min_gap_abs, Decimal::from_str(&row.gap_pct).ok()) {
-        if gap.abs() < min {
+pub fn passes(row: &ScanRow, f: &Filters, window: ScanWindow) -> bool {
+    let moved = window
+        .ranked_move(row)
+        .and_then(|m| Decimal::from_str(m).ok());
+    if let (Some(min), Some(moved)) = (f.min_move_abs, moved) {
+        if moved.abs() < min {
             return false;
         }
     }
     if let Some(min) = f.min_vol {
-        // An unknown volume is not a small one. A pre-market mover whose
-        // volume the vendor has not published yet is exactly the row an
-        // operator wants to see.
-        if let Some(v) = row.premkt_vol {
+        // An unknown volume is not a small one. A mover whose volume the
+        // vendor has not published yet is exactly the row an operator wants
+        // to see.
+        if let Some(v) = row.window_vol {
             if v < min {
                 return false;
             }
@@ -161,6 +272,16 @@ pub fn vol_multiple_cell(v: &Option<String>) -> String {
     format!("{body}×")
 }
 
+/// A move cell's classes: coloured by sign and bold when it is the column
+/// the board ranks by, plain otherwise.
+fn move_class(v: Option<&str>, ranked: bool) -> &'static str {
+    match (ranked, v.map(|s| s.starts_with('-'))) {
+        (true, Some(false)) => "px-4 py-2 font-mono font-semibold text-emerald-700",
+        (true, Some(true)) => "px-4 py-2 font-mono font-semibold text-red-700",
+        _ => "px-4 py-2 font-mono",
+    }
+}
+
 fn vol_cell(v: Option<u64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string())
 }
@@ -187,23 +308,29 @@ fn use_refresh_tick() -> Signal<u32> {
     tick
 }
 
-/// Whether `ts_ns` falls in the scanner's publishing window: a weekday,
-/// 04:00 to 09:30 ET. Holidays are not known here; the warning says so.
-pub fn scanner_should_be_publishing(ts_ns: i64) -> bool {
-    let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
-    (1..=5).contains(&weekday) && (4 * 60..9 * 60 + 30).contains(&minutes)
+/// Whether `window`'s board should be publishing at `ts_ns`, by a full
+/// weekday session's hours. Holidays and early closes are not known here; the
+/// warning says so.
+pub fn scanner_should_be_publishing(window: ScanWindow, ts_ns: i64) -> bool {
+    ScanWindow::at(ts_ns) == Some(window)
 }
 
 #[component]
 pub fn Scanner() -> Element {
+    // The board open on arrival is the one the clock says is live; outside
+    // every window, the pre-market one.
+    let mut window = use_signal(|| {
+        ScanWindow::at(crate::components::ui::now_ns()).unwrap_or(ScanWindow::PreMarket)
+    });
     // `use_resource`, never `use_server_future`: this sits behind
     // `RequireAuth` + `NavHeader`, and a third suspense point on top of theirs
     // hits the Dioxus 0.7.9 fullstack hydration bug documented on
     // `crate::auth::RequireAuth`, which leaves the page permanently dead.
+    // `window()` is read inside the future, so a tab click restarts it.
     let tick = use_refresh_tick();
     let scan = use_resource(move || async move {
         let _ = tick();
-        premarket_scan().await
+        scan_board(window().name().to_string()).await
     });
 
     let mut min_gap = use_signal(String::new);
@@ -211,8 +338,9 @@ pub fn Scanner() -> Element {
     let mut min_price = use_signal(String::new);
     let mut max_price = use_signal(String::new);
 
+    let w = window();
     let filters = Filters {
-        min_gap_abs: bound(&min_gap()),
+        min_move_abs: bound(&min_gap()),
         min_vol: vol_bound(&min_vol()),
         min_price: bound(&min_price()),
         max_price: bound(&max_price()),
@@ -221,14 +349,43 @@ pub fn Scanner() -> Element {
     rsx! {
         div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
-                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Pre-market scanner" }
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Scanner" }
                 p { class: "mb-4 text-sm text-slate-500",
-                    "Every tradable US equity, ranked by the size of its move against the previous close. Scans 04:00–09:30 ET on session days."
+                    if w == ScanWindow::AfterHours {
+                        "Every tradable US equity, ranked by the size of its move since today's close. Scans 16:00–20:00 ET on session days (13:00–17:00 on an early close)."
+                    } else {
+                        "Every tradable US equity, ranked by the size of its move against the previous close. Scans {w.hours_text()} on session days."
+                    }
+                }
+                // Real tabs, with the roving tabindex and arrow keys
+                // `screens::factory` uses (F-BL1).
+                div {
+                    class: "mb-4 flex gap-1 border-b border-slate-200",
+                    role: "tablist",
+                    aria_label: "scanner window",
+                    for tab in ScanWindow::ALL {
+                        button {
+                            key: "{tab.name()}",
+                            r#type: "button",
+                            role: "tab",
+                            aria_selected: "{w == tab}",
+                            tabindex: if w == tab { "0" } else { "-1" },
+                            class: tab_class(w == tab),
+                            onclick: move |_| window.set(tab),
+                            onkeydown: move |evt| {
+                                if let Some(next) = next_window(&evt.key(), tab) {
+                                    evt.prevent_default();
+                                    window.set(next);
+                                }
+                            },
+                            "{tab.label()}"
+                        }
+                    }
                 }
 
                 div { class: "mb-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4",
                     FilterBox {
-                        label: "Min |gap| %",
+                        label: if w == ScanWindow::AfterHours { "Min |chg| %" } else { "Min |gap| %" },
                         value: min_gap(),
                         oninput: move |v| min_gap.set(v),
                     }
@@ -254,29 +411,37 @@ pub fn Scanner() -> Element {
                     None => rsx! {
                         div { class: "text-sm text-slate-500", "Loading scan…" }
                     },
-                    // core-api could not read the board. NOT "nothing gapped".
+                    // core-api could not read the board. NOT "nothing moved".
                     Some(Err(_)) => rsx! {
                         div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
-                            "Could not load the scan. The scanner cache is unreachable, so it is unknown whether anything is gapping."
+                            "Could not load the scan. The scanner cache is unreachable, so it is unknown whether anything is moving."
                         }
                     },
                     Some(Ok(resp)) => match resp.scan {
                         None => rsx! {
-                            if scanner_should_be_publishing(crate::components::ui::now_ns()) {
+                            if scanner_should_be_publishing(w, crate::components::ui::now_ns()) {
                                 // Gap #66: a dead or disabled scanner used to read
-                                // exactly like "before 04:00".
+                                // exactly like "outside the window".
                                 div { class: "rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900", role: "status",
-                                    "No scan, but the scanner should be publishing now (04:00–09:30 ET on weekdays). \
-                                     It may be disabled or stopped on this host. On a market holiday this is expected."
+                                    "No {w.label().to_lowercase()} scan, but the scanner should be publishing it now ({w.hours_text()} on weekdays). \
+                                     It may be disabled or stopped on this host. On a market holiday or an early close this is expected."
                                 }
                             } else {
                                 div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600",
-                                    "No current scan. The scanner publishes between 04:00 and 09:30 ET on session days."
+                                    "No current {w.label().to_lowercase()} scan. The scanner publishes it {w.hours_text()} on session days."
                                 }
                             }
                         },
+                        // A board whose `window` names another window is not
+                        // shown under this tab. Empty means a board from before
+                        // #227, which was always pre-market.
+                        Some(doc) if !shows_under(&doc, w) => rsx! {
+                            div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                                "The scanner returned a {doc.window} board for the {w.label().to_lowercase()} tab, so it is not shown."
+                            }
+                        },
                         Some(doc) => rsx! {
-                            ScanBoard { doc, filters }
+                            ScanBoard { doc, filters, window: w }
                         },
                     },
                 }
@@ -300,10 +465,29 @@ fn FilterBox(label: String, value: String, oninput: EventHandler<String>) -> Ele
     }
 }
 
+/// Whether a board belongs under `window`'s tab. A board published before
+/// #227 has no `window` and was always pre-market.
+pub fn shows_under(doc: &ScanDocument, window: ScanWindow) -> bool {
+    match doc.window.as_str() {
+        "" => window == ScanWindow::PreMarket,
+        w => w == window.name(),
+    }
+}
+
 #[component]
-fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
-    let shown: Vec<&ScanRow> = doc.rows.iter().filter(|r| passes(r, &filters)).collect();
+fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element {
+    let shown: Vec<&ScanRow> = doc
+        .rows
+        .iter()
+        .filter(|r| passes(r, &filters, window))
+        .collect();
     let generated = utc_hms(doc.generated_at_ns);
+    let after_hours = window == ScanWindow::AfterHours;
+    let vol_header = match window {
+        ScanWindow::PreMarket => "Pre-market vol",
+        ScanWindow::Regular => "Session vol",
+        ScanWindow::AfterHours => "After-hours vol",
+    };
 
     rsx! {
         // The board's own provenance. `full_tape: false` means it was built
@@ -314,7 +498,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
             div { class: "mb-3 rounded-md bg-amber-50 p-3 text-sm text-amber-800",
                 "This board was built from the "
                 span { class: "font-mono font-semibold", "{doc.feed}" }
-                " feed, which carries only a fraction of pre-market volume. Set ALPACA_DATA_FEED=sip for a ranking that reflects the market."
+                " feed, which carries only a fraction of the market's volume, and least of all outside the session. Set SCANNER_DATA_FEED=sip for a ranking that reflects the market."
             }
         }
 
@@ -323,7 +507,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
             span { "Feed " span { class: "font-mono", "{doc.feed}" } }
             span { "Scanned {doc.scanned}" }
             span { "Ranked {doc.ranked}" }
-            // Published so "nothing gapped" and "we could not tell" stay
+            // Published so "nothing moved" and "we could not tell" stay
             // distinguishable for the board as a whole, not just per row.
             span { "Unrankable {doc.unrankable}" }
             // Left out before the scan, by choice: a warrant or unit tops a
@@ -347,7 +531,11 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
                             th { class: "px-4 py-2", "Last" }
                             th { class: "px-4 py-2", "Prev close" }
                             th { class: "px-4 py-2", "Gap %" }
-                            th { class: "px-4 py-2", "Session vol" }
+                            if after_hours {
+                                th { class: "px-4 py-2", "Close" }
+                                th { class: "px-4 py-2", "Chg vs close %" }
+                            }
+                            th { class: "px-4 py-2", "{vol_header}" }
                             th { class: "px-4 py-2", "Vol / prev day" }
                             th { class: "px-4 py-2", "Spread %" }
                         }
@@ -355,21 +543,24 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
                     tbody { class: "divide-y divide-slate-100",
                         for row in shown.iter() {
                             {
-                                let vol = vol_cell(row.premkt_vol);
+                                let vol = vol_cell(row.window_vol);
                                 let frac = vol_multiple_cell(&row.vol_frac_prev_day);
                                 let spread = cell(&row.spread_pct);
-                                let up = !row.gap_pct.starts_with('-');
-                                let gap_class = if up {
-                                    "px-4 py-2 font-mono font-semibold text-emerald-700"
-                                } else {
-                                    "px-4 py-2 font-mono font-semibold text-red-700"
-                                };
+                                let close = cell(&row.session_close);
+                                let chg = cell(&row.chg_vs_close_pct);
+                                // The ranked column is the bold, coloured one.
+                                let gap_class = move_class(Some(&row.gap_pct), !after_hours);
+                                let chg_class = move_class(row.chg_vs_close_pct.as_deref(), after_hours);
                                 rsx! {
                                     tr { key: "{row.symbol}",
                                         td { class: "px-4 py-2 font-semibold text-slate-800", "{row.symbol}" }
                                         td { class: "px-4 py-2 font-mono", "{row.last}" }
                                         td { class: "px-4 py-2 font-mono", "{row.prev_close}" }
                                         td { class: gap_class, "{row.gap_pct}" }
+                                        if after_hours {
+                                            td { class: "px-4 py-2 font-mono", "{close}" }
+                                            td { class: chg_class, "{chg}" }
+                                        }
                                         td { class: "px-4 py-2 font-mono", "{vol}" }
                                         td { class: "px-4 py-2 font-mono", "{frac}" }
                                         td { class: "px-4 py-2 font-mono", "{spread}" }
@@ -388,14 +579,82 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
 mod tests {
     use super::*;
 
+    use ScanWindow::{AfterHours, PreMarket, Regular};
+
+    /// Tue 2026-10-06 (EDT) at `h:m` ET, in nanoseconds.
+    fn tue(h: i64, m: i64) -> i64 {
+        // 2026-10-06T00:00:00-04:00 = 1_791_259_200 s.
+        (1_791_259_200 + h * 3_600 + m * 60) * 1_000_000_000
+    }
+
     #[test]
-    fn the_scanner_window_is_weekday_pre_market_eastern() {
-        // Tue 2026-10-06 08:00 ET = 12:00 UTC.
-        assert!(scanner_should_be_publishing(1_791_288_000_000_000_000));
-        // Same day 11:41 ET: after the window.
-        assert!(!scanner_should_be_publishing(1_791_301_267_000_000_000));
+    fn each_window_publishes_on_weekdays_in_its_own_hours() {
+        assert_eq!(ScanWindow::at(tue(8, 0)), Some(PreMarket));
+        assert_eq!(ScanWindow::at(tue(9, 29)), Some(PreMarket));
+        assert_eq!(ScanWindow::at(tue(9, 30)), Some(Regular));
+        assert_eq!(ScanWindow::at(tue(11, 41)), Some(Regular));
+        assert_eq!(ScanWindow::at(tue(15, 59)), Some(Regular));
+        assert_eq!(ScanWindow::at(tue(16, 0)), Some(AfterHours));
+        assert_eq!(ScanWindow::at(tue(19, 59)), Some(AfterHours));
+        assert_eq!(ScanWindow::at(tue(20, 0)), None);
+        assert_eq!(ScanWindow::at(tue(3, 59)), None);
+        assert!(scanner_should_be_publishing(PreMarket, tue(8, 0)));
+        assert!(!scanner_should_be_publishing(PreMarket, tue(11, 41)));
+        assert!(scanner_should_be_publishing(Regular, tue(11, 41)));
         // Sat 2026-10-03 08:00 ET.
-        assert!(!scanner_should_be_publishing(1_791_028_800_000_000_000));
+        assert_eq!(ScanWindow::at(1_791_028_800_000_000_000), None);
+    }
+
+    #[test]
+    fn arrow_keys_wrap_across_the_three_tabs() {
+        assert_eq!(next_window(&Key::ArrowRight, AfterHours), Some(PreMarket));
+        assert_eq!(next_window(&Key::ArrowLeft, PreMarket), Some(AfterHours));
+        assert_eq!(next_window(&Key::End, PreMarket), Some(AfterHours));
+        assert_eq!(next_window(&Key::Home, AfterHours), Some(PreMarket));
+        assert_eq!(next_window(&Key::Enter, Regular), None);
+    }
+
+    /// The tab names are core-api's path segments; the screen asks for no
+    /// other.
+    #[test]
+    fn each_tab_asks_for_its_own_board() {
+        let names: Vec<_> = ScanWindow::ALL.iter().map(|w| w.name()).collect();
+        assert_eq!(names, ["premarket", "regular", "afterhours"]);
+    }
+
+    fn doc(window: &str) -> ScanDocument {
+        serde_json::from_str(&format!(
+            r#"{{"window":"{window}","generated_at_ns":1,"feed":"sip","full_tape":true,"scanned":1,"ranked":0,"unrankable":0,"rows":[]}}"#
+        ))
+        .unwrap()
+    }
+
+    /// A board is shown only under its own tab: the after-hours change and the
+    /// pre-market gap are different measurements.
+    #[test]
+    fn a_board_is_shown_only_under_its_own_tab() {
+        assert!(shows_under(&doc("afterhours"), AfterHours));
+        assert!(!shows_under(&doc("afterhours"), Regular));
+        assert!(!shows_under(&doc("regular"), PreMarket));
+        // From before #227: always pre-market.
+        assert!(shows_under(&doc(""), PreMarket));
+        assert!(!shows_under(&doc(""), AfterHours));
+    }
+
+    /// A board published before #227 named the volume `premkt_vol` and had
+    /// no after-hours columns. It must still render.
+    #[test]
+    fn a_row_from_before_the_windows_still_decodes() {
+        let old = r#"{"symbol":"A","last":"5","prev_close":"4","gap_pct":"25","premkt_vol":1200,"vol_frac_prev_day":"0.1","spread_pct":null,"reference":"daily"}"#;
+        let new = r#"{"symbol":"A","last":"5","prev_close":"4","gap_pct":"25","session_close":"4.8","chg_vs_close_pct":"4.1667","window_vol":1200,"vol_frac_prev_day":"0.1","spread_pct":null,"reference":"prev_daily"}"#;
+
+        let old: ScanRow = serde_json::from_str(old).unwrap();
+        let new: ScanRow = serde_json::from_str(new).unwrap();
+
+        assert_eq!(old.window_vol, Some(1200));
+        assert_eq!(old.chg_vs_close_pct, None);
+        assert_eq!(new.window_vol, Some(1200));
+        assert_eq!(new.chg_vs_close_pct.as_deref(), Some("4.1667"));
     }
 
     fn row(symbol: &str, gap: &str, last: &str, vol: Option<u64>) -> ScanRow {
@@ -404,7 +663,9 @@ mod tests {
             last: last.to_string(),
             prev_close: "100".to_string(),
             gap_pct: gap.to_string(),
-            premkt_vol: vol,
+            session_close: None,
+            chg_vs_close_pct: None,
+            window_vol: vol,
             vol_frac_prev_day: None,
             spread_pct: None,
             reference: "prev_daily".to_string(),
@@ -413,9 +674,34 @@ mod tests {
 
     fn gap_at_least(v: &str) -> Filters {
         Filters {
-            min_gap_abs: Some(Decimal::from_str(v).unwrap()),
+            min_move_abs: Some(Decimal::from_str(v).unwrap()),
             ..Default::default()
         }
+    }
+
+    /// After hours the move box filters the change since the close, not the
+    /// day's gap: a name up 30% on the day and flat since 16:00 is not an
+    /// after-hours mover.
+    #[test]
+    fn after_hours_the_move_filter_reads_the_change_since_the_close() {
+        let mut day_mover = row("DAY", "30", "130", None);
+        day_mover.chg_vs_close_pct = Some("0.1".into());
+        let mut late_mover = row("LATE", "1", "101", None);
+        late_mover.chg_vs_close_pct = Some("-6".into());
+        let f = gap_at_least("5");
+
+        assert!(!passes(&day_mover, &f, AfterHours));
+        assert!(passes(&late_mover, &f, AfterHours));
+        assert!(passes(&day_mover, &f, Regular));
+        assert!(!passes(&late_mover, &f, Regular));
+    }
+
+    #[test]
+    fn only_the_ranked_column_is_coloured() {
+        assert!(move_class(Some("2.5"), true).contains("emerald"));
+        assert!(move_class(Some("-2.5"), true).contains("red"));
+        assert!(!move_class(Some("-2.5"), false).contains("red"));
+        assert!(!move_class(None, true).contains("emerald"));
     }
 
     /// A board published before #225 has no exclusion count. It must still
@@ -436,16 +722,30 @@ mod tests {
     fn no_filters_keeps_every_row() {
         let r = row("A", "1", "5", Some(10));
 
-        assert!(passes(&r, &Filters::default()));
+        for w in ScanWindow::ALL {
+            assert!(passes(&r, &Filters::default(), w));
+        }
     }
 
     /// The filter is on the SIZE of the move: a -30% gap is as interesting as
     /// a +30% one, and a min-gap box must not quietly hide every loser.
     #[test]
     fn the_gap_filter_is_on_magnitude_so_losers_survive_it() {
-        assert!(passes(&row("DOWN", "-30", "5", None), &gap_at_least("10")));
-        assert!(passes(&row("UP", "30", "5", None), &gap_at_least("10")));
-        assert!(!passes(&row("FLAT", "-2", "5", None), &gap_at_least("10")));
+        assert!(passes(
+            &row("DOWN", "-30", "5", None),
+            &gap_at_least("10"),
+            PreMarket
+        ));
+        assert!(passes(
+            &row("UP", "30", "5", None),
+            &gap_at_least("10"),
+            PreMarket
+        ));
+        assert!(!passes(
+            &row("FLAT", "-2", "5", None),
+            &gap_at_least("10"),
+            PreMarket
+        ));
     }
 
     #[test]
@@ -456,9 +756,9 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(passes(&row("OK", "50", "4.12", None), &f));
-        assert!(!passes(&row("PENNY", "900", "0.008", None), &f));
-        assert!(!passes(&row("PRICEY", "50", "310.22", None), &f));
+        assert!(passes(&row("OK", "50", "4.12", None), &f, PreMarket));
+        assert!(!passes(&row("PENNY", "900", "0.008", None), &f, PreMarket));
+        assert!(!passes(&row("PRICEY", "50", "310.22", None), &f, PreMarket));
     }
 
     #[test]
@@ -468,8 +768,12 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(passes(&row("BUSY", "10", "5", Some(2_000_000)), &f));
-        assert!(!passes(&row("THIN", "10", "5", Some(100)), &f));
+        assert!(passes(
+            &row("BUSY", "10", "5", Some(2_000_000)),
+            &f,
+            Regular
+        ));
+        assert!(!passes(&row("THIN", "10", "5", Some(100)), &f, Regular));
     }
 
     /// An unknown volume is not a small one. A mover whose volume the vendor
@@ -481,7 +785,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(passes(&row("UNKNOWN", "10", "5", None), &f));
+        assert!(passes(&row("UNKNOWN", "10", "5", None), &f, AfterHours));
     }
 
     /// Hiding a row because one of its fields would not parse makes it
@@ -490,7 +794,7 @@ mod tests {
     fn an_unparseable_value_leaves_its_own_filter_unapplied() {
         let r = row("WEIRD", "not-a-number", "also-not", Some(1));
 
-        assert!(passes(&r, &gap_at_least("10")));
+        assert!(passes(&r, &gap_at_least("10"), PreMarket));
     }
 
     /// A half-typed number must not empty the board.

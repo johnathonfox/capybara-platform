@@ -584,7 +584,7 @@ pub async fn leaderboard() -> Result<Vec<LeaderboardEntry>, ServerFnError> {
     forward_get_json("/leaderboard", "/leaderboard", "leaderboard", None).await
 }
 
-/// One row of the pre-market scanner board.
+/// One row of a scanner board.
 ///
 /// Mirrors `services/scanner/src/rank.rs::ScanRow`. core-api deliberately does
 /// NOT redefine it — it passes the stored document through as a `RawValue` —
@@ -598,10 +598,18 @@ pub struct ScanRow {
     pub last: String,
     pub prev_close: String,
     pub gap_pct: String,
-    /// `None` when the vendor has not published today's session volume yet —
-    /// unknown, not zero.
+    /// Today's official close: after-hours boards only.
     #[serde(default)]
-    pub premkt_vol: Option<u64>,
+    pub session_close: Option<String>,
+    /// The move since today's close, in percent: after-hours boards only,
+    /// where it is what the board ranks by (#227).
+    #[serde(default)]
+    pub chg_vs_close_pct: Option<String>,
+    /// Volume traded in the board's window so far; `None` when the vendor has
+    /// not published any — unknown, not zero. Named `premkt_vol` on boards
+    /// published before #227, hence the alias.
+    #[serde(default, alias = "premkt_vol")]
+    pub window_vol: Option<u64>,
     #[serde(default)]
     pub vol_frac_prev_day: Option<String>,
     #[serde(default)]
@@ -614,6 +622,10 @@ pub struct ScanRow {
 /// A published board, with the provenance needed to judge it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScanDocument {
+    /// `premarket`, `regular` or `afterhours`; absent on a board published
+    /// before #227, which was always pre-market.
+    #[serde(default)]
+    pub window: String,
     pub generated_at_ns: i64,
     pub feed: String,
     /// False when the scan was built from IEX rather than the consolidated
@@ -631,30 +643,32 @@ pub struct ScanDocument {
 }
 
 /// `scan: None` means there is genuinely no current board — the normal state
-/// outside 04:00–09:30 ET. An unreachable cache is an `Err` instead, because
-/// then it is unknown whether anything gapped.
+/// outside the window's hours. An unreachable cache is an `Err` instead,
+/// because then it is unknown whether anything moved.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScanResponse {
     #[serde(default)]
     pub scan: Option<ScanDocument>,
 }
 
-/// Proxy `GET /scanner/premarket` to core-api using the forwarded session
-/// cookie.
+/// Proxy `GET /scanner/{window}` to core-api using the forwarded session
+/// cookie. `window` is `premarket`, `regular` or `afterhours`.
 ///
 /// core-api answers `503` when it cannot read the board, which
 /// `forward_get_json` turns into an `Err` — so "we could not look" arrives
 /// here as a distinct outcome from `Ok(ScanResponse { scan: None })`, and the
 /// screen renders them differently.
 #[server]
-pub async fn premarket_scan() -> Result<ScanResponse, ServerFnError> {
-    forward_get_json(
-        "/scanner/premarket",
-        "/scanner/premarket",
-        "pre-market scan",
-        None,
-    )
-    .await
+pub async fn scan_board(window: String) -> Result<ScanResponse, ServerFnError> {
+    // A fixed path per window: the argument comes from the browser, and must
+    // never choose a core-api path itself.
+    let path = match window.as_str() {
+        "premarket" => "/scanner/premarket",
+        "regular" => "/scanner/regular",
+        "afterhours" => "/scanner/afterhours",
+        _ => return Err(ServerFnError::new("unknown scanner window")),
+    };
+    forward_get_json(path, path, "scan", None).await
 }
 
 /// A historical 1m candle for the dashboard chart, read directly from

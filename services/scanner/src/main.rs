@@ -11,9 +11,10 @@ use chrono_tz::America::New_York;
 
 use scanner::config::{Credentials, ScannerConfig};
 use scanner::publish::{publish, ScanDocument};
-use scanner::rank::{apply_session_volume, rank, row_from};
+use scanner::rank::{apply_window_volume, rank, row_from};
 use scanner::universe::{batches, scannable, Universe};
-use scanner::vendor::{DataClient, TradingClient};
+use scanner::vendor::{volume_spans, DataClient, TradingClient};
+use scanner::SessionHours;
 
 fn describe_metrics() {
     metrics::describe_counter!(
@@ -36,14 +37,17 @@ fn describe_metrics() {
         "scanner_universe_symbols",
         "symbols in the scannable universe"
     );
-    metrics::describe_gauge!("scanner_rows_ranked", "rows on the last published board");
+    metrics::describe_gauge!(
+        "scanner_rows_ranked",
+        "rows on the last published board, per window"
+    );
     metrics::describe_gauge!(
         "scanner_unrankable",
-        "symbols on the last pass with no last trade or no reference close"
+        "symbols on the window's last pass that could not be ranked there"
     );
     metrics::describe_gauge!(
         "scanner_last_publish_unix",
-        "unix seconds of the last successful publish; stops advancing if the loop stalls"
+        "unix seconds of the window's last publish; stops advancing if the loop stalls"
     );
 }
 
@@ -60,19 +64,19 @@ struct Runner {
     /// Both caches are keyed by ET date so they refresh once a day without a
     /// separate timer, and a date rollover invalidates them for free.
     universe: Option<(NaiveDate, Universe)>,
-    trading_day: Option<(NaiveDate, bool)>,
+    session: Option<(NaiveDate, Option<SessionHours>)>,
 }
 
 impl Runner {
-    async fn is_trading_day(&mut self, today: NaiveDate) -> anyhow::Result<bool> {
-        if let Some((d, v)) = self.trading_day {
+    async fn session_hours(&mut self, today: NaiveDate) -> anyhow::Result<Option<SessionHours>> {
+        if let Some((d, v)) = self.session {
             if d == today {
                 return Ok(v);
             }
         }
-        let v = self.trading.is_trading_day(today).await?;
-        self.trading_day = Some((today, v));
-        tracing::info!(date = %today, trading_day = v, "resolved session calendar");
+        let v = self.trading.session_hours(today).await?;
+        self.session = Some((today, v));
+        tracing::info!(date = %today, hours = ?v, "resolved session calendar");
         Ok(v)
     }
 
@@ -102,16 +106,19 @@ impl Runner {
 
     async fn pass(&mut self) -> anyhow::Result<()> {
         let now_ns = common::time::now_unix_ns();
-        // The window check is free and the calendar call is not, so this gates
+        // The clock check is free and the calendar call is not, so this gates
         // the vendor request rather than the other way round — otherwise a
-        // scanner idling twenty hours a day would still poll the calendar.
-        if !common::session::is_us_pre_market(now_ns) {
+        // scanner idling eight hours a day would still poll the calendar.
+        if !common::session::is_us_extended_hours(now_ns) {
             return Ok(());
         }
         let today = today_et();
-        if !scanner::should_scan(now_ns, self.is_trading_day(today).await?) {
+        let Some(hours) = self.session_hours(today).await? else {
             return Ok(());
-        }
+        };
+        let Some(window) = scanner::should_scan(now_ns, Some(&hours)) else {
+            return Ok(());
+        };
 
         let universe = self.universe(today).await?;
         let mut facts = Vec::with_capacity(universe.symbols.len());
@@ -132,36 +139,39 @@ impl Runner {
         }
 
         let scanned = facts.len();
-        let rows: Vec<_> = facts.iter().filter_map(row_from).collect();
+        let rows: Vec<_> = facts.iter().filter_map(|f| row_from(f, window)).collect();
         let unrankable = scanned - rows.len();
         let mut ranked = rank(rows, self.cfg.top_n);
 
-        // Today's traded volume, for the rows that will actually be shown.
-        // This second request is not redundant with the snapshot: Alpaca's
-        // `dailyBar` stays on YESTERDAY until the 09:30 open, so for the whole
-        // window this scanner runs in there is no session volume in a snapshot
-        // at all. Asking only for the ranked rows keeps it to one small
-        // request (300 symbols, ~19KB) where the universe would paginate.
+        // The window's traded volume, for the rows that will actually be
+        // shown. Not redundant with the snapshot: Alpaca's `dailyBar` stays on
+        // YESTERDAY until the 09:30 open, and once rolled its volume is the
+        // whole day from 04:00, never one window's. Asking only for the ranked
+        // rows keeps it to one or two small requests where the universe would
+        // paginate.
         //
         // Contained: a failure here costs the volume column, not the board.
-        // The gaps are already computed and are the reason anyone opened the
+        // The moves are already computed and are the reason anyone opened the
         // screen.
         let shown: Vec<String> = ranked.iter().map(|r| r.symbol.clone()).collect();
-        match self.data.session_volumes(&shown, today).await {
+        let spans = volume_spans(today, &hours, window);
+        match self.data.window_volumes(&shown, &spans).await {
             Ok(volumes) => {
                 for row in ranked.iter_mut() {
                     if let Some(v) = volumes.get(&row.symbol) {
-                        apply_session_volume(row, *v);
+                        apply_window_volume(row, *v);
                     }
                 }
             }
             Err(e) => tracing::warn!(
                 error = %e,
-                "session volumes unavailable; publishing the board without a volume column"
+                window = window.as_str(),
+                "window volumes unavailable; publishing the board without a volume column"
             ),
         }
 
         let doc = ScanDocument {
+            window,
             generated_at_ns: common::time::now_unix_ns(),
             feed: self.cfg.feed.clone(),
             full_tape: self.cfg.full_tape(),
@@ -173,17 +183,19 @@ impl Runner {
         };
         publish(&mut self.redis, &doc, self.cfg.ttl).await?;
 
-        metrics::gauge!("scanner_rows_ranked").set(doc.ranked as f64);
-        metrics::gauge!("scanner_unrankable").set(unrankable as f64);
-        metrics::gauge!("scanner_last_publish_unix")
+        let label = window.as_str();
+        metrics::gauge!("scanner_rows_ranked", "window" => label).set(doc.ranked as f64);
+        metrics::gauge!("scanner_unrankable", "window" => label).set(unrankable as f64);
+        metrics::gauge!("scanner_last_publish_unix", "window" => label)
             .set((doc.generated_at_ns / 1_000_000_000) as f64);
-        metrics::counter!("scanner_passes_total").increment(1);
+        metrics::counter!("scanner_passes_total", "window" => label).increment(1);
         tracing::info!(
+            window = label,
             scanned,
             ranked = doc.ranked,
             unrankable,
             failed_batches,
-            "published pre-market scan"
+            "published scan"
         );
         Ok(())
     }
@@ -216,7 +228,7 @@ async fn main() -> anyhow::Result<()> {
                 trading: TradingClient::new(&cfg, creds)?,
                 redis,
                 universe: None,
-                trading_day: None,
+                session: None,
                 cfg,
             };
             let interval = runner.cfg.interval;
@@ -225,7 +237,8 @@ async fn main() -> anyhow::Result<()> {
                 top_n = runner.cfg.top_n,
                 batch_size = runner.cfg.batch_size,
                 feed = %runner.cfg.feed,
-                "scanner armed; scanning 04:00-09:30 ET on session days"
+                "scanner armed; scanning pre-market, regular and after-hours on session days, \
+                 by the calendar's hours"
             );
             tokio::spawn(async move {
                 loop {
