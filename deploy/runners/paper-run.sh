@@ -21,6 +21,10 @@
 #     Each scenario aborts unless the account is flat first, and tears down to
 #     flat after (or only its own symbols, when it sets FLAT_SCOPE because
 #     bots trade the account beside it);
+#   - give a scenario a vendor DATA key only when it declares one with a
+#     `# paper-run-secrets: MASSIVE_API_KEY` line (#226: what the Massive
+#     plan's reference endpoints return). MASSIVE_API_KEY is the only key a
+#     scenario may name; it reads market data and cannot place an order;
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
 #     SELECT).
@@ -74,6 +78,20 @@ for k in BOT_SERVICE_TOKEN ALPACA_KEY_ID ALPACA_SECRET_KEY; do
     exit 1
   fi
 done
+# Declared vendor data keys, checked for every scenario before any runs.
+secrets_of() { sed -n 's/^# paper-run-secrets: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
+for s in "$@"; do
+  for k in $(secrets_of "$s"); do
+    case "$k" in
+      MASSIVE_API_KEY) ;;
+      *) echo "::error::scenario $s declares $k; only MASSIVE_API_KEY may be declared"; exit 1 ;;
+    esac
+    if ! grep -qx "$k" <<<"$secret_keys"; then
+      echo "::error::trading-secrets has no $k (declared by scenario $s)"
+      exit 1
+    fi
+  done
+done
 image="$(kubectl -n "$NS" get deploy core-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
 echo "core-api trades on $PAPER; image $image"
 
@@ -81,7 +99,7 @@ status=0
 for s in "$@"; do
   pod="paper-run-$s-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}"
   script="$(cat "$DIR/lib.sh" "$DIR/$s.sh")"
-  overrides="$(POD="$pod" IMAGE="$IMAGE" PAPER="$PAPER" SCRIPT="$script" python3 -c '
+  overrides="$(POD="$pod" IMAGE="$IMAGE" PAPER="$PAPER" SCRIPT="$script" EXTRA="$(secrets_of "$s")" python3 -c '
 import json, os
 key = lambda name: {"name": name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
 print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
@@ -91,7 +109,8 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
     "env": [key("BOT_SERVICE_TOKEN"), key("ALPACA_KEY_ID"), key("ALPACA_SECRET_KEY"),
             {"name": "CORE", "value": "http://core-api:8080"},
             {"name": "TRADING", "value": os.environ["PAPER"]},
-            {"name": "DATA", "value": "https://data.alpaca.markets"}],
+            {"name": "DATA", "value": "https://data.alpaca.markets"}]
+           + [key(k) for k in os.environ["EXTRA"].split()],
 }]}}))
 ')"
   cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
