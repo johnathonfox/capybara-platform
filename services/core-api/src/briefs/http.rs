@@ -38,8 +38,9 @@ pub struct BriefsState {
     pub pool: sqlx::PgPool,
     pub cfg: Arc<BriefsConfig>,
     pub registry: Arc<contracts::registry::Registry>,
-    /// The broker's shortable flag, for a brief that asks for shorts (SB-2).
-    pub shortability: super::shortable::Shortability,
+    /// The broker's asset facts: the shortable flag, for a brief that asks
+    /// for shorts (SB-2).
+    pub assets: crate::risk::asset::AssetLookup,
 }
 
 pub fn router(st: BriefsState) -> Router {
@@ -210,7 +211,7 @@ async fn create(
             .instrument(&checked.instrument_id)
             .and_then(|inst| inst.venues.get("alpaca").map(|v| v.symbol.clone()));
         let shortable = match &symbol {
-            Some(s) => st.shortability.shortable(s).await,
+            Some(s) => st.assets.shortable(s).await,
             None => None,
         };
         let (long_only, reason) =

@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -97,6 +98,48 @@ impl AssetCache {
         let entries = self.entries.lock().await;
         let (stored_at, facts) = entries.get(symbol)?;
         (stored_at.elapsed() <= self.ttl).then_some(*facts)
+    }
+}
+
+/// Where a route outside the order path learns an equity's broker facts:
+/// whether it may be opened ([`Listing`]) and shorted. Briefs read the
+/// shortable flag (SB-2); following an equity reads the listing (#256,
+/// DECISIONS 23). [`AssetCache`] stays I/O-agnostic; this is the wired handle
+/// around it.
+#[derive(Clone)]
+pub enum AssetLookup {
+    /// No broker client here (submission disarmed): nothing is known. A
+    /// caller that needs the listing must fail closed on it.
+    Unchecked,
+    /// The order path's paced client, behind a short cache of its own.
+    Broker {
+        client: Arc<crate::submit::alpaca::TradingClient>,
+        cache: Arc<AssetCache>,
+    },
+    /// Fixed answers by Alpaca symbol (tests).
+    Fixed(Arc<HashMap<String, AssetFacts>>),
+}
+
+impl AssetLookup {
+    /// The broker's facts for `alpaca_symbol`, or `None` when not known:
+    /// unchecked, a failed read, or a symbol a fixed table does not hold.
+    /// "Not listed" is a definitive answer, not `None`.
+    pub async fn facts(&self, alpaca_symbol: &str) -> Option<AssetFacts> {
+        match self {
+            AssetLookup::Unchecked => None,
+            AssetLookup::Broker { client, cache } => {
+                cache
+                    .get_or_fetch(alpaca_symbol, || client.fetch_asset(alpaca_symbol))
+                    .await
+            }
+            AssetLookup::Fixed(answers) => answers.get(alpaca_symbol).copied(),
+        }
+    }
+
+    /// `Some(false)`: the broker will not short `alpaca_symbol`. `None`: not
+    /// known (unchecked, a failed read, not listed, or no flag in the answer).
+    pub async fn shortable(&self, alpaca_symbol: &str) -> Option<bool> {
+        self.facts(alpaca_symbol).await.and_then(|f| f.shortable)
     }
 }
 

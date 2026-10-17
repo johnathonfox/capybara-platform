@@ -23,4 +23,3 @@ pub mod sweep;
 
 pub use config::BriefsConfig;
 pub use http::{router, BriefsState};
-pub use shortable::Shortability;
