@@ -619,7 +619,7 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
 |---|---|---|
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
-## `F-36` — slow-client loss FIXED 2026-10-15; short minutes repaired from REST nightly, FIXED in code 2026-10-16 (first host run 2026-10-17 00:40Z) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
+## `F-36` — slow-client loss FIXED 2026-10-15; short minutes repaired from REST nightly, FIXED 2026-10-16 and VERIFIED on the host 2026-10-17 (first run replaced every differing bar) — feed-handlers fell behind SIP and Alpaca dropped it, losing the backlog
 
 **Cause, from the paper host's own data for 2026-10-14** (`docs/verification/2026-10-15-f36-slow-client.md`): every live bar folded exactly the prints md_trades holds, so no print arrived late; the missing prints never reached the bus. feed-handlers produced one print at a time and awaited each acknowledgement, 161 prints a second against Redpanda; the closing hour carried 153 a second on average, receive lag reached 175 s, and 23 stream-wide silences of 2–177 s each ended in a fresh print. Alpaca drops a client that slow (`407 slow client`), and with `BACKFILL_ENABLED` unset the backlog was lost.
 
@@ -650,7 +650,11 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
   - `repair_live_replaces_only_a_differing_live_bar_once` (Postgres): counted first, with the attribution still reading the live fold; only the short live bar becomes REST's; a matching live bar and a backfill-written bar are left alone; the next night writes nothing. Four mutations each fail it: keeping `emitted_trade_count`, dropping the guard, replacing before attributing, ignoring the flag.
   - `the_cronjob_args_parse_and_repair_live_bars`: fails without the flag in the manifest.
   - The consolidator's `a_rest_backfilled_bar_is_never_rebuilt_or_dropped` and `a_rest_bar_is_never_rebuilt_from_late_prints` already pin that a row without `emitted_trade_count` is never rebuilt.
-- **First host run tonight** (2026-10-17 00:40Z). Its window starts at 10-13 19:57Z, so it covers every live SIP minute since the switch on the 14th.
+- **First host run, 2026-10-17 00:40Z: `replaced` = `differed` for every equity.**
+  - AAPL 58, SPY 56, SOXL 62, SOXS 61, MSFT 63 bars over the 14th–16th, from a window starting 10-13 19:57Z.
+  - SOXS 10-15 19:59 now reads Alpaca's 608,626 shares in 2,305 trades, with `emitted_trade_count` cleared. md_trades still holds the 1,823 prints the stream delivered.
+  - Record: "Nightly repair, first run" in `docs/verification/2026-10-15-f36-slow-client.md`.
+  - The next run is Monday 2026-10-19 20:40 ET. `--resume` now anchors on the replaced bars, so its overlap with this run is the 16th only.
 - **The deploy handover, fixed in code 2026-10-16** (operator: "do the deploy handover fix too"). feed-handlers rolls with a surge pod, and Kubernetes stopped the old pod as soon as the new one read ready, which was as soon as it served, before its Alpaca socket was live.
   - feed-handlers now boots deferred (`run_service_deferred`). Its feeds start at once, but `/feeds` and `/readyz` wait until each armed Alpaca market-data stream has read its first frame after subscribing (`ready.rs`), which is Alpaca's `subscription` answer and comes out of hours too.
   - The SDK's `subscribe` only sends the request, so the "feed authenticated and subscribed" line is not proof.
@@ -664,7 +668,9 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
       - armed but unreachable: 503 for the 4 s bound, then ready with a warning;
       - against a stand-in Alpaca socket holding its answer 3 s: subscribe sent at :32.55, ready at :35.55, when the answer came.
   - **On the paper host** (`4e7d0c0`, deployed 02:43Z 2026-10-16; devbox-diagnostics run 38842375371): the new pod logged "feed authenticated and subscribed" at 02:42:37.154 and "every armed Alpaca market-data stream is live; ready" at 02:42:37.227, on Alpaca's answer. The routes mounted after that.
-  - **Not yet seen in market hours:** a deploy during a session, then that night's comparison showing no short deploy minute.
+  - **In market hours, 2026-10-16:** four deploys (about 15:21, 15:35, 16:16 and 16:54Z), and that night's comparison lists no differing minute at any of them. On the 15th, every deploy left one.
+    - The 16th's eight differing minutes are the same for all five equities: the open, the closing minutes and cross, and 16:13, 17:41 and 18:08, at no deploy.
+    - The 15:35Z rollout started `main`'s pod without the readiness gate; only the old pod's `preStop` covered it. One night shows these four lost nothing, not that no deploy can.
 
 **Original entry:**
 

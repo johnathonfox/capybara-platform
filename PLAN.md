@@ -1698,9 +1698,15 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
       clears `emitted_trade_count`, so the consolidator never rebuilds it
       short again; the gap-stats CronJob passes it. Postgres test (four
       mutations fail it) and a manifest test.
-- [ ] Paper host: the first nightly run with the repair (2026-10-17
-      00:40Z) logs `replaced` for the 14th–16th, and the next night's
-      comparison counts no differing minute in that overlap.
+- [x] Paper host: the first nightly run with the repair (2026-10-17
+      00:40Z) logs `replaced` for the 14th–16th. `replaced` = `differed`
+      for every equity (AAPL 58, SPY 56, SOXL 62, SOXS 61, MSFT 63), and
+      SOXS 10-15 19:59 reads Alpaca's 608626 / 2305 with
+      `emitted_trade_count` cleared. Record: "Nightly repair, first run" in
+      `docs/verification/2026-10-15-f36-slow-client.md`.
+- [ ] Paper host: the next run (Monday 2026-10-19 20:40 ET) counts no
+      differing minute in its overlap with the first. `--resume` now
+      anchors on the replaced bars, so that overlap is the 16th only.
 - [x] Deploy handover (operator request 2026-10-16): feed-handlers reads
       ready only once each armed Alpaca market-data stream has read Alpaca's
       answer to its subscribe (bounded, `FEED_READY_MAX_WAIT_SECS`), and the
@@ -1709,8 +1715,12 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [x] Paper host: the new pod's log orders "feed authenticated and
       subscribed" (02:42:37.154Z) before "every armed Alpaca market-data
       stream is live; ready" (.227), deploy of `4e7d0c0`.
-- [ ] After a deploy inside a session, that night's comparison lists no
-      short minute at the deploy.
+- [x] After a deploy inside a session, that night's comparison lists no
+      short minute at the deploy. 2026-10-16 had four (about 15:21, 15:35,
+      16:16 and 16:54Z), and the 2026-10-17 00:40Z comparison lists no
+      differing minute at any of them, where every deploy of the 15th left
+      one. The 15:35Z rollout started `main`'s pod without the gate, so only
+      the old pod's `preStop` covered it.
 
 ### The runner says what each bar decided (operator request 2026-10-16)
 

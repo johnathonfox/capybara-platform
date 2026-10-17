@@ -390,3 +390,65 @@ stream has read Alpaca's answer to its subscribe, and the old pod streams
 5 s past that (`preStop`). BACKLOG `F-36` has the design and the tests. It
 can be seen working only on a deploy during a session, by that night's
 comparison.
+
+## Nightly repair, first run (gap-stats, 2026-10-17 00:40Z)
+
+The first gap-stats run with `backfill --repair-live`.
+- **Job:** `gap-stats-29869960`, 00:40:00–00:40:11Z, image `b4a0906` (main, which carries `8237718`).
+- **The CronJob's backfill args:** `--equities --crypto --resume --repair-live --days 1095`.
+- **Read with:** devbox-diagnostics runs 38989511015 (`service=gap-stats`) and 38989586023 (`prints=`).
+- **Window:** every SIP equity resumed at 10-13 19:57Z, so the 14th, 15th and 16th are all covered.
+
+### `replaced` = `differed` for every equity
+
+| Equity | compared | matched | differed | **replaced** | short / long / price only | `stored_as_bar` | by date: 10-14 / 10-15 / 10-16 |
+|---|---|---|---|---|---|---|---|
+| AAPL | 2068 | 2010 | 58 | **58** | 53 / 3 / 2 | 58 | 32 / 18 / 8 |
+| SPY | 2201 | 2145 | 56 | **56** | 55 / 0 / 1 | 56 | 31 / 17 / 8 |
+| SOXL | 2293 | 2231 | 62 | **62** | 60 / 0 / 2 | 62 | 34 / 20 / 8 |
+| SOXS | 2292 | 2231 | 61 | **61** | 53 / 1 / 7 | 61 | 34 / 19 / 8 |
+| MSFT | 1862 | 1799 | 63 | **63** | 54 / 2 / 7 | 63 | 32 / 23 / 8 |
+
+- `live_only` 0, `mixed` 0 and `stored_beyond_bar` 0 everywhere.
+- Every differing live bar folded exactly the prints md_trades holds (`stored_as_bar` = `differed`). The difference is prints that never reached storage, as on the 14th and 15th.
+- This run's per-date counts are not the 2026-10-16 run's (11–16 short minutes per equity on the 15th). This run counts every differing minute, long and price-only ones included, plus the 15th's extended-hours minutes, and its window ends a day later.
+
+### The 16th's minutes
+
+The same eight minutes for all five equities: **13:30, 16:13, 17:41, 18:08, 19:50, 19:55, 19:59 and 20:00Z.**
+
+**Five are the stream-wide bursts already seen on the 14th and 15th:** the open, the closing minutes and the closing cross.
+
+**Three (16:13, 17:41, 18:08) are inside the session, at no deploy.**
+- Identical across five symbols, they look like whole frames lost upstream, like the 15th's 13:39 and 13:46. That is the pattern, not proven print by print.
+- The 16:16Z deploy restarted its pods about three minutes after 16:13 (its runners at 16:16:17Z).
+
+**No differing minute at any of the 16th's four in-session deploys.** The rollouts:
+
+| Rollout (Z) | Build | Readiness gate (new pod) | `preStop` (old pod) |
+|---|---|---|---|
+| about 15:21 | `e94c02c` | yes | yes |
+| 15:35:05 | `c821caf` (main, without the fix) | no | yes |
+| about 16:16 | `9b4ebe6` | yes | no |
+| about 16:54 | `9905225` | yes | yes |
+
+- On the 15th, every deploy left a short minute.
+- Each of the 16th's four handovers had at least one half of the fix: the new pod's gate or the old pod's `preStop`. So this night is consistent with the handover fix, but one night proves only that these four lost nothing.
+
+### Spot check: SOXS 2026-10-15 19:59
+
+| | volume | trade_count | emitted_trade_count |
+|---|---|---|---|
+| Stored bar now | **608626** | **2305** | *(empty)* |
+| md_trades, unchanged | 467,777 | 1,823 prints | |
+
+The bar is Alpaca's: 608,626 shares in 2,305 trades. md_trades still holds only the 1,823 prints the stream delivered, since the repair replaces bars and leaves prints alone. With `emitted_trade_count` cleared, the consolidator will never rebuild the bar from them.
+
+### What the next run can show
+
+- The CronJob runs on weekdays (`40 20 * * 1-5`, New York). The next run is Monday 2026-10-19 at 20:40 ET (10-20 00:40Z), not the 18th.
+- **The overlap will be short.** `--resume` anchors a day before the newest backfill-written minute (`emitted_trade_count IS NULL`). Tonight's replaced bars count as such, so the next window starts no earlier than 10-15 20:00Z and its overlap with tonight is the 16th.
+- **Replaced bars are no longer live bars**, so that comparison cannot count them as differing again. What it can show:
+  - that the 16th has no differing minute left;
+  - that SOXS 10-15 19:59 still reads 608626 / 2305;
+  - Monday's own minutes, replaced the same way.
