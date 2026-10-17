@@ -1807,6 +1807,22 @@ source adds to.
 - [ ] #226 paper host: the deploy's first run (or the 20:15 ET slot) writes
       ≥ 12k rows with `as_of` = the last session; verification record under
       `docs/verification/`.
+      - First run (2026-10-17, `a1adda7`) did all of its reading: 13,209
+        symbols, a 20-session baseline to `as_of` 2026-10-16, and 12,831
+        details calls with none failing. It then failed at the write:
+        `relation "universe_facts" does not exist`. The host's cached image
+        build had reused a consolidator binary from before migration 0006:
+        `sqlx::migrate!` embeds the files at compile time and cargo did not
+        rebuild for a new one.
+      - [x] Fix: a build.rs in every `migrate!` caller (consolidator,
+        core-api, bank-sync, backfill, universe-facts) tracks its migrations
+        directory, and `scripts/check_migration_rebuilds.py` (CI) fails a
+        caller without one. Reproduced locally: a new migration file left the
+        consolidator `Fresh` before the build.rs and `Dirty` after it.
+        Diagnostics now prints every attempt of a CronJob run.
+      - The deploy of that fix rebuilds the consolidator (0006 applied at its
+        start) and CI's "Run universe-facts once where it never has" starts a
+        new first run.
 - [ ] #227 After-hours and regular-session windows, change vs today's close.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
