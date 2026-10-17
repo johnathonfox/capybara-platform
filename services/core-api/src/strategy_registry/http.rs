@@ -35,6 +35,11 @@ use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat, 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
     pub pool: sqlx::PgPool,
+    /// `BOT_FOLLOWED_EQUITIES` (DECISIONS 23, D5): whether a bot may trade a
+    /// followed equity here. Off, a version trading a stock outside the
+    /// registry is not activated: its bot could not open a position (#261
+    /// lifts the order path and arms this together).
+    pub bot_followed_equities: bool,
 }
 
 /// The registry surface, split by **which guard** each route needs — three
@@ -514,6 +519,9 @@ async fn promote(
                     .iter()
                     .filter_map(|v| serde_json::to_value(v).ok()),
             );
+            // D4: a run over too little stored history is not a pass, and
+            // the stored row must say why, beside its other reasons.
+            ours.extend(outcome.history_violation());
         }
         // NOT a pass, and previously indistinguishable in the stored row from a
         // clean one: both left `violations` untouched. The outcome is the
@@ -522,6 +530,12 @@ async fn promote(
         other => ours.extend(other.as_violation_value()),
     }
     record_authoritative_violations(&mut report, Some(ours));
+    // D4: every verdict records the history it was judged on (`null` when
+    // there were no bars at all), so a short one is visible on the row.
+    report["history_span"] = outcome
+        .span()
+        .map(backtest_gate::HistorySpan::to_json)
+        .unwrap_or(serde_json::Value::Null);
 
     // A submitted `Fail` still forces `Fail`. Verifying independently changes
     // what gets MEASURED and RECORDED, never the direction core-api can be
@@ -628,6 +642,29 @@ async fn activate(
         }
     }
 
+    // DECISIONS 23: a strategy on a stock outside the registry is authored
+    // and gated like any other, but its bot cannot trade it until followed
+    // equities are armed for bots here. Activating it now would start a bot
+    // that sits idle or is refused at its first order.
+    match unregistered_symbols(&st.pool, &id, version).await {
+        Ok(symbols) if !symbols.is_empty() && !st.bot_followed_equities => {
+            tracing::warn!(id, version, ?symbols, %actor, "activation refused: bots cannot trade followed equities here yet");
+            return err(
+                StatusCode::CONFLICT,
+                format!(
+                    "version {version} of {id} trades {}, which is outside the instrument registry; \
+                     bots cannot trade it on this deployment yet, so it was not activated",
+                    symbols.join(", ")
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "reading spec universe before activate");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    }
+
     match db::activate(&st.pool, &id, version, &actor).await {
         Ok(db::ActivationOutcome::Activated) => {
             tracing::info!(id, version, %actor, "strategy version activated");
@@ -655,6 +692,42 @@ async fn activate(
             tracing::error!(error = %e, id, version, "activate failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
+    }
+}
+
+/// The symbols this version's stored spec trades that are not registry
+/// instruments (followed equities, DECISIONS 23). Empty for a version that
+/// does not exist (`db::activate` gives the 404), an unparseable spec (the
+/// gate and `db::activate` report it), or a screen universe, which names no
+/// symbols to check.
+async fn unregistered_symbols(
+    pool: &sqlx::PgPool,
+    id: &str,
+    version: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    let spec: Option<serde_json::Value> =
+        sqlx::query_scalar("select spec from strategies where id = $1 and version = $2")
+            .bind(id)
+            .bind(version)
+            .fetch_optional(pool)
+            .await?;
+    Ok(spec.map(|s| outside_registry(&s)).unwrap_or_default())
+}
+
+/// [`unregistered_symbols`]' pure half, against the embedded registry.
+fn outside_registry(spec: &serde_json::Value) -> Vec<String> {
+    static REGISTRY: std::sync::OnceLock<contracts::registry::Registry> =
+        std::sync::OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
+        contracts::registry::Registry::load_default().expect("embedded instruments.yaml parses")
+    });
+    match contracts::spec::parse_any(&spec.to_string()).map(|s| s.universe().clone()) {
+        Ok(contracts::spec::Universe::Static(u)) => u
+            .symbols
+            .into_iter()
+            .filter(|s| registry.get(s).is_none())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1391,6 +1464,33 @@ mod tests {
         );
     }
 
+    /// DECISIONS 23: the activation hold names exactly the symbols outside
+    /// the registry; a registry spec, a screen universe or an unparseable
+    /// spec names none.
+    #[test]
+    fn the_activation_hold_names_only_symbols_outside_the_registry() {
+        let v1: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/schemas/examples/btc-reversion-v1.json"
+        ))
+        .unwrap();
+        let with = |asset_class: &str, symbols: serde_json::Value| {
+            let mut s = v1.clone();
+            s["universe"]["asset_class"] = json!(asset_class);
+            s["universe"]["symbols"] = symbols;
+            s
+        };
+        assert_eq!(
+            outside_registry(&with("us_equity", json!(["NVDA.US"]))),
+            vec!["NVDA.US".to_string()]
+        );
+        assert!(outside_registry(&with("us_equity", json!(["AAPL.US"]))).is_empty());
+        assert!(
+            outside_registry(&v1).is_empty(),
+            "the example trades BTC-USD.X"
+        );
+        assert!(outside_registry(&json!({"not": "a spec"})).is_empty());
+    }
+
     /// An outcome that is not a run — no bars, or the run itself failed — is
     /// also a reason a pass was refused, and it goes into the same array. It
     /// gets the same externally-tagged object shape rather than a bare string,
@@ -1400,6 +1500,7 @@ mod tests {
         let outcome = backtest_gate::BacktestOutcome::InsufficientBars {
             found: 0,
             required: 500,
+            span: None,
         };
         let value = outcome
             .as_violation_value()

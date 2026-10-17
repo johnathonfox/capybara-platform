@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use contracts::followed::held_by;
 use contracts::proto::orders::Status;
 use rust_decimal::Decimal;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 /// The advisory lock every write to the set holds (an arbitrary constant,
 /// unique among core-api's advisory locks).
@@ -91,21 +91,45 @@ pub async fn follow(
     cap: u32,
 ) -> Result<Follow, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    lock(&mut tx).await?;
+    let outcome = follow_locked(&mut tx, id, by, reason, cap).await?;
+    if outcome == Follow::New {
+        tx.commit().await?;
+    }
+    Ok(outcome)
+}
+
+/// Take the set's write lock for `conn`'s transaction. A caller that follows
+/// inside a transaction of its own (a brief, #258) takes it there, so its own
+/// writes and the follow are one decision against an unfollow.
+pub async fn lock(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// [`follow`]'s check and insert, on a transaction that already holds
+/// [`lock`]. Commits nothing: the caller decides.
+pub async fn follow_locked(
+    conn: &mut PgConnection,
+    id: &str,
+    by: &str,
+    reason: &str,
+    cap: u32,
+) -> Result<Follow, sqlx::Error> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM followed_equities WHERE instrument_id = $1)",
     )
     .bind(id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     if exists {
         return Ok(Follow::Existing);
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM followed_equities")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     if count >= i64::from(cap) {
         return Ok(Follow::CapReached(count));
@@ -116,9 +140,8 @@ pub async fn follow(
     .bind(id)
     .bind(by)
     .bind(reason)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(Follow::New)
 }
 
@@ -136,10 +159,7 @@ pub enum Unfollow {
 /// brief following the same id cannot land between them.
 pub async fn unfollow(pool: &PgPool, id: &str) -> Result<Unfollow, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(LOCK_KEY)
-        .execute(&mut *tx)
-        .await?;
+    lock(&mut tx).await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM followed_equities WHERE instrument_id = $1)",
     )

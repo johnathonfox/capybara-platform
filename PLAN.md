@@ -1930,6 +1930,17 @@ backtest on any stock; S5 and S6 make it tradable.
 - [ ] #258 S3: briefs on followed equities (wait for history, never fail at
       $0), the gate's one-year history rule, activation held for
       non-registry instruments.
+      - Code (PR stacked on #264): a brief takes `nvda` or `NVDA.US` and
+        follows the stock in the transaction that queues it, under the
+        followed set's lock (listing Tradable, unknown fails closed, the cap).
+        The claim skips a brief whose followed stock is not `loaded`, and the
+        list and detail say `waiting_for: history`.
+      - The gate refuses a pass on under `PROMOTION_MIN_HISTORY_DAYS` of
+        stored history (365 in base; 0 in code, whose 30-day window could
+        never hold a year), and every verdict records `history_span`.
+      - Activation of a version on a stock outside the registry is refused
+        until `BOT_FOLLOWED_EQUITIES` (#261) is armed.
+      - The paper-host check is S4's end-to-end brief.
 - [ ] #259 S4: the searchable picker. Paper host: a brief on a non-registry
       stock end to end.
 - [ ] #260 S5: feed-handlers stream the followed set at runtime. Paper host:

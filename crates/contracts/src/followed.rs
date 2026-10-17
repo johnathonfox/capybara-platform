@@ -104,6 +104,19 @@ pub fn check_follow(registry: &Registry, raw: &str) -> Result<String, Refusal> {
             ),
         ));
     }
+    // `.X` is this platform's spelling of a crypto instrument id
+    // (`BTC-USD.X`), and crypto is never followed. Without this, a dotted id
+    // like `DOGEUSD.X` reads as a share class (`BRK.B`) and would reach the
+    // broker as a stock.
+    if t.ends_with(".X") {
+        return Err(refuse(
+            refusal::NOT_AN_EQUITY,
+            format!(
+                "{} is a crypto instrument id; only stocks are followed.",
+                raw.trim()
+            ),
+        ));
+    }
     let symbol = equity_symbol_of_id(&t).unwrap_or(&t);
     if !is_equity_symbol(symbol) {
         return Err(refuse(
@@ -244,6 +257,21 @@ mod tests {
             check_follow(&r, "BTCUSD").unwrap_err().code,
             refusal::NOT_AN_EQUITY
         );
+    }
+
+    /// A crypto instrument id outside the registry is not a stock, even one
+    /// whose spelling would pass for a share class (`DOGEUSD.X` like `BRK.B`).
+    #[test]
+    fn a_crypto_instrument_id_is_not_an_equity() {
+        let r = reg();
+        for raw in ["DOGEUSD.X", "nope.x", "SOL-USD.X"] {
+            assert_eq!(
+                check_follow(&r, raw).unwrap_err().code,
+                refusal::NOT_AN_EQUITY,
+                "{raw:?}"
+            );
+        }
+        assert_eq!(check_follow(&r, "BRK.B").unwrap(), "BRK.B.US");
     }
 
     #[test]

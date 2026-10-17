@@ -368,6 +368,10 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let strategy_registry_router =
         core_api::strategy_registry::router(core_api::strategy_registry::StrategyRegistryState {
             pool: pool.clone(),
+            // DECISIONS 23, D5: off until #261 arms bots on followed equities;
+            // until then a version on a stock outside the registry is not
+            // activated.
+            bot_followed_equities: common::config::env_parse("BOT_FOLLOWED_EQUITIES", false),
         });
 
     // Trade ideas (DECISIONS 21): `/ideas` routes plus the expiry/lease sweep.
@@ -410,25 +414,26 @@ async fn build_routes(d: BuildRoutes) -> Router {
             requeue_for: chrono::Duration::hours(briefs_cfg.queued_max_age_hours.max(1)),
         },
     ));
+    // Followed equities and the universe search (DECISIONS 23, #256). The
+    // search reads `universe_facts` from its own lazy marketdata pool, as the
+    // feed report does; a follow reads the broker's listing through the same
+    // lookup briefs use, and fails closed when there is none. A brief on a
+    // stock outside the registry follows it under the same cap (#258).
+    let followed_cfg = Arc::new(core_api::followed::FollowedConfig::from_env());
+    tracing::info!(cap = followed_cfg.cap, "followed equities ENABLED");
     let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
         pool: pool.clone(),
         cfg: briefs_cfg,
         registry: brief_registry.clone(),
         assets: asset_lookup.clone(),
+        followed: followed_cfg.clone(),
     });
-
-    // Followed equities and the universe search (DECISIONS 23, #256). The
-    // search reads `universe_facts` from its own lazy marketdata pool, as the
-    // feed report does; a follow reads the broker's listing through the same
-    // lookup briefs use, and fails closed when there is none.
-    let followed_cfg = core_api::followed::FollowedConfig::from_env();
-    tracing::info!(cap = followed_cfg.cap, "followed equities ENABLED");
     let followed_router = core_api::followed::router(core_api::followed::FollowedState {
         pool: pool.clone(),
         marketdata: core_api::marketdata_feeds::MarketdataFeedsState::lazy_pool(),
         registry: brief_registry,
         assets: asset_lookup,
-        cfg: Arc::new(followed_cfg),
+        cfg: followed_cfg,
     });
 
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.

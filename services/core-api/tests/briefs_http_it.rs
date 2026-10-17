@@ -36,6 +36,8 @@ async fn reset(pool: &sqlx::PgPool) {
         format!("DELETE FROM strategy_promotions WHERE id IN ({owned})"),
         format!("DELETE FROM strategies WHERE id IN ({owned})"),
         "DELETE FROM strategy_briefs".to_string(),
+        // Briefs on stocks outside the registry follow them (DECISIONS 23).
+        "DELETE FROM followed_equities".to_string(),
     ] {
         sqlx::query(&q).execute(pool).await.unwrap();
     }
@@ -52,16 +54,62 @@ fn cfg() -> BriefsConfig {
 }
 
 fn app(pool: &sqlx::PgPool, c: BriefsConfig) -> axum::Router {
+    app_capped(pool, c, 20)
+}
+
+/// [`app`] with the followed set capped at `cap` (DECISIONS 23).
+fn app_capped(pool: &sqlx::PgPool, c: BriefsConfig, cap: u32) -> axum::Router {
     router(BriefsState {
         pool: pool.clone(),
         cfg: Arc::new(c),
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
         // The broker's answers today: SOXL is not shortable, AAPL is (SB-2).
+        // NVDA and AMD are stocks outside the registry a brief may follow;
+        // DEAD is listed but not tradable, GONE is not listed, and anything
+        // else is a listing the broker could not answer for.
         assets: AssetLookup::Fixed(Arc::new(std::collections::HashMap::from([
             ("SOXL".to_string(), tradable(false)),
             ("AAPL".to_string(), tradable(true)),
+            ("NVDA".to_string(), tradable(true)),
+            ("AMD".to_string(), tradable(true)),
+            (
+                "DEAD".to_string(),
+                AssetFacts {
+                    listing: Listing::NotTradable("inactive"),
+                    shortable: None,
+                },
+            ),
+            ("GONE".to_string(), AssetFacts::NOT_LISTED),
         ]))),
+        followed: Arc::new(core_api::followed::FollowedConfig { cap }),
     })
+}
+
+/// The followed row for `id`: (reason, followed_by, history_state).
+async fn followed(pool: &sqlx::PgPool, id: &str) -> Option<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT reason, followed_by, history_state FROM followed_equities WHERE instrument_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn set_history(pool: &sqlx::PgPool, id: &str, state: &str) {
+    sqlx::query("UPDATE followed_equities SET history_state = $2 WHERE instrument_id = $1")
+        .bind(id)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn brief_count(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM strategy_briefs")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 fn tradable(shortable: bool) -> AssetFacts {
@@ -1165,4 +1213,127 @@ async fn the_list_carries_figures_and_only_the_detail_carries_turns() {
         get(&app, &id).await["runs"][0]["transcript"],
         json!([{"label": "architect"}])
     );
+}
+
+/// DECISIONS 23: a brief on a stock outside the registry follows it, and
+/// waits unclaimed until its history is loaded, while a registry brief
+/// queued after it is claimed meanwhile.
+#[tokio::test]
+#[ignore]
+async fn a_brief_on_a_stock_outside_the_registry_follows_it_and_waits_for_its_history() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let (nvda, _) = queued(&app, "nvda", "follow").await;
+    assert_eq!(get(&app, &nvda).await["brief"]["instrument_id"], "NVDA.US");
+    assert_eq!(
+        followed(&pool, "NVDA.US").await,
+        Some(("brief".into(), "it".into(), "none".into()))
+    );
+    assert_eq!(get(&app, &nvda).await["brief"]["waiting_for"], "history");
+    let (s, v) = call(&app, "GET", "/briefs", None, VIEWER).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["briefs"][0]["waiting_for"], "history", "{v}");
+
+    // Nothing to claim while its history is missing or loading.
+    for state in ["none", "loading"] {
+        set_history(&pool, "NVDA.US", state).await;
+        assert_eq!(claim(&app, "1").await.0, StatusCode::NO_CONTENT, "{state}");
+    }
+    // A registry brief queued after it is not held back.
+    let (aapl, _) = queued(&app, "AAPL.US", "follow-registry").await;
+    assert_eq!(get(&app, &aapl).await["brief"]["waiting_for"], Value::Null);
+    assert_eq!(claimed(&app).await.0, aapl);
+
+    set_history(&pool, "NVDA.US", "loaded").await;
+    assert_eq!(get(&app, &nvda).await["brief"]["waiting_for"], Value::Null);
+    assert_eq!(claimed(&app).await.0, nvda);
+}
+
+/// A stock the broker does not list as tradable, or whose listing could not
+/// be read, is not followed, and no brief is queued for it.
+#[tokio::test]
+#[ignore]
+async fn a_brief_whose_stock_cannot_be_followed_queues_nothing() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    for (symbol, status, code) in [
+        ("DEAD", StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
+        ("GONE", StatusCode::UNPROCESSABLE_ENTITY, "not_listed"),
+        ("UNKN", StatusCode::SERVICE_UNAVAILABLE, "listing_unknown"),
+    ] {
+        let (s, v) = create(
+            &app,
+            json!({"instrument_id": symbol, "objective": objective(symbol)}),
+        )
+        .await;
+        assert_eq!(
+            (s, v["error"].as_str()),
+            (status, Some(code)),
+            "{symbol} {v}"
+        );
+        assert_eq!(
+            followed(&pool, &format!("{symbol}.US")).await,
+            None,
+            "{symbol}"
+        );
+    }
+    // Crypto outside the registry is never followed.
+    let (s, v) = create(
+        &app,
+        json!({"instrument_id": "DOGE-USD.X", "objective": objective("doge")}),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("unknown_instrument"))
+    );
+    assert_eq!(brief_count(&pool).await, 0);
+}
+
+/// A full followed set refuses a brief that would follow one more stock, and
+/// leaves nothing behind; a brief on a stock already followed still queues.
+#[tokio::test]
+#[ignore]
+async fn a_full_followed_set_refuses_a_brief_on_one_more_stock() {
+    let pool = pool().await;
+    let app = app_capped(&pool, cfg(), 1);
+    queued(&app, "NVDA", "cap-first").await;
+    let (s, v) = create(
+        &app,
+        json!({"instrument_id": "AMD", "objective": objective("cap-amd")}),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (StatusCode::CONFLICT, Some("cap_reached")),
+        "{v}"
+    );
+    assert_eq!(followed(&pool, "AMD.US").await, None);
+    assert_eq!(brief_count(&pool).await, 1);
+    // Already followed: no new follow, so the cap does not apply.
+    queued(&app, "NVDA.US", "cap-again").await;
+    assert_eq!(brief_count(&pool).await, 2);
+}
+
+/// An equity already followed is not asked about again: the listing check
+/// is the follow's, not every brief's.
+#[tokio::test]
+#[ignore]
+async fn a_followed_stock_is_briefed_without_asking_the_broker_again() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    sqlx::query(
+        "INSERT INTO followed_equities (instrument_id, followed_by, reason, history_state) \
+         VALUES ('UNKN.US', 'admin', 'operator', 'loaded')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (id, _) = queued(&app, "UNKN", "followed-already").await;
+    assert_eq!(
+        followed(&pool, "UNKN.US").await,
+        Some(("operator".into(), "admin".into(), "loaded".into()))
+    );
+    assert_eq!(get(&app, &id).await["brief"]["waiting_for"], Value::Null);
+    assert_eq!(claimed(&app).await.0, id);
 }

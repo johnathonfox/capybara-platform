@@ -148,7 +148,10 @@ async fn get(app: &axum::Router, uri: &str) -> axum::response::Response {
 #[ignore]
 async fn promoting_a_nonexistent_strategy_version_is_404_not_500() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let resp = post_json(
         &app,
@@ -166,7 +169,10 @@ async fn promoting_a_nonexistent_strategy_version_is_404_not_500() {
 #[ignore]
 async fn promoting_a_known_id_at_an_unregistered_version_is_404_not_500() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
     let spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
@@ -192,7 +198,10 @@ async fn promoting_a_known_id_at_an_unregistered_version_is_404_not_500() {
 #[ignore]
 async fn register_bad_spec_is_422_not_500() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let resp = post_json(&app, "/strategies", serde_json::json!({"nonsense": true})).await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -205,7 +214,10 @@ async fn register_bad_spec_is_422_not_500() {
 #[ignore]
 async fn register_refuses_an_id_that_is_a_route_under_strategies() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
     let rows = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM strategies WHERE id = 'drift'")
             .fetch_one(&pool)
@@ -234,7 +246,10 @@ async fn register_refuses_an_id_that_is_a_route_under_strategies() {
 #[ignore]
 async fn register_then_list_then_get_then_promote_full_flow() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
     let spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
@@ -314,7 +329,10 @@ async fn register_then_list_then_get_then_promote_full_flow() {
 #[ignore]
 async fn get_promotions_returns_empty_array_for_a_strategy_with_no_promotion_attempts() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("it-http-promotions-empty");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -341,7 +359,10 @@ async fn get_promotions_returns_empty_array_for_a_strategy_with_no_promotion_att
 #[ignore]
 async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("it-http-promotions-full");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -441,7 +462,10 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
 #[ignore]
 async fn get_promotions_for_an_unknown_id_is_an_empty_array_not_404() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let resp = get(
         &app,
@@ -472,7 +496,10 @@ async fn get_promotions_for_an_unknown_id_is_an_empty_array_not_404() {
 #[ignore]
 async fn a_non_admin_human_session_cannot_register_a_strategy() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     // A genuinely valid spec, so the 403 cannot be mistaken for a 422: this
     // request would have been CREATED had the caller been a writer.
@@ -493,7 +520,10 @@ async fn a_non_admin_human_session_cannot_register_a_strategy() {
 #[ignore]
 async fn a_non_admin_human_session_cannot_forge_a_promotion_verdict() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let resp = post_json_as(
         &app,
@@ -521,7 +551,10 @@ async fn a_non_admin_human_session_cannot_forge_a_promotion_verdict() {
 #[ignore]
 async fn a_service_token_cannot_forge_a_promotion_verdict_either() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
     let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
@@ -581,7 +614,10 @@ async fn a_service_token_cannot_forge_a_promotion_verdict_either() {
 #[ignore]
 async fn the_service_token_may_register_but_may_not_activate() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("rbl5-guard");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -647,7 +683,10 @@ async fn the_service_token_may_register_but_may_not_activate() {
 #[ignore]
 async fn an_admin_cannot_activate_a_version_that_is_not_approved() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("rbl5-approval");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -758,7 +797,10 @@ async fn an_admin_cannot_activate_a_version_that_is_not_approved() {
 #[ignore]
 async fn the_active_pointer_read_is_open_and_answers_null_for_an_unknown_id() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     let resp = get(&app, "/strategies/definitely-unknown-strategy-id/active").await;
     assert_eq!(
@@ -786,7 +828,10 @@ async fn the_active_pointer_read_is_open_and_answers_null_for_an_unknown_id() {
 #[ignore]
 async fn the_read_routes_are_not_gated_by_the_write_guard() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
 
     for uri in [
         "/strategies?status=approved",
@@ -826,7 +871,10 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
 #[ignore]
 async fn an_extended_sessions_spec_can_be_activated() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("f3-extended");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -878,7 +926,10 @@ async fn an_extended_sessions_spec_can_be_activated() {
 #[ignore]
 async fn a_regular_sessions_equity_spec_still_activates() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("f3-regular");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
@@ -912,6 +963,65 @@ async fn a_regular_sessions_equity_spec_still_activates() {
     );
 }
 
+/// DECISIONS 23: a version trading a stock outside the registry is authored
+/// and approved like any other, but it is not activated while bots cannot
+/// trade followed equities here (`BOT_FOLLOWED_EQUITIES` off); with it on, it
+/// activates. Approved by direct SQL, as above: the rule under test is the
+/// activation hold, not the gate.
+#[tokio::test]
+#[ignore]
+async fn a_followed_equity_spec_activates_only_where_bots_may_trade_it() {
+    let pool = pool_no_truncate().await;
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    for armed in [false, true] {
+        let app = router(StrategyRegistryState {
+            pool: pool.clone(),
+            bot_followed_equities: armed,
+        });
+        let id = unique_id("followed-activate");
+        let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+        spec["id"] = serde_json::json!(id);
+        spec["universe"]["asset_class"] = serde_json::json!("us_equity");
+        spec["universe"]["symbols"] = serde_json::json!(["NVDA.US"]);
+        assert_eq!(
+            post_json(&app, "/strategies", spec).await.status(),
+            StatusCode::CREATED,
+            "authoring on a followed equity is allowed"
+        );
+        sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = 1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resp = post_json_as(
+            &app,
+            &format!("/strategies/{id}/versions/1/activate"),
+            serde_json::json!({}),
+            Some("admin"),
+        )
+        .await;
+        let status = resp.status();
+        let body = json_body(resp).await;
+        let active = json_body(get(&app, &format!("/strategies/{id}/active")).await).await;
+        if armed {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(active["version"], 1);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let msg = body["error"].as_str().unwrap();
+            assert!(
+                msg.contains("NVDA.US") && msg.contains("bots cannot trade"),
+                "{msg}"
+            );
+            assert_eq!(
+                active["version"],
+                serde_json::Value::Null,
+                "nothing was activated"
+            );
+        }
+    }
+}
+
 // --- #86: kill-switch state over HTTP ---
 
 async fn json_body(resp: axum::response::Response) -> serde_json::Value {
@@ -927,7 +1037,10 @@ async fn json_body(resp: axum::response::Response) -> serde_json::Value {
 #[ignore]
 async fn the_service_principal_persists_and_reads_back_kill_switch_state() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
     let id = format!(
         "risk-http-{}",
         std::time::SystemTime::now()
@@ -968,7 +1081,10 @@ async fn the_service_principal_persists_and_reads_back_kill_switch_state() {
 #[ignore]
 async fn kill_switch_state_writes_refuse_anonymous_callers_and_float_money() {
     let pool = pool().await;
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState {
+        pool,
+        bot_followed_equities: false,
+    });
     let uri = "/strategies/risk-guard/versions/1/risk-state/peak";
 
     let anon = post_json_as(&app, uri, serde_json::json!({ "peak_equity": "1" }), None).await;
@@ -990,7 +1106,10 @@ async fn kill_switch_state_writes_refuse_anonymous_callers_and_float_money() {
 #[ignore]
 async fn promoting_the_active_version_is_refused_and_changes_nothing() {
     let pool = pool_no_truncate().await;
-    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
 
     let id = unique_id("i97-active");
     let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");

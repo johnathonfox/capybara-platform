@@ -39,8 +39,11 @@ pub struct BriefsState {
     pub cfg: Arc<BriefsConfig>,
     pub registry: Arc<contracts::registry::Registry>,
     /// The broker's asset facts: the shortable flag, for a brief that asks
-    /// for shorts (SB-2).
+    /// for shorts (SB-2), and the listing of a stock a brief follows
+    /// (DECISIONS 23).
     pub assets: crate::risk::asset::AssetLookup,
+    /// The followed set's cap, for a brief on a stock outside the registry.
+    pub followed: Arc<crate::followed::config::FollowedConfig>,
 }
 
 pub fn router(st: BriefsState) -> Router {
@@ -107,8 +110,16 @@ fn not_found() -> Response {
 
 // ---------- views ----------
 
-fn view(b: &BriefRow, runs: &[RunRow], latest: Option<RegistryVerdictView>, max: i16) -> BriefView {
+fn view(
+    b: &BriefRow,
+    runs: &[RunRow],
+    latest: Option<RegistryVerdictView>,
+    max: i16,
+    history: Option<&str>,
+) -> BriefView {
     let now = Utc::now();
+    let status = b.effective_status(now).to_string();
+    let waiting_for = waiting_for(&status, history);
     BriefView {
         id: b.id.clone(),
         instrument_id: b.instrument_id.clone(),
@@ -117,7 +128,7 @@ fn view(b: &BriefRow, runs: &[RunRow], latest: Option<RegistryVerdictView>, max:
         long_only_reason: b.long_only_reason.clone(),
         strategy_id: b.strategy_id.clone(),
         strategy_id_source: b.strategy_id_source.clone(),
-        status: b.effective_status(now).to_string(),
+        status,
         status_reason: b.status_reason.clone(),
         attempts: i32::from(b.attempts),
         max_attempts: i32::from(max),
@@ -130,7 +141,26 @@ fn view(b: &BriefRow, runs: &[RunRow], latest: Option<RegistryVerdictView>, max:
         latest_brief_check: runs.iter().find_map(|r| r.brief_check.clone()),
         latest_error_class: runs.first().and_then(|r| r.error_class.clone()),
         cost_estimated: runs.iter().any(|r| r.cost_estimated),
+        waiting_for,
     }
+}
+
+/// What holds a queued brief back from the worker: its followed equity's
+/// history, until the loader has stored it (`history` is the equity's
+/// `history_state`; `None` for a registry instrument). The claim applies the
+/// same rule (`db::claim`), so this never says "waiting" for a brief the
+/// worker could take.
+fn waiting_for(status: &str, history: Option<&str>) -> Option<String> {
+    let loading = history.is_some_and(|h| h != contracts::followed::history_state::LOADED);
+    (status == "queued" && loading).then(|| contracts::brief_ops::waiting_for::HISTORY.to_string())
+}
+
+/// The followed equity's history state for `b`, or `None` for a registry
+/// instrument.
+async fn history_of(pool: &sqlx::PgPool, b: &BriefRow) -> Result<Option<String>, sqlx::Error> {
+    Ok(crate::followed::db::get(pool, &b.instrument_id)
+        .await?
+        .map(|f| f.history_state))
 }
 
 fn models(v: Option<&serde_json::Value>) -> Vec<String> {
@@ -182,7 +212,14 @@ async fn latest_verdict(
 async fn fresh_view(st: &BriefsState, b: &BriefRow) -> Result<BriefView, sqlx::Error> {
     let runs = db::runs_of(&st.pool, &b.id, false).await?;
     let latest = latest_verdict(&st.pool, &runs).await?;
-    Ok(view(b, &runs, latest, st.cfg.max_attempts))
+    let history = history_of(&st.pool, b).await?;
+    Ok(view(
+        b,
+        &runs,
+        latest,
+        st.cfg.max_attempts,
+        history.as_deref(),
+    ))
 }
 
 fn retry(cfg: &BriefsConfig) -> db::Retry {
@@ -223,6 +260,31 @@ async fn create(
         }
         (checked.long_only, checked.long_only_reason) = (long_only, reason);
     }
+    // DECISIONS 23: a stock outside the registry is followed with the brief.
+    // Its listing is read before anything is written, outside every lock (a
+    // broker call); an equity already followed is not asked about again.
+    let follow = if checked.in_registry {
+        None
+    } else {
+        match crate::followed::db::get(&st.pool, &checked.instrument_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let symbol = contracts::registry::equity_symbol_of_id(&checked.instrument_id)
+                    .unwrap_or(&checked.instrument_id);
+                if let Err(r) =
+                    crate::followed::rules::listing_allows(symbol, st.assets.facts(symbol).await)
+                {
+                    tracing::info!(instrument = %checked.instrument_id, code = r.code, by = %user.username, "brief refused: its equity cannot be followed");
+                    return err(r.status, r.code, r.message);
+                }
+            }
+            Err(e) => return internal(e, "followed lookup"),
+        }
+        Some(db::BriefFollow {
+            by: &user.username,
+            cap: st.followed.cap,
+        })
+    };
     let (strategy_id, source) = match &checked.strategy_id {
         Some(s) => (s.clone(), "operator"),
         None => (
@@ -243,6 +305,7 @@ async fn create(
         source,
         &user.username,
         &lim,
+        follow,
     )
     .await;
     let ok = |code: StatusCode, id: String, existing: bool, long_only: bool, reason: &str| {
@@ -307,6 +370,14 @@ async fn create(
             format!(
                 "{n} briefs are queued or being authored; the limit is {}.",
                 st.cfg.max_open
+            ),
+        ),
+        Ok(Created::FollowCapReached(n)) => err(
+            StatusCode::CONFLICT,
+            contracts::followed::refusal::CAP_REACHED,
+            format!(
+                "{} is not followed yet, and {n} equities are followed: the cap is {}. Unfollow one first.",
+                checked.instrument_id, st.followed.cap
             ),
         ),
         Err(e) => internal(e, "create brief"),
@@ -646,6 +717,11 @@ async fn list(State(st): State<BriefsState>, Query(q): Query<ListQ>) -> Response
         Ok(r) => r,
         Err(e) => return internal(e, "list briefs"),
     };
+    // One read of the (capped) followed set for the whole page.
+    let histories = match crate::followed::db::states(&st.pool).await {
+        Ok(h) => h,
+        Err(e) => return internal(e, "followed states"),
+    };
     let mut briefs = Vec::with_capacity(rows.len());
     for b in rows {
         let runs = match db::runs_of(&st.pool, &b.id, false).await {
@@ -656,7 +732,8 @@ async fn list(State(st): State<BriefsState>, Query(q): Query<ListQ>) -> Response
             Ok(v) => v,
             Err(e) => return internal(e, "brief verdict"),
         };
-        briefs.push(view(&b, &runs, latest, st.cfg.max_attempts));
+        let history = histories.get(&b.instrument_id).map(String::as_str);
+        briefs.push(view(&b, &runs, latest, st.cfg.max_attempts, history));
     }
     Json(BriefList { briefs }).into_response()
 }
@@ -686,8 +763,12 @@ async fn get_one(State(st): State<BriefsState>, Path(id): Path<String>) -> Respo
         views.push(run_view(r, verdict, true));
     }
     let latest = views.iter().find_map(|r| r.verdict.clone());
+    let history = match history_of(&st.pool, &b).await {
+        Ok(h) => h,
+        Err(e) => return internal(e, "followed lookup"),
+    };
     Json(BriefDetail {
-        brief: view(&b, &runs, latest, st.cfg.max_attempts),
+        brief: view(&b, &runs, latest, st.cfg.max_attempts, history.as_deref()),
         runs: views,
     })
     .into_response()
