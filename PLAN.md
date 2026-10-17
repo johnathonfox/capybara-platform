@@ -1939,6 +1939,20 @@ backtest on any stock; S5 and S6 make it tradable.
       - The paper-host check is S4's end-to-end brief.
 - [ ] #259 S4: the searchable picker. Paper host: a brief on a non-registry
       stock end to end.
+      - Code (PR stacked on #265): the brief form's dropdown is a search box
+        over `GET /universe/search`, settled 200 ms after typing. Each hit
+        says what a brief on it will do (in the registry; followed, history
+        loaded or loading; not followed, so the brief follows it and loads
+        its history first). Text submitted without a pick resolves by the
+        ticket's rule, and the line under the box names the instrument, or
+        warns when no listed stock matches it. "No match" and "search
+        unavailable" read differently. A queued brief waiting on its stock's
+        history shows a WAITING FOR HISTORY chip.
+      - Checked locally in headless Chromium on a cold load of `/factory`
+        (2026-10-17, local core-api and Postgres, seeded stock list): hits
+        and labels, keyboard pick, typed fallback, ambiguity, no match,
+        the outage message and the chip. No broker here, so no brief was
+        submitted; the paper-host run waits for a deploy.
 - [ ] #260 S5: feed-handlers stream the followed set at runtime. Paper host:
       live bars for a followed equity; reconnect measured at the cap.
 - [ ] #261 S6: bots open followed equities (`BOT_FOLLOWED_EQUITIES`, gap
