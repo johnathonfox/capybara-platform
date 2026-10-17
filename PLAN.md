@@ -1770,7 +1770,10 @@ source adds to.
       them. The web-ui board shows the count beside "Unrankable".
 - [ ] #225 paper host: one pre-market pass (Monday 2026-10-19 from 04:00
       ET) logs about 850 left out, `scanned` falls by about that, and no
-      warrant, unit or right is in the top 50.
+      warrant, unit or right is in the top 50. The scanner was not armed on
+      the paper host when #225 deployed (`SCANNER_ENABLED` was set only in
+      `local`). It is armed there from 2026-10-17 (operator: "arm the scanner
+      and workers on the dev box"), together with the strategy factory.
 - [x] #226 probe (paper-run `massive-reference`, 2026-10-17): the Massive
       plan serves the ticker list (13,255 active stocks, 14 pages in 13 s),
       ticker details (~0.19 s, with cap, shares and SIC) and the #228

@@ -38,8 +38,9 @@ day.
   `BRIEF_LLM_PRICE_*` prices.
 - The worker reads its own scoped LLM settings (`BRIEF_LLM_PROVIDER`,
   `BRIEF_LLM_LIVE_ENABLED`, `BRIEF_LLM_PRICE_*`, `BRIEF_LLM_TOKEN_FLOOR_*`).
-  The scheduled factory in the same agent-runner keeps the shared `LLM_*`
-  keys and stays on mock; the idea committee keeps `IDEA_LLM_*`.
+  The scheduled factory in the same agent-runner reads the shared `LLM_*`
+  keys, live on Anthropic on the paper host since 2026-10-17 (one uncapped
+  daily cycle, about $0.30); the idea committee keeps `IDEA_LLM_*`.
 - Its models are scoped the same way (BACKLOG `SB-3`):
   `BRIEF_ANTHROPIC_MODEL_FRONTIER` / `_CHEAP` before the shared
   `ANTHROPIC_MODEL_*`, which the committee also reads. Change

@@ -88,8 +88,9 @@ configMapGenerator:
       #   committee (agent-runner): analyses each ready idea on Anthropic,
       #     capped at IDEA_RUN_CAP_USD per run and IDEA_DAILY_COST_CAP_USD per
       #     day (enforced by core-api at claim time).
-      # The committee reads IDEA_LLM_* (scoped), NOT the shared LLM_* keys, so
-      # the strategy factory in the same agent-runner stays on mock here.
+      # The committee reads IDEA_LLM_* (scoped) first and falls back to the
+      # shared LLM_* keys, which the strategy factory below uses. Every IDEA_
+      # key it relies on is set here, so the factory's settings do not reach it.
       # Prices are $ per 1k tokens: claude-opus-5-5 $4/$20 per MTok;
       # claude-haiku-5-5 $0.10/$0.50 per MTok for prompts of 100K tokens or
       # fewer ($0.50/$2.50 above, which no committee prompt approaches: news
@@ -128,6 +129,9 @@ configMapGenerator:
       # before the 500-700-token answers the committee asks for; thinking
       # counts toward max_tokens. Worst case ~$0.001 a call at these prices.
       - IDEA_LLM_TOKEN_FLOOR_CHEAP=2048
+      # Pinned at the code default it ran on before the factory was armed
+      # here: unset, it would inherit the factory's LLM_TOKEN_FLOOR_FRONTIER.
+      - IDEA_LLM_TOKEN_FLOOR_FRONTIER=1024
       # STRATEGY BRIEFS RUN HERE (DECISIONS 22, operator decision 2026-10-09:
       # "Yes, with caps"). An admin writes a brief on /factory; the brief
       # worker authors a spec on Anthropic and registers it, and core-api's
@@ -135,8 +139,9 @@ configMapGenerator:
       # a version on its page. Spend: up to BRIEF_RUN_CAP_USD a run, and
       # core-api refuses a claim once the day's spend plus every in-flight
       # run's cap would pass BRIEF_DAILY_COST_CAP_USD. With the idea
-      # committee's $5, this host's LLM ceiling is $11 a New York day.
-      # BRIEF_LLM_* is its own scope: the scheduled factory stays on mock.
+      # committee's $5, the two capped workers spend at most $11 a New York
+      # day. BRIEF_LLM_* is its own scope; the scheduled factory below uses
+      # the shared LLM_* keys and has no cap of its own.
       # Same prices as the committee (same models). Opus 5.5 always thinks,
       # and the architect asks for ~2K tokens of spec: the frontier floor
       # leaves room for both. To stop: BRIEF_WORKER_ENABLED=false.
@@ -153,13 +158,58 @@ configMapGenerator:
       - BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
       - BRIEF_LLM_TOKEN_FLOOR_CHEAP=2048
       - BRIEF_LLM_TOKEN_FLOOR_FRONTIER=8192
-      # Read by the Anthropic provider wherever it is used. Harmless to the
-      # factory here, which stays on mock (shared LLM_PROVIDER unset). A worker
+      # Read by the Anthropic provider wherever it is used: the factory below
+      # runs on these two. A worker
       # can run its own models with BRIEF_ANTHROPIC_MODEL_* or
       # IDEA_ANTHROPIC_MODEL_* (BACKLOG SB-3); with neither set, as here, both
       # use these two. Its BRIEF_/IDEA_LLM_PRICE_* must then match its models.
       - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
       - ANTHROPIC_MODEL_CHEAP=claude-haiku-5-5
+      # THE SCANNER AND THE STRATEGY FACTORY RUN HERE TOO (operator decision
+      # 2026-10-17: "arm the scanner and workers on the dev box, until we set
+      # up live we can just turn these things on"). This is the paper host;
+      # `livebox` stays disarmed until live is set up.
+      #
+      # Scanner (epic #224): from 04:00 to 09:30 ET on session days it ranks
+      # the pre-market movers of the whole US equity universe and publishes
+      # the board to Redis (`scan:premarket:latest`) for the Scanner screen.
+      # It cannot trade: its symbols are vendor tickers, and the order path
+      # refuses anything outside the registry. Cost: about 7 Alpaca snapshot
+      # calls a pass (12.4k symbols, 2,000 a call), one pass a minute, about
+      # 2,300 read-only data calls a day, plus one asset-list read. On SIP,
+      # where the board ranks the whole tape (on IEX it would rank ~0.65% of
+      # pre-market volume). Same settings as `local`.
+      - SCANNER_ENABLED=true
+      - SCANNER_DATA_FEED=sip
+      - SCANNER_INTERVAL_SECS=60
+      - SCANNER_TOP_N=300
+      # Strategy factory (agent-runner's scheduler): one cycle a day over
+      # services/agent-runner/factory_schedule.yaml, six briefs through the
+      # same pipeline the brief worker uses. With AGENT_SUBMIT_ENABLED (set
+      # above) each run registers its strategy and the gate's verdict.
+      # Nothing trades until an admin activates a version.
+      #
+      # Cost: NOT capped in code, unlike the two workers above. A live brief
+      # run on these models cost $0.05 (docs/verification/
+      # 2026-10-09-s17-first-live-brief.md), so a cycle is about $0.30. The
+      # first cycle fires as agent-runner starts, so every deploy that rolls
+      # agent-runner also runs one. The crypto briefs (BTC, ETH) stop at
+      # `insufficient_history` for $0 if their bars are missing, as the
+      # crypto trade stream is off here.
+      #
+      # Token floors as for briefs: the architect on Opus 5.5 thinks, then
+      # writes ~2K tokens of spec. Prices match the models above. To stop:
+      # FACTORY_SCHEDULE_ENABLED=false (and LLM_LIVE_ENABLED=false for mock).
+      - FACTORY_SCHEDULE_ENABLED=true
+      - FACTORY_SCHEDULE_INTERVAL_SECS=86400
+      - LLM_PROVIDER=anthropic
+      - LLM_LIVE_ENABLED=true
+      - LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      - LLM_TOKEN_FLOOR_FRONTIER=8192
+      - LLM_TOKEN_FLOOR_CHEAP=2048
       # The UI is served over plain http on the LAN, where browsers send no
       # Sec-Fetch-Site header (only secure contexts get one). web-ui's
       # same-origin guard then falls back to an exact Origin match against
