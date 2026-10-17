@@ -272,6 +272,21 @@ pub fn vol_multiple_cell(v: &Option<String>) -> String {
     format!("{body}×")
 }
 
+/// The Vol / ADV20 header's tooltip. Says what the ratio is and is not, and
+/// how old its base is, so a stale or missing ADV20 reads as such.
+pub fn adv20_title(facts_as_of: Option<&str>) -> String {
+    let base = match facts_as_of {
+        Some(d) => format!("the 20-session average daily volume to {d}"),
+        None => "the 20-session average daily volume, which this board has none of \
+                 (the nightly universe facts were not read)"
+            .to_string(),
+    };
+    format!(
+        "Volume in this window so far as a multiple of {base}. \
+         Not relative volume: it compares part of a day against a whole one."
+    )
+}
+
 /// A move cell's classes: coloured by sign and bold when it is the column
 /// the board ranks by, plain otherwise.
 fn move_class(v: Option<&str>, ranked: bool) -> &'static str {
@@ -483,6 +498,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
         .collect();
     let generated = utc_hms(doc.generated_at_ns);
     let after_hours = window == ScanWindow::AfterHours;
+    let adv20_title = adv20_title(doc.facts_as_of.as_deref());
     let vol_header = match window {
         ScanWindow::PreMarket => "Pre-market vol",
         ScanWindow::Regular => "Session vol",
@@ -537,6 +553,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             }
                             th { class: "px-4 py-2", "{vol_header}" }
                             th { class: "px-4 py-2", "Vol / prev day" }
+                            th { class: "px-4 py-2", title: "{adv20_title}", "Vol / ADV20" }
                             th { class: "px-4 py-2", "Spread %" }
                         }
                     }
@@ -545,6 +562,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             {
                                 let vol = vol_cell(row.window_vol);
                                 let frac = vol_multiple_cell(&row.vol_frac_prev_day);
+                                let x_adv20 = vol_multiple_cell(&row.vol_x_adv20);
                                 let spread = cell(&row.spread_pct);
                                 let close = cell(&row.session_close);
                                 let chg = cell(&row.chg_vs_close_pct);
@@ -563,6 +581,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                         }
                                         td { class: "px-4 py-2 font-mono", "{vol}" }
                                         td { class: "px-4 py-2 font-mono", "{frac}" }
+                                        td { class: "px-4 py-2 font-mono", "{x_adv20}" }
                                         td { class: "px-4 py-2 font-mono", "{spread}" }
                                     }
                                 }
@@ -667,6 +686,8 @@ mod tests {
             chg_vs_close_pct: None,
             window_vol: vol,
             vol_frac_prev_day: None,
+            adv20: None,
+            vol_x_adv20: None,
             spread_pct: None,
             reference: "prev_daily".to_string(),
         }
@@ -694,6 +715,17 @@ mod tests {
         assert!(passes(&late_mover, &f, AfterHours));
         assert!(passes(&day_mover, &f, Regular));
         assert!(!passes(&late_mover, &f, Regular));
+    }
+
+    /// A board from before #231 has no ADV20 fields; it still decodes, and
+    /// its header says the base is missing rather than implying one.
+    #[test]
+    fn a_board_without_universe_facts_says_so() {
+        let d = doc("premarket");
+        assert_eq!(d.facts_as_of, None);
+        assert!(adv20_title(None).contains("none of"));
+        assert!(adv20_title(Some("2026-10-16")).contains("to 2026-10-16"));
+        assert!(adv20_title(Some("2026-10-16")).contains("Not relative volume"));
     }
 
     #[test]

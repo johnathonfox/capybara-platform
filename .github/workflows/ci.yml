@@ -163,6 +163,8 @@ jobs:
       # order_id rather than truncating, so it shares an instance safely.
       OMS_TEST_URL: postgres://trading:trading@localhost:5432/trading
       GATEWAY_TEST_REDIS: redis://localhost:6379
+      # universe-facts writes facts:universe and the scanner reads it (#231).
+      FACTS_TEST_REDIS: redis://localhost:6379
       TIMESCALE_TEST_URL: postgres://trading:trading@localhost:5433/marketdata
       # consolidator's `pg_ensure_tests` reads PG* directly rather than a URL,
       # and defaults to port 5432 — which is the trading Postgres above, and is

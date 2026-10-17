@@ -1861,7 +1861,21 @@ source adds to.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [ ] #230 A scanner row pre-fills the order ticket (`SYM.US`).
-- [ ] #231 Relative volume: `vol_x_adv20` now, time-of-day RVOL later.
+- [x] #231 stage 1 code: every shown row carries `adv20` (from the
+      `facts:universe` hash #226 writes, one HMGET for the shown rows) and
+      `vol_x_adv20` = `window_vol` ÷ `adv20`. It is unknown when either side
+      is, and refused against a zero ADV20. The document carries
+      `facts_as_of`. The web-ui shows "Vol / ADV20" with a header that says
+      it is not relative volume and how old its base is.
+      - A failed or empty facts read costs the column, not the board.
+      - universe-facts' tests parse their own written value with the
+        scanner's reader and pin the key.
+      - A Redis-gated test (`FACTS_TEST_REDIS`) round-trips the hash.
+      - Five mutations each fail the tests.
+- [ ] #231 stage 1 paper host: one row's `vol_x_adv20` hand-checked as its
+      published `window_vol` ÷ the `adv20` in `universe_facts`.
+- [ ] #231 stage 2: time-of-day RVOL from a per-symbol cumulative-volume
+      curve (the only figure that may be labelled RVOL).
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
 - [ ] #233 Trading halts feed; halted/resumed state per row.
 - [ ] #234 Short interest, float, days-to-cover, squeeze score.

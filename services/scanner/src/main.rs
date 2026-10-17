@@ -10,8 +10,9 @@ use chrono::{NaiveDate, Utc};
 use chrono_tz::America::New_York;
 
 use scanner::config::{Credentials, ScannerConfig};
+use scanner::facts::read_facts;
 use scanner::publish::{publish, ScanDocument};
-use scanner::rank::{apply_window_volume, rank, row_from};
+use scanner::rank::{apply_adv20, apply_window_volume, rank, row_from};
 use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{volume_spans, DataClient, TradingClient};
 use scanner::SessionHours;
@@ -170,6 +171,28 @@ impl Runner {
             ),
         }
 
+        // The same rows' 20-session average volume, from the nightly
+        // universe facts (#226), for `vol_x_adv20` (#231). One HMGET on the
+        // Redis the board is published to. Contained like the volumes: a
+        // failure costs the ratio column, not the board.
+        let facts_as_of = match read_facts(&mut self.redis, &shown).await {
+            Ok(facts) => {
+                for row in ranked.iter_mut() {
+                    apply_adv20(row, facts.get(&row.symbol).and_then(|f| f.adv20));
+                }
+                facts.values().map(|f| f.as_of).min()
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    window = window.as_str(),
+                    "universe facts unavailable; publishing the board without vol_x_adv20"
+                );
+                None
+            }
+        };
+        let with_adv20 = ranked.iter().filter(|r| r.adv20.is_some()).count();
+
         let doc = ScanDocument {
             window,
             generated_at_ns: common::time::now_unix_ns(),
@@ -179,6 +202,7 @@ impl Runner {
             ranked: ranked.len(),
             unrankable,
             dropped_non_equity: universe.dropped.total(),
+            facts_as_of,
             rows: ranked,
         };
         publish(&mut self.redis, &doc, self.cfg.ttl).await?;
@@ -195,6 +219,8 @@ impl Runner {
             ranked = doc.ranked,
             unrankable,
             failed_batches,
+            with_adv20,
+            facts_as_of = ?doc.facts_as_of,
             "published scan"
         );
         Ok(())

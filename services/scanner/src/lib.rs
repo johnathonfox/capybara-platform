@@ -31,6 +31,7 @@ use chrono_tz::America::New_York;
 use serde::Serialize;
 
 pub mod config;
+pub mod facts;
 pub mod publish;
 pub mod rank;
 pub mod universe;

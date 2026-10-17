@@ -29,6 +29,8 @@ use std::time::Duration;
 use redis::AsyncCommands;
 use serde::Serialize;
 
+use chrono::NaiveDate;
+
 use crate::rank::ScanRow;
 use crate::Window;
 
@@ -54,6 +56,11 @@ pub struct ScanDocument {
     /// grammar) left out of the universe before the scan (#225). Published so
     /// a board without them reads as a choice, not as missing data.
     pub dropped_non_equity: usize,
+    /// The session the rows' `adv20` was computed to (the universe facts'
+    /// `as_of`, #226), or `None` when no facts were read: the hash expired,
+    /// was never written, or could not be read. The oldest if they differ,
+    /// which they do not: the job replaces the whole hash at once.
+    pub facts_as_of: Option<NaiveDate>,
     pub rows: Vec<ScanRow>,
 }
 
@@ -87,6 +94,7 @@ mod tests {
             ranked: 2,
             unrankable: 41,
             dropped_non_equity: 905,
+            facts_as_of: NaiveDate::from_ymd_opt(2026, 10, 16),
             rows: Vec::new(),
         }
     }
@@ -103,6 +111,7 @@ mod tests {
         assert!(json.contains(r#""scanned":13104"#), "{json}");
         assert!(json.contains(r#""unrankable":41"#), "{json}");
         assert!(json.contains(r#""dropped_non_equity":905"#), "{json}");
+        assert!(json.contains(r#""facts_as_of":"2026-10-16""#), "{json}");
         assert!(
             json.contains(r#""generated_at_ns":1755600000000000000"#),
             "{json}"
