@@ -1807,7 +1807,57 @@ source adds to.
 - [ ] #226 paper host: the deploy's first run (or the 20:15 ET slot) writes
       ≥ 12k rows with `as_of` = the last session; verification record under
       `docs/verification/`.
-- [ ] #227 After-hours and regular-session windows, change vs today's close.
+      - First run (2026-10-17, `a1adda7`) did all of its reading: 13,209
+        symbols, a 20-session baseline to `as_of` 2026-10-16, and 12,831
+        details calls with none failing. It then failed at the write:
+        `relation "universe_facts" does not exist`. The host's cached image
+        build had reused a consolidator binary from before migration 0006:
+        `sqlx::migrate!` embeds the files at compile time and cargo did not
+        rebuild for a new one.
+      - [x] Fix: a build.rs in every `migrate!` caller (consolidator,
+        core-api, bank-sync, backfill, universe-facts) tracks its migrations
+        directory, and `scripts/check_migration_rebuilds.py` (CI) fails a
+        caller without one. Reproduced locally: a new migration file left the
+        consolidator `Fresh` before the build.rs and `Dirty` after it.
+        Diagnostics now prints every attempt of a CronJob run.
+      - The deploy of that fix rebuilds the consolidator (0006 applied at its
+        start) and CI's "Run universe-facts once where it never has" starts a
+        new first run.
+- [x] #227 probe (paper-run `scanner-windows`, 2026-10-17, read-only, on
+      Friday's data):
+      - after the close, the snapshot's `dailyBar.c` is the official closing
+        print (AAPL 343.46, the 16:00:00 closing cross; its last after-hours
+        trade was 342.62), so the change since the close reads from the
+        snapshot;
+      - `dailyBar.v` is the whole 04:00–20:00 day, NOT the regular session
+        the issue assumed (SOXL 115,276,660 by the daily bar and by the sum
+        of its minute bars), so no window's volume comes from it;
+      - Alpaca's bars stamp the closing auction 16:00:00, in the first
+        after-hours bar (TSLA 3.5M of 4.6M "after-hours" shares);
+      - `/v2/calendar` carries early closes (`close` 13:00, `session_close`
+        1700 on 11-27 and 12-24);
+      - half-hour bars from 09:30 line up and match the minute bars exactly.
+      Four bodies kept as fixtures in `services/scanner/tests/fixtures`.
+- [x] #227 code: `should_scan` returns a `Window` (pre-market, regular,
+      after-hours) from the calendar's own hours for the day, so an early
+      close moves the after-hours window to 13:00–17:00.
+      - Each window publishes under its own key
+        (`scan:{premarket,regular,afterhours}:latest`); core-api serves
+        `GET /scanner/{window}` (404 for any other name).
+      - Rows gain `session_close` and `chg_vs_close_pct`, after-hours only
+        (during the session `dailyBar.c` is the running price). The
+        after-hours board ranks by the change; `gap_pct` keeps yesterday's
+        close on every board.
+      - `premkt_vol` is now `window_vol`: bars since the window opened, from
+        16:01 after hours so the closing auction is not counted.
+      - The web-ui screen has a tab per window, with Close and Chg columns
+        after hours, and warns per window when a board should be publishing.
+      - Units cover the 09:30 and 16:00 edges, a holiday, early closes and
+        DST. Goldens read the captured calendar and the after-close snapshot
+        (AAPL −0.2446% hand-checked). Nine mutations each fail them.
+- [ ] #227 paper host: one regular pass and one after-hours pass publish
+      their boards, and one after-hours row's `chg_vs_close_pct` is
+      hand-checked against the vendor's own after-hours print.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [ ] #230 A scanner row pre-fills the order ticket (`SYM.US`).

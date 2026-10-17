@@ -1,4 +1,12 @@
-//! Publishing the scan: one Redis document, with a TTL.
+//! Publishing the scan: one Redis document per window, with a TTL.
+//!
+//! # Why one key per window
+//!
+//! The pre-market, regular and after-hours boards are different measurements
+//! (#227): the after-hours board ranks the move since TODAY's close, the
+//! other two the gap from yesterday's. One key per window
+//! ([`crate::Window::key`]) means a reader asks for a window by name and can
+//! never be handed another window's numbers under its heading.
 //!
 //! # Why one key and not one per symbol
 //!
@@ -22,11 +30,13 @@ use redis::AsyncCommands;
 use serde::Serialize;
 
 use crate::rank::ScanRow;
-
-pub const SCAN_KEY: &str = "scan:premarket:latest";
+use crate::Window;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanDocument {
+    /// Which board this is. Also the key it is stored under, so a document
+    /// can be checked against the key it was read from.
+    pub window: Window,
     pub generated_at_ns: i64,
     /// The vendor feed this board was built from, carried so the UI can say
     /// so. On `iex` a pre-market scan sees ~0.65% of real volume.
@@ -36,9 +46,9 @@ pub struct ScanDocument {
     pub scanned: usize,
     /// Rows on the board after ranking and truncation.
     pub ranked: usize,
-    /// Symbols that could not be honestly ranked — no last trade, or no
-    /// reference close. Published so "nothing gapped" and "we could not tell"
-    /// stay distinguishable.
+    /// Symbols that could not be honestly ranked — no last trade, no
+    /// reference close, or (after hours) no close today. Published so
+    /// "nothing moved" and "we could not tell" stay distinguishable.
     pub unrankable: usize,
     /// Warrants, units and rights (and symbols outside the order path's
     /// grammar) left out of the universe before the scan (#225). Published so
@@ -47,14 +57,19 @@ pub struct ScanDocument {
     pub rows: Vec<ScanRow>,
 }
 
+/// The key and the value a board is stored as: its own window's key, so the
+/// key and the document's `window` cannot disagree.
+pub fn encode(doc: &ScanDocument) -> serde_json::Result<(&'static str, String)> {
+    Ok((doc.window.key(), serde_json::to_string(doc)?))
+}
+
 pub async fn publish(
     conn: &mut redis::aio::MultiplexedConnection,
     doc: &ScanDocument,
     ttl: Duration,
 ) -> anyhow::Result<()> {
-    let json = serde_json::to_string(doc)?;
-    conn.set_ex::<_, _, ()>(SCAN_KEY, json, ttl.as_secs())
-        .await?;
+    let (key, json) = encode(doc)?;
+    conn.set_ex::<_, _, ()>(key, json, ttl.as_secs()).await?;
     Ok(())
 }
 
@@ -64,6 +79,7 @@ mod tests {
 
     fn doc() -> ScanDocument {
         ScanDocument {
+            window: Window::AfterHours,
             generated_at_ns: 1_755_600_000_000_000_000,
             feed: "sip".to_string(),
             full_tape: true,
@@ -81,6 +97,7 @@ mod tests {
     fn the_document_carries_its_own_provenance() {
         let json = serde_json::to_string(&doc()).unwrap();
 
+        assert!(json.contains(r#""window":"afterhours""#), "{json}");
         assert!(json.contains(r#""feed":"sip""#), "{json}");
         assert!(json.contains(r#""full_tape":true"#), "{json}");
         assert!(json.contains(r#""scanned":13104"#), "{json}");
@@ -90,6 +107,17 @@ mod tests {
             json.contains(r#""generated_at_ns":1755600000000000000"#),
             "{json}"
         );
+    }
+
+    /// Each window's board lands under its own key, never another's.
+    #[test]
+    fn a_board_is_stored_under_its_own_windows_key() {
+        for window in Window::ALL {
+            let (key, json) = encode(&ScanDocument { window, ..doc() }).unwrap();
+
+            assert_eq!(key, window.key());
+            assert!(json.contains(&format!(r#""window":"{}""#, window.as_str())));
+        }
     }
 
     /// A nanosecond timestamp exceeds f64's integer precision, so it must not

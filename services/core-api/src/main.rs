@@ -425,12 +425,13 @@ async fn build_routes(d: BuildRoutes) -> Router {
         )
         .with_state(pool.clone());
 
-    // Pre-market scanner (read-only display): `GET /scanner/premarket`.
+    // Scanner boards (read-only display): `GET /scanner/{window}`, one of
+    // premarket, regular, afterhours.
     // Mounted independently of the submission arm — it reads a Redis document
     // published by the `scanner` service and can no more place an order than
     // the leaderboard can. Its symbols are vendor tickers, not registry
     // instruments, so the order path would reject every one of them.
-    tracing::info!("pre-market scanner reads ENABLED");
+    tracing::info!("scanner board reads ENABLED");
     // Read-only net worth (DECISIONS 18): a human-only door to bank-sync.
     // core-api holds no bank data and never talks to Plaid.
     let banking_state = core_api::banking::BankingState::from_env();
@@ -608,7 +609,7 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
 /// scanner has nothing to do with the order path and must not inherit its
 /// gating.
 ///
-/// `None` is a first-class answer here — `GET /scanner/premarket` then reports
+/// `None` is a first-class answer here — `GET /scanner/{window}` then reports
 /// `503`, which is the honest "we cannot tell whether anything gapped" rather
 /// than an empty board.
 async fn connect_scan_cache() -> Option<redis::aio::MultiplexedConnection> {
@@ -620,12 +621,12 @@ async fn connect_scan_cache() -> Option<redis::aio::MultiplexedConnection> {
                 Some(conn)
             }
             Err(e) => {
-                tracing::warn!(error = %e, url = %url, "scan cache unreachable; /scanner/premarket will answer 503");
+                tracing::warn!(error = %e, url = %url, "scan cache unreachable; /scanner/* will answer 503");
                 None
             }
         },
         Err(e) => {
-            tracing::warn!(error = %e, url = %url, "scan cache url invalid; /scanner/premarket will answer 503");
+            tracing::warn!(error = %e, url = %url, "scan cache url invalid; /scanner/* will answer 503");
             None
         }
     }

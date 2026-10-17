@@ -1,11 +1,15 @@
 # Scanner fixtures: provenance
 
-Captured from Alpaca's **paper** trading host, never written by hand
-(CLAUDE.md: golden fixtures are captured real wire frames).
+Captured from Alpaca's **paper** trading host and its market-data host, never
+written by hand (CLAUDE.md: golden fixtures are captured real wire frames).
 
 | File | Captured | Request | Status | How |
 |---|---|---|---|---|
 | `alpaca/assets_census_2026-10-17.ndjson` | 2026-10-17T03:11:03Z | `GET /v2/assets?status=active&asset_class=us_equity` | 200 | paper-run `assets-census`, run 38997792985 |
+| `alpaca/calendar_2026-10-16.json` | 2026-10-17T14:35Z | `GET /v2/calendar?start=2026-10-16&end=2026-10-16` | 200 | paper-run `scanner-windows`, run 39041396213 |
+| `alpaca/calendar_2026-11-25_2026-11-30.json` | 2026-10-17T14:35Z | `GET /v2/calendar?start=2026-11-25&end=2026-11-30` | 200 | same run |
+| `alpaca/calendar_2026-12-24.json` | 2026-10-17T14:35Z | `GET /v2/calendar?start=2026-12-24&end=2026-12-24` | 200 | same run |
+| `alpaca/snapshots_after_close_2026-10-16.json` | 2026-10-17T14:35Z | `GET /v2/stocks/snapshots?symbols=AAPL,SPY,SOXL,NVDA,TSLA&feed=sip` | 200 | same run |
 
 `assets_census_2026-10-17.ndjson` holds 18 of that response's asset objects
 (14,409 on the first run, 03:09Z), one per line, each exactly as sent: the list was split only at the
@@ -13,3 +17,15 @@ Captured from Alpaca's **paper** trading host, never written by hand
 matched against this file before it was committed. The 18 were chosen to
 cover every kind the scanner's universe rule excludes (`universe::non_equity`)
 and the equities whose names say "units" or "right" that it must keep.
+
+The `scanner-windows` bodies (#227) are whole responses, each exactly as sent:
+the host printed each body on one line with the sha256 of its own bytes, and
+every file here matched that sha256 before it was committed. They were taken
+on a Saturday, so the snapshot is Friday 2026-10-16 as it stood at the end of
+after-hours: `dailyBar.c` is the official closing print (AAPL 343.46, the
+16:00:00 closing cross), `dailyBar.v` is the whole 04:00-20:00 day, and
+`latestTrade` is an after-hours trade (AAPL 342.62 at 19:59:44 ET), except
+on the Arca-tape names (SOXL, SPY), whose latest is the official-close message
+(condition `M`) sent at 20:00:00 ET. The calendar ranges hold a full day,
+Thanksgiving (absent), the early close after it (`close` 13:00,
+`session_close` 1700) and Christmas Eve's early close.

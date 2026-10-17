@@ -11,9 +11,10 @@
 //!
 //! # What this proves, and what it cannot
 //!
-//! It exercises the whole vendor path on real data: the asset list, the
-//! universe filter, batching, the snapshot decode, and ranking. It deliberately
-//! bypasses the 04:00–09:30 ET window so it can be run at any hour.
+//! It exercises the whole vendor path on real data: the calendar, the asset
+//! list, the universe filter, batching, the snapshot decode, ranking and the
+//! window's volume. It builds the board of the window it is run in, or the
+//! pre-market board outside every window, so it can be run at any hour.
 //!
 //! It CANNOT prove the pre-market numbers are right, because outside the window
 //! the vendor's `dailyBar` is the last completed session. That is exactly why
@@ -23,9 +24,10 @@
 //! the screen is for. **The pre-market reading still needs a 04:00 ET run.**
 
 use scanner::config::{Credentials, ScannerConfig};
-use scanner::rank::{apply_session_volume, rank, row_from, Reference};
+use scanner::rank::{apply_window_volume, rank, row_from, Reference};
 use scanner::universe::{batches, scannable};
-use scanner::vendor::{DataClient, TradingClient};
+use scanner::vendor::{volume_spans, DataClient, TradingClient};
+use scanner::{should_scan, SessionHours, Window};
 
 use chrono::Utc;
 use chrono_tz::America::New_York;
@@ -40,8 +42,12 @@ async fn one_real_scan_pass_over_the_whole_universe() {
     let mut trading = TradingClient::new(&cfg, creds.clone()).unwrap();
     let mut data = DataClient::new(&cfg, creds).unwrap();
 
-    let is_session = trading.is_trading_day(today).await.expect("calendar");
-    println!("today {today} is a session day: {is_session}");
+    let hours = trading.session_hours(today).await.expect("calendar");
+    let now = common::time::now_unix_ns();
+    let in_window = should_scan(now, hours.as_ref());
+    let window = in_window.unwrap_or(Window::PreMarket);
+    println!("today {today}: hours {hours:?}; window now {in_window:?}; building {window:?}");
+    let hours = hours.unwrap_or_else(|| SessionHours::new(240, 570, 960, 1200).unwrap());
 
     let assets = trading.assets().await.expect("asset list");
     let universe = scannable(&assets);
@@ -90,18 +96,22 @@ async fn one_real_scan_pass_over_the_whole_universe() {
         symbols.len()
     );
 
-    let rows: Vec<_> = facts.iter().filter_map(row_from).collect();
+    let rows: Vec<_> = facts.iter().filter_map(|f| row_from(f, window)).collect();
     let unrankable = facts.len() - rows.len();
     let ranked = rank(rows, cfg.top_n);
     println!("ranked {}, unrankable {}", ranked.len(), unrankable);
     assert!(!ranked.is_empty(), "no symbol produced a rankable row");
 
-    // Ranking is by the SIZE of the move, so the board must descend in
-    // absolute gap regardless of direction.
+    // Ranking is by the SIZE of the window's move, so the board must descend
+    // in it regardless of direction.
+    let moved = |r: &scanner::rank::ScanRow| match window {
+        Window::AfterHours => r.chg_vs_close_pct.expect("ranked after hours").abs(),
+        _ => r.gap_pct.abs(),
+    };
     for pair in ranked.windows(2) {
         assert!(
-            pair[0].gap_pct.abs() >= pair[1].gap_pct.abs(),
-            "board is not ordered by absolute gap: {} then {}",
+            moved(&pair[0]) >= moved(&pair[1]),
+            "board is not ordered by the window's move: {} then {}",
             pair[0].symbol,
             pair[1].symbol
         );
@@ -111,51 +121,54 @@ async fn one_real_scan_pass_over_the_whole_universe() {
     // assumed. Measured 2026-08-19 08:04 ET: Alpaca does NOT roll `dailyBar`
     // at 04:00, so `Daily` is the branch that fires all through pre-market and
     // it correctly carries yesterday's close.
-    let in_window = common::session::is_us_pre_market(common::time::now_unix_ns());
     let took_prev_daily = ranked
         .iter()
         .filter(|r| r.reference == Reference::PrevDaily)
         .count();
     println!(
-        "in pre-market window: {in_window}; rows referencing prevDailyBar: {took_prev_daily}/{}",
+        "window {in_window:?}; rows referencing prevDailyBar: {took_prev_daily}/{}",
         ranked.len()
     );
 
-    // Session volume comes from a second endpoint, and is the half of the
-    // board a snapshot cannot supply during pre-market.
+    // The window's volume comes from a second endpoint, and is the half of
+    // the board a snapshot cannot supply.
     let mut ranked = ranked;
     let shown: Vec<String> = ranked.iter().map(|r| r.symbol.clone()).collect();
     let volumes = data
-        .session_volumes(&shown, today)
+        .window_volumes(&shown, &volume_spans(today, &hours, window))
         .await
-        .expect("session volumes");
+        .expect("window volumes");
     for row in ranked.iter_mut() {
         if let Some(v) = volumes.get(&row.symbol) {
-            apply_session_volume(row, *v);
+            apply_window_volume(row, *v);
         }
     }
-    let with_volume = ranked.iter().filter(|r| r.premkt_vol.is_some()).count();
-    println!("rows with session volume: {with_volume}/{}", ranked.len());
-    if in_window {
+    let with_volume = ranked.iter().filter(|r| r.window_vol.is_some()).count();
+    println!("rows with window volume: {with_volume}/{}", ranked.len());
+    if in_window.is_some() {
         assert!(
             with_volume > 0,
-            "inside the pre-market window at least some ranked movers must have traded"
+            "inside a window at least some ranked movers must have traded"
         );
     }
 
-    println!("\ntop 10 by absolute gap:");
+    let dash =
+        |d: Option<rust_decimal::Decimal>| d.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
+    println!("\ntop 10 of the {window:?} board:");
     println!(
-        "{:<8} {:>12} {:>12} {:>10} {:>14} {:>10}",
-        "SYMBOL", "LAST", "PREV CLOSE", "GAP %", "SESSION VOL", "SPREAD %"
+        "{:<8} {:>12} {:>12} {:>10} {:>12} {:>10} {:>14} {:>10}",
+        "SYMBOL", "LAST", "PREV CLOSE", "GAP %", "CLOSE", "CHG %", "WINDOW VOL", "SPREAD %"
     );
     for r in ranked.iter().take(10) {
         println!(
-            "{:<8} {:>12} {:>12} {:>10} {:>14} {:>10}",
+            "{:<8} {:>12} {:>12} {:>10} {:>12} {:>10} {:>14} {:>10}",
             r.symbol,
             r.last,
             r.prev_close,
             r.gap_pct,
-            r.premkt_vol
+            dash(r.session_close),
+            dash(r.chg_vs_close_pct),
+            r.window_vol
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "—".into()),
             r.spread_pct

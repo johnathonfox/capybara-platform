@@ -189,12 +189,14 @@ configMapGenerator:
       #
       # Set to false (or delete) to restore TOTP.
       - AUTH_DEV_BYPASS_MFA=true
-      # --- Pre-market scanner: ARMED (read-only display). ---
+      # --- Scanner: ARMED (read-only display). ---
       #
       # Scans every tradable US equity on NYSE/NASDAQ/ARCA/BATS/AMEX (13,104 on
-      # 2026-08-18) once a minute between 04:00 and 09:30 ET on session days,
-      # ranks by the size of the move against the previous close, and publishes
-      # the top rows to Redis under `scan:premarket:latest` with a TTL.
+      # 2026-08-18) once a minute between 04:00 and 20:00 ET on session days,
+      # in three windows by the calendar's hours (#227): pre-market and
+      # regular rank by the move against the previous close, after-hours by
+      # the move since today's close. Each window's top rows go to Redis under
+      # its own key, `scan:{premarket,regular,afterhours}:latest`, with a TTL.
       #
       # It cannot trade. Its symbols are VENDOR tickers, not registry
       # instruments, and the order path rejects anything absent from

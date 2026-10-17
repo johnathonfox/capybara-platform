@@ -72,10 +72,24 @@ writing when:
 - more than `UNIVERSE_FACTS_MAX_DETAIL_FAILURE_PCT` (default 5) percent of
   details calls fail.
 
+A failure at the write itself (Postgres or Redis) also writes nothing, but
+only after the hour of vendor calls. The first run on the paper host
+(2026-10-17) failed that way: `relation "universe_facts" does not exist`. The
+consolidator had come up on the new commit and logged "migrations applied",
+but its binary predated migration 0006. `sqlx::migrate!` embeds the migration
+files at compile time, cargo did not count a new file as a reason to rebuild,
+and the host's image build keeps its target dir. Every `migrate!` caller now
+has a build.rs that tracks its migrations directory, and
+`scripts/check_migration_rebuilds.py` (CI) fails a caller without one. If the
+table is ever missing again, check the consolidator's binary carries the
+migration before re-running this job.
+
 ## Checking it
 
 - **Logs:** run the devbox-diagnostics workflow with
-  `service=universe-facts`. A good run logs, in order:
+  `service=universe-facts`. It prints every attempt of the newest run, oldest
+  first: a Job retries once in a new pod, and the first attempt's log holds
+  the reason. A good run logs, in order:
   - "universe read";
   - "massive ticker list read" (with `universe_not_in_list` and a sample);
   - "volume baseline read" (`as_of`, the oldest session, `sessions`);
