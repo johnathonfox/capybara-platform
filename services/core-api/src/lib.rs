@@ -12,6 +12,7 @@ pub mod banking;
 pub mod briefs;
 pub mod capabilities;
 pub mod feeds;
+pub mod followed;
 pub mod ideas;
 pub mod leaderboard;
 pub mod market_session;

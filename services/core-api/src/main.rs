@@ -323,9 +323,10 @@ async fn build_routes(d: BuildRoutes) -> Router {
     // cached `/v3/clock`, so it is taken before the arm consumes the deps.
     let session_client = broker_deps.as_ref().map(|d| d.client.clone());
     // SB-2: a brief that asks for shorts reads the broker's shortable flag
-    // through the same paced client, behind its own cache.
-    let brief_shortability = match &session_client {
-        Some(client) => core_api::briefs::Shortability::Broker {
+    // through the same paced client, behind its own cache. Following an
+    // equity (#256) reads its listing through the same handle.
+    let asset_lookup = match &session_client {
+        Some(client) => core_api::risk::asset::AssetLookup::Broker {
             client: client.clone(),
             cache: Arc::new(core_api::risk::asset::AssetCache::new(
                 submit_cfg
@@ -334,7 +335,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
                     .unwrap_or(std::time::Duration::from_secs(300)),
             )),
         },
-        None => core_api::briefs::Shortability::Unchecked,
+        None => core_api::risk::asset::AssetLookup::Unchecked,
     };
     let arm = match broker_deps {
         Some(deps) => submit_arm(&pool, deps, submit_cfg, reconcile_cfg).await,
@@ -412,8 +413,22 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
         pool: pool.clone(),
         cfg: briefs_cfg,
+        registry: brief_registry.clone(),
+        assets: asset_lookup.clone(),
+    });
+
+    // Followed equities and the universe search (DECISIONS 23, #256). The
+    // search reads `universe_facts` from its own lazy marketdata pool, as the
+    // feed report does; a follow reads the broker's listing through the same
+    // lookup briefs use, and fails closed when there is none.
+    let followed_cfg = core_api::followed::FollowedConfig::from_env();
+    tracing::info!(cap = followed_cfg.cap, "followed equities ENABLED");
+    let followed_router = core_api::followed::router(core_api::followed::FollowedState {
+        pool: pool.clone(),
+        marketdata: core_api::marketdata_feeds::MarketdataFeedsState::lazy_pool(),
         registry: brief_registry,
-        shortability: brief_shortability,
+        assets: asset_lookup,
+        cfg: Arc::new(followed_cfg),
     });
 
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.
@@ -491,6 +506,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(ideas_router)
         .merge(briefs_router)
         .merge(core_api::briefs::status::router(brief_status))
+        .merge(followed_router)
         .merge(leaderboard_router)
         // Gap #10: pool-only, so the rejection history stays readable when
         // the submission arm is disarmed.

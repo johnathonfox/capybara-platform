@@ -13,7 +13,8 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
-use core_api::briefs::{router, BriefsConfig, BriefsState, Shortability};
+use core_api::briefs::{router, BriefsConfig, BriefsState};
+use core_api::risk::asset::{AssetFacts, AssetLookup, Listing};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
@@ -56,11 +57,18 @@ fn app(pool: &sqlx::PgPool, c: BriefsConfig) -> axum::Router {
         cfg: Arc::new(c),
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
         // The broker's answers today: SOXL is not shortable, AAPL is (SB-2).
-        shortability: Shortability::Fixed(Arc::new(std::collections::HashMap::from([
-            ("SOXL".to_string(), false),
-            ("AAPL".to_string(), true),
+        assets: AssetLookup::Fixed(Arc::new(std::collections::HashMap::from([
+            ("SOXL".to_string(), tradable(false)),
+            ("AAPL".to_string(), tradable(true)),
         ]))),
     })
+}
+
+fn tradable(shortable: bool) -> AssetFacts {
+    AssetFacts {
+        listing: Listing::Tradable,
+        shortable: Some(shortable),
+    }
 }
 
 async fn call(

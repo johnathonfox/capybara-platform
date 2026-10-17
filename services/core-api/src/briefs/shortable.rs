@@ -7,44 +7,7 @@
 //! refuse every live short entry. `create` asks the broker once and makes
 //! such a brief long-only, with reason `not_shortable`, before anything is
 //! spent on it.
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use contracts::brief_ops::long_only_reason;
-
-use crate::risk::asset::AssetCache;
-use crate::submit::alpaca::TradingClient;
-
-/// Where `create` learns an equity's shortable flag.
-#[derive(Clone)]
-pub enum Shortability {
-    /// No broker client here (submission disarmed): not checked. The
-    /// operator's side rule stands, and the pre-trade gate still refuses a
-    /// short on an asset the broker will not short.
-    Unchecked,
-    /// The order path's paced client, behind a short cache of its own.
-    Broker {
-        client: Arc<TradingClient>,
-        cache: Arc<AssetCache>,
-    },
-    /// Fixed answers by Alpaca symbol (tests).
-    Fixed(Arc<HashMap<String, bool>>),
-}
-
-impl Shortability {
-    /// `Some(false)`: the broker will not short `alpaca_symbol`. `None`: not
-    /// known (unchecked, a failed read, not listed, or no flag in the answer).
-    pub async fn shortable(&self, alpaca_symbol: &str) -> Option<bool> {
-        match self {
-            Shortability::Unchecked => None,
-            Shortability::Broker { client, cache } => cache
-                .get_or_fetch(alpaca_symbol, || client.fetch_asset(alpaca_symbol))
-                .await
-                .and_then(|facts| facts.shortable),
-            Shortability::Fixed(answers) => answers.get(alpaca_symbol).copied(),
-        }
-    }
-}
 
 /// The side rule a brief keeps once the broker has answered: a brief that
 /// asks for shorts on an equity the broker will not short becomes long-only,
@@ -95,9 +58,16 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_answers_and_unchecked_read_as_given() {
-        let fixed = Shortability::Fixed(Arc::new(HashMap::from([("SOXL".to_string(), false)])));
+        use crate::risk::asset::{AssetFacts, AssetLookup, Listing};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let soxl = AssetFacts {
+            listing: Listing::Tradable,
+            shortable: Some(false),
+        };
+        let fixed = AssetLookup::Fixed(Arc::new(HashMap::from([("SOXL".to_string(), soxl)])));
         assert_eq!(fixed.shortable("SOXL").await, Some(false));
         assert_eq!(fixed.shortable("AAPL").await, None);
-        assert_eq!(Shortability::Unchecked.shortable("SOXL").await, None);
+        assert_eq!(AssetLookup::Unchecked.shortable("SOXL").await, None);
     }
 }

@@ -36,6 +36,7 @@ pub mod proto {
 
 pub mod brief_ops;
 pub mod feeds;
+pub mod followed;
 pub mod idea;
 pub mod idea_ops;
 pub mod registry;
