@@ -1898,6 +1898,31 @@ source adds to.
 - [ ] #234 Short interest, float, days-to-cover, squeeze score.
 - [ ] #235 idea-scout reads `universe_facts` and the scanner boards (last).
 
+### Strategies on any US stock, epic #254 (operator request 2026-10-17, DECISIONS 23)
+
+The operator asked for a searchable instrument picker on the strategy page
+and chose "bots trade any stock". Design approved 2026-10-17 as recommended:
+`docs/superpowers/specs/2026-10-17-strategies-on-any-us-stock-design.md`.
+One small PR per ticket, in order. After S4 the operator can author and
+backtest on any stock; S5 and S6 make it tradable.
+
+- [ ] #255 S0: the factory picks the bar session from the spec, as the gate
+      does; warm-up on no stored history says so at WARN.
+- [ ] #256 S1: the `followed_equities` set (asset check, cap 20, unfollow
+      only when nothing holds it) and `GET /universe/search`.
+- [ ] #257 S2: backfill, gap-stats and a loader cover the followed set.
+      Paper host: following an equity loads its history.
+- [ ] #258 S3: briefs on followed equities (wait for history, never fail at
+      $0), the gate's one-year history rule, activation held for
+      non-registry instruments.
+- [ ] #259 S4: the searchable picker. Paper host: a brief on a non-registry
+      stock end to end.
+- [ ] #260 S5: feed-handlers stream the followed set at runtime. Paper host:
+      live bars for a followed equity; reconnect measured at the cap.
+- [ ] #261 S6: bots open followed equities (`BOT_FOLLOWED_EQUITIES`, gap
+      gate fails closed), the CLAUDE.md line. Live paper run: a bot on a
+      non-registry stock opens one bracket-protected position, then 0/0.
+
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
 - [x] `F-19`: `register` refuses a spec id that is a static route under
