@@ -46,6 +46,10 @@ jobs:
       # the way the image build compiles it (no workspace feature unification).
       - run: python3 scripts/check_vendor_isolation.py
       - run: python3 -m unittest scripts/test_check_vendor_isolation.py
+      # Every sqlx::migrate! caller rebuilds when its migrations change: the
+      # host's cached image build otherwise ships a stale embedded set.
+      - run: python3 scripts/check_migration_rebuilds.py
+      - run: python3 -m unittest scripts/test_check_migration_rebuilds.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace
