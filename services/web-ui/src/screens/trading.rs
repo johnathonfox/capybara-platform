@@ -633,7 +633,7 @@ pub(crate) fn settled_session<E>(
 
 #[component]
 pub fn Trading() -> Element {
-    rsx! { TradingScreen { idea_id: None } }
+    rsx! { TradingScreen { idea_id: None, scan: None } }
 }
 
 /// B9: the trading screen opened from a trade idea. The idea id is in the
@@ -641,11 +641,27 @@ pub fn Trading() -> Element {
 /// chooses a size and fills the ticket.
 #[component]
 pub fn TradingIdea(id: String) -> Element {
-    rsx! { TradingScreen { idea_id: Some(id) } }
+    rsx! { TradingScreen { idea_id: Some(id), scan: None } }
+}
+
+/// #230: the trading screen opened from a scanner row. Keyed by the link, so
+/// moving between two rows' links mounts a fresh screen and fills again.
+#[component]
+pub fn TradingScan(symbol: String, side: String, limit: String) -> Element {
+    let key = format!("{symbol}/{side}/{limit}");
+    let scan = crate::order::from_scan::ScanPrefill {
+        symbol,
+        side,
+        limit,
+    };
+    rsx! { TradingScreen { key: "{key}", idea_id: None, scan: Some(scan) } }
 }
 
 #[component]
-fn TradingScreen(idea_id: Option<String>) -> Element {
+fn TradingScreen(
+    idea_id: Option<String>,
+    scan: Option<crate::order::from_scan::ScanPrefill>,
+) -> Element {
     let (market, status) = use_live(instruments());
 
     // The ticket's phase, the instrument list it is reviewed against, this
@@ -687,6 +703,19 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     });
     // The draft the idea filled, with a counter so a second fill applies.
     let mut seed = use_signal(|| None::<(u64, OrderDraft)>);
+    // #230: the draft a scanner row's link fills, or why it cannot. It is
+    // filled once on arrival, from an effect so it lands after hydration
+    // (the server renders a blank ticket, exactly as for an idea).
+    let scan_draft = scan
+        .as_ref()
+        .map(|p| crate::order::from_scan::draft(&choices, p));
+    let fill_scan = scan_draft.clone();
+    use_effect(move || {
+        if let Some(Ok(d)) = fill_scan.clone() {
+            let next = seed.peek().as_ref().map(|(n, _)| n + 1).unwrap_or(1);
+            seed.set(Some((next, d)));
+        }
+    });
     // (idea id, idea symbol) once the ticket has been filled from an idea.
     // The id goes on the order only while the ticket is still for that
     // symbol (`ideas::load::link_applies`).
@@ -1606,6 +1635,15 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                                         filled: idea_link().is_some(),
                                         on_fill: on_fill_from_idea,
                                     }
+                                },
+                            }
+                        }
+                        if let Some(result) = scan_draft.clone() {
+                            ScanLoadPanel {
+                                result,
+                                on_fill: move |d: OrderDraft| {
+                                    let next = seed.peek().as_ref().map(|(n, _)| n + 1).unwrap_or(1);
+                                    seed.set(Some((next, d)));
                                 },
                             }
                         }
@@ -3018,6 +3056,47 @@ mod tests {
                 !detail.contains("secret"),
                 "a server-supplied string reached the screen: {detail}"
             );
+        }
+    }
+}
+
+/// #230: what a scanner row's link filled, or why it filled nothing. Says
+/// plainly that nothing is sent, and what is still the operator's to choose.
+#[component]
+fn ScanLoadPanel(
+    result: Result<OrderDraft, crate::order::from_scan::Refused>,
+    on_fill: EventHandler<OrderDraft>,
+) -> Element {
+    rsx! {
+        div { class: "mb-3 rounded-md border border-sky-200 bg-sky-50 p-3 text-sm text-sky-950",
+            match result {
+                Err(why) => rsx! {
+                    p { role: "alert", "From the scanner: {why}. The ticket below is empty." }
+                    Link { class: "text-sky-800 underline", to: crate::app::Route::Scanner {}, "Back to the scanner" }
+                },
+                Ok(draft) => {
+                    let side = if draft.side == "sell" { "Sell" } else { "Buy" };
+                    let again = draft.clone();
+                    rsx! {
+                        div { class: "mb-1 flex flex-wrap items-baseline gap-x-4 gap-y-1",
+                            span { class: "font-semibold", "From the scanner: {side} {draft.instrument_id}" }
+                            span { "Limit {draft.limit_price} (the row's last price on the tick, never a worse one for the side)" }
+                            Link { class: "text-xs text-sky-800 underline", to: crate::app::Route::Scanner {}, "Back to the scanner" }
+                            button {
+                                class: "text-xs text-sky-800 underline",
+                                onclick: move |_| on_fill.call(again.clone()),
+                                "Fill the ticket again"
+                            }
+                        }
+                        p { class: "text-xs text-sky-800",
+                            "This only fills the form. Choose the size and the protection, review the order below and submit it yourself; every risk check runs as usual. Extended hours is off, as on every new ticket."
+                        }
+                        p { class: "mt-1 text-xs text-sky-800",
+                            "While the market is open, a buy limit at or above the ask (a sell at or below the bid) is refused as already marketable. A last price often sits on the touch, so check it against the quote."
+                        }
+                    }
+                }
+            }
         }
     }
 }
