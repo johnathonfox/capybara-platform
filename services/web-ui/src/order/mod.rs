@@ -13,6 +13,7 @@
 //! - [`geometry`]: the review panel's recomputed numbers, in `Decimal`.
 //!   A **sibling** of `crates/promotion/src/geometry.rs`, never a parent —
 //!   read that module's doc before touching either.
+//! - [`from_scan`]: a scanner row filling the ticket (#230).
 //! - [`ticket`]: the editable draft, its advisory validation, and the
 //!   `time_in_force` derivation (spec finding I4).
 //! - [`state`]: Editing → Reviewing → Submitting → Settled, the synchronous
@@ -28,6 +29,7 @@
 //! The screen that consumes all of it is `crate::components::order_ticket`,
 //! mounted by `crate::screens::trading`.
 
+pub mod from_scan;
 pub mod geometry;
 pub mod id;
 pub mod levels;

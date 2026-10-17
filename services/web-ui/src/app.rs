@@ -13,7 +13,7 @@ use crate::screens::scanner::Scanner;
 use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::system_health::SystemHealth;
-use crate::screens::trading::{Trading, TradingIdea};
+use crate::screens::trading::{Trading, TradingIdea, TradingScan};
 
 #[derive(Clone, Debug, PartialEq, Routable)]
 #[rustfmt::skip]
@@ -35,6 +35,12 @@ pub enum Route {
         // ticket. The idea id lives in the URL, so a reload keeps the link.
         #[route("/trading/idea/:id")]
         TradingIdea { id: String },
+        // #230: the trading screen with the ticket filled from a scanner
+        // row. Everything is in the URL, so a reload keeps it; the screen
+        // checks it before filling anything, and nothing is sent until the
+        // operator submits.
+        #[route("/trading/scan/:symbol/:side/:limit")]
+        TradingScan { symbol: String, side: String, limit: String },
         // Read-only, behind `RequireAuth` like every other screen here — not
         // capability-gated the way `AdminPanic` below is: `GET /strategies`
         // and friends carry no write capability to gate.

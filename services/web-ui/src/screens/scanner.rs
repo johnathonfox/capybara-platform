@@ -476,6 +476,8 @@ pub fn shows_under(doc: &ScanDocument, window: ScanWindow) -> bool {
 
 #[component]
 fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element {
+    // The ticket's own instrument list, to tell which rows it can name (#230).
+    let choices = use_hook(crate::order::ticket::instrument_choices);
     let shown: Vec<&ScanRow> = doc
         .rows
         .iter()
@@ -538,6 +540,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             th { class: "px-4 py-2", "{vol_header}" }
                             th { class: "px-4 py-2", "Vol / prev day" }
                             th { class: "px-4 py-2", "Spread %" }
+                            th { class: "px-4 py-2", title: "Fill the order ticket with this row: a day limit at its last price. Nothing is sent.", "Ticket" }
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
@@ -564,6 +567,25 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                         td { class: "px-4 py-2 font-mono", "{vol}" }
                                         td { class: "px-4 py-2 font-mono", "{frac}" }
                                         td { class: "px-4 py-2 font-mono", "{spread}" }
+                                        td { class: "px-4 py-2 whitespace-nowrap text-xs",
+                                            match crate::order::from_scan::instrument(&choices, &row.symbol) {
+                                                Ok(_) => rsx! {
+                                                    Link {
+                                                        class: "mr-2 font-semibold text-emerald-700 underline",
+                                                        to: crate::app::Route::TradingScan { symbol: row.symbol.clone(), side: "buy".into(), limit: row.last.clone() },
+                                                        "Buy"
+                                                    }
+                                                    Link {
+                                                        class: "font-semibold text-red-700 underline",
+                                                        to: crate::app::Route::TradingScan { symbol: row.symbol.clone(), side: "sell".into(), limit: row.last.clone() },
+                                                        "Sell"
+                                                    }
+                                                },
+                                                Err(why) => rsx! {
+                                                    span { class: "text-slate-400", title: "{why}", "—" }
+                                                },
+                                            }
+                                        }
                                     }
                                 }
                             }

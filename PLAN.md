@@ -1860,7 +1860,24 @@ source adds to.
       hand-checked against the vendor's own after-hours print.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
-- [ ] #230 A scanner row pre-fills the order ticket (`SYM.US`).
+- [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
+      - Each row of a board gets Buy and Sell links to
+        `/trading/scan/{symbol}/{side}/{limit}`. A symbol the ticket cannot
+        name as a US stock (a crypto pair's, or one outside the order path's
+        grammar) shows "—" with the reason instead.
+      - The trading screen checks the link (`order::from_scan`), then fills a
+        day limit at the row's last price. The price goes onto the tick,
+        never worse for the side: a sub-penny print would be refused at
+        Alpaca (`42210000`). Size, protection and extended hours are left
+        as on a new ticket.
+      - Nothing is sent. The operator reviews and submits as with any
+        order, and core-api's gates run as usual.
+      - Units cover the fill, registry and `SYM.US` ids, share classes,
+        refusals and the tick. Five mutations each fail them.
+- [ ] #230 paper host, regular hours: fill the ticket from a scanner row
+      (cold load of the link included), choose a size and a bracket, submit
+      it, see the order and its legs at Alpaca, then flatten to 0/0.
+      Verification record under `docs/verification/`.
 - [ ] #231 Relative volume: `vol_x_adv20` now, time-of-day RVOL later.
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
 - [ ] #233 Trading halts feed; halted/resumed state per row.
