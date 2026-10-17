@@ -101,6 +101,10 @@ pub struct FeedStatus {
     /// Registry ids it carries; empty unless armed.
     #[serde(default)]
     pub instrument_ids: Vec<String>,
+    /// Followed equities (DECISIONS 23) it carries as well, as `SYM.US` ids:
+    /// the equities stream only, as its socket subscribes them now.
+    #[serde(default)]
+    pub followed_ids: Vec<String>,
 }
 
 impl FeedStatus {
@@ -116,6 +120,7 @@ impl FeedStatus {
             flag: None,
             tape: None,
             instrument_ids,
+            followed_ids: Vec::new(),
         }
     }
 
@@ -131,6 +136,7 @@ impl FeedStatus {
             flag: flag.map(str::to_string),
             tape: None,
             instrument_ids: Vec::new(),
+            followed_ids: Vec::new(),
         }
     }
 }
