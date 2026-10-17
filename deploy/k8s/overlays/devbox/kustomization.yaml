@@ -170,15 +170,18 @@ configMapGenerator:
       # up live we can just turn these things on"). This is the paper host;
       # `livebox` stays disarmed until live is set up.
       #
-      # Scanner (epic #224): from 04:00 to 09:30 ET on session days it ranks
-      # the pre-market movers of the whole US equity universe and publishes
-      # the board to Redis (`scan:premarket:latest`) for the Scanner screen.
-      # It cannot trade: its symbols are vendor tickers, and the order path
-      # refuses anything outside the registry. Cost: about 7 Alpaca snapshot
-      # calls a pass (12.4k symbols, 2,000 a call), one pass a minute, about
-      # 2,300 read-only data calls a day, plus one asset-list read. On SIP,
-      # where the board ranks the whole tape (on IEX it would rank ~0.65% of
-      # pre-market volume). Same settings as `local`.
+      # Scanner (epic #224): on session days it ranks the whole US equity
+      # universe in three windows by the calendar's hours (#227), pre-market
+      # 04:00-09:30, regular 09:30-16:00 and after-hours 16:00-20:00 ET, and
+      # publishes one board each to Redis (`scan:{premarket,regular,
+      # afterhours}:latest`) for the Scanner screen. It cannot trade: its
+      # symbols are vendor tickers, and the order path refuses anything
+      # outside the registry. Cost: about 7 Alpaca snapshot calls a pass
+      # (12.4k symbols, 2,000 a call) and one or two volume calls, one pass a
+      # minute for 16 hours: about 7,900 read-only data calls a day, plus one
+      # asset-list and one calendar read. On SIP, where the board ranks the
+      # whole tape (on IEX it would rank ~0.65% of pre-market volume). Same
+      # settings as `local`.
       - SCANNER_ENABLED=true
       - SCANNER_DATA_FEED=sip
       - SCANNER_INTERVAL_SECS=60

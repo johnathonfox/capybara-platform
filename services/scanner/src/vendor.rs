@@ -1,18 +1,18 @@
 //! Everything that talks to the vendor, and the pure decoders it feeds.
 //!
-//! Two clients because Alpaca splits them: the DATA host answers snapshots,
-//! the TRADING host answers the asset list and the market calendar. Both pace
+//! Two clients because Alpaca splits them: the DATA host answers snapshots
+//! and bars, the TRADING host answers the asset list and the market calendar. Both pace
 //! outbound calls through `common::rate::RateGate` (LESSONS 4 — pace
 //! client-side; an SDK 429-retry hang is worse than waiting for a slot).
 //!
-//! `parse_snapshots` is pure and separately tested: it is where vendor JSON
-//! becomes our numbers, and it is the one place a money value could silently
-//! become an f64.
+//! `parse_snapshots` and `parse_calendar` are pure and separately tested:
+//! they are where vendor JSON becomes our numbers and our windows, and the
+//! first is the one place a money value could silently become an f64.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, TimeZone};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone};
 use chrono_tz::America::New_York;
 use common::rate::RateGate;
 use marketdata::decimal::raw_decimal;
@@ -23,6 +23,7 @@ use serde_json::value::RawValue;
 use crate::config::{Credentials, ScannerConfig};
 use crate::rank::SnapshotFacts;
 use crate::universe::Asset;
+use crate::{SessionHours, Window};
 
 /// Per-request ceiling. Generous: a 2,000-symbol snapshot measured ~2.5s, and
 /// the whole-universe asset list is a single large response.
@@ -39,6 +40,11 @@ const MAX_REFERENCE_AGE_DAYS: i64 = 5;
 /// token would otherwise loop forever, rate-gated but never finishing, and the
 /// scan would stop publishing without failing.
 const MAX_VOLUME_PAGES: u32 = 20;
+
+/// Minutes of after-hours read at one-minute resolution before the half-hour
+/// bars take over: the first 30-minute bar after the close holds the closing
+/// auction (see [`volume_spans`]), so it cannot be used whole.
+const AFTER_CLOSE_MINUTE_BARS: u32 = 30;
 
 /// How much of a vendor error body to quote in our own error. Enough to name
 /// the failure, bounded so a huge HTML error page cannot fill the logs.
@@ -146,23 +152,71 @@ fn facts(symbol: String, s: &RawSnapshot<'_>, today_et: NaiveDate) -> SnapshotFa
     }
 }
 
-/// 04:00 Eastern on `date`, as an RFC3339 UTC instant — the start of the
-/// pre-market session, and the lower bound for cumulative session volume.
+/// `minutes` after midnight Eastern on `date`, as an RFC3339 UTC instant —
+/// a window's opening, the lower bound for its cumulative volume.
 ///
 /// Through the tz database: 04:00 ET is 08:00Z in summer and 09:00Z in winter,
 /// so a hardcoded offset would start the volume window an hour early or late
 /// for months at a time.
-pub fn pre_market_open_utc(date: NaiveDate) -> String {
-    let et = date.and_hms_opt(4, 0, 0).expect("04:00 is a valid time");
+pub fn et_instant_utc(date: NaiveDate, minutes: u32) -> String {
+    let et = date.and_time(NaiveTime::MIN) + chrono::Duration::minutes(i64::from(minutes));
     New_York
         .from_local_datetime(&et)
         // A local time that does not exist (a spring-forward gap) or is
-        // ambiguous (autumn fall-back) cannot occur at 04:00 ET — US DST
-        // transitions happen at 02:00 — but resolving rather than unwrapping
-        // keeps this total.
+        // ambiguous (autumn fall-back) cannot occur at a session hour — US
+        // DST transitions happen at 02:00 — but resolving rather than
+        // unwrapping keeps this total.
         .earliest()
         .map(|dt| dt.to_utc().to_rfc3339())
-        .unwrap_or_else(|| format!("{date}T08:00:00Z"))
+        .unwrap_or_else(|| format!("{}Z", et.format("%Y-%m-%dT%H:%M:%S")))
+}
+
+/// One bars request that contributes to a window's volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeSpan {
+    pub timeframe: &'static str,
+    pub start: String,
+    /// Inclusive of a bar STARTING at this instant (measured 2026-10-17:
+    /// `end=20:00Z` returned the 20:00 bar), so a span that must stop before
+    /// the next one's first bar ends one bar earlier.
+    pub end: Option<String>,
+}
+
+/// The bars requests whose volumes add up to `window`'s volume on `date`.
+///
+/// Half-hour bars, which line up with every window's opening (09:30 included:
+/// hour bars would start the regular window's volume at 10:00) and keep 300
+/// symbols to one page (13 regular bars each, against a 10,000-bar limit).
+///
+/// After-hours is two requests because **Alpaca's bars stamp the closing
+/// auction at 16:00:00**, in the first after-hours bar (measured on
+/// 2026-10-16: TSLA's 3,507,935-share closing cross was 3.5M of the 4.6M its
+/// bars carried after 16:00, AAPL's 6.0M of 13.5M). That is the regular
+/// session's volume, and counting it would show a quiet after-hours name as an
+/// active one. So the window reads one-minute bars from the minute after the
+/// close to the half hour, then half-hour bars. What that leaves out is the
+/// after-hours trading inside the closing minute itself.
+pub fn volume_spans(date: NaiveDate, hours: &SessionHours, window: Window) -> Vec<VolumeSpan> {
+    let opens = hours.opens(window);
+    match window {
+        Window::PreMarket | Window::Regular => vec![VolumeSpan {
+            timeframe: "30Min",
+            start: et_instant_utc(date, opens),
+            end: None,
+        }],
+        Window::AfterHours => vec![
+            VolumeSpan {
+                timeframe: "1Min",
+                start: et_instant_utc(date, opens + 1),
+                end: Some(et_instant_utc(date, opens + AFTER_CLOSE_MINUTE_BARS - 1)),
+            },
+            VolumeSpan {
+                timeframe: "30Min",
+                start: et_instant_utc(date, opens + AFTER_CLOSE_MINUTE_BARS),
+                end: None,
+            },
+        ],
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,45 +304,59 @@ impl DataClient {
         parse_snapshots(&body, today_et)
     }
 
-    /// Cumulative volume traded since 04:00 ET today, per symbol.
+    /// Cumulative volume traded in a window so far, per symbol: the sum of
+    /// every bar in `spans` ([`volume_spans`]).
     ///
     /// Needed because the snapshot cannot supply it: Alpaca's `dailyBar` does
     /// not roll to the current day until the 09:30 open (measured 2026-08-19 at
-    /// 08:04 ET), so throughout this scanner's window that bar's volume is
-    /// YESTERDAY's total.
+    /// 08:04 ET), and once it has, its volume is the whole day from 04:00
+    /// (measured 2026-10-17), never one window's.
     ///
     /// Called with the ranked rows only, not the universe. Measured on
     /// 2026-08-19: 300 symbols was one request, 194 bars, 19KB — where 2,000
-    /// symbols already paginated. Hourly bars rather than minute ones for the
-    /// same reason: at most six per symbol across the whole window.
+    /// symbols already paginated.
     ///
-    /// A symbol absent from the result did not trade pre-market, which is the
-    /// common case (620 of 2,000 in a measured batch). It is left out of the
-    /// map rather than recorded as zero, so the caller can tell "no prints"
-    /// from "we did not ask".
-    pub async fn session_volumes(
+    /// A symbol absent from the result did not trade in the window, which is
+    /// the common case outside the session (620 of 2,000 in a measured
+    /// pre-market batch). It is left out of the map rather than recorded as
+    /// zero, so the caller can tell "no prints" from "we did not ask".
+    pub async fn window_volumes(
         &mut self,
         symbols: &[String],
-        today_et: NaiveDate,
+        spans: &[VolumeSpan],
     ) -> anyhow::Result<HashMap<String, u64>> {
         let mut out = HashMap::new();
         if symbols.is_empty() {
             return Ok(out);
         }
-        let start = pre_market_open_utc(today_et);
         let joined = symbols.join(",");
+        for span in spans {
+            self.span_volumes(&joined, span, &mut out).await?;
+        }
+        Ok(out)
+    }
+
+    async fn span_volumes(
+        &mut self,
+        joined: &str,
+        span: &VolumeSpan,
+        out: &mut HashMap<String, u64>,
+    ) -> anyhow::Result<()> {
         let url = format!("{}/v2/stocks/bars", self.base);
         let mut page: Option<String> = None;
 
         for _ in 0..MAX_VOLUME_PAGES {
             self.gate.wait().await;
             let mut query = vec![
-                ("symbols", joined.clone()),
-                ("timeframe", "1Hour".to_string()),
-                ("start", start.clone()),
+                ("symbols", joined.to_string()),
+                ("timeframe", span.timeframe.to_string()),
+                ("start", span.start.clone()),
                 ("feed", self.feed.clone()),
                 ("limit", "10000".to_string()),
             ];
+            if let Some(end) = &span.end {
+                query.push(("end", end.clone()));
+            }
             if let Some(token) = &page {
                 query.push(("page_token", token.clone()));
             }
@@ -303,29 +371,75 @@ impl DataClient {
             let status = resp.status();
             let body = resp.text().await?;
             if !status.is_success() {
-                anyhow::bail!("session volumes {status}: {}", excerpt(&body));
+                anyhow::bail!("window volumes {status}: {}", excerpt(&body));
             }
-            match accumulate_volumes(&body, &mut out)? {
+            match accumulate_volumes(&body, out)? {
                 Some(next) => page = Some(next),
-                None => return Ok(out),
+                None => return Ok(()),
             }
         }
         // Bounded rather than looped forever. Whatever was accumulated is
-        // returned: a partial volume figure on some rows beats a scan that
-        // never publishes.
+        // kept: a partial volume figure on some rows beats a scan that never
+        // publishes.
         tracing::warn!(
             pages = MAX_VOLUME_PAGES,
-            "session volume paging hit its bound; volumes may be incomplete"
+            timeframe = span.timeframe,
+            "window volume paging hit its bound; volumes may be incomplete"
         );
-        Ok(out)
+        Ok(())
     }
 }
 
+/// One day of `/v2/calendar`. Regular hours come as `"09:30"`, the extended
+/// session as `"0400"` (captured, `tests/fixtures/alpaca/calendar_*.json`).
 #[derive(Debug, Deserialize)]
-struct CalendarDay {
-    #[serde(default)]
-    #[allow(dead_code)]
-    date: String,
+struct CalendarDay<'a> {
+    date: &'a str,
+    open: &'a str,
+    close: &'a str,
+    session_open: &'a str,
+    session_close: &'a str,
+}
+
+/// `"09:30"` or `"0400"` as minutes after midnight. Anything else is `None`.
+fn calendar_minutes(t: &str) -> Option<u32> {
+    let [h1, h2, m1, m2] = match *t.as_bytes() {
+        [h1, h2, b':', m1, m2] | [h1, h2, m1, m2] => [h1, h2, m1, m2],
+        _ => return None,
+    };
+    if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let digit = |b: u8| u32::from(b - b'0');
+    let (h, m) = (digit(h1) * 10 + digit(h2), digit(m1) * 10 + digit(m2));
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// `date`'s hours from a `/v2/calendar` response, `None` when the calendar
+/// has no session that day (a holiday or a weekend is simply absent).
+///
+/// The entry is matched by its own `date`, not taken as the first: a range
+/// query returns several days, and the first is not always the one asked for.
+/// Hours that will not parse, or are out of order, are an error rather than a
+/// guess: they decide which window a board is published as.
+pub fn parse_calendar(body: &str, date: NaiveDate) -> anyhow::Result<Option<SessionHours>> {
+    let days: Vec<CalendarDay> = serde_json::from_str(body)?;
+    let wanted = date.format("%Y-%m-%d").to_string();
+    let Some(day) = days.iter().find(|d| d.date == wanted) else {
+        return Ok(None);
+    };
+    let minutes = |t: &str| {
+        calendar_minutes(t)
+            .ok_or_else(|| anyhow::anyhow!("calendar {wanted}: unreadable time {t:?}"))
+    };
+    let hours = SessionHours::new(
+        minutes(day.session_open)?,
+        minutes(day.open)?,
+        minutes(day.close)?,
+        minutes(day.session_close)?,
+    )
+    .ok_or_else(|| anyhow::anyhow!("calendar {wanted}: hours out of order"))?;
+    Ok(Some(hours))
 }
 
 /// Alpaca TRADING host: the asset list and the market calendar.
@@ -377,19 +491,18 @@ impl TradingClient {
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// Whether `date` is a session day.
+    /// `date`'s session hours, or `None` when it is not a session day.
     ///
     /// The broker clock cannot answer this: `/v2/clock`'s `is_open` is `false`
     /// at 04:00 on an ordinary weekday exactly as it is on Christmas, so a
     /// scanner keyed off it could not tell a holiday from pre-market. The
-    /// calendar can, and an empty response is the vendor saying "no session".
-    pub async fn is_trading_day(&mut self, date: NaiveDate) -> anyhow::Result<bool> {
+    /// calendar can, and it also carries an early close.
+    pub async fn session_hours(&mut self, date: NaiveDate) -> anyhow::Result<Option<SessionHours>> {
         let d = date.format("%Y-%m-%d").to_string();
         let body = self
             .get("/v2/calendar", &[("start", d.clone()), ("end", d)])
             .await?;
-        let days: Vec<CalendarDay> = serde_json::from_str(&body)?;
-        Ok(!days.is_empty())
+        parse_calendar(&body, date)
     }
 }
 
@@ -558,14 +671,149 @@ mod tests {
     fn pre_market_open_is_0400_eastern_in_utc_across_dst() {
         // EDT: 04:00 ET is 08:00Z.
         assert!(
-            pre_market_open_utc(NaiveDate::from_ymd_opt(2026, 8, 19).unwrap())
+            et_instant_utc(NaiveDate::from_ymd_opt(2026, 8, 19).unwrap(), 240)
                 .starts_with("2026-08-19T08:00:00")
         );
         // EST: 04:00 ET is 09:00Z.
         assert!(
-            pre_market_open_utc(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap())
+            et_instant_utc(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(), 240)
                 .starts_with("2026-01-15T09:00:00")
         );
+    }
+
+    fn cal(name: &str) -> &'static str {
+        match name {
+            "full" => include_str!("../tests/fixtures/alpaca/calendar_2026-10-16.json"),
+            "thanksgiving" => {
+                include_str!("../tests/fixtures/alpaca/calendar_2026-11-25_2026-11-30.json")
+            }
+            "christmas_eve" => include_str!("../tests/fixtures/alpaca/calendar_2026-12-24.json"),
+            _ => unreachable!(),
+        }
+    }
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn a_full_day_reads_as_the_four_standard_times() {
+        let h = parse_calendar(cal("full"), ymd(2026, 10, 16))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(h, SessionHours::new(240, 570, 960, 1200).unwrap());
+    }
+
+    /// The captured Thanksgiving week: the holiday is simply absent, and the
+    /// day after it closes at 13:00 with after-hours to 17:00.
+    #[test]
+    fn a_range_is_matched_by_date_and_an_absent_day_has_no_session() {
+        let body = cal("thanksgiving");
+
+        assert_eq!(parse_calendar(body, ymd(2026, 11, 26)).unwrap(), None);
+        assert_eq!(
+            parse_calendar(body, ymd(2026, 11, 27)).unwrap(),
+            SessionHours::new(240, 570, 780, 1020)
+        );
+        assert_eq!(
+            parse_calendar(body, ymd(2026, 11, 30)).unwrap(),
+            SessionHours::new(240, 570, 960, 1200),
+            "not the first entry: 11-25 is first"
+        );
+    }
+
+    #[test]
+    fn an_early_close_reads_as_one() {
+        let h = parse_calendar(cal("christmas_eve"), ymd(2026, 12, 24))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(h.opens(Window::AfterHours), 13 * 60);
+        assert_eq!(h.window_at(16 * 60 + 59), Some(Window::AfterHours));
+        assert_eq!(h.window_at(17 * 60), None);
+    }
+
+    /// The hours decide which board a pass publishes, so an unreadable one is
+    /// an error, never a default.
+    #[test]
+    fn unreadable_or_disordered_hours_are_an_error() {
+        let d = ymd(2026, 10, 16);
+        let day = |open: &str, close: &str| {
+            format!(
+                r#"[{{"date":"2026-10-16","open":"{open}","close":"{close}","session_open":"0400","session_close":"2000"}}]"#
+            )
+        };
+
+        assert!(parse_calendar(&day("9:30", "16:00"), d).is_err());
+        assert!(parse_calendar(&day("09:30", "16:60"), d).is_err());
+        assert!(parse_calendar(&day("09:30", "24:00"), d).is_err());
+        assert!(parse_calendar(&day("16:00", "09:30"), d).is_err());
+        assert!(parse_calendar(&day("09:30", "0x:00"), d).is_err());
+        assert!(parse_calendar(&day("0:930", "16:00"), d).is_err());
+        assert!(parse_calendar(&day("+9:30", "16:00"), d).is_err());
+        assert!(parse_calendar(r#"[{"date":"2026-10-16"}]"#, d).is_err());
+        assert!(parse_calendar(&day("09:30", "16:00"), d).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_empty_calendar_is_no_session() {
+        assert_eq!(parse_calendar("[]", ymd(2026, 10, 17)).unwrap(), None);
+    }
+
+    #[test]
+    fn pre_market_and_regular_volume_start_at_their_own_opening() {
+        let h = SessionHours::new(240, 570, 960, 1200).unwrap();
+        let fri = ymd(2026, 10, 16);
+
+        assert_eq!(
+            volume_spans(fri, &h, Window::PreMarket),
+            vec![VolumeSpan {
+                timeframe: "30Min",
+                start: "2026-10-16T08:00:00+00:00".into(),
+                end: None,
+            }]
+        );
+        assert_eq!(
+            volume_spans(fri, &h, Window::Regular),
+            vec![VolumeSpan {
+                timeframe: "30Min",
+                start: "2026-10-16T13:30:00+00:00".into(),
+                end: None,
+            }]
+        );
+    }
+
+    /// The closing auction is stamped 16:00:00 and lands in the 16:00 bar. The
+    /// after-hours spans start a minute later and meet without overlapping:
+    /// the minute bars stop at 16:29 (an `end` takes the bar starting on it),
+    /// the half-hour bars start at 16:30.
+    #[test]
+    fn after_hours_volume_skips_the_closing_minute_and_does_not_overlap() {
+        let fri = ymd(2026, 10, 16);
+        let full = SessionHours::new(240, 570, 960, 1200).unwrap();
+
+        assert_eq!(
+            volume_spans(fri, &full, Window::AfterHours),
+            vec![
+                VolumeSpan {
+                    timeframe: "1Min",
+                    start: "2026-10-16T20:01:00+00:00".into(),
+                    end: Some("2026-10-16T20:29:00+00:00".into()),
+                },
+                VolumeSpan {
+                    timeframe: "30Min",
+                    start: "2026-10-16T20:30:00+00:00".into(),
+                    end: None,
+                },
+            ]
+        );
+
+        // An early close, in EST: the closing minute is 13:00 ET = 18:00Z.
+        let early = SessionHours::new(240, 570, 780, 1020).unwrap();
+        let spans = volume_spans(ymd(2026, 12, 24), &early, Window::AfterHours);
+        assert_eq!(spans[0].start, "2026-12-24T18:01:00+00:00");
+        assert_eq!(spans[1].start, "2026-12-24T18:30:00+00:00");
     }
 
     #[test]

@@ -12,6 +12,8 @@
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+use crate::Window;
+
 /// Which bar the reference close was taken from.
 ///
 /// Alpaca's `dailyBar` is the *current* session once one has begun, and the
@@ -26,7 +28,16 @@ use serde::Serialize;
 /// is the branch that fires and `dailyBar` correctly holds yesterday's close.
 /// [`Reference::PrevDaily`] is kept because it is the right answer if the bar
 /// ever has rolled, and because a scanner that assumed the vendor's timing
-/// would break silently the day it changed.
+/// would break silently the day it changed. From the 09:30 open on, through
+/// the regular and after-hours windows, it is the branch that fires.
+///
+/// **After the close, `dailyBar.c` is the official closing print**, not the
+/// latest trade (measured on 2026-10-16's bars, `snapshots_after_close`: AAPL
+/// 343.46, the 16:00:00 closing cross, while its last after-hours trade was
+/// 342.62). That is what makes `chg_vs_close_pct` readable from the snapshot.
+/// **`dailyBar.v` is the whole 04:00–20:00 day**, not the regular session
+/// (SOXL 115,276,660 by the daily bar and by the sum of every minute bar), so
+/// it is never a window's volume.
 ///
 /// Published with the scan so the reading is visible rather than inferred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,20 +90,36 @@ pub struct ScanRow {
     pub prev_close: Decimal,
     #[serde(with = "dec_str")]
     pub gap_pct: Decimal,
-    /// Volume accumulated in today's session so far.
+    /// Today's official close, on the after-hours board only: `dailyBar.c`
+    /// once the session has closed. `None` on the other boards, where no
+    /// close exists yet.
+    #[serde(with = "opt_dec_str")]
+    pub session_close: Option<Decimal>,
+    /// `(last − session_close) / session_close`, in percent: the after-hours
+    /// move. A different number from `gap_pct`, which still measures against
+    /// YESTERDAY's close; conflating them shifts every row by a session.
     ///
-    /// Not available from the snapshot during pre-market: `dailyBar` is still
-    /// yesterday's until 09:30, so its `v` is yesterday's FULL volume and using
-    /// it would be wildly wrong. This is therefore left `None` by
-    /// [`row_from`] and filled afterwards by [`apply_session_volume`] from
+    /// `None` outside the after-hours window. During the regular session
+    /// `dailyBar.c` is the running price, not a close, so the same formula
+    /// would print a near-zero figure that measures nothing.
+    #[serde(with = "opt_dec_str")]
+    pub chg_vs_close_pct: Option<Decimal>,
+    /// Volume traded in this board's window so far: since 04:00 pre-market,
+    /// 09:30 regular, 16:01 after-hours.
+    ///
+    /// Never from the snapshot: `dailyBar` is yesterday's until 09:30, and
+    /// once rolled its `v` is the whole day from 04:00. So this is left `None`
+    /// by [`row_from`] and filled afterwards by [`apply_window_volume`] from
     /// separately-fetched intraday bars, for the ranked rows only — 300 symbols
     /// is one small request, where the whole universe would be many.
     ///
     /// Stays `None` if that fetch found nothing, because most symbols genuinely
-    /// do not trade pre-market (620 of 2,000 in a measured batch). Absent, not
-    /// zero: `0` would assert a quiet book we did not observe.
-    pub premkt_vol: Option<u64>,
-    /// Session volume so far as a fraction of the reference day's FULL volume.
+    /// do not trade outside the session (620 of 2,000 in a measured pre-market
+    /// batch). Absent, not zero: `0` would assert a quiet book we did not
+    /// observe.
+    pub window_vol: Option<u64>,
+    /// Window volume so far as a fraction of the previous session's FULL
+    /// volume (its whole 04:00–20:00 day, which is what `dailyBar.v` holds).
     ///
     /// **This is not relative volume** and must not be labelled RVOL. True
     /// rvol compares against an average of the same window on prior days, and
@@ -103,11 +130,16 @@ pub struct ScanRow {
     #[serde(with = "opt_dec_str")]
     pub spread_pct: Option<Decimal>,
     pub reference: Reference,
-    /// The reference day's full volume, kept so [`apply_session_volume`] can
+    /// The reference day's full volume, kept so [`apply_window_volume`] can
     /// compute the fraction later without re-reading the snapshot. Not
     /// published: it is an intermediate, and a column nobody asked for.
     #[serde(skip)]
     pub reference_volume: Option<u64>,
+    /// The figure this board ranks by: `gap_pct` before and during the
+    /// session, `chg_vs_close_pct` after it. Not published: the document's
+    /// `window` says which column it is.
+    #[serde(skip)]
+    pub move_pct: Decimal,
 }
 
 /// Scale for derived percentages. Four places keeps sub-basis-point detail on
@@ -126,13 +158,15 @@ fn pct(d: Decimal) -> Decimal {
     d.round_dp(PCT_SCALE).normalize()
 }
 
-/// Build a row, or `None` if the symbol cannot be honestly ranked.
+/// Build a row for `window`'s board, or `None` if the symbol cannot be
+/// honestly ranked there.
 ///
 /// Unrankable is a real outcome, not an error: a listing with no previous
-/// close has an *unknown* gap, and there is no defensible number to show. The
-/// caller counts these and publishes the count, so "nothing gapped" and "we
+/// close has an *unknown* gap, and a symbol with no close today has no
+/// after-hours move. There is no defensible number to show for either. The
+/// caller counts these and publishes the count, so "nothing moved" and "we
 /// could not tell" stay distinguishable.
-pub fn row_from(f: &SnapshotFacts) -> Option<ScanRow> {
+pub fn row_from(f: &SnapshotFacts, window: Window) -> Option<ScanRow> {
     let last = f.last?;
 
     // A reference close from weeks ago is not a previous close. Ranking it
@@ -143,17 +177,12 @@ pub fn row_from(f: &SnapshotFacts) -> Option<ScanRow> {
         return None;
     }
 
-    let (prev_close, reference, premkt_vol, reference_volume) = if f.daily_is_today {
-        (
-            f.prev_close?,
-            Reference::PrevDaily,
-            f.daily_volume,
-            f.prev_volume,
-        )
+    let (prev_close, reference, reference_volume) = if f.daily_is_today {
+        (f.prev_close?, Reference::PrevDaily, f.prev_volume)
     } else {
         // The daily bar IS the last completed session, so it carries the
-        // reference close. Today's volume is unknown rather than zero.
-        (f.daily_close?, Reference::Daily, None, f.daily_volume)
+        // reference close and that session's volume.
+        (f.daily_close?, Reference::Daily, f.daily_volume)
     };
 
     // A zero previous close means the vendor gave us nothing usable, and
@@ -165,9 +194,16 @@ pub fn row_from(f: &SnapshotFacts) -> Option<ScanRow> {
     let hundred = Decimal::from(100);
     let gap_pct = pct((last - prev_close) / prev_close * hundred);
 
-    let vol_frac_prev_day = match (premkt_vol, reference_volume) {
-        (Some(v), Some(base)) if base > 0 => Some(pct(Decimal::from(v) / Decimal::from(base))),
+    // Today's close exists only once the session has closed, and only in a
+    // daily bar stamped today. A zero close is the vendor giving us nothing.
+    let session_close = match window {
+        Window::AfterHours if f.daily_is_today => f.daily_close.filter(|c| !c.is_zero()),
         _ => None,
+    };
+    let chg_vs_close_pct = session_close.map(|c| pct((last - c) / c * hundred));
+    let move_pct = match window {
+        Window::PreMarket | Window::Regular => gap_pct,
+        Window::AfterHours => chg_vs_close_pct?,
     };
 
     Some(ScanRow {
@@ -175,23 +211,26 @@ pub fn row_from(f: &SnapshotFacts) -> Option<ScanRow> {
         last,
         prev_close,
         gap_pct,
-        premkt_vol,
-        vol_frac_prev_day,
+        session_close,
+        chg_vs_close_pct,
+        window_vol: None,
+        vol_frac_prev_day: None,
         spread_pct: spread_pct(f.bid, f.ask),
         reference,
         reference_volume,
+        move_pct,
     })
 }
 
-/// Fill in session volume measured separately, and the fraction that depends
-/// on it.
+/// Fill in the window's volume measured separately, and the fraction that
+/// depends on it.
 ///
 /// Separate from [`row_from`] because the two come from different vendor
-/// endpoints at different costs: the gap is in the snapshot every symbol
-/// already needs, while volume during pre-market requires intraday bars and is
+/// endpoints at different costs: the move is in the snapshot every symbol
+/// already needs, while a window's volume requires intraday bars and is
 /// therefore fetched only for the rows that will be shown.
-pub fn apply_session_volume(row: &mut ScanRow, volume: u64) {
-    row.premkt_vol = Some(volume);
+pub fn apply_window_volume(row: &mut ScanRow, volume: u64) {
+    row.window_vol = Some(volume);
     row.vol_frac_prev_day = match row.reference_volume {
         Some(base) if base > 0 => Some(pct(Decimal::from(volume) / Decimal::from(base))),
         _ => None,
@@ -210,18 +249,20 @@ fn spread_pct(bid: Option<Decimal>, ask: Option<Decimal>) -> Option<Decimal> {
     Some(pct((ask - bid) / mid * Decimal::from(100)))
 }
 
-/// Rank by the size of the move regardless of direction, then truncate.
+/// Rank by the size of the board's move regardless of direction, then
+/// truncate: the gap before and during the session, the change since the
+/// close after it ([`ScanRow::move_pct`]).
 ///
-/// Absolute gap, because a scanner that showed only gainers would hide half
-/// the movers — and the operator filters direction in the UI. Ties break on
+/// Absolute, because a scanner that showed only gainers would hide half the
+/// movers — and the operator filters direction in the UI. Ties break on
 /// symbol so the same input always produces the same board (CLAUDE.md
 /// determinism); an unstable order would make two identical scans look like a
 /// change.
 pub fn rank(mut rows: Vec<ScanRow>, top_n: usize) -> Vec<ScanRow> {
     rows.sort_by(|a, b| {
-        b.gap_pct
+        b.move_pct
             .abs()
-            .cmp(&a.gap_pct.abs())
+            .cmp(&a.move_pct.abs())
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
     rows.truncate(top_n);
@@ -258,6 +299,12 @@ mod tests {
         Decimal::from_str(s).unwrap()
     }
 
+    /// The pre-market board's row, which every rule below the window tests
+    /// is stated for.
+    fn pre(f: &SnapshotFacts) -> Option<ScanRow> {
+        row_from(f, Window::PreMarket)
+    }
+
     /// A symbol whose daily bar HAS rolled to today: 100.00 yesterday,
     /// trading 110.00 pre-market, 1M of a normal 50M day done.
     fn rolled() -> SnapshotFacts {
@@ -277,13 +324,29 @@ mod tests {
 
     #[test]
     fn gap_uses_prev_daily_when_the_daily_bar_is_todays() {
-        let row = row_from(&rolled()).unwrap();
+        let row = pre(&rolled()).unwrap();
 
         assert_eq!(row.reference, Reference::PrevDaily);
         assert_eq!(row.prev_close, dec("100.00"));
         assert_eq!(row.gap_pct, dec("10"));
-        assert_eq!(row.premkt_vol, Some(1_000_000));
-        assert_eq!(row.vol_frac_prev_day, Some(dec("0.02")));
+    }
+
+    /// `dailyBar.v` is the whole day from 04:00 (measured: SOXL 115,276,660
+    /// by the daily bar and by its minute bars), so on a regular board it
+    /// would count the pre-market and after-hours it would count the whole
+    /// session. A window's volume comes only from the bars since it opened.
+    #[test]
+    fn the_daily_bars_volume_is_never_taken_as_a_windows_volume() {
+        for window in Window::ALL {
+            let facts = SnapshotFacts {
+                daily_close: Some(dec("105.00")),
+                ..rolled()
+            };
+            let row = row_from(&facts, window).unwrap();
+
+            assert_eq!(row.window_vol, None, "{window:?}");
+            assert_eq!(row.vol_frac_prev_day, None, "{window:?}");
+        }
     }
 
     /// The trap [`Reference`] exists for. Before the vendor rolls the daily
@@ -302,7 +365,7 @@ mod tests {
             ..rolled()
         };
 
-        let row = row_from(&facts).unwrap();
+        let row = pre(&facts).unwrap();
 
         assert_eq!(row.reference, Reference::Daily);
         assert_eq!(row.prev_close, dec("100.00"));
@@ -318,28 +381,28 @@ mod tests {
             ..rolled()
         };
 
-        let row = row_from(&facts).unwrap();
+        let row = pre(&facts).unwrap();
 
-        assert_eq!(row.premkt_vol, None);
+        assert_eq!(row.window_vol, None);
         assert_eq!(row.vol_frac_prev_day, None);
     }
 
-    /// Pre-market volume arrives from a different endpoint than the gap, so it
-    /// is applied after ranking — and the fraction has to follow it.
+    /// A window's volume arrives from a different endpoint than the gap, so
+    /// it is applied after ranking — and the fraction has to follow it.
     #[test]
-    fn applying_session_volume_also_recomputes_the_fraction() {
-        let mut row = row_from(&SnapshotFacts {
+    fn applying_window_volume_also_recomputes_the_fraction() {
+        let mut row = pre(&SnapshotFacts {
             daily_is_today: false,
             daily_close: Some(dec("100.00")),
             daily_volume: Some(50_000_000),
             ..rolled()
         })
         .unwrap();
-        assert_eq!(row.premkt_vol, None, "unknown before the second fetch");
+        assert_eq!(row.window_vol, None, "unknown before the second fetch");
 
-        apply_session_volume(&mut row, 5_000_000);
+        apply_window_volume(&mut row, 5_000_000);
 
-        assert_eq!(row.premkt_vol, Some(5_000_000));
+        assert_eq!(row.window_vol, Some(5_000_000));
         assert_eq!(row.vol_frac_prev_day, Some(dec("0.1")));
     }
 
@@ -347,7 +410,7 @@ mod tests {
     /// fraction. Reporting one would be division by a number we do not have.
     #[test]
     fn a_zero_reference_volume_yields_no_fraction_not_an_error() {
-        let mut row = row_from(&SnapshotFacts {
+        let mut row = pre(&SnapshotFacts {
             daily_is_today: false,
             daily_close: Some(dec("100.00")),
             daily_volume: Some(0),
@@ -355,21 +418,21 @@ mod tests {
         })
         .unwrap();
 
-        apply_session_volume(&mut row, 1_000);
+        apply_window_volume(&mut row, 1_000);
 
-        assert_eq!(row.premkt_vol, Some(1_000));
+        assert_eq!(row.window_vol, Some(1_000));
         assert_eq!(row.vol_frac_prev_day, None);
     }
 
     #[test]
     fn losers_are_ranked_by_the_size_of_the_move_not_its_sign() {
-        let down = row_from(&SnapshotFacts {
+        let down = pre(&SnapshotFacts {
             symbol: "DOWN".to_string(),
             last: Some(dec("50.00")),
             ..rolled()
         })
         .unwrap();
-        let up = row_from(&rolled()).unwrap();
+        let up = pre(&rolled()).unwrap();
 
         // -50% is a bigger move than +10% and must outrank it.
         let ranked = rank(vec![up, down], 10);
@@ -383,7 +446,7 @@ mod tests {
     #[test]
     fn equal_gaps_break_ties_on_symbol_deterministically() {
         let mk = |sym: &str| {
-            row_from(&SnapshotFacts {
+            pre(&SnapshotFacts {
                 symbol: sym.to_string(),
                 ..rolled()
             })
@@ -399,7 +462,7 @@ mod tests {
     #[test]
     fn top_n_truncates_after_sorting_not_before() {
         let mk = |sym: &str, last: &str| {
-            row_from(&SnapshotFacts {
+            pre(&SnapshotFacts {
                 symbol: sym.to_string(),
                 last: Some(dec(last)),
                 ..rolled()
@@ -428,7 +491,7 @@ mod tests {
             ..rolled()
         };
 
-        assert_eq!(row_from(&facts), None);
+        assert_eq!(pre(&facts), None);
     }
 
     #[test]
@@ -438,7 +501,7 @@ mod tests {
             ..rolled()
         };
 
-        assert_eq!(row_from(&facts), None);
+        assert_eq!(pre(&facts), None);
     }
 
     /// A new listing has no previous close, so its gap is unknown. There is no
@@ -450,7 +513,7 @@ mod tests {
             ..rolled()
         };
 
-        assert_eq!(row_from(&facts), None);
+        assert_eq!(pre(&facts), None);
     }
 
     #[test]
@@ -460,12 +523,12 @@ mod tests {
             ..rolled()
         };
 
-        assert_eq!(row_from(&facts), None);
+        assert_eq!(pre(&facts), None);
     }
 
     #[test]
     fn spread_is_a_percentage_of_the_mid() {
-        let row = row_from(&rolled()).unwrap();
+        let row = pre(&rolled()).unwrap();
 
         // (110.10 - 109.90) / 110.00 * 100
         assert_eq!(row.spread_pct, Some(dec("0.1818")));
@@ -481,7 +544,7 @@ mod tests {
             ..rolled()
         };
 
-        assert_eq!(row_from(&facts).unwrap().spread_pct, None);
+        assert_eq!(pre(&facts).unwrap().spread_pct, None);
     }
 
     #[test]
@@ -492,7 +555,7 @@ mod tests {
             ..rolled()
         };
 
-        let row = row_from(&facts).unwrap();
+        let row = pre(&facts).unwrap();
 
         assert_eq!(row.spread_pct, None);
         assert_eq!(row.gap_pct, dec("10"));
@@ -503,7 +566,8 @@ mod tests {
     /// values must be quoted strings.
     #[test]
     fn money_serializes_as_decimal_strings_never_json_numbers() {
-        let row = row_from(&rolled()).unwrap();
+        let mut row = row_from(&rolled(), Window::AfterHours).unwrap();
+        apply_window_volume(&mut row, 1_000_000);
 
         let json = serde_json::to_string(&row).unwrap();
 
@@ -511,21 +575,24 @@ mod tests {
         assert!(json.contains(r#""prev_close":"100.00""#), "{json}");
         assert!(json.contains(r#""gap_pct":"10""#), "{json}");
         assert!(json.contains(r#""reference":"prev_daily""#), "{json}");
+        assert!(json.contains(r#""session_close":"110.00""#), "{json}");
+        assert!(json.contains(r#""chg_vs_close_pct":"0""#), "{json}");
         // Volume is a share count, not money — an integer is correct there.
-        assert!(json.contains(r#""premkt_vol":1000000"#), "{json}");
+        assert!(json.contains(r#""window_vol":1000000"#), "{json}");
+        assert!(!json.contains("move_pct"), "an intermediate: {json}");
     }
 
     /// The same move must serialize identically however the vendor happened to
     /// quote the price, or two identical boards differ byte-for-byte.
     #[test]
     fn a_derived_percentage_does_not_inherit_the_quoting_scale() {
-        let coarse = row_from(&SnapshotFacts {
+        let coarse = pre(&SnapshotFacts {
             last: Some(dec("110.0")),
             prev_close: Some(dec("100.0")),
             ..rolled()
         })
         .unwrap();
-        let fine = row_from(&SnapshotFacts {
+        let fine = pre(&SnapshotFacts {
             last: Some(dec("110.0000")),
             prev_close: Some(dec("100.0000")),
             ..rolled()
@@ -544,8 +611,160 @@ mod tests {
             ..rolled()
         };
 
-        let json = serde_json::to_string(&row_from(&facts).unwrap()).unwrap();
+        let json = serde_json::to_string(&pre(&facts).unwrap()).unwrap();
 
         assert!(json.contains(r#""spread_pct":null"#), "{json}");
+        assert!(json.contains(r#""chg_vs_close_pct":null"#), "{json}");
+        assert!(json.contains(r#""session_close":null"#), "{json}");
+    }
+
+    // ---- #227: the regular and after-hours boards -------------------------
+
+    /// After the close: closed at 110 today, 100 yesterday, trading 112.20.
+    fn after_close() -> SnapshotFacts {
+        SnapshotFacts {
+            last: Some(dec("112.20")),
+            daily_close: Some(dec("110.00")),
+            ..rolled()
+        }
+    }
+
+    /// The after-hours move and the gap are different numbers from the same
+    /// snapshot: +2% since today's close, +12.2% since yesterday's.
+    #[test]
+    fn after_hours_measures_against_todays_close_and_keeps_the_gap_on_yesterdays() {
+        let row = row_from(&after_close(), Window::AfterHours).unwrap();
+
+        assert_eq!(row.session_close, Some(dec("110.00")));
+        assert_eq!(row.chg_vs_close_pct, Some(dec("2")));
+        assert_eq!(row.prev_close, dec("100.00"));
+        assert_eq!(row.gap_pct, dec("12.2"));
+        assert_eq!(row.move_pct, dec("2"), "after hours ranks by the change");
+    }
+
+    /// During the session `dailyBar.c` is the running price, so the formula
+    /// would print about zero for every row. The column stays empty instead.
+    #[test]
+    fn no_board_but_after_hours_publishes_a_change_vs_close() {
+        for window in [Window::PreMarket, Window::Regular] {
+            let row = row_from(&after_close(), window).unwrap();
+
+            assert_eq!(row.session_close, None, "{window:?}");
+            assert_eq!(row.chg_vs_close_pct, None, "{window:?}");
+            assert_eq!(row.move_pct, row.gap_pct, "{window:?} ranks by the gap");
+        }
+    }
+
+    /// A symbol whose daily bar is not today's did not trade in today's
+    /// session: there is no close to measure from, so it has no after-hours
+    /// move. Its stale bar's close would be yesterday's — the session shift
+    /// this column exists to avoid.
+    #[test]
+    fn after_hours_without_todays_bar_is_unrankable() {
+        let facts = SnapshotFacts {
+            daily_is_today: false,
+            ..after_close()
+        };
+
+        assert_eq!(row_from(&facts, Window::AfterHours), None);
+        assert!(row_from(&facts, Window::Regular).is_some());
+    }
+
+    #[test]
+    fn a_zero_close_is_refused_rather_than_divided_by() {
+        let facts = SnapshotFacts {
+            daily_close: Some(Decimal::ZERO),
+            ..after_close()
+        };
+
+        assert_eq!(row_from(&facts, Window::AfterHours), None);
+    }
+
+    /// The after-hours board ranks the move since the close: a name up 50%
+    /// on the day but flat since 16:00 is not an after-hours mover.
+    #[test]
+    fn after_hours_ranks_by_the_move_since_the_close_not_the_gap() {
+        let day_mover = row_from(
+            &SnapshotFacts {
+                symbol: "DAY".to_string(),
+                last: Some(dec("150.10")),
+                daily_close: Some(dec("150.00")),
+                ..rolled()
+            },
+            Window::AfterHours,
+        )
+        .unwrap();
+        let late_mover = row_from(
+            &SnapshotFacts {
+                symbol: "LATE".to_string(),
+                last: Some(dec("95.00")),
+                daily_close: Some(dec("100.00")),
+                ..rolled()
+            },
+            Window::AfterHours,
+        )
+        .unwrap();
+
+        let ranked = rank(vec![day_mover.clone(), late_mover.clone()], 1);
+        assert_eq!(ranked[0].symbol, "LATE");
+
+        let regular = rank(
+            vec![
+                row_from(
+                    &SnapshotFacts {
+                        symbol: "DAY".into(),
+                        last: Some(dec("150.10")),
+                        daily_close: Some(dec("150.00")),
+                        ..rolled()
+                    },
+                    Window::Regular,
+                )
+                .unwrap(),
+                row_from(
+                    &SnapshotFacts {
+                        symbol: "LATE".into(),
+                        last: Some(dec("95.00")),
+                        daily_close: Some(dec("100.00")),
+                        ..rolled()
+                    },
+                    Window::Regular,
+                )
+                .unwrap(),
+            ],
+            1,
+        );
+        assert_eq!(regular[0].symbol, "DAY", "the regular board ranks the gap");
+    }
+
+    /// The captured end-of-day snapshot (`snapshots_after_close_2026-10-16`),
+    /// read as the last after-hours pass would read it. Hand-checked: AAPL
+    /// closed at 343.46 (the 16:00:00 closing cross) and last traded 342.62,
+    /// so (342.62 − 343.46) / 343.46 = −0.2446%; against Thursday's 342 the
+    /// gap is +0.1813%.
+    #[test]
+    fn a_captured_after_close_snapshot_reads_as_the_vendor_printed_it() {
+        let body = include_str!("../tests/fixtures/alpaca/snapshots_after_close_2026-10-16.json");
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+        let facts = crate::vendor::parse_snapshots(body, friday).unwrap();
+        let row = |sym: &str| {
+            let f = facts.iter().find(|f| f.symbol == sym).unwrap();
+            row_from(f, Window::AfterHours).unwrap()
+        };
+
+        let aapl = row("AAPL");
+        assert_eq!(aapl.last, dec("342.62"));
+        assert_eq!(aapl.session_close, Some(dec("343.46")));
+        assert_eq!(aapl.chg_vs_close_pct, Some(dec("-0.2446")));
+        assert_eq!(aapl.prev_close, dec("342"));
+        assert_eq!(aapl.gap_pct, dec("0.1813"));
+
+        let tsla = row("TSLA");
+        assert_eq!(tsla.chg_vs_close_pct, Some(dec("-0.6371")));
+        assert_eq!(tsla.gap_pct, dec("-2.7536"));
+
+        // SOXL's latest "trade" is the official-close message (condition M)
+        // the Arca tape sends at 20:00:00, at the close's own price. It reads
+        // as no move; the window has ended by then in any case.
+        assert_eq!(row("SOXL").chg_vs_close_pct, Some(Decimal::ZERO));
     }
 }
