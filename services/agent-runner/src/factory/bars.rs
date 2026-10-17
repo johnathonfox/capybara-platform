@@ -51,11 +51,7 @@ pub async fn fetch_bars(
 /// on the window the gate uses.
 ///
 /// Bars are fetched BEFORE a spec exists, so the session comes from the
-/// registry's asset class rather than the spec's. The factory only authors
-/// regular-session specs (an extended one cannot be activated, backlog
-/// `F-3`), so the regular session is what the gate will later judge on. An
-/// instrument missing from the registry falls through to unrestricted; it
-/// cannot produce a tradeable spec anyway.
+/// instrument's asset class rather than the spec's ([`gate_session`]).
 pub async fn fetch_gate_window(
     pool: &PgPool,
     instrument_id: &str,
@@ -72,12 +68,59 @@ pub async fn fetch_gate_window(
     let registry = REGISTRY.get_or_init(|| {
         contracts::registry::Registry::load_default().expect("embedded instruments.yaml parses")
     });
-    let session = match registry.get(instrument_id).map(|i| i.asset_class) {
+    let session = gate_session(registry, instrument_id);
+    let from_ns = now_ns - lookback.as_nanos() as i64;
+    fetch_bars(pool, instrument_id, span, source, session, from_ns, now_ns).await
+}
+
+/// The session core-api's gate will judge `instrument_id` on: regular hours
+/// for a US equity, unrestricted otherwise. The factory only authors
+/// regular-session specs (an extended one cannot be activated, backlog
+/// `F-3`), so the regular session is the one the gate will use.
+///
+/// Through [`Registry::instrument`], not `get`, so a `SYM.US` equity outside
+/// the registry (a followed equity, DECISIONS 23) is an equity too. With
+/// `get` it fell through to unrestricted, and the pre-check counted
+/// extended-hours bars the gate would never use (#255).
+///
+/// [`Registry::instrument`]: contracts::registry::Registry::instrument
+pub fn gate_session(
+    registry: &contracts::registry::Registry,
+    instrument_id: &str,
+) -> common::session::Session {
+    match registry.instrument(instrument_id).map(|i| i.asset_class) {
         Some(contracts::registry::AssetClass::UsEquity) => {
             common::session::Session::for_equity(false)
         }
         _ => common::session::Session::Any,
-    };
-    let from_ns = now_ns - lookback.as_nanos() as i64;
-    fetch_bars(pool, instrument_id, span, source, session, from_ns, now_ns).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::session::Session;
+    use contracts::registry::Registry;
+
+    /// The gate judges equities on regular hours from the spec's asset class
+    /// (`core-api/src/strategy_registry/backtest_gate.rs`), and a `SYM.US`
+    /// spec is a `us_equity` spec. The pre-check must pick the same bars.
+    #[test]
+    fn every_equity_is_judged_on_regular_hours_and_crypto_on_all() {
+        let r = Registry::load_default().unwrap();
+        let regular = Session::for_equity(false);
+        assert_eq!(gate_session(&r, "AAPL.US"), regular, "registry equity");
+        assert_eq!(gate_session(&r, "NVDA.US"), regular, "followed equity");
+        assert_eq!(gate_session(&r, "BRK.B.US"), regular, "share class");
+        assert_eq!(gate_session(&r, "BTC-USD.X"), Session::Any, "crypto");
+    }
+
+    /// A crypto pair's symbol is not a stock, and neither is a malformed id.
+    #[test]
+    fn what_is_not_an_equity_is_unrestricted() {
+        let r = Registry::load_default().unwrap();
+        for id in ["BTCUSD.US", "nvda.US", "NVDA", ""] {
+            assert_eq!(gate_session(&r, id), Session::Any, "{id:?}");
+        }
+    }
 }

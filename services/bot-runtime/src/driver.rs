@@ -543,13 +543,27 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                 if let Some(through) = seeded.through_ns {
                     gate.seed_through(through);
                 }
-                tracing::info!(
-                    symbol,
-                    raw_bars = seeded.raw_bars,
-                    timeframe_bars = seeded.timeframe_bars,
-                    open_bucket_minutes = seeded.open_minutes,
-                    "warm-up: engine seeded from history"
-                )
+                if seeded.is_cold() {
+                    // #255: the fetch worked but found nothing to warm on.
+                    // It used to log "seeded" with raw_bars=0 at INFO.
+                    tracing::warn!(
+                        symbol,
+                        raw_bars = seeded.raw_bars,
+                        open_bucket_minutes = seeded.open_minutes,
+                        "warm-up: no stored history for this symbol in the window; \
+                         the engine is COLD and cannot signal until the live feed \
+                         has supplied a full lookback"
+                    );
+                    metrics::counter!("bot_warmup_empty_total").increment(1);
+                } else {
+                    tracing::info!(
+                        symbol,
+                        raw_bars = seeded.raw_bars,
+                        timeframe_bars = seeded.timeframe_bars,
+                        open_bucket_minutes = seeded.open_minutes,
+                        "warm-up: engine seeded from history"
+                    )
+                }
             }
             None => tracing::error!(
                 symbol,

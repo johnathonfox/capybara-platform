@@ -70,6 +70,16 @@ pub struct Seeded {
     pub through_ns: Option<i64>,
 }
 
+impl Seeded {
+    /// The fetch worked but no complete bar reached the engine: nothing is
+    /// stored for the window (an instrument whose history was never loaded,
+    /// #255) or only the open bucket's minutes are. The engine is as cold as
+    /// if the fetch had failed, so the runner must say so as loudly.
+    pub fn is_cold(&self) -> bool {
+        self.timeframe_bars == 0
+    }
+}
+
 /// History split at the boundary the live feed takes over from (#87).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeedSplit {
@@ -246,6 +256,24 @@ pub async fn seed_engine(
 mod tests {
     use super::*;
     use contracts::spec::Timeframe;
+
+    fn seeded(raw_bars: usize, timeframe_bars: usize, open_minutes: usize) -> Seeded {
+        Seeded {
+            raw_bars,
+            timeframe_bars,
+            open_minutes,
+            through_ns: None,
+        }
+    }
+
+    /// #255: an empty window is a cold engine, not a seeded one, and so is a
+    /// window holding only the open bucket's minutes.
+    #[test]
+    fn a_seed_with_no_complete_bar_is_cold() {
+        assert!(seeded(0, 0, 0).is_cold(), "nothing stored");
+        assert!(seeded(3, 0, 3).is_cold(), "only the open bucket");
+        assert!(!seeded(600, 120, 0).is_cold());
+    }
 
     /// The seed window must be far longer than `SEED_BARS * bar_length`,
     /// because an equity session is 6.5h of a 24h day and closed at weekends.
