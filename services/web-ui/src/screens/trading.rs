@@ -3091,6 +3091,9 @@ fn ScanLoadPanel(
                         p { class: "text-xs text-sky-800",
                             "This only fills the form. Choose the size and the protection, review the order below and submit it yourself; every risk check runs as usual. Extended hours is off, as on every new ticket."
                         }
+                        p { class: "mt-1 text-xs text-sky-800",
+                            "While the market is open, a buy limit at or above the ask (a sell at or below the bid) is refused as already marketable. A last price often sits on the touch, so check it against the quote."
+                        }
                     }
                 }
             }
