@@ -248,7 +248,7 @@ jobs:
       - name: Postgres-gated integration tests
         run: |
           cargo test -p core-api -p consolidator -p gateway -p bank-sync -p backfill \
-            -p universe-facts -- \
+            -p universe-facts -p followed-store -- \
             --ignored --test-threads=1 \
             --skip capture_gateway_ws_frames
 

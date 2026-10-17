@@ -1,5 +1,6 @@
-"""Unit tests for check_overlay_policy's DATA_SOURCE rule (BACKLOG F-15) and
-its gap-stats rule (BACKLOG F-21a).
+"""Unit tests for check_overlay_policy's DATA_SOURCE rule (BACKLOG F-15), its
+gap-stats rule (BACKLOG F-21a) and its history-loader rule (DECISIONS 23,
+#257).
 
 The overlay renders themselves need kubectl; the rule is pure and tested here.
 """
@@ -10,9 +11,11 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from check_overlay_policy import (  # noqa: E402
+    cronjob_enabled,
     data_source_failures,
     gap_stats_enabled,
     gap_stats_failures,
+    history_loader_failures,
 )
 
 
@@ -82,6 +85,25 @@ class GapStatsRule(unittest.TestCase):
         self.assertTrue(gap_stats_enabled([job]))
         del job["spec"]["suspend"]
         self.assertTrue(gap_stats_enabled([job]))
+
+
+
+class HistoryLoaderRule(unittest.TestCase):
+    def test_todays_overlays_pass(self):
+        on = {"local": False, "ci": False, "devbox": True, "livebox": False, "prod": False}
+        self.assertEqual(history_loader_failures(on), [])
+
+    def test_running_it_on_livebox_is_refused(self):
+        failures = history_loader_failures({"devbox": True, "livebox": True})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("livebox: the history-loader"), failures)
+
+    def test_a_cronjob_counts_only_by_its_own_name(self):
+        loader = {"kind": "CronJob", "metadata": {"name": "history-loader"}, "spec": {"suspend": False}}
+        self.assertTrue(cronjob_enabled([loader], "history-loader"))
+        self.assertFalse(cronjob_enabled([loader], "gap-stats"))
+        loader["spec"]["suspend"] = True
+        self.assertFalse(cronjob_enabled([loader], "history-loader"))
 
 
 if __name__ == "__main__":

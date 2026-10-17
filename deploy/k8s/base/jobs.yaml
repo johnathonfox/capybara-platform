@@ -102,6 +102,91 @@ spec:
                 requests: { cpu: 25m, memory: 128Mi }
                 limits: { cpu: "1", memory: 1Gi }
 ---
+# history-loader (DECISIONS 23, #257). Loads the history of each newly
+# followed equity, so a brief on a stock outside the registry is not waiting
+# for the night's gap-stats run before the agents can author it and the gate
+# can backtest it.
+#
+# Every 10 minutes, one container:
+#   backfill --load-followed: claim up to 3 followed equities whose
+#   `history_state` (trading DB, `followed_equities`) is `none`, or still
+#   `loading` an hour after a run that died. For each, it marks it `loading`,
+#   loads 3 years of SIP 1m bars exactly as the gap-stats job does for a
+#   registry equity (`--days 1095 --resume`, same pacing: 10k-bar pages,
+#   250 ms apart, 16 minutes clear of the SIP embargo), measures its overnight
+#   gaps into `instrument_gap_stats`, then marks it `loaded`. A failure marks
+#   it `none` again, counts it on the row (`history_failures`) and exits
+#   non-zero; the next run retries it. Measured cost of one 3-year SIP load:
+#   under a minute and 0.5-0.7M bars per equity (F-21 record, 2026-10-09).
+#
+# A run with nothing to load reads one table and exits: there is no vendor
+# call unless an equity was followed. It holds backfill's run lock, so it
+# waits behind the nightly gap-stats backfill instead of fetching the same
+# history beside it, and it claims nothing until it has the lock.
+#
+# The followed set lives in the trading DB; this reaches it with the same
+# trading-config/trading-secrets Postgres credentials the gap-stats job
+# already holds (PGDATABASE beside MARKETDATA_DB). No new secret or network
+# path.
+#
+# SUSPENDED here. An overlay turns it on (devbox: yes; never livebox,
+# scripts/check_overlay_policy.py). It calls a vendor with the host's Alpaca
+# keys, so each host opts in.
+#
+# Re-run by hand:   kubectl -n trading create job --from=cronjob/history-loader history-loader-manual-$(date +%s)
+# Logs:             the devbox-diagnostics workflow with service=history-loader
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: history-loader
+  labels: { app: history-loader }
+spec:
+  suspend: true
+  schedule: "*/10 * * * *"
+  timeZone: America/New_York
+  # One run at a time. A run started by hand is held off by backfill's run
+  # lock, and by `SKIP LOCKED` on the claim: two runs never load one equity.
+  concurrencyPolicy: Forbid
+  # A missed slot is covered by the next one 10 minutes later.
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: { app: history-loader }
+    spec:
+      # No retry: a failed equity is back to `none`, and the next scheduled
+      # run takes it again.
+      backoffLimit: 0
+      # 30 minutes, under `--stale-after-secs 3600`: a claim is only taken
+      # again once the run that made it is certainly gone.
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels: { app: history-loader }
+        spec:
+          restartPolicy: Never
+          # No Kubernetes API access: it reads and writes Postgres and calls
+          # Alpaca's data API, nothing else.
+          automountServiceAccountToken: false
+          containers:
+            - name: history-loader
+              image: capybara/consolidator:dev
+              command: ["/usr/local/bin/backfill"]
+              args: ["--load-followed", "--max-equities", "3", "--stale-after-secs", "3600", "--resume", "--days", "1095"]
+              envFrom:
+                - configMapRef: { name: trading-config }
+                - secretRef: { name: trading-secrets, optional: true }
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+              # The backfill's pages, then gap-stats' read of one equity's 3
+              # years of minutes (about 750k rows), one equity at a time.
+              resources:
+                requests: { cpu: 25m, memory: 128Mi }
+                limits: { cpu: "1", memory: 1Gi }
+---
 # universe-facts (#226). Nightly reference data for the scanner's universe:
 # one `universe_facts` row per symbol it may scan (marketdata DB, created by
 # the consolidator's migration 0006), plus the Redis hash `facts:universe`

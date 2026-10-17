@@ -1912,6 +1912,17 @@ backtest on any stock; S5 and S6 make it tradable.
       only when nothing holds it) and `GET /universe/search`.
 - [ ] #257 S2: backfill, gap-stats and a loader cover the followed set.
       Paper host: following an equity loads its history.
+      - Code (PR stacked on #263): `backfill --equities` and `gap-stats`
+        cover the registry's equities then the followed set, read from the
+        trading DB with the credentials the jobs already hold. A named
+        `--instrument` outside the registry must be followed.
+      - The `history-loader` CronJob (`backfill --load-followed`, every 10
+        minutes, devbox only) claims up to 3 equities still missing their
+        history, loads 3 years of SIP minutes and the gap statistic, and
+        marks each `loaded`, or `none` again with the failure counted.
+        Every `history_state` write is in `crates/followed-store`.
+      - The paper-host check waits for a deploy (GitHub-hosted CI is not
+        starting jobs, see #262).
 - [ ] #258 S3: briefs on followed equities (wait for history, never fail at
       $0), the gate's one-year history rule, activation held for
       non-registry instruments.

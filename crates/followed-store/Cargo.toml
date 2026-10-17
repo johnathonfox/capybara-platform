@@ -1,0 +1,12 @@
+[package]
+name = "followed-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { workspace = true }
+contracts = { path = "../contracts" }
+sqlx = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
