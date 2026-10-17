@@ -21,7 +21,8 @@
 # same messages.
 #
 # During today's extended session it also needs feed_trades_produced_total >
-# 0: SIP prints for these five symbols every few seconds then (the
+# 0: SIP prints for the registry's five equities (plus any followed ones,
+# DECISIONS 23, which only add prints) every few seconds then (the
 # 2026-09-30 record measured 16-40 trades a minute after hours), while IEX
 # is dark after 17:00. The session comes from Alpaca's calendar, read by the
 # pre-apply probe and handed over as EQUITY_SESSION_TODAY / EQUITY_SIP_WINDOW
