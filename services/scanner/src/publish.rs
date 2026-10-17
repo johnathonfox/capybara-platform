@@ -40,6 +40,10 @@ pub struct ScanDocument {
     /// reference close. Published so "nothing gapped" and "we could not tell"
     /// stay distinguishable.
     pub unrankable: usize,
+    /// Warrants, units and rights (and symbols outside the order path's
+    /// grammar) left out of the universe before the scan (#225). Published so
+    /// a board without them reads as a choice, not as missing data.
+    pub dropped_non_equity: usize,
     pub rows: Vec<ScanRow>,
 }
 
@@ -66,6 +70,7 @@ mod tests {
             scanned: 13_104,
             ranked: 2,
             unrankable: 41,
+            dropped_non_equity: 905,
             rows: Vec::new(),
         }
     }
@@ -80,6 +85,7 @@ mod tests {
         assert!(json.contains(r#""full_tape":true"#), "{json}");
         assert!(json.contains(r#""scanned":13104"#), "{json}");
         assert!(json.contains(r#""unrankable":41"#), "{json}");
+        assert!(json.contains(r#""dropped_non_equity":905"#), "{json}");
         assert!(
             json.contains(r#""generated_at_ns":1755600000000000000"#),
             "{json}"

@@ -9,6 +9,7 @@ captures/
 !tools/replay/tests/fixtures/*.ndjson
 !crates/contracts/tests/fixtures/*.ndjson
 !tools/gap-stats/tests/fixtures/*.ndjson
+!services/scanner/tests/fixtures/alpaca/*.ndjson
 .DS_Store
 __pycache__/
 *.pyc

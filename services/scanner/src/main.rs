@@ -12,7 +12,7 @@ use chrono_tz::America::New_York;
 use scanner::config::{Credentials, ScannerConfig};
 use scanner::publish::{publish, ScanDocument};
 use scanner::rank::{apply_session_volume, rank, row_from};
-use scanner::universe::{batches, scannable};
+use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{DataClient, TradingClient};
 
 fn describe_metrics() {
@@ -59,7 +59,7 @@ struct Runner {
     redis: redis::aio::MultiplexedConnection,
     /// Both caches are keyed by ET date so they refresh once a day without a
     /// separate timer, and a date rollover invalidates them for free.
-    universe: Option<(NaiveDate, Vec<String>)>,
+    universe: Option<(NaiveDate, Universe)>,
     trading_day: Option<(NaiveDate, bool)>,
 }
 
@@ -76,22 +76,28 @@ impl Runner {
         Ok(v)
     }
 
-    async fn universe(&mut self, today: NaiveDate) -> anyhow::Result<Vec<String>> {
+    async fn universe(&mut self, today: NaiveDate) -> anyhow::Result<Universe> {
         if let Some((d, u)) = &self.universe {
             if *d == today {
                 return Ok(u.clone());
             }
         }
         let assets = self.trading.assets().await?;
-        let symbols = scannable(&assets);
+        let universe = scannable(&assets);
+        let dropped = universe.dropped;
         tracing::info!(
             returned = assets.len(),
-            scannable = symbols.len(),
+            scannable = universe.symbols.len(),
+            dropped_warrants = dropped.warrant,
+            dropped_units = dropped.unit,
+            dropped_rights = dropped.right,
+            dropped_grammar = dropped.grammar,
             "refreshed scannable universe"
         );
-        metrics::gauge!("scanner_universe_symbols").set(symbols.len() as f64);
-        self.universe = Some((today, symbols.clone()));
-        Ok(symbols)
+        metrics::gauge!("scanner_universe_symbols").set(universe.symbols.len() as f64);
+        metrics::gauge!("scanner_universe_dropped_non_equity").set(dropped.total() as f64);
+        self.universe = Some((today, universe.clone()));
+        Ok(universe)
     }
 
     async fn pass(&mut self) -> anyhow::Result<()> {
@@ -107,10 +113,10 @@ impl Runner {
             return Ok(());
         }
 
-        let symbols = self.universe(today).await?;
-        let mut facts = Vec::with_capacity(symbols.len());
+        let universe = self.universe(today).await?;
+        let mut facts = Vec::with_capacity(universe.symbols.len());
         let mut failed_batches = 0usize;
-        for batch in batches(&symbols, self.cfg.batch_size) {
+        for batch in batches(&universe.symbols, self.cfg.batch_size) {
             metrics::counter!("scanner_snapshot_requests_total").increment(1);
             match self.data.snapshots(&batch, today).await {
                 Ok(mut f) => facts.append(&mut f),
@@ -162,6 +168,7 @@ impl Runner {
             scanned,
             ranked: ranked.len(),
             unrankable,
+            dropped_non_equity: universe.dropped.total(),
             rows: ranked,
         };
         publish(&mut self.redis, &doc, self.cfg.ttl).await?;
