@@ -164,12 +164,73 @@ pub struct OrderRequest {
     #[serde(default, skip_deserializing)]
     pub is_reduce_only_close: bool,
 
-    /// Whether THIS caller may open an equity outside `instruments.yaml`
-    /// (DECISIONS 20, PLAN A3): set by `place` only for an authenticated
-    /// human operator while `SUBMIT_DYNAMIC_EQUITIES` is on. Never for a bot
-    /// or service principal. Server-side-only, like the two flags above.
+    /// Whether THIS caller may open an equity outside `instruments.yaml`,
+    /// and if not, why. `place` sets it from the principal and the flags:
+    /// an authenticated human operator while `SUBMIT_DYNAMIC_EQUITIES` is on
+    /// (DECISIONS 20, PLAN A3), or the service principal on a followed equity
+    /// while `BOT_FOLLOWED_EQUITIES` is armed (DECISIONS 23). Server-side-only,
+    /// like the two flags above.
     #[serde(default, skip_deserializing)]
-    pub synthetic_open_allowed: bool,
+    pub synthetic_open: SyntheticOpen,
+}
+
+/// The opening rule for an equity outside `instruments.yaml`, decided from
+/// the caller before the risk engine runs (it is blind to who sent an order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticOpen {
+    Allowed,
+    Refused(SyntheticRefusal),
+}
+
+impl SyntheticOpen {
+    pub fn is_allowed(self) -> bool {
+        self == SyntheticOpen::Allowed
+    }
+}
+
+/// Every construction that does not decide (a wire body, a close, a test)
+/// is refused, with decision 20's reason: only an operator opens one.
+impl Default for SyntheticOpen {
+    fn default() -> Self {
+        SyntheticOpen::Refused(SyntheticRefusal::OperatorOnly)
+    }
+}
+
+/// Why a caller may not open an equity outside `instruments.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticRefusal {
+    /// Not the service principal, and not an operator with
+    /// `SUBMIT_DYNAMIC_EQUITIES` on (DECISIONS 20).
+    OperatorOnly,
+    /// The service principal where `BOT_FOLLOWED_EQUITIES` is not armed.
+    BotNotArmed,
+    /// The service principal, armed, on an equity nobody follows.
+    BotNotFollowed,
+    /// The service principal, armed, and the followed set could not be
+    /// read: fails closed.
+    BotFollowedUnreadable,
+}
+
+impl SyntheticRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            SyntheticRefusal::OperatorOnly => {
+                "not in the instrument registry; opening it needs an operator order \
+                 with SUBMIT_DYNAMIC_EQUITIES on"
+            }
+            SyntheticRefusal::BotNotArmed => {
+                "not in the instrument registry; a bot may open it only where \
+                 BOT_FOLLOWED_EQUITIES is armed (DECISIONS 23)"
+            }
+            SyntheticRefusal::BotNotFollowed => {
+                "not in the instrument registry and not followed; a bot may open \
+                 only registry instruments and followed equities (DECISIONS 23)"
+            }
+            SyntheticRefusal::BotFollowedUnreadable => {
+                "whether it is followed could not be read; a bot's open fails closed"
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,7 +252,8 @@ mod tests {
             "is_emergency": true,
             "is_bracket_child": true,
             "is_reduce_only_close": true,
-            "synthetic_open_allowed": true
+            "synthetic_open_allowed": true,
+            "synthetic_open": "Allowed"
         }"#;
 
         let req: OrderRequest = serde_json::from_str(body).expect("valid JSON body");
@@ -202,8 +264,8 @@ mod tests {
             "is_reduce_only_close must not be wire-settable"
         );
         assert!(
-            !req.synthetic_open_allowed,
-            "synthetic_open_allowed must not be wire-settable"
+            !req.synthetic_open.is_allowed(),
+            "synthetic_open must not be wire-settable"
         );
         assert!(
             !req.is_bracket_child,

@@ -149,6 +149,7 @@ async fn submit_arm(
     deps: BrokerDeps,
     submit_cfg: Option<SubmitConfig>,
     reconcile_cfg: Option<ReconcileConfig>,
+    bot_followed_equities: bool,
 ) -> SubmitArm {
     let BrokerDeps {
         registry,
@@ -234,6 +235,7 @@ async fn submit_arm(
                 max_quote_age_ns: cfg.max_quote_age_ns,
                 assets: Arc::new(core_api::risk::asset::AssetCache::new(cfg.shortability_ttl)),
                 dynamic_equities: cfg.dynamic_equities,
+                bot_followed_equities,
                 open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
                     cfg.working_orders_cache_ttl,
                 )),
@@ -337,8 +339,25 @@ async fn build_routes(d: BuildRoutes) -> Router {
         },
         None => core_api::risk::asset::AssetLookup::Unchecked,
     };
+    // Followed equities (DECISIONS 23): read once, here, because the order
+    // path and the registry's activation hold both ask `BOT_FOLLOWED_EQUITIES`.
+    let followed_cfg = Arc::new(core_api::followed::FollowedConfig::from_env());
+    tracing::info!(
+        cap = followed_cfg.cap,
+        bot_followed_equities = followed_cfg.bot_followed_equities,
+        "followed equities ENABLED"
+    );
     let arm = match broker_deps {
-        Some(deps) => submit_arm(&pool, deps, submit_cfg, reconcile_cfg).await,
+        Some(deps) => {
+            submit_arm(
+                &pool,
+                deps,
+                submit_cfg,
+                reconcile_cfg,
+                followed_cfg.bot_followed_equities,
+            )
+            .await
+        }
         None => {
             tracing::info!("submission arm + reconciliation disabled");
             SubmitArm {
@@ -368,10 +387,9 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let strategy_registry_router =
         core_api::strategy_registry::router(core_api::strategy_registry::StrategyRegistryState {
             pool: pool.clone(),
-            // DECISIONS 23, D5: off until #261 arms bots on followed equities;
-            // until then a version on a stock outside the registry is not
-            // activated.
-            bot_followed_equities: common::config::env_parse("BOT_FOLLOWED_EQUITIES", false),
+            // DECISIONS 23, D5: where bots may not trade followed equities, a
+            // version on a stock outside the registry is not activated.
+            bot_followed_equities: followed_cfg.bot_followed_equities,
         });
 
     // Trade ideas (DECISIONS 21): `/ideas` routes plus the expiry/lease sweep.
@@ -419,8 +437,6 @@ async fn build_routes(d: BuildRoutes) -> Router {
     // feed report does; a follow reads the broker's listing through the same
     // lookup briefs use, and fails closed when there is none. A brief on a
     // stock outside the registry follows it under the same cap (#258).
-    let followed_cfg = Arc::new(core_api::followed::FollowedConfig::from_env());
-    tracing::info!(cap = followed_cfg.cap, "followed equities ENABLED");
     let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
         pool: pool.clone(),
         cfg: briefs_cfg,

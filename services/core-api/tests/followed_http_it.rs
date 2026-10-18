@@ -92,7 +92,10 @@ fn app_with(pool: &sqlx::PgPool, marketdata: sqlx::PgPool, cap: u32) -> axum::Ro
         marketdata,
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
         assets: assets(),
-        cfg: Arc::new(FollowedConfig { cap }),
+        cfg: Arc::new(FollowedConfig {
+            cap,
+            bot_followed_equities: false,
+        }),
     })
 }
 

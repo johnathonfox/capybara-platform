@@ -249,12 +249,9 @@ fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violati
 /// broker, nothing opens.
 fn synthetic_open_refusal(req: &OrderRequest, ctx: &MarketContext) -> Option<String> {
     use crate::risk::asset::Listing;
-    if !req.synthetic_open_allowed {
-        return Some(
-            "not in the instrument registry; opening it needs an operator order \
-             with SUBMIT_DYNAMIC_EQUITIES on"
-                .to_string(),
-        );
+    use crate::risk::request::SyntheticOpen;
+    if let SyntheticOpen::Refused(why) = req.synthetic_open {
+        return Some(why.reason().to_string());
     }
     match ctx.listing {
         Some(Listing::Tradable) => None,
@@ -1018,9 +1015,14 @@ mod tests {
         allowed: bool,
         listing: Option<crate::risk::asset::Listing>,
     ) -> Vec<ViolationCode> {
+        use crate::risk::request::SyntheticOpen;
         let mut req = market_buy();
         req.instrument_id = "F.US".to_string();
-        req.synthetic_open_allowed = allowed;
+        req.synthetic_open = if allowed {
+            SyntheticOpen::Allowed
+        } else {
+            SyntheticOpen::default()
+        };
         let mut c = ctx();
         c.listing = listing;
         evaluate(&req, &c, &registry()).codes()
@@ -1057,7 +1059,7 @@ mod tests {
     #[test]
     fn the_asset_gate_never_touches_a_registry_instrument() {
         let mut req = market_buy();
-        req.synthetic_open_allowed = false;
+        req.synthetic_open = crate::risk::request::SyntheticOpen::default();
         let mut c = ctx();
         c.listing = Some(crate::risk::asset::Listing::NotListed);
         assert!(!evaluate(&req, &c, &registry())

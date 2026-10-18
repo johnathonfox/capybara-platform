@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b6edc70e521d9ee409bd178febe5aa2ddea13be8d2c8bc91460e5a02e98ad625 # shrinks to role = Some("service"), dynamic = false, armed = true, answer = Ok(false), synthetic = true, exit = 0
+cc 19b97057ecf95b54029ab86a25505f8625e09b65cc6e27eacfcd08fd84d9ee60 # shrinks to role = Some("service"), dynamic = false, armed = true, answer = Err(()), synthetic = true, exit = 0
+cc c1a6a7d4be7ce7996e76eb71681ddf6aab253811e292e583787ef90abda98e04 # shrinks to role = Some("admin"), dynamic = false, armed = false, answer = Ok(true), synthetic = true, exit = 0
