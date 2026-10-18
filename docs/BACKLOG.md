@@ -1360,6 +1360,12 @@ settled place:
 - **Synthetic `SYM.US` equities stay unchecked**, by design (DECISIONS 20).
   The stats job never computes them. They are human-only orders, allowed with
   a warning. This is a decision on file, not work.
+  - **Amended 2026-10-18 by DECISIONS 23 (#254).** Followed equities are
+    measured: the history loader runs gap-stats for each one it loads (#257),
+    and the nightly run covers the followed set. A bot's entry on a followed
+    equity with no known statistic is refused and counted
+    (`overnight_gap_refused_total{reason="unknown_on_followed_equity"}`, #261).
+    Unfollowed `SYM.US` equities stay as above: unchecked, and human-only.
 - **Bot market entries** were not gap-limited until `F-22`, which was verified
   on paper 2026-10-12.
 
