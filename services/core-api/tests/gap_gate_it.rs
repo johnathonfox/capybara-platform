@@ -295,6 +295,23 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                 }))
                 .into_response();
             }
+            // DECISIONS 23: AMX's own asset object from the paper host's
+            // assets census (captured, byte for byte, by the scanner's
+            // `assets-census` run; see its fixtures' PROVENANCE.md). AMX is a
+            // NYSE stock outside the registry: active, tradable, us_equity.
+            if method == Method::GET && path == "/v2/assets/AMX" {
+                let line = include_str!(
+                    "../../scanner/tests/fixtures/alpaca/assets_census_2026-10-17.ndjson"
+                )
+                .lines()
+                .find(|l| l.contains("\"symbol\":\"AMX\""))
+                .expect("AMX is in the captured census");
+                return (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    line.to_string(),
+                )
+                    .into_response();
+            }
             if method == Method::POST && path == "/v2/orders" {
                 b.place.fetch_add(1, Ordering::SeqCst);
                 let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
@@ -340,6 +357,7 @@ fn state(pool: sqlx::PgPool, base: String, md: sqlx::PgPool) -> SubmitState {
         max_quote_age_ns: 30_000_000_000,
         assets: Arc::new(AssetCache::new(Duration::from_secs(60))),
         dynamic_equities: false,
+        bot_followed_equities: false,
         quote_cache: None,
         gap_stats: Arc::new(GapStatsCache::new(
             Duration::from_secs(300),
@@ -1020,4 +1038,165 @@ async fn a_deep_buy_limit_beside_a_held_position_values_the_held_at_the_market()
     let c = calls(&broker);
     assert_eq!(c.quote, 1, "the held part read the market once");
     assert_eq!(c.place, 0);
+}
+
+// ---- DECISIONS 23: a bot on a followed equity (#261) -------------------------
+
+/// AMX: a NYSE stock outside the registry (its captured asset object is
+/// served by the stub above).
+const AMX: &str = "AMX.US";
+
+/// A bot's regular-hours entry on AMX, sized like `bot_entry`.
+fn amx_entry(qty: &str) -> Value {
+    let mut v = bot_entry(qty);
+    v["instrument_id"] = json!(AMX);
+    v
+}
+
+async fn follow(pool: &sqlx::PgPool, followed: bool) {
+    sqlx::query("DELETE FROM followed_equities WHERE instrument_id = $1")
+        .bind(AMX)
+        .execute(pool)
+        .await
+        .unwrap();
+    if followed {
+        sqlx::query(
+            "INSERT INTO followed_equities (instrument_id, followed_by, reason, history_state)
+             VALUES ($1, 'gap-gate-it', 'operator', 'loaded')",
+        )
+        .bind(AMX)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// AMX's tails, as gap-stats would store them once the loader measured it.
+async fn known_amx(md: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO instrument_gap_stats
+           (instrument_id, sample_count, window_start_ns, window_end_ns,
+            p1_gap_pct, p5_gap_pct, p50_gap_pct, p99_gap_pct, computed_at)
+         VALUES ($1, 500, 1, 2, -6.0, -2.5, 0.1, 5.5, now() - interval '1 day')",
+    )
+    .bind(AMX)
+    .execute(md)
+    .await
+    .unwrap();
+}
+
+fn refused_unknown_followed() -> u64 {
+    counter(
+        "overnight_gap_refused_total",
+        "reason=\"unknown_on_followed_equity\"",
+    )
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_armed_bot_opens_a_followed_equity_with_a_known_statistic() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_amx(&md).await;
+    follow(&pool, true).await;
+    let (broker, base) = spawn_broker().await;
+    let mut st = state(pool.clone(), base, md);
+    st.bot_followed_equities = true;
+
+    let (status, body, coid) = post_as_bot(&st, amx_entry("1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(calls(&broker).place, 1, "it reached the broker");
+    assert_eq!(
+        submission_status(&pool, &coid).await.as_deref(),
+        Some("submitted")
+    );
+    follow(&pool, false).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_bot_may_not_open_an_equity_nobody_follows() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_amx(&md).await;
+    follow(&pool, false).await;
+    let (broker, base) = spawn_broker().await;
+    let mut st = state(pool.clone(), base, md);
+    st.bot_followed_equities = true;
+
+    let (status, body, _) = post_as_bot(&st, amx_entry("1")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("not followed"), "{body}");
+    assert_eq!(calls(&broker).place, 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_bot_may_not_open_a_followed_equity_where_it_is_not_armed() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_amx(&md).await;
+    follow(&pool, true).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    assert!(!st.bot_followed_equities);
+
+    let (status, body, _) = post_as_bot(&st, amx_entry("1")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("BOT_FOLLOWED_EQUITIES"), "{body}");
+    assert_eq!(calls(&broker).place, 0);
+    follow(&pool, false).await;
+}
+
+/// D2: no statistic for a followed equity refuses a bot's entry, counted
+/// apart from the ordinary "unknown, allowed".
+#[tokio::test]
+#[ignore]
+async fn a_bot_entry_on_a_followed_equity_without_a_statistic_is_refused() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    follow(&pool, true).await;
+    let (broker, base) = spawn_broker().await;
+    let mut st = state(pool.clone(), base, md);
+    st.bot_followed_equities = true;
+    let (refused0, no_row0) = (refused_unknown_followed(), unknown("NoRow"));
+
+    let (status, body, coid) = post_as_bot(&st, amx_entry("1")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body.to_string()
+            .contains("overnight_gap_unknown_on_followed_equity"),
+        "{body}"
+    );
+    assert_eq!(calls(&broker).place, 0);
+    assert_eq!(
+        submission_status(&pool, &coid).await,
+        None,
+        "nothing written"
+    );
+    assert_eq!(refused_unknown_followed(), refused0 + 1);
+    assert_eq!(unknown("NoRow"), no_row0 + 1, "still counted as unknown");
+    follow(&pool, false).await;
+}
+
+/// D2 is the bot's rule only: the operator, on the same followed equity with
+/// no statistic, keeps F-11's "unknown, allowed and counted".
+#[tokio::test]
+#[ignore]
+async fn an_operator_order_on_a_followed_equity_without_a_statistic_is_allowed_as_before() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    follow(&pool, true).await;
+    let (broker, base) = spawn_broker().await;
+    let mut st = state(pool.clone(), base, md);
+    st.bot_followed_equities = true;
+    st.dynamic_equities = true;
+    let refused0 = refused_unknown_followed();
+
+    let coid = core_api::submit::order::new_client_order_id();
+    let (status, body) = post_keyed(&st, ROLE_ADMIN, amx_entry("1"), &coid).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(calls(&broker).place, 1);
+    assert_eq!(refused_unknown_followed(), refused0);
+    follow(&pool, false).await;
 }

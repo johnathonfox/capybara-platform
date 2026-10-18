@@ -1974,6 +1974,19 @@ backtest on any stock; S5 and S6 make it tradable.
 - [ ] #261 S6: bots open followed equities (`BOT_FOLLOWED_EQUITIES`, gap
       gate fails closed), the CLAUDE.md line. Live paper run: a bot on a
       non-registry stock opens one bracket-protected position, then 0/0.
+      - Code done (PR stacked on S5): the service principal may open a
+        `SYM.US` outside the registry only where `BOT_FOLLOWED_EQUITIES` is
+        armed and the id is followed (one primary-key read in `place`; a
+        failed read refuses). Operators keep decision 20's rule. A bot's
+        entry on a followed equity with no known gap statistic is refused
+        and counted (D2); reductions keep F-28. One reading of the flag also
+        lifts S3's activation hold. Armed in devbox only, pinned by
+        `check_overlay_policy.py`. Units, a proptest over the rule and five
+        ITs on real Postgres.
+      - Still open: the LIVE PAPER RUN, after a deploy and in a regular
+        session. Follow a non-registry stock, load its history, brief it,
+        get it approved, activate it; the bot opens one bracket-protected
+        position, its legs are seen at Alpaca, and it closes to 0/0.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 

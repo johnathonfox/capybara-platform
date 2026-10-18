@@ -90,7 +90,10 @@ pub async fn spawn_core_api_with_briefs(pool: PgPool) -> String {
         cfg: std::sync::Arc::new(core_api::briefs::BriefsConfig::from_env()),
         registry: std::sync::Arc::new(contracts::registry::Registry::load_default().unwrap()),
         assets: core_api::risk::asset::AssetLookup::Unchecked,
-        followed: std::sync::Arc::new(core_api::followed::FollowedConfig { cap: 20 }),
+        followed: std::sync::Arc::new(core_api::followed::FollowedConfig {
+            cap: 20,
+            bot_followed_equities: false,
+        }),
     });
     let app =
         core_api::strategy_registry::router(core_api::strategy_registry::StrategyRegistryState {
