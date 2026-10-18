@@ -1,6 +1,6 @@
 """Unit tests for check_overlay_policy's DATA_SOURCE rule (BACKLOG F-15), its
-gap-stats rule (BACKLOG F-21a) and its history-loader rule (DECISIONS 23,
-#257).
+gap-stats rule (BACKLOG F-21a), its history-loader rule (DECISIONS 23, #257)
+and its must-equal rule (PLAN B10; BOT_FOLLOWED_EQUITIES, DECISIONS 23, #261).
 
 The overlay renders themselves need kubectl; the rule is pure and tested here.
 """
@@ -11,11 +11,13 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from check_overlay_policy import (  # noqa: E402
+    MUST_EQUAL,
     cronjob_enabled,
     data_source_failures,
     gap_stats_enabled,
     gap_stats_failures,
     history_loader_failures,
+    must_equal_failures,
 )
 
 
@@ -104,6 +106,32 @@ class HistoryLoaderRule(unittest.TestCase):
         self.assertFalse(cronjob_enabled([loader], "gap-stats"))
         loader["spec"]["suspend"] = True
         self.assertFalse(cronjob_enabled([loader], "history-loader"))
+
+
+class MustEqualRule(unittest.TestCase):
+    """DECISIONS 23: BOT_FOLLOWED_EQUITIES is armed on the paper host only."""
+
+    @staticmethod
+    def configs(**bot):
+        base = {k: want for k, (want, _) in MUST_EQUAL.items()}
+        return {o: {**base, "BOT_FOLLOWED_EQUITIES": v} for o, v in bot.items()}
+
+    def test_armed_only_on_devbox_passes(self):
+        self.assertEqual(must_equal_failures(self.configs(
+            local="false", ci="false", devbox="true", livebox="false", prod="false")), [])
+
+    def test_arming_livebox_is_refused(self):
+        failures = must_equal_failures(self.configs(devbox="true", livebox="true"))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("BOT_FOLLOWED_EQUITIES"), failures)
+        self.assertIn("livebox", failures[0])
+
+    def test_an_overlay_that_does_not_say_is_refused(self):
+        configs = self.configs(devbox="true", prod="false")
+        del configs["prod"]["BOT_FOLLOWED_EQUITIES"]
+        failures = must_equal_failures(configs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("prod", failures[0])
 
 
 if __name__ == "__main__":

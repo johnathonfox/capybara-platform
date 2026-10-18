@@ -65,6 +65,9 @@ MUST_EQUAL = {
     # strategy briefs; only the paper host runs it (operator decision
     # 2026-10-09).
     "BRIEF_WORKER_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 23: bots may open followed equities on the paper host only;
+    # never livebox, the future real-money host, by a values-file edit.
+    "BOT_FOLLOWED_EQUITIES": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -108,6 +111,19 @@ def gap_stats_failures(configs: dict, gap_stats_on: dict) -> list:
 
 # DECISIONS 23 / #257: the only overlays that may run the history loader.
 HISTORY_LOADER_OVERLAYS = {"devbox"}
+
+
+def must_equal_failures(configs: dict) -> list:
+    """PLAN B10: each MUST_EQUAL key renders its value in every overlay
+    outside its exempt set. A missing key counts as wrong: a value file must
+    say it."""
+    failures = []
+    for key, (want, exempt) in MUST_EQUAL.items():
+        wrong = {o: c.get(key) for o, c in sorted(configs.items())
+                 if o not in exempt and c.get(key) != want}
+        if wrong:
+            failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
+    return failures
 
 
 def history_loader_failures(loader_on: dict) -> list:
@@ -196,11 +212,7 @@ def main() -> int:
             failures.append(f"{key}: missing in {', '.join(missing)} (falls back to the lenient code default)")
         elif len(set(values.values())) != 1:
             failures.append(f"{key}: differs across overlays: {values}")
-    for key, (want, exempt) in MUST_EQUAL.items():
-        wrong = {o: configs[o].get(key) for o in OVERLAYS
-                 if o not in exempt and configs[o].get(key) != want}
-        if wrong:
-            failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
+    failures.extend(must_equal_failures(configs))
     failures.extend(data_source_failures(configs))
     failures.extend(gap_stats_failures(configs, gap_stats_on))
     failures.extend(history_loader_failures(loader_on))

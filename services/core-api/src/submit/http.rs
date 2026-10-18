@@ -23,7 +23,7 @@ use contracts::registry::{AssetClass, Registry};
 use crate::risk::asset::AssetCache;
 use crate::risk::context::{MarketContext, RiskLimits};
 use crate::risk::decision::Decision;
-use crate::risk::request::OrderRequest;
+use crate::risk::request::{OrderRequest, SyntheticOpen, SyntheticRefusal};
 use crate::risk::validate::evaluate;
 use crate::submit::gap_gate::{GateOutcome, GateUnknown};
 use crate::submit::{
@@ -45,6 +45,10 @@ pub struct SubmitState {
     /// `SUBMIT_DYNAMIC_EQUITIES`: whether an operator may open an equity
     /// outside `instruments.yaml` (DECISIONS 20). Off in base.
     pub dynamic_equities: bool,
+    /// `BOT_FOLLOWED_EQUITIES`: whether the service principal may open a
+    /// followed equity (DECISIONS 23). Off in base; armed only on the paper
+    /// host.
+    pub bot_followed_equities: bool,
     /// Read side of the gateway's streaming last-value quote cache
     /// (`submit::quote_cache`). `None` when no `REDIS_URL` is configured or the
     /// connection could not be established at startup — the order path then
@@ -663,13 +667,36 @@ async fn place(
     user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
     Json(mut req): Json<OrderRequest>,
 ) -> axum::response::Response {
-    // DECISIONS 20 / PLAN A3: only an authenticated human operator may open
-    // an equity outside instruments.yaml, and only while the flag is on. A bot
-    // or service principal never may: it decides from the principal, never
-    // from wire metadata. The risk engine then requires the broker's own
-    // "tradable" before anything opens.
-    req.synthetic_open_allowed =
-        st.dynamic_equities && may_open_unregistered_equity(user.as_ref().map(|u| u.role.as_str()));
+    // DECISIONS 20 / PLAN A3: an authenticated human operator may open an
+    // equity outside instruments.yaml while SUBMIT_DYNAMIC_EQUITIES is on.
+    // DECISIONS 23: the service principal may open one only if it is a
+    // followed equity and BOT_FOLLOWED_EQUITIES is armed. Decided from the
+    // principal, never from wire metadata. The risk engine then requires the
+    // broker's own "tradable" before anything opens.
+    let role = user.as_ref().map(|u| u.role.as_str());
+    let followed = if is_service_role(role)
+        && st.bot_followed_equities
+        && st.registry.provenance(&req.instrument_id)
+            == Some(contracts::registry::Provenance::Synthetic)
+    {
+        // One primary-key read. A failed read refuses the open (fail closed).
+        Some(
+            crate::followed::db::get(&st.pool, &req.instrument_id)
+                .await
+                .map(|row| row.is_some())
+                .map_err(|e| {
+                    tracing::warn!(error = %e, instrument_id = %req.instrument_id, "followed-equity read failed; a bot's open is refused");
+                }),
+        )
+    } else {
+        None
+    };
+    req.synthetic_open = synthetic_open_rule(
+        role,
+        st.dynamic_equities,
+        st.bot_followed_equities,
+        followed,
+    );
     // Extended hours is operator-requested, per order. This is the ONLY place
     // the caller's identity is known: `risk::validate` is deliberately blind to
     // it (it judges the order, not who sent it), and `strategy_id` is metadata
@@ -878,12 +905,54 @@ async fn place(
             // the cap silently stops applying to everything. This counter is
             // how that becomes visible rather than becoming the new normal.
             metrics::counter!("overnight_gap_unknown", "reason" => why.label()).increment(1);
+            // D2: a bot's entry on a followed equity fails closed.
+            let opens_followed = req.synthetic_open.is_allowed()
+                && st.registry.provenance(&req.instrument_id)
+                    == Some(contracts::registry::Provenance::Synthetic);
+            let human = may_request_extended_hours(role);
+            // The ledger is read only when the answer could refuse.
+            let reduces = !human && opens_followed && unknown_reduces(&st, &req).await;
+            if unknown_gap_refuses(human, opens_followed, reduces) {
+                metrics::counter!(
+                    "overnight_gap_refused_total",
+                    "reason" => "unknown_on_followed_equity",
+                )
+                .increment(1);
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "overnight_gap_unknown_on_followed_equity: {} {} has no usable overnight gap \
+                         statistic ({}); a bot may not open a followed equity without one (DECISIONS 23)",
+                        crate::submit::gap_gate::size_label(&req),
+                        req.instrument_id,
+                        why.label()
+                    ),
+                );
+            }
         }
         GateOutcome::NotApplicable => {}
     }
 
     // 5. Write-ahead, context (reusing the gate's quote), risk, submit.
     submit_order_with(&st, req, supplied_id, prefetched).await
+}
+
+/// Whether an order the gap gate could not price shrinks the position
+/// without flipping it (`gap_gate::reduces`). Only a share count can be
+/// projected without a price; a dollar amount, or a ledger that cannot be
+/// read, counts as not reducing, so D2 fails closed.
+async fn unknown_reduces(st: &SubmitState, req: &OrderRequest) -> bool {
+    use crate::submit::gap_gate;
+    let Ok(gap_gate::OrderSize::Qty(q)) = gap_gate::order_size(req) else {
+        return false;
+    };
+    match db::net_position(&st.pool, &req.instrument_id).await {
+        Ok(current) => gap_gate::reduces(current, gap_gate::net_after(current, req, q)),
+        Err(e) => {
+            tracing::warn!(error = %e, instrument_id = %req.instrument_id, "net_position read failed; an unpriced order counts as an entry");
+            false
+        }
+    }
 }
 
 /// The answer to a same-key replay, from the row stored under the key, or
@@ -913,7 +982,7 @@ async fn replay_answer(
 }
 
 fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
-    user.as_ref().map(|u| u.role.as_str()) == Some(crate::auth::session::ROLE_SERVICE)
+    is_service_role(user.as_ref().map(|u| u.role.as_str()))
 }
 
 /// Would this order sit at the broker until the next regular session? True for
@@ -1255,6 +1324,56 @@ fn may_request_extended_hours(role: Option<&str>) -> bool {
 /// not the service principal. No principal (auth off) is not a human.
 fn may_open_unregistered_equity(role: Option<&str>) -> bool {
     matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
+}
+
+/// The service principal: what `agent-runner` and `bot-runtime` hold.
+fn is_service_role(role: Option<&str>) -> bool {
+    role == Some(crate::auth::session::ROLE_SERVICE)
+}
+
+/// Who may open an equity outside `instruments.yaml`, and why not.
+///
+/// - An authenticated human operator, while `SUBMIT_DYNAMIC_EQUITIES` is on
+///   (DECISIONS 20).
+/// - The service principal, only where `BOT_FOLLOWED_EQUITIES` is armed and
+///   only on a followed equity (DECISIONS 23). `followed` is the set's
+///   answer for the order's instrument: `None` when it was not asked, which
+///   for a bot refuses like a failed read.
+/// - Nobody else: no principal (auth off) is not an operator.
+///
+/// Only consulted for an equity outside the registry, and never for an exit
+/// (`risk::validate::well_formed`).
+fn synthetic_open_rule(
+    role: Option<&str>,
+    dynamic_equities: bool,
+    bot_followed_equities: bool,
+    followed: Option<Result<bool, ()>>,
+) -> SyntheticOpen {
+    if is_service_role(role) {
+        if !bot_followed_equities {
+            return SyntheticOpen::Refused(SyntheticRefusal::BotNotArmed);
+        }
+        return match followed {
+            Some(Ok(true)) => SyntheticOpen::Allowed,
+            Some(Ok(false)) => SyntheticOpen::Refused(SyntheticRefusal::BotNotFollowed),
+            Some(Err(())) | None => SyntheticOpen::Refused(SyntheticRefusal::BotFollowedUnreadable),
+        };
+    }
+    if dynamic_equities && may_open_unregistered_equity(role) {
+        SyntheticOpen::Allowed
+    } else {
+        SyntheticOpen::Refused(SyntheticRefusal::OperatorOnly)
+    }
+}
+
+/// D2 (DECISIONS 23): whether an unpriced gap verdict refuses this order.
+/// A bot's ENTRY on a followed equity it was allowed to open needs a known
+/// statistic: the loader measures every followed equity (#257), so a missing
+/// one is a fault, not a stock nobody has looked at yet. Everything else
+/// keeps the rule `place` documents: Unknown is allowed and counted. An
+/// order that reduces the position is never refused here (`F-28`).
+fn unknown_gap_refuses(human: bool, opens_followed: bool, reduces: bool) -> bool {
+    !human && opens_followed && !reduces
 }
 
 /// How long a Close waits for a protective placement on the same instrument to
@@ -2348,7 +2467,7 @@ async fn build_market_context(
     // The listing is read only where the opening gate needs it: an allowed
     // caller's non-exit order on an unregistered equity (PLAN A3). Exits and
     // registry instruments never pay for it, and never depend on it.
-    let opening_synthetic = req.synthetic_open_allowed
+    let opening_synthetic = req.synthetic_open.is_allowed()
         && !(req.is_emergency || req.is_reduce_only_close)
         && st.registry.provenance(&req.instrument_id)
             == Some(contracts::registry::Provenance::Synthetic);
@@ -2530,6 +2649,145 @@ mod tests {
             crate::auth::session::ROLE_SERVICE
         )));
         assert!(!may_open_unregistered_equity(None));
+    }
+
+    // ---- DECISIONS 23: who may open an equity outside the registry ----
+
+    const SERVICE: &str = crate::auth::session::ROLE_SERVICE;
+
+    #[test]
+    fn an_operator_keeps_decision_20s_rule() {
+        use super::{SyntheticOpen, SyntheticRefusal};
+        // The bot flag and the followed set are not the operator's business.
+        for (armed, followed) in [(false, None), (true, Some(Ok(false))), (true, None)] {
+            assert_eq!(
+                synthetic_open_rule(Some("admin"), true, armed, followed),
+                SyntheticOpen::Allowed
+            );
+            assert_eq!(
+                synthetic_open_rule(Some("admin"), false, armed, followed),
+                SyntheticOpen::Refused(SyntheticRefusal::OperatorOnly)
+            );
+        }
+        // No principal (auth off) is nobody.
+        assert_eq!(
+            synthetic_open_rule(None, true, true, Some(Ok(true))),
+            SyntheticOpen::Refused(SyntheticRefusal::OperatorOnly)
+        );
+    }
+
+    #[test]
+    fn a_bot_opens_only_a_followed_equity_and_only_where_armed() {
+        use super::{SyntheticOpen, SyntheticRefusal};
+        let bot =
+            |dynamic, armed, followed| synthetic_open_rule(Some(SERVICE), dynamic, armed, followed);
+        assert_eq!(bot(false, true, Some(Ok(true))), SyntheticOpen::Allowed);
+        assert_eq!(
+            bot(false, true, Some(Ok(false))),
+            SyntheticOpen::Refused(SyntheticRefusal::BotNotFollowed)
+        );
+        assert_eq!(
+            bot(false, true, Some(Err(()))),
+            SyntheticOpen::Refused(SyntheticRefusal::BotFollowedUnreadable),
+            "a failed read fails closed"
+        );
+        assert_eq!(
+            bot(false, true, None),
+            SyntheticOpen::Refused(SyntheticRefusal::BotFollowedUnreadable),
+            "an unasked set is not a yes"
+        );
+        // The operator's flag does not arm a bot, and disarmed beats followed.
+        for dynamic in [false, true] {
+            assert_eq!(
+                bot(dynamic, false, Some(Ok(true))),
+                SyntheticOpen::Refused(SyntheticRefusal::BotNotArmed)
+            );
+        }
+    }
+
+    /// D2: an unpriced verdict refuses only a bot's entry on a followed
+    /// equity; a reduction, an operator and everything else keep F-11's
+    /// "allowed and counted".
+    #[test]
+    fn an_unknown_gap_refuses_only_a_bots_entry_on_a_followed_equity() {
+        assert!(unknown_gap_refuses(false, true, false));
+        assert!(!unknown_gap_refuses(false, true, true), "reduces (F-28)");
+        assert!(!unknown_gap_refuses(true, true, false), "an operator");
+        assert!(
+            !unknown_gap_refuses(false, false, false),
+            "registry, or not allowed to open"
+        );
+    }
+
+    fn ctx_tradable() -> crate::risk::context::MarketContext {
+        use crate::risk::context::{MarketContext, RiskLimits, Touch};
+        use rust_decimal::Decimal;
+        MarketContext {
+            quote: Some(Touch {
+                bid: Decimal::from(100),
+                ask: Decimal::from(101),
+                ts_ns: 1_000,
+            }),
+            market_open: true,
+            now_ns: 1_500,
+            limits: RiskLimits {
+                max_notional: Decimal::from(1_000_000),
+                max_qty: Some(Decimal::from(10_000)),
+            },
+            max_quote_age_ns: 1_000,
+            shortable: None,
+            net_position: Decimal::from(50),
+            // The broker says tradable, so only the caller rule can refuse.
+            listing: Some(crate::risk::asset::Listing::Tradable),
+        }
+    }
+
+    proptest::proptest! {
+        /// The risk engine, fed what `place` decides: a bot opens an equity
+        /// outside the registry only when armed AND the equity is followed;
+        /// an operator only with SUBMIT_DYNAMIC_EQUITIES; and no exit
+        /// (reduce-only close, flatten, panic) is ever refused by the rule.
+        #[test]
+        fn only_an_armed_bot_on_a_followed_equity_or_an_operator_opens_one(
+            role in proptest::sample::select(vec![None, Some("admin"), Some("viewer_trader"), Some(SERVICE)]),
+            dynamic in proptest::bool::ANY,
+            armed in proptest::bool::ANY,
+            answer in proptest::sample::select(vec![Ok(true), Ok(false), Err(())]),
+            synthetic in proptest::bool::ANY,
+            exit in 0u8..3,
+        ) {
+            use crate::risk::decision::ViolationCode;
+            let registry = contracts::registry::Registry::load_default().unwrap();
+            let instrument = if synthetic { "NVDA.US" } else { "AAPL.US" };
+            // `place` asks the set only for a bot, armed, on a stock outside
+            // the registry.
+            let followed = (role == Some(SERVICE) && armed && synthetic).then_some(answer);
+            let mut req = super::OrderRequest {
+                instrument_id: instrument.into(),
+                side: "sell".into(),
+                order_type: "market".into(),
+                qty: Some("10".into()),
+                time_in_force: "day".into(),
+                ..Default::default()
+            };
+            req.synthetic_open = synthetic_open_rule(role, dynamic, armed, followed);
+            req.is_reduce_only_close = exit == 1;
+            req.is_emergency = exit == 2;
+            let refused = crate::risk::validate::evaluate(&req, &ctx_tradable(), &registry)
+                .codes()
+                .contains(&ViolationCode::NotTradable);
+
+            let human = matches!(role, Some(r) if r != SERVICE);
+            let allowed = (human && dynamic) || (role == Some(SERVICE) && armed && answer == Ok(true));
+            if synthetic && exit == 0 {
+                proptest::prop_assert_eq!(refused, !allowed);
+            } else {
+                proptest::prop_assert!(!refused, "an exit or a registry instrument is never refused by the rule");
+            }
+            if role == Some(SERVICE) && synthetic && exit == 0 && !refused {
+                proptest::prop_assert!(armed && answer == Ok(true));
+            }
+        }
     }
     /// #90: a bot's out-of-hours equity market ENTRY queues for the open and
     /// is refused; everything that does not queue on a stale decision passes.
