@@ -127,8 +127,9 @@ deploy/
 
 - Instrument ids come from `contracts/registry/instruments.yaml`
   (`AAPL.US`, `BTC-USD.X`), or, for US equities only, the synthetic `SYM.US`
-  rule (DECISIONS 20; human-submitted orders only). Venue symbol mapping
-  happens in feed handlers only.
+  rule (DECISIONS 20: human orders; DECISIONS 23: bots on followed equities
+  where `BOT_FOLLOWED_EQUITIES` is armed). Venue symbol mapping happens in
+  feed handlers only.
 - Topics: `md.trades.v1`, `md.quotes.v1`, `md.bars.1m.v1`, `md.crypto_mid.v1`,
   `oms.order_events.v1`. Partition key = `instrument_id`.
 - Errors: `thiserror` in library crates, `anyhow` only at binary edges.

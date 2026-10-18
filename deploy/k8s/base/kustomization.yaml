@@ -58,6 +58,11 @@ configMapGenerator:
       # instruments.yaml (the broker's listing must also say tradable). Off in
       # base; an overlay turns it on deliberately. Exits never need it.
       - SUBMIT_DYNAMIC_EQUITIES=false
+      # DECISIONS 23: whether a bot may open a FOLLOWED equity (a `SYM.US`
+      # stock outside instruments.yaml that core-api follows), and whether a
+      # version trading one may be activated. Off in base; only the paper
+      # host's overlay arms it (check_overlay_policy.py). Exits never need it.
+      - BOT_FOLLOWED_EQUITIES=false
       # DECISIONS 21 / PLAN B10: the two trade-idea workers. Both are OFF in
       # base. The devbox overlay (the paper host) turns both on so ideas run
       # daily there (operator decision 2026-10-03), and

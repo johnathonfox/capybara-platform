@@ -11,12 +11,19 @@ pub struct FollowedConfig {
     /// checkpoint all grow with it; raising it is a config change after a
     /// paper measurement.
     pub cap: u32,
+    /// `BOT_FOLLOWED_EQUITIES` (DECISIONS 23, D5): whether a bot may trade
+    /// a followed equity. One reading for both places that ask: the order
+    /// path lets the service principal open one (#261), and activation
+    /// stops holding back a version that trades one (#258). Off in base, on
+    /// only in the paper host's overlay (`check_overlay_policy.py`).
+    pub bot_followed_equities: bool,
 }
 
 impl FollowedConfig {
     pub fn from_env() -> Self {
         Self {
             cap: common::config::env_parse("FOLLOWED_EQUITIES_CAP", 20),
+            bot_followed_equities: common::config::env_parse("BOT_FOLLOWED_EQUITIES", false),
         }
     }
 }

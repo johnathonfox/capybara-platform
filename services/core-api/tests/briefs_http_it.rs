@@ -81,7 +81,10 @@ fn app_capped(pool: &sqlx::PgPool, c: BriefsConfig, cap: u32) -> axum::Router {
             ),
             ("GONE".to_string(), AssetFacts::NOT_LISTED),
         ]))),
-        followed: Arc::new(core_api::followed::FollowedConfig { cap }),
+        followed: Arc::new(core_api::followed::FollowedConfig {
+            cap,
+            bot_followed_equities: false,
+        }),
     })
 }
 

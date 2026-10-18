@@ -147,6 +147,7 @@ fn state(base: String, feed: Option<alpaca_rs_client::data::DataFeed>) -> Submit
         max_quote_age_ns: 30_000_000_000,
         assets: Arc::new(AssetCache::new(Duration::from_secs(60))),
         dynamic_equities: false,
+        bot_followed_equities: false,
         quote_cache: None,
         gap_stats: Arc::new(GapStatsCache::new(
             Duration::from_secs(300),
