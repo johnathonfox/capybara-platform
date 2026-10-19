@@ -624,6 +624,10 @@ pub struct ScanRow {
     /// Which bar the reference close came from (`prev_daily` or `daily`).
     #[serde(default)]
     pub reference: String,
+    /// A split taking effect today, as `new:old` (`"1:60"`), when the
+    /// scanner put `prev_close` on today's share basis for it (F-41).
+    #[serde(default)]
+    pub split: Option<String>,
 }
 
 /// A published board, with the provenance needed to judge it.

@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::config::{Credentials, ScannerConfig};
-use crate::rank::SnapshotFacts;
+use crate::rank::{SnapshotFacts, Split};
 use crate::universe::Asset;
 use crate::{SessionHours, Window};
 
@@ -45,6 +45,15 @@ const MAX_VOLUME_PAGES: u32 = 20;
 /// bars take over: the first 30-minute bar after the close holds the closing
 /// auction (see [`volume_spans`]), so it cannot be used whole.
 const AFTER_CLOSE_MINUTE_BARS: u32 = 30;
+
+/// How many days after its ex-date a split may still be processed, so the
+/// processing-date range of the splits query reaches it. WLBMF took three
+/// (ex 2026-10-16, processed 10-19); a week covers a long weekend beside it.
+const SPLIT_PROCESS_LAG_DAYS: i64 = 7;
+
+/// Defensive bound on pages followed for one day's splits, as for volumes:
+/// a vendor that always returned a page token would otherwise loop forever.
+const MAX_SPLIT_PAGES: u32 = 10;
 
 /// How much of a vendor error body to quote in our own error. Enough to name
 /// the failure, bounded so a huge HTML error page cannot fill the logs.
@@ -158,7 +167,77 @@ fn facts(symbol: String, s: &RawSnapshot<'_>, today_et: NaiveDate) -> SnapshotFa
         prev_volume: prev.and_then(|b| b.v),
         bid: s.latest_quote.as_ref().and_then(|q| q.bp).and_then(dec),
         ask: s.latest_quote.as_ref().and_then(|q| q.ap).and_then(dec),
+        split: None,
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSplit<'a> {
+    #[serde(borrow, default)]
+    symbol: Option<&'a str>,
+    #[serde(borrow, default)]
+    ex_date: Option<&'a str>,
+    #[serde(borrow, default)]
+    old_rate: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    new_rate: Option<&'a RawValue>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSplitGroups<'a> {
+    #[serde(borrow, default)]
+    reverse_splits: Vec<RawSplit<'a>>,
+    #[serde(borrow, default)]
+    forward_splits: Vec<RawSplit<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCorporateActions<'a> {
+    #[serde(borrow, default)]
+    corporate_actions: RawSplitGroups<'a>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+/// One page of `/v1/corporate-actions`: the splits whose ex-date is `ex_date`,
+/// by symbol, and the next page's token.
+///
+/// A split is kept only with its symbol, that ex-date and two positive rates;
+/// anything else is dropped, never guessed at. Two different splits for one
+/// symbol on one day cannot be told apart, so that symbol is left out
+/// (`conflicts`) and its row keeps the vendor's own close.
+pub fn parse_splits(
+    body: &str,
+    ex_date: NaiveDate,
+    out: &mut HashMap<String, Split>,
+    conflicts: &mut Vec<String>,
+) -> anyhow::Result<Option<String>> {
+    let raw: RawCorporateActions = serde_json::from_str(body)?;
+    let groups = raw.corporate_actions;
+    let day = ex_date.format("%Y-%m-%d").to_string();
+    for r in groups.reverse_splits.iter().chain(&groups.forward_splits) {
+        let (Some(symbol), Some(d)) = (r.symbol, r.ex_date) else {
+            continue;
+        };
+        if d != day {
+            continue;
+        }
+        let rate = |v: Option<&RawValue>| v.and_then(dec).filter(|d| *d > Decimal::ZERO);
+        let (Some(old_rate), Some(new_rate)) = (rate(r.old_rate), rate(r.new_rate)) else {
+            continue;
+        };
+        let split = Split { old_rate, new_rate };
+        match out.get(symbol) {
+            Some(seen) if *seen != split => conflicts.push(symbol.to_string()),
+            _ => {
+                out.insert(symbol.to_string(), split);
+            }
+        }
+    }
+    for c in conflicts.iter() {
+        out.remove(c);
+    }
+    Ok(raw.next_page_token.filter(|t| !t.is_empty()))
 }
 
 /// Minutes after midnight Eastern of an RFC3339 vendor timestamp, if it falls
@@ -321,6 +400,64 @@ impl DataClient {
             anyhow::bail!("snapshots {status}: {}", excerpt(&body));
         }
         parse_snapshots(&body, today_et)
+    }
+
+    /// Today's splits, by symbol (F-41): Alpaca's corporate actions of type
+    /// reverse or forward split, filtered to `ex_date`.
+    ///
+    /// The endpoint's `start`/`end` select by PROCESSING date, not ex-date
+    /// (captured 2026-10-19: a one-day query returned WLBMF, ex-date 10-16,
+    /// processed 10-19). A split is processed on or after its ex-date, so
+    /// the query runs from `ex_date` over the next [`SPLIT_PROCESS_LAG_DAYS`]
+    /// and keeps only those whose ex-date is `ex_date`.
+    ///
+    /// The snapshot's daily bars are not split-adjusted, so a split's
+    /// ex-date otherwise ranks today's post-split price against the
+    /// pre-split close ([`crate::rank::adjust_for_split`]).
+    pub async fn splits(&mut self, ex_date: NaiveDate) -> anyhow::Result<HashMap<String, Split>> {
+        let url = format!("{}/v1/corporate-actions", self.base);
+        let start = ex_date.format("%Y-%m-%d").to_string();
+        let end = (ex_date + chrono::Duration::days(SPLIT_PROCESS_LAG_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut out = HashMap::new();
+        let mut conflicts = Vec::new();
+        let mut page: Option<String> = None;
+        for _ in 0..MAX_SPLIT_PAGES {
+            self.gate.wait().await;
+            let mut query = vec![
+                ("types", "reverse_split,forward_split".to_string()),
+                ("start", start.clone()),
+                ("end", end.clone()),
+                ("limit", "1000".to_string()),
+            ];
+            if let Some(token) = &page {
+                query.push(("page_token", token.clone()));
+            }
+            let resp = self
+                .http
+                .get(&url)
+                .header("APCA-API-KEY-ID", &self.creds.key_id)
+                .header("APCA-API-SECRET-KEY", &self.creds.secret)
+                .query(&query)
+                .send()
+                .await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                anyhow::bail!("corporate actions {status}: {}", excerpt(&body));
+            }
+            match parse_splits(&body, ex_date, &mut out, &mut conflicts)? {
+                Some(next) => page = Some(next),
+                None => {
+                    if !conflicts.is_empty() {
+                        tracing::warn!(symbols = ?conflicts, "conflicting splits on one day; left unadjusted");
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        anyhow::bail!("corporate actions paging hit its bound of {MAX_SPLIT_PAGES} pages")
     }
 
     /// Cumulative volume traded in a window so far, per symbol: the sum of
@@ -934,6 +1071,117 @@ mod tests {
             .unwrap();
 
         assert_eq!(next, None);
+    }
+
+    const SPLITS_DAY: &str =
+        include_str!("../tests/fixtures/alpaca/corporate_actions_splits_2026-10-19.json");
+    const SPLITS_WEEK: &str = include_str!(
+        "../tests/fixtures/alpaca/corporate_actions_splits_2026-10-13_2026-10-20.json"
+    );
+
+    fn splits_on(body: &str, day: (i32, u32, u32)) -> (HashMap<String, Split>, Vec<String>) {
+        let mut out = HashMap::new();
+        let mut conflicts = Vec::new();
+        let next = parse_splits(
+            body,
+            NaiveDate::from_ymd_opt(day.0, day.1, day.2).unwrap(),
+            &mut out,
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(next, None);
+        (out, conflicts)
+    }
+
+    fn one_for(old: u32) -> Split {
+        Split {
+            old_rate: Decimal::from(old),
+            new_rate: Decimal::ONE,
+        }
+    }
+
+    /// The captured one-day query for 2026-10-19 (F-41). It selects by
+    /// processing date, so it also holds WLBMF, whose ex-date was 10-16:
+    /// only the six with that ex-date are today's.
+    #[test]
+    fn todays_splits_are_those_with_todays_ex_date() {
+        let (splits, conflicts) = splits_on(SPLITS_DAY, (2026, 10, 19));
+
+        let want: HashMap<String, Split> = [
+            ("AMTD", 60),
+            ("CAPS", 30),
+            ("FRGT", 10),
+            ("GP", 5),
+            ("INNI", 200),
+            ("OBAI", 20),
+        ]
+        .into_iter()
+        .map(|(s, r)| (s.to_string(), one_for(r)))
+        .collect();
+        assert_eq!(splits, want);
+        assert!(conflicts.is_empty());
+    }
+
+    /// The captured week: each day sees only its own ex-dates.
+    #[test]
+    fn a_wider_query_still_keeps_one_ex_date() {
+        let (monday, _) = splits_on(SPLITS_WEEK, (2026, 10, 19));
+        assert_eq!(monday, splits_on(SPLITS_DAY, (2026, 10, 19)).0);
+
+        let (tuesday, _) = splits_on(SPLITS_WEEK, (2026, 10, 20));
+        let mut names: Vec<_> = tuesday.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["MBRX", "REVB"]);
+        assert_eq!(tuesday["REVB"], one_for(7));
+
+        let (friday, _) = splits_on(SPLITS_WEEK, (2026, 10, 16));
+        let mut names: Vec<_> = friday.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["GGLXF", "KNDI", "WLBMF"]);
+    }
+
+    /// A rate that is not a positive number is dropped, never guessed at:
+    /// that row keeps the vendor's own close.
+    #[test]
+    fn a_split_without_two_positive_rates_is_dropped() {
+        let body = SPLITS_DAY.replace(r#""old_rate":5,"#, r#""old_rate":0,"#);
+        let (splits, _) = splits_on(&body, (2026, 10, 19));
+        assert!(!splits.contains_key("GP"));
+        assert_eq!(splits.len(), 5);
+    }
+
+    /// The same split seen twice (two pages, or a re-read) is one split; two
+    /// different ones for a symbol on one day cannot be told apart, so that
+    /// symbol is left unadjusted and named.
+    #[test]
+    fn conflicting_splits_for_one_symbol_leave_it_unadjusted() {
+        let day = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        let mut out = HashMap::new();
+        let mut conflicts = Vec::new();
+        parse_splits(SPLITS_DAY, day, &mut out, &mut conflicts).unwrap();
+        parse_splits(SPLITS_DAY, day, &mut out, &mut conflicts).unwrap();
+        assert_eq!(out.len(), 6);
+        assert!(conflicts.is_empty());
+
+        let other = SPLITS_DAY.replace(r#""old_rate":30,"#, r#""old_rate":31,"#);
+        parse_splits(&other, day, &mut out, &mut conflicts).unwrap();
+        assert!(!out.contains_key("CAPS"));
+        assert_eq!(conflicts, ["CAPS"]);
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn a_page_token_is_returned_for_the_next_page() {
+        let body = SPLITS_DAY.replace(r#""next_page_token":null"#, r#""next_page_token":"abc""#);
+        let mut out = HashMap::new();
+        let next = parse_splits(
+            &body,
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &mut out,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(next.as_deref(), Some("abc"));
     }
 
     #[test]

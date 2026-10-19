@@ -6,16 +6,20 @@
 //! retried next interval — never fatal. A scanner that dies because the vendor
 //! blinked stops scanning silently, which is worse than a gap in the board.
 
+use std::collections::HashMap;
+
 use chrono::{NaiveDate, Utc};
 use chrono_tz::America::New_York;
 
 use scanner::config::{Credentials, ScannerConfig};
 use scanner::facts::read_facts;
 use scanner::publish::{publish, ScanDocument};
-use scanner::rank::{apply_adv20, apply_window_volume, rank, row_from, traded_since};
+use scanner::rank::{
+    adjust_for_split, apply_adv20, apply_window_volume, rank, row_from, traded_since, Split,
+};
 use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{volume_spans, DataClient, TradingClient};
-use scanner::SessionHours;
+use scanner::{SessionHours, Window};
 
 fn describe_metrics() {
     metrics::describe_counter!(
@@ -29,6 +33,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         "scanner_snapshot_requests_total",
         "snapshot batch requests issued to the vendor"
+    );
+    metrics::describe_counter!(
+        "scanner_split_read_failures_total",
+        "reads of today's splits that failed; split symbols kept their unadjusted close that pass"
     );
     metrics::describe_counter!(
         "scanner_batch_failures_total",
@@ -66,6 +74,10 @@ struct Runner {
     /// separate timer, and a date rollover invalidates them for free.
     universe: Option<(NaiveDate, Universe)>,
     session: Option<(NaiveDate, Option<SessionHours>)>,
+    /// Today's splits (F-41), keyed by date AND window: each window's first
+    /// pass reads them again, so a split the vendor lists after 04:00 ET is
+    /// picked up by the open at the latest.
+    splits: Option<(NaiveDate, Window, HashMap<String, Split>)>,
 }
 
 impl Runner {
@@ -79,6 +91,33 @@ impl Runner {
         self.session = Some((today, v));
         tracing::info!(date = %today, hours = ?v, "resolved session calendar");
         Ok(v)
+    }
+
+    /// Today's splits, by symbol. A failed read is contained, like the
+    /// volumes: it is logged and counted, the last map read today (or none)
+    /// stands in, and the next pass reads again. The rows it would have
+    /// adjusted then keep the vendor's unadjusted close for that pass.
+    async fn splits(&mut self, today: NaiveDate, window: Window) -> HashMap<String, Split> {
+        if let Some((d, w, m)) = &self.splits {
+            if *d == today && *w == window {
+                return m.clone();
+            }
+        }
+        match self.data.splits(today).await {
+            Ok(m) => {
+                tracing::info!(date = %today, window = window.as_str(), splits = m.len(), "read today's splits");
+                self.splits = Some((today, window, m.clone()));
+                m
+            }
+            Err(e) => {
+                metrics::counter!("scanner_split_read_failures_total").increment(1);
+                tracing::warn!(error = %e, "today's splits unavailable; split symbols keep their unadjusted close");
+                match &self.splits {
+                    Some((d, _, m)) if *d == today => m.clone(),
+                    _ => HashMap::new(),
+                }
+            }
+        }
     }
 
     async fn universe(&mut self, today: NaiveDate) -> anyhow::Result<Universe> {
@@ -136,6 +175,17 @@ impl Runner {
                     metrics::counter!("scanner_batch_failures_total").increment(1);
                     tracing::warn!(error = %e, symbols = batch.len(), "snapshot batch failed");
                 }
+            }
+        }
+
+        // F-41: a split's ex-date puts today's post-split prices against a
+        // pre-split close. Put the reference session on today's basis first.
+        let splits = self.splits(today, window).await;
+        let mut split_adjusted = 0usize;
+        for f in facts.iter_mut() {
+            if let Some(s) = splits.get(&f.symbol) {
+                adjust_for_split(f, *s);
+                split_adjusted += 1;
             }
         }
 
@@ -226,6 +276,7 @@ impl Runner {
             ranked = doc.ranked,
             unrankable,
             no_window_trade,
+            split_adjusted,
             failed_batches,
             with_adv20,
             facts_as_of = ?doc.facts_as_of,
@@ -263,6 +314,7 @@ async fn main() -> anyhow::Result<()> {
                 redis,
                 universe: None,
                 session: None,
+                splits: None,
                 cfg,
             };
             let interval = runner.cfg.interval;
