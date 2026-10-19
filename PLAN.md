@@ -1211,7 +1211,32 @@ Alpaca's daily bars (any US stock).
       Review (same R:R) → Submit → the blotter shows the legs → Cancel; Suggest
       for `F` too. Account left flat.
 - [ ] Slices 2-3: "Ask the analyst" (levels-only run, gate-checked, $0.25 an
-      ask, own $2/day, devbox only, DECISIONS 23).
+      ask, own $2/day, devbox only). Operator 2026-10-19: on a click, with
+      those caps; a DECISIONS entry records them.
+
+### Bracket by default (operator request 2026-10-19)
+
+The operator: "update the order page to be a bracket order by default and
+have the trading analyst suggest a bracket." Chosen: a bracket wherever the
+order can carry one, its levels filled in (rule-based), market orders
+measured from the quote; the analyst on a click (slices 2-3 above).
+
+- [x] Ticket: a new ticket, a scanner row and "Start a new order" begin as a
+      bracket (`default_protection`); none where the broker takes no legs
+      (crypto, extended hours, an auction, a fractional or dollar size), on a
+      sell from a long or one the ticket cannot rule out, and on a buy
+      against a short. The default follows the order until the operator
+      picks a protection, then is theirs. A trade idea keeps its own.
+- [x] Levels fill in by themselves while the take-profit and stop-loss are
+      empty or the ticket's own (`levels::auto_owned`), once the ask holds
+      still 700 ms; never over typed prices; off again when the instrument
+      or side changes (`levels::left_behind`). A market order is measured
+      from its touch (ask for a buy, bid for a sell, as the gap gate prices
+      it, F-22), kept until "Suggest levels" measures again.
+- [ ] Paper: on the paper host, a new ticket for a stock shows Bracket with
+      levels; a 1-share market bracket placed from it reaches Alpaca with
+      both legs; cancelled or closed, the touched symbol left flat. Covers
+      slice 1's paper box and #230's click-through too.
 
 ### Dormant bracket legs and market-entry gap pricing, `F-20` + `F-22` (operator choice 2026-10-10)
 

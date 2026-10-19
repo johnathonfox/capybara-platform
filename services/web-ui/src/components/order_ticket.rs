@@ -48,8 +48,8 @@ use rust_decimal::Decimal;
 use crate::order::geometry::{risk_reward_unavailable_reason, RecomputedGeometry};
 use crate::order::state::{fate_unknown, ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
 use crate::order::ticket::{
-    auction_hint, instrument_choices, tif_label, validate_draft, DerivedTif, OrderDraft, SizeMode,
-    ORDER_TYPES, SIDES, TIME_IN_FORCES,
+    auction_hint, instrument_choices, tif_label, validate_draft, DerivedTif, InstrumentChoice,
+    OrderDraft, SizeMode, ORDER_TYPES, SIDES, TIME_IN_FORCES,
 };
 
 /// The note that makes a silent server-side coercion visible (spec finding I4).
@@ -314,6 +314,95 @@ pub fn protection_of(d: &OrderDraft) -> Protection {
     }
 }
 
+/// Whether extended hours can apply to this draft: a limit order on a stock.
+/// Alpaca's rule, not ours: it rejects `extended_hours` on anything but a
+/// limit order, and crypto has no session to extend.
+pub fn extended_hours_applies(d: &OrderDraft, choices: &[InstrumentChoice]) -> bool {
+    d.order_type == "limit"
+        && crate::order::ticket::resolve_choice(choices, &d.instrument_id)
+            .is_some_and(|c| c.asset_class != AssetClass::Crypto)
+}
+
+/// Whether the broker takes no attached legs (a bracket, a stop-only OTO) on
+/// this draft: crypto, extended hours, an auction, or a fractional or dollar
+/// size. Extended hours counts only where it can apply, so a box left ticked
+/// from an earlier limit order does not refuse legs on the market order now
+/// on the ticket.
+pub fn legs_refused(d: &OrderDraft, choices: &[InstrumentChoice]) -> bool {
+    let crypto = crate::order::ticket::resolve_choice(choices, &d.instrument_id)
+        .is_some_and(|c| c.asset_class == AssetClass::Crypto);
+    crypto
+        || (d.extended_hours && extended_hours_applies(d, choices))
+        || matches!(d.requested_tif.trim(), "opg" | "cls")
+        || d.size_mode == SizeMode::Notional
+        || crate::order::ticket::is_fractional(d.size.trim())
+}
+
+/// What the account holds in the ticket's instrument, as far as the ticket
+/// knows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Held {
+    Flat,
+    Long,
+    Short,
+    /// The positions could not be read.
+    Unknown,
+}
+
+/// What `held` (instrument id, long) says about `instrument_id`. `None` is
+/// positions not read (yet, or at all).
+pub fn held_in(held: Option<&[(String, bool)]>, instrument_id: &str) -> Held {
+    match held {
+        None => Held::Unknown,
+        Some(rows) => match rows.iter().find(|(id, _)| id == instrument_id) {
+            None => Held::Flat,
+            Some((_, true)) => Held::Long,
+            Some((_, false)) => Held::Short,
+        },
+    }
+}
+
+/// The ticket's `held` from the broker's positions: (instrument id, long).
+/// A position is short when the broker says so or its quantity is negative;
+/// a zero quantity holds nothing.
+pub fn held_from(rows: &[crate::api::PositionView]) -> Vec<(String, bool)> {
+    rows.iter()
+        .filter_map(|r| {
+            let qty = crate::order::geometry::parse_money(r.qty.trim())?;
+            if qty.is_zero() {
+                return None;
+            }
+            let short = r.side.as_deref() == Some("short") || qty.is_sign_negative();
+            Some((r.instrument_id.clone(), !short))
+        })
+        .collect()
+}
+
+/// The protection a ticket starts with, and follows until the operator picks
+/// one (operator request 2026-10-19: "a bracket order by default"): a bracket
+/// wherever the order can carry one, and none where the broker takes no legs.
+/// None too where the order would trade against what the account holds: a
+/// sell from a long (or one the ticket cannot rule out) trims it, and a buy
+/// against a short covers it, and either bracket's legs would trade back into
+/// the position the order is leaving.
+pub fn default_protection(legs_refused: bool, side: &str, held: Held) -> Protection {
+    if legs_refused {
+        return Protection::None;
+    }
+    match (side, held) {
+        ("sell", Held::Long | Held::Unknown) | ("buy", Held::Short) => Protection::None,
+        _ => Protection::Bracket,
+    }
+}
+
+/// A new ticket's draft: blank, with the default protection already on it, so
+/// the page as served and as hydrated both show it (holdings unknown yet).
+pub fn fresh_draft(instrument_id: &str, choices: &[InstrumentChoice]) -> OrderDraft {
+    let mut d = OrderDraft::blank(instrument_id);
+    default_protection(legs_refused(&d, choices), &d.side, Held::Unknown).apply(&mut d);
+    d
+}
+
 /// Why this protection is unavailable on the current ticket, or `None`.
 /// Drives the selector's disabled state and its tooltip; `validate_draft`
 /// refuses the same combinations, so a choice made before the ticket changed
@@ -439,6 +528,11 @@ pub fn OrderTicket(
     /// editing, never over a review or a submission in flight.
     #[props(default)]
     seed: Option<(u64, OrderDraft)>,
+    /// What the account holds, as (instrument id, long), for the default
+    /// protection ([`default_protection`]). `None` while positions are not
+    /// read.
+    #[props(default)]
+    held: Option<Vec<(String, bool)>>,
 ) -> Element {
     // Parsed once from the registry embedded in `crates/contracts`; no I/O,
     // but still a full serde_yaml parse -- use_hook memoizes it for the life
@@ -449,7 +543,8 @@ pub fn OrderTicket(
         .map(|c| c.id.clone())
         .unwrap_or_else(|| "AAPL.US".to_string());
     let first_for_draft = first.clone();
-    let mut draft = use_signal(move || OrderDraft::blank(&first_for_draft));
+    let choices_for_draft = choices.clone();
+    let mut draft = use_signal(move || fresh_draft(&first_for_draft, &choices_for_draft));
     // What the instrument box shows while the operator is typing in it
     // (operator request, 2026-10-09: no `.US` to type). `None`: it shows the
     // draft's canonical id. The draft itself holds the resolved id on every
@@ -464,13 +559,42 @@ pub fn OrderTicket(
         )>
     });
     let mut levels_pending = use_signal(|| false);
+    // The take-profit and stop-loss the ticket last filled in itself, so it
+    // refills them as the entry moves and never what the operator typed
+    // (`levels::auto_owned`).
+    let mut levels_auto = use_signal(|| None::<crate::order::levels::AutoLevels>);
+    // Whether the operator has picked a protection on this order. Until they
+    // do, it follows `default_protection`; after, it is theirs and only
+    // `validate_draft` speaks to it (operator decision 2026-08-16: a control
+    // that changes itself under the operator is one they stop trusting).
+    let mut protection_touched = use_signal(|| false);
     use_effect(use_reactive!(|(seed,)| {
         if let Some((n, d)) = seed {
             if n != *applied_seed.peek() && matches!(*phase.peek(), TicketPhase::Editing) {
                 applied_seed.set(n);
                 instrument_text.set(None);
+                // A seed that names its protection (a trade idea's bracket)
+                // keeps it; one that names none (a scanner row) takes the
+                // default.
+                protection_touched.set(protection_of(&d) != Protection::None);
+                levels_auto.set(None);
                 draft.set(d);
             }
+        }
+    }));
+    let choices_for_default = choices.clone();
+    use_effect(use_reactive!(|(held,)| {
+        let d = draft();
+        if *protection_touched.peek() || !matches!(*phase.peek(), TicketPhase::Editing) {
+            return;
+        }
+        let want = default_protection(
+            legs_refused(&d, &choices_for_default),
+            &d.side,
+            held_in(held.as_deref(), &d.instrument_id),
+        );
+        if protection_of(&d) != want {
+            want.apply(&mut draft.write());
         }
     }));
 
@@ -540,9 +664,7 @@ pub fn OrderTicket(
     // crypto has no session to extend. The box is disabled rather than hidden
     // when it does not apply, so the capability stays discoverable instead of
     // appearing and vanishing as the operator changes order type.
-    let extended_hours_applies = order_type == "limit"
-        && crate::order::ticket::resolve_choice(&choices, &draft().instrument_id)
-            .is_some_and(|c| c.asset_class != AssetClass::Crypto);
+    let extended_hours_applies = extended_hours_applies(&draft(), &choices);
     let unregistered =
         crate::order::ticket::is_unregistered_equity(&choices, &draft().instrument_id);
 
@@ -553,10 +675,13 @@ pub fn OrderTicket(
     // lives; `OutcomePanel` still only ever receives an `EventHandler<()>`,
     // never the writable `draft` signal itself.
     let first_for_dismiss = first.clone();
+    let choices_for_dismiss = choices.clone();
     let on_dismiss_from_outcome = move |_: ()| {
         if should_clear_draft_on_dismiss(&phase()) {
             instrument_text.set(None);
-            draft.set(OrderDraft::blank(&first_for_dismiss));
+            protection_touched.set(false);
+            levels_auto.set(None);
+            draft.set(fresh_draft(&first_for_dismiss, &choices_for_dismiss));
         }
         on_dismiss.call(());
     };
@@ -567,24 +692,102 @@ pub fn OrderTicket(
     let mode_word = crate::components::shell::mode_word(mode.as_deref());
     let is_crypto = crate::order::ticket::resolve_choice(&choices, &draft().instrument_id)
         .is_some_and(|c| c.asset_class == AssetClass::Crypto);
-    // Bracket and stop-only are refused by the broker for crypto and out of
-    // hours; the selector disables them there and says why (gap #2).
-    // Crypto, extended hours and auction orders take no attached legs at
-    // the broker; a post-fill stop is what they can still get.
-    // Whole-share sizes only: the broker takes no advanced order class on a
-    // fractional (or dollar-sized) order. Extended hours counts only where it
-    // can apply, so a box left ticked from an earlier limit order does not
-    // grey the choices out for the market order now on the ticket.
-    let legs_refused = is_crypto
-        || (draft().extended_hours && extended_hours_applies)
-        || matches!(draft().requested_tif.trim(), "opg" | "cls")
-        || draft().size_mode == SizeMode::Notional
-        || crate::order::ticket::is_fractional(draft().size.trim());
+    // Bracket and stop-only are refused by the broker for crypto, out of
+    // hours, at an auction and on a fractional or dollar size; the selector
+    // disables them there and says why (gap #2). A post-fill stop is what
+    // those can still get.
+    let legs_refused = legs_refused(&draft(), &choices);
     let protection_now = protection_of(&draft());
-    // Suggested bracket levels (`order::levels`): asked on a click, answered
-    // with the ask it was for, used only while that ask still fits.
-    let levels_ask =
-        crate::order::levels::ask_from(&draft(), &choices).map_err(|e| e.hint().to_string());
+    // Suggested bracket levels (`order::levels`): asked on a click, or by the
+    // ticket while the levels on it are its own to fill; answered with the
+    // ask it was for, used only while that ask still fits.
+    let quote_ok: Option<crate::api::MarketQuoteView> =
+        quote_now.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let levels_ask = crate::order::levels::current_ask(
+        &draft(),
+        &choices,
+        quote_ok.as_ref(),
+        levels_answer().as_ref().map(|(asked, _)| asked),
+    )
+    .map_err(|e| e.hint().to_string());
+    // The ticket asks by itself while the take-profit and stop-loss are its
+    // own to fill (empty, or what it filled last), once the ask has held
+    // still: a price being typed passes through several entries.
+    let choices_for_auto = choices.clone();
+    let auto_want = use_memo(move || {
+        let d = draft();
+        if !matches!(phase(), TicketPhase::Editing)
+            || protection_of(&d) != Protection::Bracket
+            || !crate::order::levels::auto_owned(&d, levels_auto().as_ref())
+        {
+            return None;
+        }
+        let q =
+            crate::order::quote::answer_for(quote_id().as_deref(), quote_res().flatten().as_ref())
+                .and_then(|r| r.ok());
+        crate::order::levels::current_ask(
+            &d,
+            &choices_for_auto,
+            q.as_ref(),
+            levels_answer().as_ref().map(|(asked, _)| asked),
+        )
+        .ok()
+    });
+    let settled_auto =
+        crate::components::ui::use_settled(auto_want, crate::order::levels::LEVELS_SETTLE_MS);
+    let choices_for_auto_use = choices.clone();
+    use_effect(move || {
+        let want = settled_auto();
+        // Read, not peeked: a read that lands re-checks what is wanted now.
+        let pending = levels_pending();
+        let Some(asked) = want else {
+            return;
+        };
+        if pending
+            || auto_want.peek().as_ref() != Some(&asked)
+            || levels_answer
+                .peek()
+                .as_ref()
+                .is_some_and(|(a, _)| *a == asked)
+        {
+            return;
+        }
+        levels_pending.set(true);
+        let choices = choices_for_auto_use.clone();
+        spawn(async move {
+            let read = crate::api::market_levels(
+                asked.instrument_id.clone(),
+                asked.side.clone(),
+                asked.entry.to_string(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            levels_answer.set(Some((asked.clone(), read.clone())));
+            levels_pending.set(false);
+            if let Ok(v) = read {
+                land_levels(draft, levels_auto, phase, &choices, &asked, &v);
+            }
+        });
+    });
+    // Levels the ticket filled for another instrument or side come off, so
+    // they never wait on the ticket for a suggestion that may not come.
+    use_effect(move || {
+        let d = draft();
+        if !matches!(*phase.peek(), TicketPhase::Editing) {
+            return;
+        }
+        let last = levels_auto.peek().clone();
+        if let Some(cleared) = crate::order::levels::left_behind(&d, last.as_ref()) {
+            levels_auto.set(None);
+            draft.set(cleared);
+        } else if last
+            .as_ref()
+            .is_some_and(|a| a.instrument_id != d.instrument_id || a.side != d.side)
+        {
+            // Typed over since: the operator's now, no longer the ticket's.
+            levels_auto.set(None);
+        }
+    });
     let levels_limit_conflict = match levels_answer() {
         Some((asked, Ok(v))) => v
             .stop
@@ -773,7 +976,10 @@ pub fn OrderTicket(
                                     title: refusal.unwrap_or(""),
                                     "aria-pressed": if protection_now == p { "true" } else { "false" },
                                     class: if protection_now == p { "min-h-9 rounded-md bg-white text-[13px] font-medium text-slate-900 shadow-sm disabled:opacity-50" } else { "min-h-9 rounded-md text-[13px] text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40" },
-                                    onclick: move |_| p.apply(&mut draft.write()),
+                                    onclick: move |_| {
+                                        protection_touched.set(true);
+                                        p.apply(&mut draft.write());
+                                    },
                                     "{p.label()}"
                                 }
                             }
@@ -815,22 +1021,31 @@ pub fn OrderTicket(
                         pending: levels_pending(),
                         frozen,
                         limit_conflict: levels_limit_conflict,
-                        on_ask: move |_| {
-                            let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices_for_ask) else {
-                                return;
-                            };
-                            levels_pending.set(true);
-                            spawn(async move {
-                                let read = crate::api::market_levels(
-                                    asked.instrument_id.clone(),
-                                    asked.side.clone(),
-                                    asked.entry.to_string(),
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                levels_answer.set(Some((asked, read)));
-                                levels_pending.set(false);
-                            });
+                        on_ask: {
+                            // A click measures again: a market order from the
+                            // quote now, not the one it was last asked from.
+                            let quote_for_ask = quote_ok.clone();
+                            move |_| {
+                                let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices_for_ask, quote_for_ask.as_ref()) else {
+                                    return;
+                                };
+                                levels_pending.set(true);
+                                let choices = choices_for_ask.clone();
+                                spawn(async move {
+                                    let read = crate::api::market_levels(
+                                        asked.instrument_id.clone(),
+                                        asked.side.clone(),
+                                        asked.entry.to_string(),
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                    levels_answer.set(Some((asked.clone(), read.clone())));
+                                    levels_pending.set(false);
+                                    if let Ok(v) = read {
+                                        land_levels(draft, levels_auto, phase, &choices, &asked, &v);
+                                    }
+                                });
+                            }
                         },
                         on_use: move |_| {
                             let current = draft.peek().clone();
@@ -838,6 +1053,7 @@ pub fn OrderTicket(
                                 return;
                             };
                             if let Some(next) = crate::order::levels::apply(&current, &choices_for_use, &asked, &v) {
+                                levels_auto.set(Some(crate::order::levels::AutoLevels::of(&next)));
                                 draft.set(next);
                             }
                         },
@@ -1321,6 +1537,31 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
     }
 }
 
+/// Fill a suggestion's levels in, if they are still the ticket's to fill: the
+/// order is being edited, is still the bracket and ask it was for, and its
+/// take-profit and stop-loss are empty or what the ticket filled last
+/// (`levels::auto_owned`). What it fills is remembered as the ticket's own.
+fn land_levels(
+    mut draft: Signal<OrderDraft>,
+    mut levels_auto: Signal<Option<crate::order::levels::AutoLevels>>,
+    phase: ReadSignal<TicketPhase>,
+    choices: &[InstrumentChoice],
+    asked: &crate::order::levels::LevelsAsk,
+    v: &crate::api::LevelsView,
+) {
+    let current = draft.peek().clone();
+    if !matches!(*phase.peek(), TicketPhase::Editing)
+        || protection_of(&current) != Protection::Bracket
+        || !crate::order::levels::auto_owned(&current, levels_auto.peek().as_ref())
+    {
+        return;
+    }
+    if let Some(next) = crate::order::levels::apply(&current, choices, asked, v) {
+        levels_auto.set(Some(crate::order::levels::AutoLevels::of(&next)));
+        draft.set(next);
+    }
+}
+
 /// "Suggest levels" under a bracket's take-profit and stop-loss
 /// (`order::levels`). `ask` is what the ticket would ask now, or why it
 /// cannot; `answer` is the last answer, tagged with what it was asked for, so
@@ -1359,7 +1600,7 @@ fn BracketAdvice(
                     onclick: move |_| on_ask.call(()),
                     if pending { "Asking…" } else { "Suggest levels" }
                 }
-                span { class: "text-slate-500", "From recent volatility (ATR). Nothing is sent until you submit." }
+                span { class: "text-slate-500", "From recent volatility (ATR), filled in while the prices are empty. Nothing is sent until you submit." }
             }
             if let Some(h) = hint {
                 p { class: "mt-1 text-slate-500", "{h}" }
@@ -1386,8 +1627,8 @@ fn BracketAdvice(
                         "No suggestion: {v.unavailable_reason.clone().unwrap_or_default()}"
                     }
                 },
-                Some((_, Ok(v))) => {
-                    let lines = crate::order::levels::summary(&v);
+                Some((asked, Ok(v))) => {
+                    let lines = crate::order::levels::summary(&v, asked.from_quote);
                     let warning = crate::order::levels::gap_warning(&v);
                     let stop = v.stop.clone().unwrap_or_default();
                     let target = v.target.clone().unwrap_or_default();
@@ -1517,6 +1758,7 @@ mod tests {
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             entry: Decimal::from_str("338.2").unwrap(),
+            from_quote: false,
         };
         let view = crate::api::LevelsView {
             instrument_id: "AAPL.US".into(),
@@ -1556,10 +1798,10 @@ mod tests {
             )
         };
 
-        // A market order: the hint, and nothing to click.
-        let hint = crate::order::levels::NoAsk::NoEntry.hint().to_string();
+        // A market order before its quote: the hint, and nothing to click.
+        let hint = crate::order::levels::NoAsk::NoQuote.hint().to_string();
         let market = panel(Err(hint.clone()), None, false);
-        assert!(market.contains("a market order names no entry"), "{market}");
+        assert!(market.contains("Waiting for a quote"), "{market}");
         assert_eq!(market.matches("disabled=true").count(), 1, "{market}");
 
         // An answer for this ask: the levels, the bars, the gap warning, and
@@ -2308,5 +2550,107 @@ mod tests {
         };
         assert_ne!(violation_key(&a), violation_key(&b));
         assert_eq!(violation_key(&a), violation_key(&a.clone()));
+    }
+
+    // -- the default protection (operator request 2026-10-19) ---------------
+
+    /// A bracket wherever the order can carry one; none where the broker
+    /// takes no legs, or where the order trades against what is held.
+    #[test]
+    fn the_ticket_starts_as_a_bracket_where_one_can_be_carried() {
+        use Held::*;
+        assert_eq!(default_protection(false, "buy", Flat), Protection::Bracket);
+        assert_eq!(default_protection(false, "buy", Long), Protection::Bracket);
+        assert_eq!(
+            default_protection(false, "buy", Unknown),
+            Protection::Bracket
+        );
+        assert_eq!(default_protection(false, "sell", Flat), Protection::Bracket);
+        // A sell from a long, or one that cannot be ruled out, trims it; a
+        // buy against a short covers it. Either bracket's legs would trade
+        // back into the position the order leaves.
+        assert_eq!(default_protection(false, "sell", Long), Protection::None);
+        assert_eq!(default_protection(false, "sell", Unknown), Protection::None);
+        assert_eq!(default_protection(false, "buy", Short), Protection::None);
+        assert_eq!(
+            default_protection(false, "sell", Short),
+            Protection::Bracket
+        );
+        // No legs at the broker: no protection by default.
+        for side in ["buy", "sell"] {
+            for held in [Flat, Long, Short, Unknown] {
+                assert_eq!(default_protection(true, side, held), Protection::None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_legs_rule_names_every_order_the_broker_takes_no_legs_on() {
+        let c = instrument_choices();
+        let mut d = OrderDraft::blank("AAPL.US");
+        d.size = "3".into();
+        assert!(!legs_refused(&d, &c));
+        let mut crypto = d.clone();
+        crypto.instrument_id = "BTC-USD.X".into();
+        assert!(legs_refused(&crypto, &c));
+        let mut frac = d.clone();
+        frac.size = "0.5".into();
+        assert!(legs_refused(&frac, &c));
+        let mut dollars = d.clone();
+        dollars.size_mode = SizeMode::Notional;
+        assert!(legs_refused(&dollars, &c));
+        for tif in ["opg", "cls"] {
+            let mut auction = d.clone();
+            auction.requested_tif = tif.into();
+            assert!(legs_refused(&auction, &c), "{tif}");
+        }
+        // Extended hours only where it applies: a limit order.
+        let mut ext = d.clone();
+        ext.extended_hours = true;
+        assert!(!legs_refused(&ext, &c), "a market order ignores the box");
+        ext.order_type = "limit".into();
+        assert!(legs_refused(&ext, &c));
+    }
+
+    #[test]
+    fn the_holdings_are_read_off_the_brokers_positions() {
+        let row = |id: &str, qty: &str, side: Option<&str>| crate::api::PositionView {
+            instrument_id: id.into(),
+            qty: qty.into(),
+            avg_price: "1".into(),
+            side: side.map(str::to_string),
+            ..Default::default()
+        };
+        let held = held_from(&[
+            row("AAPL.US", "34", Some("long")),
+            row("SPY.US", "-5", None),
+            row("F.US", "3", Some("short")),
+            row("SOXL.US", "0", Some("long")),
+            row("X.US", "abc", None),
+        ]);
+        assert_eq!(
+            held,
+            vec![
+                ("AAPL.US".to_string(), true),
+                ("SPY.US".to_string(), false),
+                ("F.US".to_string(), false),
+            ]
+        );
+        assert_eq!(held_in(Some(&held), "AAPL.US"), Held::Long);
+        assert_eq!(held_in(Some(&held), "SPY.US"), Held::Short);
+        assert_eq!(held_in(Some(&held), "SOXL.US"), Held::Flat);
+        assert_eq!(held_in(None, "AAPL.US"), Held::Unknown);
+    }
+
+    #[test]
+    fn a_new_ticket_is_a_bracket_unless_its_instrument_takes_no_legs() {
+        let c = instrument_choices();
+        let d = fresh_draft("AAPL.US", &c);
+        assert_eq!(protection_of(&d), Protection::Bracket);
+        assert_eq!((d.side.as_str(), d.order_type.as_str()), ("buy", "market"));
+        assert_eq!(
+            protection_of(&fresh_draft("BTC-USD.X", &c)),
+            Protection::None
+        );
     }
 }

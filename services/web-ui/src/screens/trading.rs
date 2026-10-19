@@ -1655,6 +1655,10 @@ fn TradingScreen(
                             on_confirm,
                             on_dismiss,
                             seed: seed(),
+                            held: match positions_res() {
+                                Some(Ok(read)) => Some(crate::components::order_ticket::held_from(&read.rows)),
+                                _ => None,
+                            },
                         }
                     }
                 }
@@ -3089,7 +3093,7 @@ fn ScanLoadPanel(
                             }
                         }
                         p { class: "text-xs text-sky-800",
-                            "This only fills the form. Choose the size and the protection, review the order below and submit it yourself; every risk check runs as usual. Extended hours is off, as on every new ticket."
+                            "This only fills the form. Where the order can carry one it starts as a bracket, with suggested levels filled in from recent volatility. Choose the size, check the protection and its levels, review the order below and submit it yourself; every risk check runs as usual. Extended hours is off, as on every new ticket."
                         }
                         p { class: "mt-1 text-xs text-sky-800",
                             "While the market is open, a buy limit at or above the ask (a sell at or below the bid) is refused as already marketable. A last price often sits on the touch, so check it against the quote."
