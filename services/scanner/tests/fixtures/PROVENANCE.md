@@ -10,6 +10,8 @@ written by hand (CLAUDE.md: golden fixtures are captured real wire frames).
 | `alpaca/calendar_2026-11-25_2026-11-30.json` | 2026-10-17T14:35Z | `GET /v2/calendar?start=2026-11-25&end=2026-11-30` | 200 | same run |
 | `alpaca/calendar_2026-12-24.json` | 2026-10-17T14:35Z | `GET /v2/calendar?start=2026-12-24&end=2026-12-24` | 200 | same run |
 | `alpaca/snapshots_after_close_2026-10-16.json` | 2026-10-17T14:35Z | `GET /v2/stocks/snapshots?symbols=AAPL,SPY,SOXL,NVDA,TSLA&feed=sip` | 200 | same run |
+| `alpaca/corporate_actions_splits_2026-10-19.json` | 2026-10-19T14:12Z | data host `GET /v1/corporate-actions?types=reverse_split,forward_split&start=2026-10-19&end=2026-10-19&limit=1000` | 200 | paper-run `ca-frame`, run 39266535098 |
+| `alpaca/corporate_actions_splits_2026-10-13_2026-10-20.json` | 2026-10-19T14:12Z | the same with `start=2026-10-13&end=2026-10-20` | 200 | same run |
 
 `assets_census_2026-10-17.ndjson` holds 18 of that response's asset objects
 (14,409 on the first run, 03:09Z), one per line, each exactly as sent: the list was split only at the
@@ -29,3 +31,11 @@ on the Arca-tape names (SOXL, SPY), whose latest is the official-close message
 (condition `M`) sent at 20:00:00 ET. The calendar ranges hold a full day,
 Thanksgiving (absent), the early close after it (`close` 13:00,
 `session_close` 1700) and Christmas Eve's early close.
+
+The `ca-frame` bodies (F-41) are whole responses, each exactly as sent and
+checked the same way (sha256 of the body plus the newline the log adds:
+`e9a6d9ab…1f45b` for the one-day query, 1,786 bytes; `c85b1e29…07d84` for the
+week, 3,995 bytes). They show that `start`/`end` select by processing date,
+not ex-date: the one-day query for 2026-10-19 also returns WLBMF, whose
+ex-date was 2026-10-16 and processing date 2026-10-19. That day's ex-date
+splits are AMTD 1:60, CAPS 1:30, FRGT 1:10, GP 1:5, INNI 1:200 and OBAI 1:20.

@@ -574,7 +574,16 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                 let chg_class = move_class(row.chg_vs_close_pct.as_deref(), after_hours);
                                 rsx! {
                                     tr { key: "{row.symbol}",
-                                        td { class: "px-4 py-2 font-semibold text-slate-800", "{row.symbol}" }
+                                        td { class: "px-4 py-2 font-semibold text-slate-800 whitespace-nowrap",
+                                            "{row.symbol}"
+                                            if let Some(split) = &row.split {
+                                                span {
+                                                    class: "ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-normal text-amber-800",
+                                                    title: "Splits {split} today: the previous close is on today's share basis",
+                                                    "split {split}"
+                                                }
+                                            }
+                                        }
                                         td { class: "px-4 py-2 font-mono", "{row.last}" }
                                         td { class: "px-4 py-2 font-mono", "{row.prev_close}" }
                                         td { class: gap_class, "{row.gap_pct}" }
@@ -698,6 +707,21 @@ mod tests {
         assert_eq!(new.chg_vs_close_pct.as_deref(), Some("4.1667"));
     }
 
+    /// F-41: the scanner writes `"split":"1:60"` on a row it adjusted
+    /// (`scanner::rank` pins the same key) and nothing on any other.
+    #[test]
+    fn a_split_row_carries_its_ratio_and_others_none() {
+        let split = r#"{"symbol":"AMTD","last":"26.21","prev_close":"29.874","gap_pct":"-12.2648","reference":"prev_daily","split":"1:60"}"#;
+        let plain =
+            r#"{"symbol":"A","last":"5","prev_close":"4","gap_pct":"25","reference":"prev_daily"}"#;
+
+        let split: ScanRow = serde_json::from_str(split).unwrap();
+        let plain: ScanRow = serde_json::from_str(plain).unwrap();
+
+        assert_eq!(split.split.as_deref(), Some("1:60"));
+        assert_eq!(plain.split, None);
+    }
+
     fn row(symbol: &str, gap: &str, last: &str, vol: Option<u64>) -> ScanRow {
         ScanRow {
             symbol: symbol.to_string(),
@@ -712,6 +736,7 @@ mod tests {
             vol_x_adv20: None,
             spread_pct: None,
             reference: "prev_daily".to_string(),
+            split: None,
         }
     }
 

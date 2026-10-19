@@ -9,6 +9,7 @@
 //! zero gap and an unknown gap look identical in a table and mean opposite
 //! things.
 
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -86,6 +87,64 @@ pub struct SnapshotFacts {
     pub prev_volume: Option<u64>,
     pub bid: Option<Decimal>,
     pub ask: Option<Decimal>,
+    /// The split taking effect today that the reference session was put on
+    /// today's share basis for ([`adjust_for_split`]); `None` on every other
+    /// symbol.
+    pub split: Option<Split>,
+}
+
+/// A split whose ex-date is today: `old_rate` shares before it became
+/// `new_rate` after (Alpaca's corporate actions; AMTD's 1-for-60 reverse
+/// split on 2026-10-19 is old 60, new 1). Both positive, by construction in
+/// the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    pub old_rate: Decimal,
+    pub new_rate: Decimal,
+}
+
+impl std::fmt::Display for Split {
+    /// `new:old`, the way a split is quoted: `1:60` for a 1-for-60 reverse
+    /// split, `2:1` for a 2-for-1 forward one.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.new_rate.normalize(),
+            self.old_rate.normalize()
+        )
+    }
+}
+
+/// Put `f`'s reference session on today's share basis, for a split whose
+/// ex-date is today (F-41).
+///
+/// The snapshot's daily bars are not split-adjusted, so on an ex-date the
+/// previous close is in pre-split shares and today's prices in post-split
+/// ones. On 2026-10-19 that put five reverse splits at the top of the board:
+/// AMTD (1-for-60) ranked +5,164% on 26.21 against 0.4979, when 0.4979 × 60
+/// = 29.874 makes it −12.3%.
+///
+/// The reference is the bar [`row_from`] reads: `prevDailyBar` once
+/// `dailyBar` has rolled to today, else `dailyBar` itself. A price scales by
+/// `old_rate / new_rate` and a share volume by its inverse. Today's own bar is
+/// already post-split and is left alone, so after hours the change since
+/// today's close needs nothing.
+pub fn adjust_for_split(f: &mut SnapshotFacts, s: Split) {
+    let price = |p: Decimal| p * s.old_rate / s.new_rate;
+    let shares = |v: u64| {
+        (Decimal::from(v) * s.new_rate / s.old_rate)
+            .round()
+            .to_u64()
+    };
+    if f.daily_is_today {
+        f.prev_close = f.prev_close.map(price);
+        f.prev_volume = f.prev_volume.and_then(shares);
+    } else {
+        f.daily_close = f.daily_close.map(price);
+        f.daily_volume = f.daily_volume.and_then(shares);
+    }
+    f.split = Some(s);
 }
 
 /// One ranked row. Money is emitted as decimal strings, never JSON numbers
@@ -155,6 +214,11 @@ pub struct ScanRow {
     #[serde(with = "opt_dec_str")]
     pub spread_pct: Option<Decimal>,
     pub reference: Reference,
+    /// The split taking effect today that `prev_close` was put on today's
+    /// share basis for, as `new:old` (`"1:60"`; F-41). Absent on every row
+    /// without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
     /// The reference day's full volume, kept so [`apply_window_volume`] can
     /// compute the fraction later without re-reading the snapshot. Not
     /// published: it is an intermediate, and a column nobody asked for.
@@ -259,6 +323,7 @@ pub fn row_from(f: &SnapshotFacts, window: Window, opens: u32) -> Option<ScanRow
         vol_x_adv20: None,
         spread_pct: spread_pct(f.bid, f.ask),
         reference,
+        split: f.split.map(|s| s.to_string()),
         reference_volume,
         move_pct,
     })
@@ -393,6 +458,7 @@ mod tests {
             prev_volume: Some(50_000_000),
             bid: Some(dec("109.90")),
             ask: Some(dec("110.10")),
+            split: None,
         }
     }
 
@@ -627,6 +693,117 @@ mod tests {
         };
         assert!(!traded_since(&none, 0));
         assert!(traded_since(&rolled(), 0));
+    }
+
+    /// AMTD on 2026-10-19's regular board, from its snapshot that day:
+    /// 26.21 against a pre-split 0.4979, a 1-for-60 reverse split (F-41).
+    fn amtd() -> SnapshotFacts {
+        SnapshotFacts {
+            symbol: "AMTD".to_string(),
+            last: Some(dec("26.21")),
+            daily_close: Some(dec("26.21")),
+            daily_volume: Some(565),
+            prev_close: Some(dec("0.4979")),
+            prev_volume: Some(341_003),
+            ..rolled()
+        }
+    }
+
+    const ONE_FOR_SIXTY: Split = Split {
+        old_rate: Decimal::from_parts(60, 0, 0, false, 0),
+        new_rate: Decimal::ONE,
+    };
+
+    /// Unadjusted, AMTD tops the board at +5,164%. On today's share basis its
+    /// previous close is 0.4979 × 60 = 29.874 and the move is −12.26%.
+    #[test]
+    fn a_reverse_split_is_measured_on_todays_share_basis() {
+        assert_eq!(
+            row_at(&amtd(), Window::Regular).unwrap().gap_pct,
+            dec("5164.1093")
+        );
+
+        let mut f = amtd();
+        adjust_for_split(&mut f, ONE_FOR_SIXTY);
+        let row = row_at(&f, Window::Regular).unwrap();
+
+        assert_eq!(row.prev_close, dec("29.874"));
+        assert_eq!(row.gap_pct, dec("-12.2648"));
+        assert_eq!(row.split.as_deref(), Some("1:60"));
+        // The reference day's volume in today's shares: 341,003 / 60.
+        assert_eq!(row.reference_volume, Some(5_683));
+        // Today's bar is already post-split.
+        assert_eq!(f.daily_close, Some(dec("26.21")));
+    }
+
+    /// Before the open `dailyBar` has not rolled, so IT is the reference
+    /// session and the one adjusted; `prevDailyBar` is two sessions back and
+    /// unused.
+    #[test]
+    fn before_the_open_the_daily_bar_is_the_one_adjusted() {
+        let mut f = SnapshotFacts {
+            daily_is_today: false,
+            daily_close: Some(dec("0.4979")),
+            daily_volume: Some(341_003),
+            prev_close: Some(dec("0.51")),
+            ..amtd()
+        };
+        adjust_for_split(&mut f, ONE_FOR_SIXTY);
+
+        assert_eq!(f.daily_close, Some(dec("29.874")));
+        assert_eq!(f.daily_volume, Some(5_683));
+        assert_eq!(f.prev_close, Some(dec("0.51")), "not the reference");
+        let row = pre(&f).unwrap();
+        assert_eq!(row.prev_close, dec("29.874"));
+        assert_eq!(row.reference, Reference::Daily);
+    }
+
+    /// A forward split the other way: a 2-for-1 halves the reference close
+    /// and doubles its volume, so it does not rank as a −50% crash.
+    #[test]
+    fn a_forward_split_halves_the_reference_and_doubles_its_volume() {
+        let mut f = SnapshotFacts {
+            last: Some(dec("55.00")),
+            ..rolled()
+        };
+        adjust_for_split(
+            &mut f,
+            Split {
+                old_rate: Decimal::ONE,
+                new_rate: Decimal::TWO,
+            },
+        );
+        let row = pre(&f).unwrap();
+
+        assert_eq!(row.prev_close, dec("50"));
+        assert_eq!(row.gap_pct, dec("10"));
+        assert_eq!(row.reference_volume, Some(100_000_000));
+        assert_eq!(row.split.as_deref(), Some("2:1"));
+    }
+
+    #[test]
+    fn a_row_without_a_split_publishes_no_split_field() {
+        let row = pre(&rolled()).unwrap();
+        assert_eq!(row.split, None);
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(!json.contains("split"), "{json}");
+
+        let mut f = amtd();
+        adjust_for_split(&mut f, ONE_FOR_SIXTY);
+        let json = serde_json::to_string(&row_at(&f, Window::Regular).unwrap()).unwrap();
+        assert!(json.contains(r#""split":"1:60""#), "{json}");
+    }
+
+    #[test]
+    fn a_split_is_quoted_new_to_old() {
+        let split = |old: &str, new: &str| Split {
+            old_rate: dec(old),
+            new_rate: dec(new),
+        };
+        assert_eq!(split("60", "1").to_string(), "1:60");
+        assert_eq!(split("1", "2").to_string(), "2:1");
+        assert_eq!(split("2", "3").to_string(), "3:2");
+        assert_eq!(split("10.0", "1.00").to_string(), "1:10");
     }
 
     #[test]
