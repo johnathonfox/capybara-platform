@@ -126,6 +126,17 @@ class MustEqualRule(unittest.TestCase):
         self.assertTrue(failures[0].startswith("BOT_FOLLOWED_EQUITIES"), failures)
         self.assertIn("livebox", failures[0])
 
+    def test_dynamic_equities_are_armed_on_devbox_only(self):
+        base = {k: want for k, (want, _) in MUST_EQUAL.items()}
+        configs = {o: {**base, "BOT_FOLLOWED_EQUITIES": "true" if o == "devbox" else "false",
+                       "SUBMIT_DYNAMIC_EQUITIES": v}
+                   for o, v in {"devbox": "true", "livebox": "true", "prod": "false"}.items()}
+        failures = must_equal_failures(configs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("SUBMIT_DYNAMIC_EQUITIES"), failures)
+        self.assertIn("livebox", failures[0])
+        self.assertNotIn("devbox", failures[0].split("got")[1])
+
     def test_an_overlay_that_does_not_say_is_refused(self):
         configs = self.configs(devbox="true", prod="false")
         del configs["prod"]["BOT_FOLLOWED_EQUITIES"]
