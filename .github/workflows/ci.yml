@@ -10,8 +10,27 @@ on:
   workflow_dispatch: {}
 
 jobs:
+  # **Self-hosted, on the `shared` runner (2026-10-18).** `rust`, `contracts`
+  # and `integration` ran on GitHub-hosted `ubuntu-latest`, which bills
+  # minutes on a private repo; they were the only jobs here that did (`images`
+  # is skipped while IMAGE_BUILDER=paper-host). `shared` is the operator's
+  # generic runner, apart from the two hosts' own (`capybara-paper`,
+  # `capybara-live`).
+  #
+  # These three run on `pull_request`, so they run code nobody has merged yet.
+  # #115 moved `integration` OFF capybara-paper for exactly that reason: the
+  # box holds a world-readable k3s kubeconfig whose cluster holds
+  # `trading-secrets`. So each of them starts with "Runner holds no cluster",
+  # which fails the job on any host that runs k3s rather than build there.
+  # Like every rule in this file it binds only the copy a run uses (a PR's
+  # own); it catches a runner registered in the wrong place, not a hostile PR.
+  # What fences PR code is who can open one (see `integration`).
+  #
+  # The host carries the build tools, as the paper host did: there is no
+  # `sudo apt-get` here. deploy/runners/provision.sh installs them (Fedora),
+  # and "Build tools are installed" names any that is missing up front.
   rust:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, shared]
     env:
       # Debug info is the bulk of a Rust `target/`, and nothing in CI opens a
       # debugger. This job compiles the workspace four times over (clippy,
@@ -25,21 +44,28 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
-      # The hosted runner ships ~25GB of toolchains this repo never touches.
-      # Reclaiming them buys back more headroom than any other single change
-      # here and costs about twenty seconds.
-      - name: Free disk space
+      - name: Runner holds no cluster
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
+          if [ -e /etc/rancher/k3s/k3s.yaml ] || command -v k3s > /dev/null; then
+            echo "::error::$(hostname) runs k3s; pull-request code must not build on a cluster host (#115)"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # prost-build needs a system protoc to compile contracts/proto
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev
+      # prost-build needs a system protoc to compile contracts/proto, and
+      # rdkafka's native build the rest. Binaries only: which -devel libraries
+      # the build links varies by host (rdkafka bundles what it does not find),
+      # and a missing one fails the build with its own name.
+      - name: Build tools are installed
+        run: |
+          for b in protoc cc c++ make cmake pkg-config python3; do
+            command -v "$b" > /dev/null \
+              || { echo "::error::$b is missing on $(hostname): run deploy/runners/provision.sh"; exit 1; }
+          done
+          df -h .
       - run: cargo fmt --all --check
       # F-16: bots, agents and web must never link a broker/vendor client, and
       # only agent-runner may link `llm`. Resolves each crate's tree on its own,
@@ -67,19 +93,35 @@ jobs:
       - run: cargo clippy -p web-ui --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
 
   contracts:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, shared]
     steps:
+      - name: Runner holds no cluster
+        run: |
+          if [ -e /etc/rancher/k3s/k3s.yaml ] || command -v k3s > /dev/null; then
+            echo "::error::$(hostname) runs k3s; pull-request code must not build on a cluster host (#115)"
+            exit 1
+          fi
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.x"
+      # The host's python3 in a throwaway venv, not actions/setup-python: its
+      # interpreters are built for Ubuntu and the host need not be Ubuntu. The
+      # venv also keeps the pip installs out of the host's site-packages.
+      - name: Python packages in a venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q jsonschema pyyaml protobuf
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       # protoc + protobuf back the additive-only wire-schema check
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: python -m pip install jsonschema pyyaml protobuf
+      - name: protoc is installed
+        run: |
+          command -v protoc > /dev/null \
+            || { echo "::error::protoc is missing on $(hostname): run deploy/runners/provision.sh"; exit 1; }
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
       # #96: every overlay must judge strategies by the same promotion gate.
-      # Renders each overlay (kubectl is preinstalled on ubuntu-latest).
+      # Renders each overlay with `kubectl kustomize`. ubuntu-latest had
+      # kubectl preinstalled; a host without a cluster has none, so this
+      # fetches the current stable release, as that image carried.
+      - uses: azure/setup-kubectl@v4
       - run: python3 scripts/check_overlay_policy.py
       # #116: the devbox disarm assertion's resolver.
       - run: python3 -m unittest scripts/test_assert_disarmed.py
@@ -95,14 +137,14 @@ jobs:
   # auth, and the strategy registry. They need a real Postgres, Timescale and
   # Redis, which the `services:` containers below supply.
   #
-  # **Hosted runner, never `capybara-paper` (#115).** This job used to run on
-  # the self-hosted paper box, on the belief that a hosted runner could not
-  # provide those databases — it can; service containers are a hosted-runner
-  # feature. On that box it ran UNREVIEWED pull-request code as a user with
-  # passwordless sudo, next to a world-readable k3s kubeconfig whose cluster
-  # holds `trading-secrets`. A test job needs none of that. Only jobs that
-  # never run on `pull_request` (`deploy-devbox`, `live-readiness`) may target
-  # a self-hosted label.
+  # **The `shared` runner, never `capybara-paper` (#115).** This job used to
+  # run on the paper box. There it ran UNREVIEWED pull-request code as a user
+  # with passwordless sudo, next to a world-readable k3s kubeconfig whose
+  # cluster holds `trading-secrets`. A test job needs none of that, so it
+  # moved to GitHub-hosted `ubuntu-latest`, and on 2026-10-18 to `shared`,
+  # which runs no cluster (see the note above `rust`). Only jobs that never
+  # run on `pull_request` (`deploy-devbox`, `images-host`, `live-readiness`)
+  # may target a host's own label.
   #
   # That rule is a convention, not a fence: a `pull_request` run uses the PR's
   # OWN copy of this file, so a PR could add a job that targets the box. What
@@ -122,9 +164,11 @@ jobs:
   # ran: twice `toomanyrequests` (GitHub-hosted runners share an IP, and with
   # it the anonymous pull quota), once auth.docker.io timing out. The mirror
   # needs no account and serves the same images (same names under
-  # `library/` for official ones).
+  # `library/` for official ones). On a self-hosted runner, Actions starts
+  # them with a binary named `docker`; on Fedora that is podman's shim, which
+  # deploy/runners/provision.sh installs.
   integration:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, shared]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -176,23 +220,27 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
-      # Same reclaim as the `rust` job: four packages' test binaries do not
-      # otherwise fit beside the preinstalled toolchains.
-      - name: Free disk space
+      - name: Runner holds no cluster
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-      # The build deps the paper box had provisioned by hand (see the `rust`
-      # job): protoc for prost-build, and rdkafka's native build.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev postgresql-client
+          if [ -e /etc/rancher/k3s/k3s.yaml ] || command -v k3s > /dev/null; then
+            echo "::error::$(hostname) runs k3s; pull-request code must not build on a cluster host (#115)"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The `rust` job's build tools, plus psql for the wait below.
+      - name: Build tools are installed
+        run: |
+          for b in protoc cc c++ make cmake pkg-config psql; do
+            command -v "$b" > /dev/null \
+              || { echo "::error::$b is missing on $(hostname): run deploy/runners/provision.sh"; exit 1; }
+          done
+          df -h .
       # `--test-threads=1` is required, not tidiness: these tests TRUNCATE
       # shared tables, and `reconcile_tick_it` documents the same constraint.
       # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
-      # the `rust` job on a hosted runner, so the two are complementary.
+      # the `rust` job, so the two are complementary.
       # `agent-runner` is INCLUDED again as of 2026-09-06 (`F-12` closed). It
       # was excluded because all three of its ignored tests were broken by
       # changes that landed after they were written — and that exclusion was
@@ -866,8 +914,8 @@ jobs:
   # job only answers "is the live box healthy enough to be deployed to".
   #
   # No Rust build here on purpose: the live root volume is 15G with ~10G free,
-  # and a cold workspace `target/` does not fit. The `integration` job on the
-  # paper box is where compiled tests belong.
+  # and a cold workspace `target/` does not fit. Compiled tests belong to
+  # `rust` and `integration`, on the `shared` runner.
   live-readiness:
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, capybara-live]
@@ -910,6 +958,8 @@ jobs:
     # `main` and `devbox/**` -- exactly the branches `on.push` lists.
     # Skipped when the repo variable IMAGE_BUILDER=paper-host hands image
     # builds to `images-host` below; unset or anything else, this job builds.
+    # The one job left on a GitHub-hosted runner, so the one that bills
+    # minutes; with IMAGE_BUILDER=paper-host, as on 2026-10-18, it never runs.
     if: github.event_name == 'push' && vars.IMAGE_BUILDER != 'paper-host'
     permissions:
       contents: read
