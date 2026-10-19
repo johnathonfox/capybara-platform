@@ -1210,9 +1210,29 @@ Alpaca's daily bars (any US stock).
 - [ ] Paper: an AAPL bracket limit about $1 under the bid, Suggest → Use →
       Review (same R:R) → Submit → the blotter shows the legs → Cancel; Suggest
       for `F` too. Account left flat.
-- [ ] Slices 2-3: "Ask the analyst" (levels-only run, gate-checked, $0.25 an
-      ask, own $2/day, devbox only). Operator 2026-10-19: on a click, with
-      those caps; a DECISIONS entry records them.
+- [x] Slices 2-3 code: "Ask the analyst" (DECISIONS 24). Operator
+      2026-10-19: on a click, $0.25 an ask, $2 and 20 asks a day, paper host
+      only.
+      - core-api: `levels_asks` (migration 0028) is the queue and the spend
+        ledger; `POST /market/levels/{id}/analyst` (humans, beside the
+        levels route, its facts from the same bars), `GET /levels-asks/{id}`,
+        and the worker's claim/result/fail. A claim is refused past the
+        daily cap counting every claim in flight; an unclaimed ask expires
+        after 2 minutes, a lapsed claim fails at its cap. Each result is
+        checked (`trade_idea::levels::check_analyst`: sides, tick grid,
+        R:R >= 1.5, 0.5-5 ATR stop, stated vs recomputed).
+      - agent-runner: the levels worker (`LEVELS_WORKER_ENABLED`), one
+        frontier call per ask behind `LEVELS_RUN_CAP_USD`, strict JSON with
+        one retry; prompt `levels_analyst.md`.
+      - Ticket: "Ask the analyst" under the suggested levels, the proposal
+        with core-api's check and the analyst's rationale as text, "Use the
+        analyst's levels" only for a passing, current answer. Used levels
+        are kept: never refilled, taken off with their instrument.
+      - Overlays: armed in devbox only, both flags together, with caps and
+        prices (`check_overlay_policy.py`, tests).
+- [ ] Slices 2-3 paper: on the paper host, ask the analyst for a stock,
+      see the answer and its check, use it on a 1-share bracket that
+      reaches Alpaca with both legs; cancel, flat. The ask's cost recorded.
 
 ### Bracket by default (operator request 2026-10-19)
 

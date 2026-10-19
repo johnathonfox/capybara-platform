@@ -71,6 +71,11 @@ MUST_EQUAL = {
     # DECISIONS 20: an operator may open a stock outside instruments.yaml on
     # the paper host only (operator decision 2026-10-19).
     "SUBMIT_DYNAMIC_EQUITIES": ("false", {"devbox"}),
+    # DECISIONS 24: "Ask the analyst" spends LLM money on the operator's
+    # asks; only the paper host takes them (core-api) or answers them
+    # (agent-runner) (operator decision 2026-10-19).
+    "LEVELS_ANALYST_ENABLED": ("false", {"devbox"}),
+    "LEVELS_WORKER_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -86,6 +91,38 @@ BRIEF_ARMED_NEEDS = [
     "BRIEF_LLM_PRICE_CHEAP_IN_PER_1K",
     "BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K",
 ]
+
+# Wherever the levels worker is armed, its caps and prices must be set (a
+# missing price falls back to the shared LLM_* one, and the per-ask cap is
+# only as honest as the prices it reserves at).
+LEVELS_ARMED_NEEDS = [
+    "LEVELS_RUN_CAP_USD",
+    "LEVELS_ANALYST_DAILY_COST_CAP_USD",
+    "LEVELS_LLM_PROVIDER",
+    "LEVELS_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "LEVELS_LLM_PRICE_FRONTIER_OUT_PER_1K",
+]
+
+
+def levels_failures(configs):
+    """The analyst is armed on both sides or neither: core-api taking asks
+    nobody answers leaves the operator waiting on an expiry, and a worker
+    with nothing to claim polls for nothing. Armed, it needs its caps."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        takes = c.get("LEVELS_ANALYST_ENABLED") == "true"
+        answers = c.get("LEVELS_WORKER_ENABLED") == "true"
+        if takes != answers:
+            failures.append(
+                f"{o}: LEVELS_ANALYST_ENABLED and LEVELS_WORKER_ENABLED must be armed together"
+            )
+        if answers:
+            unset = [k for k in LEVELS_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: LEVELS_WORKER_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
 
 # F-21a: overlays that may arm SUBMIT_ENABLED without running gap-stats.
 # `local` is the operator's laptop: a nightly 1095-day SIP backfill is not
@@ -219,6 +256,7 @@ def main() -> int:
     failures.extend(data_source_failures(configs))
     failures.extend(gap_stats_failures(configs, gap_stats_on))
     failures.extend(history_loader_failures(loader_on))
+    failures.extend(levels_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":
@@ -236,7 +274,8 @@ def main() -> int:
     print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea and brief workers off outside devbox; "
           "DATA_SOURCE valid everywhere, each live label held once; gap-stats runs wherever "
           "submission is armed (local exempt); the history loader runs only in "
-          f"{', '.join(sorted(HISTORY_LOADER_OVERLAYS))}")
+          f"{', '.join(sorted(HISTORY_LOADER_OVERLAYS))}; the levels analyst is armed on both "
+          "sides or neither, and only in devbox")
     return 0
 
 

@@ -87,6 +87,13 @@ configMapGenerator:
       # (BRIEF_DAILY_COST_CAP_USD); core-api's gate judges what it registers,
       # and activation stays an admin's step.
       - BRIEF_WORKER_ENABLED=false
+      # DECISIONS 24: "Ask the analyst" on the order ticket. OFF in base:
+      # core-api takes no asks (LEVELS_ANALYST_ENABLED) and agent-runner runs
+      # no levels worker (LEVELS_WORKER_ENABLED). The devbox overlay arms both
+      # (operator decision 2026-10-19) and `scripts/check_overlay_policy.py`
+      # fails if any other overlay does, or arms one without the other.
+      - LEVELS_ANALYST_ENABLED=false
+      - LEVELS_WORKER_ENABLED=false
       # DECISIONS 18: read-only net worth from Plaid (bank-sync). Off in base;
       # the devbox overlay turns it on (operator decision 2026-10-04) and
       # `scripts/check_overlay_policy.py` fails if any other overlay does.

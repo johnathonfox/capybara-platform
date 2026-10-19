@@ -7,6 +7,7 @@
 
 pub mod account_pnl;
 pub mod admin;
+pub mod analyst;
 pub mod auth;
 pub mod banking;
 pub mod briefs;

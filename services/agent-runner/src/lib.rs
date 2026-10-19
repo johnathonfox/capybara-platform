@@ -22,12 +22,15 @@
 //! gated OFF by default (`FACTORY_SCHEDULE_ENABLED`).
 //! B6: `ideas` — the trade-idea committee and its worker (DECISIONS 21),
 //! gated OFF by default (`IDEA_WORKER_ENABLED`).
+//! `levels` — the ticket's "Ask the analyst" worker (DECISIONS 24), gated OFF
+//! by default (`LEVELS_WORKER_ENABLED`).
 
 pub mod briefs;
 pub mod factory;
 pub mod guardrail;
 pub mod ideas;
 pub mod lenient;
+pub mod levels;
 pub mod pipeline;
 pub mod promote;
 pub mod prompts;

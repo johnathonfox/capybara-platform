@@ -125,6 +125,23 @@ async fn main() -> anyhow::Result<()> {
     };
     extra = extra.merge(brief_status::router(brief_board));
 
+    // DECISIONS 24: the levels worker ("Ask the analyst" on the order
+    // ticket), off unless LEVELS_WORKER_ENABLED=true.
+    match agent_runner::levels::worker::LevelsWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::levels::worker::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: levels worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: levels worker spawned (LEVELS_WORKER_ENABLED=true)");
+        }
+        None => {
+            tracing::info!("agent-runner: levels worker disabled (LEVELS_WORKER_ENABLED unset)");
+        }
+    }
+
     common::run_service("agent-runner", extra).await
 }
 
