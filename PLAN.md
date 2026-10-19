@@ -1768,9 +1768,12 @@ source adds to.
       One known miss: ZKPU, a unit on a three-letter base, until #226's asset
       type. Tests read 18 captured asset objects; three mutations each fail
       them. The web-ui board shows the count beside "Unrankable".
-- [ ] #225 paper host: one pre-market pass (Monday 2026-10-19 from 04:00
+- [x] #225 paper host: one pre-market pass (Monday 2026-10-19 from 04:00
       ET) logs about 850 left out, `scanned` falls by about that, and no
-      warrant, unit or right is in the top 50. The scanner was not armed on
+      warrant, unit or right is in the top 50. Verified 2026-10-19
+      (`docs/verification/2026-10-19-scanner-premarket.md`): 851 left out,
+      `scanned` 12,354 on all 200 pre-market passes, none in the regular
+      board's top 50 (the pre-market board had expired before it was read). The scanner was not armed on
       the paper host when #225 deployed (`SCANNER_ENABLED` was set only in
       `local`). It is armed there from 2026-10-17 (operator: "arm the scanner
       and workers on the dev box"), together with the strategy factory.
@@ -1862,7 +1865,13 @@ source adds to.
 - [ ] #227 paper host: one regular pass and one after-hours pass publish
       their boards, and one after-hours row's `chg_vs_close_pct` is
       hand-checked against the vendor's own after-hours print.
+      - 2026-10-19: pre-market (200 passes) and regular (13:46Z, 300 ranked)
+        published; after hours is still to read. The regular board's top
+        five were reverse splits ranked on unadjusted closes (BACKLOG F-41).
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
+      - Measured 2026-10-19 09:21 ET: every ticker's newest `min` bar was
+        16.3 minutes old (Alpaca's SIP trades seconds old), so on this plan
+        the snapshot is 15-minute delayed and cannot feed a live board.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
       - Each row of a board gets Buy and Sell links to
@@ -1893,8 +1902,10 @@ source adds to.
         scanner's reader and pin the key.
       - A Redis-gated test (`FACTS_TEST_REDIS`) round-trips the hash.
       - Five mutations each fail the tests.
-- [ ] #231 stage 1 paper host: one row's `vol_x_adv20` hand-checked as its
-      published `window_vol` ÷ the `adv20` in `universe_facts`.
+- [x] #231 stage 1 paper host: one row's `vol_x_adv20` hand-checked as its
+      published `window_vol` ÷ the `adv20` in `universe_facts`. Verified
+      2026-10-19 on four regular-board rows to four places (SLN 7.5312, FUFU
+      35.9935, AAME 144.1708, IRON 1.667), `facts_as_of` 2026-10-16.
 - [ ] #231 stage 2: time-of-day RVOL from a per-symbol cumulative-volume
       curve (the only figure that may be labelled RVOL).
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
