@@ -260,9 +260,9 @@ fn refuse(
     status: StatusCode,
     error: &'static str,
     outcome: &'static str,
-) -> axum::response::Response {
+) -> Box<axum::response::Response> {
     metrics::counter!("levels_requests_total", "outcome" => outcome).increment(1);
-    (status, Json(serde_json::json!({ "error": error }))).into_response()
+    Box::new((status, Json(serde_json::json!({ "error": error }))).into_response())
 }
 
 pub async fn market_levels(
@@ -281,7 +281,7 @@ pub async fn market_levels(
             metrics::counter!("levels_requests_total", "outcome" => outcome).increment(1);
             Json(c.view).into_response()
         }
-        Err(refused) => refused,
+        Err(refused) => *refused,
     }
 }
 
@@ -309,7 +309,7 @@ pub async fn compute(
     instrument_id: &str,
     side_raw: &str,
     entry_raw: &str,
-) -> Result<Computed, axum::response::Response> {
+) -> Result<Computed, Box<axum::response::Response>> {
     let instrument_id = instrument_id.to_string();
     let Some(inst) = st.registry.instrument(&instrument_id) else {
         return Err(refuse(
