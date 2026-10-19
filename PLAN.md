@@ -1868,6 +1868,9 @@ source adds to.
       - 2026-10-19: pre-market (200 passes) and regular (13:46Z, 300 ranked)
         published; after hours is still to read. The regular board's top
         five were reverse splits ranked on unadjusted closes (BACKLOG F-41).
+      - 2026-10-19 16:21Z: F-41 fixed by #274 and verified on the host. The
+        regular board ranks today's splits on today's share basis, tagged
+        (`docs/verification/2026-10-19-f41-split-board.md`).
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
       - Measured 2026-10-19 09:21 ET: every ticker's newest `min` bar was
         16.3 minutes old (Alpaca's SIP trades seconds old), so on this plan
