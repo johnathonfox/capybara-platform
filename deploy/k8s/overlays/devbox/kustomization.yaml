@@ -44,6 +44,14 @@ configMapGenerator:
       # statistic. To stop: false (check_overlay_policy.py allows `true` only
       # here).
       - BOT_FOLLOWED_EQUITIES=true
+      # DECISIONS 20: the operator may open a US stock outside instruments.yaml
+      # on this paper account, so a scanner row or a trade idea can be bought
+      # from the ticket (#230). Operator orders only; bots stay under
+      # BOT_FOLLOWED_EQUITIES, and the broker must still list it tradable.
+      # Operator decision 2026-10-19, replacing the per-session `kubectl set
+      # env` of docs/runbooks/trade-ideas.md here. To stop: false
+      # (check_overlay_policy.py allows `true` only here).
+      - SUBMIT_DYNAMIC_EQUITIES=true
       - AGENT_SUBMIT_ENABLED=true
       # Equity latest quotes on SIP, the consolidated NBBO (operator decision
       # 2026-10-09: "pin SIP + label it"). One setting for every reader: the

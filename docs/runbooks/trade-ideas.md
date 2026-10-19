@@ -199,14 +199,17 @@ Before loading it, the idea's page shows how it was reached:
    broker accepts the order.
 
 **Symbols outside `instruments.yaml`** (most scan output) also need
-core-api's operator gate (DECISIONS 20):
+core-api's operator gate (DECISIONS 20). On the paper host the devbox overlay
+arms it (`SUBMIT_DYNAMIC_EQUITIES=true`, operator decision 2026-10-19), so
+there is nothing to set. Anywhere else, arm it for the session:
 
 ```
 kubectl -n trading set env deploy/core-api SUBMIT_DYNAMIC_EQUITIES=true
 ```
 
 Only an operator session may open such a symbol. Closes, flatten and panic
-never consult this flag.
+never consult this flag. Removing the override below puts the overlay's value
+back: `true` on the paper host, `false` everywhere else.
 
 ## Disarm (always, at the end of a manual session)
 

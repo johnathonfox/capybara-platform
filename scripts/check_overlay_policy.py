@@ -68,6 +68,9 @@ MUST_EQUAL = {
     # DECISIONS 23: bots may open followed equities on the paper host only;
     # never livebox, the future real-money host, by a values-file edit.
     "BOT_FOLLOWED_EQUITIES": ("false", {"devbox"}),
+    # DECISIONS 20: an operator may open a stock outside instruments.yaml on
+    # the paper host only (operator decision 2026-10-19).
+    "SUBMIT_DYNAMIC_EQUITIES": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
