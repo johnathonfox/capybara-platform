@@ -6,16 +6,18 @@
 //! retried next interval — never fatal. A scanner that dies because the vendor
 //! blinked stops scanning silently, which is worse than a gap in the board.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
 use chrono_tz::America::New_York;
 
-use scanner::config::{Credentials, ScannerConfig};
+use scanner::config::{Credentials, MassiveKey, MassiveSnapshotConfig, ScannerConfig};
 use scanner::facts::read_facts;
-use scanner::publish::{publish, ScanDocument};
+use scanner::massive::{self, check_real_time, MassiveClient};
+use scanner::publish::{publish, FactsSource, ScanDocument};
 use scanner::rank::{
-    adjust_for_split, apply_adv20, apply_window_volume, rank, row_from, traded_since, Split,
+    apply_adv20, apply_splits, apply_window_volume, rank, row_from, traded_since, SnapshotFacts,
+    Split,
 };
 use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{volume_spans, DataClient, TradingClient};
@@ -42,6 +44,11 @@ fn describe_metrics() {
         "scanner_batch_failures_total",
         "snapshot batches that failed; their symbols are missing from that board"
     );
+    metrics::describe_counter!(
+        "scanner_massive_refused_total",
+        "passes where the armed Massive snapshot was not used (delayed, no trades, or an error); \
+         the pass read Alpaca instead"
+    );
     metrics::describe_gauge!(
         "scanner_universe_symbols",
         "symbols in the scannable universe"
@@ -60,6 +67,43 @@ fn describe_metrics() {
     );
 }
 
+/// Alpaca's snapshots for `symbols`, in batches, and how many batches failed.
+///
+/// Contained per batch: one refused request should cost its own symbols, not
+/// the whole board. Counted so a board that is quietly missing a slice of the
+/// universe says so.
+async fn alpaca_facts(
+    data: &mut DataClient,
+    symbols: &[String],
+    batch_size: usize,
+    today: NaiveDate,
+) -> (Vec<SnapshotFacts>, usize) {
+    let mut facts = Vec::with_capacity(symbols.len());
+    let mut failed_batches = 0usize;
+    for batch in batches(symbols, batch_size) {
+        metrics::counter!("scanner_snapshot_requests_total").increment(1);
+        match data.snapshots(&batch, today).await {
+            Ok(mut f) => facts.append(&mut f),
+            Err(e) => {
+                failed_batches += 1;
+                metrics::counter!("scanner_batch_failures_total").increment(1);
+                tracing::warn!(error = %e, symbols = batch.len(), "snapshot batch failed");
+            }
+        }
+    }
+    (facts, failed_batches)
+}
+
+/// One pass's snapshot facts, kept apart by vendor because their reference
+/// sessions differ on a split's ex-date: Massive's are already on today's
+/// share basis, Alpaca's are not (`scanner::massive`).
+struct PassFacts {
+    massive: Vec<SnapshotFacts>,
+    alpaca: Vec<SnapshotFacts>,
+    failed_batches: usize,
+    source: FactsSource,
+}
+
 /// Today's date in Eastern — the calendar the US equity session runs on.
 fn today_et() -> NaiveDate {
     Utc::now().with_timezone(&New_York).date_naive()
@@ -69,6 +113,9 @@ struct Runner {
     cfg: ScannerConfig,
     data: DataClient,
     trading: TradingClient,
+    /// Massive's all-tickers snapshot (#228), only where
+    /// `SCANNER_MASSIVE_SNAPSHOT=true` and a key is set.
+    massive: Option<MassiveClient>,
     redis: redis::aio::MultiplexedConnection,
     /// Both caches are keyed by ET date so they refresh once a day without a
     /// separate timer, and a date rollover invalidates them for free.
@@ -120,6 +167,60 @@ impl Runner {
         }
     }
 
+    /// The pass's facts: from Massive's snapshot where it is armed and real
+    /// time, with Alpaca for any symbol it did not name, else from Alpaca
+    /// alone. A refused or failed Massive call costs nothing but itself.
+    async fn facts(&mut self, symbols: &[String], today: NaiveDate) -> PassFacts {
+        if let Some(m) = &self.massive {
+            let refused = match m.snapshot().await {
+                // Aged against the clock as the body arrives, not the pass's
+                // start: the universe may have been refreshed in between.
+                Ok(snaps) => {
+                    match check_real_time(&snaps, common::time::now_unix_ns(), m.max_age) {
+                        Ok(()) => {
+                            let wanted: HashSet<&str> =
+                                symbols.iter().map(String::as_str).collect();
+                            let from_massive = massive::facts(snaps, &wanted, today);
+                            let named: HashSet<&str> =
+                                from_massive.iter().map(|f| f.symbol.as_str()).collect();
+                            let rest: Vec<String> = symbols
+                                .iter()
+                                .filter(|s| !named.contains(s.as_str()))
+                                .cloned()
+                                .collect();
+                            let (alpaca, failed_batches) =
+                                alpaca_facts(&mut self.data, &rest, self.cfg.batch_size, today)
+                                    .await;
+                            return PassFacts {
+                                massive: from_massive,
+                                alpaca,
+                                failed_batches,
+                                source: FactsSource::Massive,
+                            };
+                        }
+                        Err(r) => {
+                            tracing::warn!(reason = %r, "Massive snapshot not real time; this pass reads Alpaca");
+                            r.reason()
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Massive snapshot failed; this pass reads Alpaca");
+                    "error"
+                }
+            };
+            metrics::counter!("scanner_massive_refused_total", "reason" => refused).increment(1);
+        }
+        let (alpaca, failed_batches) =
+            alpaca_facts(&mut self.data, symbols, self.cfg.batch_size, today).await;
+        PassFacts {
+            massive: Vec::new(),
+            alpaca,
+            failed_batches,
+            source: FactsSource::Alpaca,
+        }
+    }
+
     async fn universe(&mut self, today: NaiveDate) -> anyhow::Result<Universe> {
         if let Some((d, u)) = &self.universe {
             if *d == today {
@@ -164,33 +265,21 @@ impl Runner {
         };
 
         let universe = self.universe(today).await?;
-        let mut facts = Vec::with_capacity(universe.symbols.len());
-        let mut failed_batches = 0usize;
-        for batch in batches(&universe.symbols, self.cfg.batch_size) {
-            metrics::counter!("scanner_snapshot_requests_total").increment(1);
-            match self.data.snapshots(&batch, today).await {
-                Ok(mut f) => facts.append(&mut f),
-                // Contained per batch: one refused request should cost its own
-                // symbols, not the whole board. Counted so a board that is
-                // quietly missing a slice of the universe says so.
-                Err(e) => {
-                    failed_batches += 1;
-                    metrics::counter!("scanner_batch_failures_total").increment(1);
-                    tracing::warn!(error = %e, symbols = batch.len(), "snapshot batch failed");
-                }
-            }
-        }
+        let PassFacts {
+            massive: mut from_massive,
+            alpaca: mut facts,
+            failed_batches,
+            source,
+        } = self.facts(&universe.symbols, today).await;
+        let massive_named = from_massive.len();
 
         // F-41: a split's ex-date puts today's post-split prices against a
-        // pre-split close. Put the reference session on today's basis first.
+        // pre-split close. Put the reference session on today's basis first:
+        // Alpaca's by scaling it, Massive's only by tagging it, since that
+        // vendor has already scaled it (`scanner::massive`).
         let splits = self.splits(today, window).await;
-        let mut split_adjusted = 0usize;
-        for f in facts.iter_mut() {
-            if let Some(s) = splits.get(&f.symbol) {
-                adjust_for_split(f, *s);
-                split_adjusted += 1;
-            }
-        }
+        let split_adjusted = apply_splits(&mut facts, &mut from_massive, &splits);
+        facts.append(&mut from_massive);
 
         let scanned = facts.len();
         let opens = hours.opens(window);
@@ -258,6 +347,7 @@ impl Runner {
             generated_at_ns: common::time::now_unix_ns(),
             feed: self.cfg.feed.clone(),
             full_tape: self.cfg.full_tape(),
+            facts_source: source,
             scanned,
             ranked: ranked.len(),
             unrankable,
@@ -275,6 +365,8 @@ impl Runner {
         metrics::counter!("scanner_passes_total", "window" => label).increment(1);
         tracing::info!(
             window = label,
+            facts_source = source.as_str(),
+            massive_named,
             scanned,
             ranked = doc.ranked,
             unrankable,
@@ -309,11 +401,31 @@ async fn main() -> anyhow::Result<()> {
                      fraction of real volume and this board will rank noise"
                 );
             }
+            let massive = match (MassiveSnapshotConfig::from_env(), MassiveKey::from_env()) {
+                (Some(mcfg), Some(key)) => {
+                    tracing::info!(
+                        base = %mcfg.base,
+                        max_age = ?mcfg.max_age,
+                        "Massive snapshot armed (#228): each pass reads it when real time, \
+                         Alpaca otherwise"
+                    );
+                    Some(MassiveClient::new(&mcfg, key)?)
+                }
+                (Some(_), None) => {
+                    tracing::error!(
+                        "SCANNER_MASSIVE_SNAPSHOT=true but MASSIVE_API_KEY is not set; \
+                         scanning from Alpaca alone"
+                    );
+                    None
+                }
+                (None, _) => None,
+            };
             let client = redis::Client::open(cfg.redis_url.clone())?;
             let redis = client.get_multiplexed_async_connection().await?;
             let mut runner = Runner {
                 data: DataClient::new(&cfg, creds.clone())?,
                 trading: TradingClient::new(&cfg, creds)?,
+                massive,
                 redis,
                 universe: None,
                 session: None,

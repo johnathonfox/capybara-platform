@@ -222,6 +222,12 @@ configMapGenerator:
       - SCANNER_DATA_FEED=sip
       - SCANNER_INTERVAL_SECS=60
       - SCANNER_TOP_N=300
+      # Massive's all-tickers snapshot as the scan's source (#228): OFF until
+      # the Massive plan is Stocks Advanced. On the current Starter plan it
+      # is 15 minutes delayed and carries no trades (measured 2026-10-19), so
+      # an armed scanner would refuse it every pass and read Alpaca anyway.
+      # Arming steps: PLAN, #228.
+      - SCANNER_MASSIVE_SNAPSHOT=false
       # Strategy factory (agent-runner's scheduler): one cycle a day over
       # services/agent-runner/factory_schedule.yaml, six briefs through the
       # same pipeline the brief worker uses. With AGENT_SUBMIT_ENABLED (set

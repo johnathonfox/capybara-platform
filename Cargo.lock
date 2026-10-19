@@ -5308,6 +5308,7 @@ dependencies = [
  "common",
  "contracts",
  "marketdata",
+ "massive-rs",
  "metrics",
  "redis",
  "reqwest 0.12.28",

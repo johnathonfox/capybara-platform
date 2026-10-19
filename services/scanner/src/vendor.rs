@@ -359,13 +359,13 @@ pub fn accumulate_volumes(
     Ok(parsed.next_page_token.filter(|t| !t.is_empty()))
 }
 
-fn http() -> anyhow::Result<reqwest::Client> {
+pub(crate) fn http() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()?)
 }
 
-fn excerpt(body: &str) -> String {
+pub(crate) fn excerpt(body: &str) -> String {
     body.chars().take(ERROR_EXCERPT).collect()
 }
 
