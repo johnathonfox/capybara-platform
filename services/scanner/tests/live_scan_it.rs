@@ -96,7 +96,11 @@ async fn one_real_scan_pass_over_the_whole_universe() {
         symbols.len()
     );
 
-    let rows: Vec<_> = facts.iter().filter_map(|f| row_from(f, window)).collect();
+    let opens = hours.opens(window);
+    let rows: Vec<_> = facts
+        .iter()
+        .filter_map(|f| row_from(f, window, opens))
+        .collect();
     let unrankable = facts.len() - rows.len();
     let ranked = rank(rows, cfg.top_n);
     println!("ranked {}, unrankable {}", ranked.len(), unrankable);

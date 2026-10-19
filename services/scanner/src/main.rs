@@ -12,7 +12,7 @@ use chrono_tz::America::New_York;
 use scanner::config::{Credentials, ScannerConfig};
 use scanner::facts::read_facts;
 use scanner::publish::{publish, ScanDocument};
-use scanner::rank::{apply_adv20, apply_window_volume, rank, row_from};
+use scanner::rank::{apply_adv20, apply_window_volume, rank, row_from, traded_since};
 use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{volume_spans, DataClient, TradingClient};
 use scanner::SessionHours;
@@ -140,8 +140,15 @@ impl Runner {
         }
 
         let scanned = facts.len();
-        let rows: Vec<_> = facts.iter().filter_map(|f| row_from(f, window)).collect();
+        let opens = hours.opens(window);
+        let rows: Vec<_> = facts
+            .iter()
+            .filter_map(|f| row_from(f, window, opens))
+            .collect();
         let unrankable = scanned - rows.len();
+        // The part of `unrankable` with no trade since the window opened, so
+        // the log says how much of the count is that rather than missing data.
+        let no_window_trade = facts.iter().filter(|f| !traded_since(f, opens)).count();
         let mut ranked = rank(rows, self.cfg.top_n);
 
         // The window's traded volume, for the rows that will actually be
@@ -218,6 +225,7 @@ impl Runner {
             scanned,
             ranked = doc.ranked,
             unrankable,
+            no_window_trade,
             failed_batches,
             with_adv20,
             facts_as_of = ?doc.facts_as_of,

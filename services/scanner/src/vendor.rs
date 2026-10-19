@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Timelike};
 use chrono_tz::America::New_York;
 use common::rate::RateGate;
 use marketdata::decimal::raw_decimal;
@@ -64,6 +64,8 @@ struct RawBar<'a> {
 struct RawTrade<'a> {
     #[serde(borrow, default)]
     p: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    t: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +129,13 @@ fn facts(symbol: String, s: &RawSnapshot<'_>, today_et: NaiveDate) -> SnapshotFa
     SnapshotFacts {
         symbol,
         last: s.latest_trade.as_ref().and_then(|t| t.p).and_then(dec),
+        // Absent, unparseable or another day's counts as no trade today, which
+        // makes the row unrankable: the fail-quiet direction, as below.
+        last_minute_today: s
+            .latest_trade
+            .as_ref()
+            .and_then(|t| t.t)
+            .and_then(|ts| et_minute_on(ts, today_et)),
         daily_close: daily.and_then(|b| b.c).and_then(dec),
         daily_volume: daily.and_then(|b| b.v),
         // An unstamped or unparseable bar is treated as NOT today's. That is
@@ -150,6 +159,16 @@ fn facts(symbol: String, s: &RawSnapshot<'_>, today_et: NaiveDate) -> SnapshotFa
         bid: s.latest_quote.as_ref().and_then(|q| q.bp).and_then(dec),
         ask: s.latest_quote.as_ref().and_then(|q| q.ap).and_then(dec),
     }
+}
+
+/// Minutes after midnight Eastern of an RFC3339 vendor timestamp, if it falls
+/// on `day`'s Eastern date; `None` for another day or an unparseable stamp.
+/// Through the tz database, like [`et_date`].
+pub fn et_minute_on(ts: &str, day: NaiveDate) -> Option<u32> {
+    let et = DateTime::parse_from_rfc3339(ts)
+        .ok()?
+        .with_timezone(&New_York);
+    (et.date_naive() == day).then(|| et.hour() * 60 + et.minute())
 }
 
 /// `minutes` after midnight Eastern on `date`, as an RFC3339 UTC instant —
@@ -537,6 +556,56 @@ mod tests {
         assert_eq!(f.prev_close, Some(Decimal::from_str("305.59").unwrap()));
         assert_eq!(f.daily_volume, Some(53_629_331));
         assert!(f.daily_is_today, "bar is stamped with today's ET date");
+        assert_eq!(
+            f.last_minute_today, None,
+            "a trade with no time is not today's"
+        );
+    }
+
+    /// The captured end-of-day snapshot: each latest trade's Eastern minute on
+    /// its own day (TSLA 19:59:59, SOXL's 20:00:00 official-close print), and
+    /// none on Monday, when every one of them is Friday's.
+    #[test]
+    fn the_latest_trades_time_is_read_on_todays_eastern_date() {
+        let body = include_str!("../tests/fixtures/alpaca/snapshots_after_close_2026-10-16.json");
+        let minute = |today: NaiveDate, sym: &str| {
+            parse_snapshots(body, today)
+                .unwrap()
+                .into_iter()
+                .find(|f| f.symbol == sym)
+                .unwrap()
+                .last_minute_today
+        };
+        let friday = NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+
+        assert_eq!(minute(friday, "TSLA"), Some(19 * 60 + 59));
+        assert_eq!(minute(friday, "SOXL"), Some(20 * 60));
+        for sym in ["TSLA", "SOXL", "AAPL", "SPY", "NVDA"] {
+            assert_eq!(minute(monday, sym), None, "{sym}");
+        }
+    }
+
+    /// Through the tz database: 09:30 ET is 13:30Z in summer and 14:30Z in
+    /// winter, and 03:59Z is still the previous Eastern day.
+    #[test]
+    fn a_trade_minute_is_eastern_on_either_side_of_dst() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        assert_eq!(
+            et_minute_on("2026-10-16T13:30:00Z", d(2026, 10, 16)),
+            Some(570)
+        );
+        assert_eq!(
+            et_minute_on("2026-01-15T14:30:00Z", d(2026, 1, 15)),
+            Some(570)
+        );
+        assert_eq!(
+            et_minute_on("2026-10-17T03:59:00Z", d(2026, 10, 16)),
+            Some(1439)
+        );
+        assert_eq!(et_minute_on("2026-10-17T03:59:00Z", d(2026, 10, 17)), None);
+        assert_eq!(et_minute_on("not a time", d(2026, 10, 16)), None);
     }
 
     /// Money must not round-trip through f64 on the way in. A ~19-significant
