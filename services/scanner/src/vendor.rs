@@ -294,27 +294,37 @@ pub struct VolumeSpan {
 /// active one. So the window reads one-minute bars from the minute after the
 /// close to the half hour, then half-hour bars. What that leaves out is the
 /// after-hours trading inside the closing minute itself.
-pub fn volume_spans(date: NaiveDate, hours: &SessionHours, window: Window) -> Vec<VolumeSpan> {
+///
+/// A span that has not started by `now` (minutes after midnight Eastern) is
+/// left out: it has no bars yet, and Alpaca refuses a `start` after the
+/// default `end`, which is now, with a 400 "end should not be before start"
+/// (measured 2026-10-19). Asked for anyway, the half-hour span from 16:30
+/// failed every after-hours pass from 16:00 to 16:29, and the whole board went
+/// out without volumes for that half hour.
+pub fn volume_spans(
+    date: NaiveDate,
+    hours: &SessionHours,
+    window: Window,
+    now: u32,
+) -> Vec<VolumeSpan> {
     let opens = hours.opens(window);
+    let span = |timeframe: &'static str, from: u32, to: Option<u32>| {
+        (from <= now).then(|| VolumeSpan {
+            timeframe,
+            start: et_instant_utc(date, from),
+            end: to.map(|m| et_instant_utc(date, m)),
+        })
+    };
     match window {
-        Window::PreMarket | Window::Regular => vec![VolumeSpan {
-            timeframe: "30Min",
-            start: et_instant_utc(date, opens),
-            end: None,
-        }],
+        Window::PreMarket | Window::Regular => vec![span("30Min", opens, None)],
         Window::AfterHours => vec![
-            VolumeSpan {
-                timeframe: "1Min",
-                start: et_instant_utc(date, opens + 1),
-                end: Some(et_instant_utc(date, opens + AFTER_CLOSE_MINUTE_BARS - 1)),
-            },
-            VolumeSpan {
-                timeframe: "30Min",
-                start: et_instant_utc(date, opens + AFTER_CLOSE_MINUTE_BARS),
-                end: None,
-            },
+            span("1Min", opens + 1, Some(opens + AFTER_CLOSE_MINUTE_BARS - 1)),
+            span("30Min", opens + AFTER_CLOSE_MINUTE_BARS, None),
         ],
     }
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -973,7 +983,7 @@ mod tests {
         let fri = ymd(2026, 10, 16);
 
         assert_eq!(
-            volume_spans(fri, &h, Window::PreMarket),
+            volume_spans(fri, &h, Window::PreMarket, 600),
             vec![VolumeSpan {
                 timeframe: "30Min",
                 start: "2026-10-16T08:00:00+00:00".into(),
@@ -981,7 +991,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            volume_spans(fri, &h, Window::Regular),
+            volume_spans(fri, &h, Window::Regular, 600),
             vec![VolumeSpan {
                 timeframe: "30Min",
                 start: "2026-10-16T13:30:00+00:00".into(),
@@ -1000,7 +1010,7 @@ mod tests {
         let full = SessionHours::new(240, 570, 960, 1200).unwrap();
 
         assert_eq!(
-            volume_spans(fri, &full, Window::AfterHours),
+            volume_spans(fri, &full, Window::AfterHours, 17 * 60),
             vec![
                 VolumeSpan {
                     timeframe: "1Min",
@@ -1017,9 +1027,32 @@ mod tests {
 
         // An early close, in EST: the closing minute is 13:00 ET = 18:00Z.
         let early = SessionHours::new(240, 570, 780, 1020).unwrap();
-        let spans = volume_spans(ymd(2026, 12, 24), &early, Window::AfterHours);
+        let spans = volume_spans(ymd(2026, 12, 24), &early, Window::AfterHours, 14 * 60);
         assert_eq!(spans[0].start, "2026-12-24T18:01:00+00:00");
         assert_eq!(spans[1].start, "2026-12-24T18:30:00+00:00");
+    }
+
+    /// Alpaca refuses a bars request that starts after now with a 400 "end
+    /// should not be before start" (measured 2026-10-19), so a span is asked
+    /// for only once it has started.
+    #[test]
+    fn a_span_that_has_not_started_is_not_asked_for() {
+        let fri = ymd(2026, 10, 16);
+        let full = SessionHours::new(240, 570, 960, 1200).unwrap();
+        let after = |now| -> Vec<&str> {
+            volume_spans(fri, &full, Window::AfterHours, now)
+                .iter()
+                .map(|s| s.timeframe)
+                .collect()
+        };
+
+        assert!(after(960).is_empty(), "16:00: neither span has started");
+        assert_eq!(after(961), vec!["1Min"], "16:01");
+        assert_eq!(after(989), vec!["1Min"], "16:29");
+        assert_eq!(after(990), vec!["1Min", "30Min"], "16:30");
+        // The other windows' one span starts on the window's first minute.
+        assert_eq!(volume_spans(fri, &full, Window::PreMarket, 240).len(), 1);
+        assert_eq!(volume_spans(fri, &full, Window::Regular, 570).len(), 1);
     }
 
     #[test]

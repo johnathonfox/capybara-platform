@@ -156,7 +156,10 @@ impl Runner {
         let Some(hours) = self.session_hours(today).await? else {
             return Ok(());
         };
-        let Some(window) = scanner::should_scan(now_ns, Some(&hours)) else {
+        let (Some(window), Some(now_min)) = (
+            scanner::should_scan(now_ns, Some(&hours)),
+            scanner::et_minutes(now_ns),
+        ) else {
             return Ok(());
         };
 
@@ -212,7 +215,7 @@ impl Runner {
         // The moves are already computed and are the reason anyone opened the
         // screen.
         let shown: Vec<String> = ranked.iter().map(|r| r.symbol.clone()).collect();
-        let spans = volume_spans(today, &hours, window);
+        let spans = volume_spans(today, &hours, window, now_min);
         match self.data.window_volumes(&shown, &spans).await {
             Ok(volumes) => {
                 for row in ranked.iter_mut() {

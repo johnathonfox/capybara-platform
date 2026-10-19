@@ -139,7 +139,10 @@ async fn one_real_scan_pass_over_the_whole_universe() {
     let mut ranked = ranked;
     let shown: Vec<String> = ranked.iter().map(|r| r.symbol.clone()).collect();
     let volumes = data
-        .window_volumes(&shown, &volume_spans(today, &hours, window))
+        .window_volumes(
+            &shown,
+            &volume_spans(today, &hours, window, scanner::et_minutes(now).unwrap_or(0)),
+        )
         .await
         .expect("window volumes");
     for row in ranked.iter_mut() {
