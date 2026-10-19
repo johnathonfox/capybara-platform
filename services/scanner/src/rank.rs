@@ -58,6 +58,16 @@ pub enum Reference {
 pub struct SnapshotFacts {
     pub symbol: String,
     pub last: Option<Decimal>,
+    /// When `last` traded, in minutes after midnight Eastern, if it traded
+    /// TODAY; `None` for an earlier day or no stated time. Decided by the
+    /// caller, which owns the clock.
+    ///
+    /// `latestTrade` is the most recent trade whenever it happened. A symbol
+    /// with no print since 04:00 still answers with Friday's after-hours trade
+    /// on Monday's pre-market board: FVN ranked +22.17% at 08:44 ET on
+    /// 2026-10-19 on a last of 13.50 against an 11.05 close, with no pre-market
+    /// volume and a 92% spread. That is Friday's move, not Monday's gap.
+    pub last_minute_today: Option<u32>,
     pub daily_close: Option<Decimal>,
     pub daily_volume: Option<u64>,
     /// Whether the `dailyBar` this carries is stamped with today's Eastern
@@ -173,16 +183,31 @@ fn pct(d: Decimal) -> Decimal {
     d.round_dp(PCT_SCALE).normalize()
 }
 
-/// Build a row for `window`'s board, or `None` if the symbol cannot be
-/// honestly ranked there.
+/// Whether `f`'s last trade happened today at or after `opens`, the minute
+/// after midnight Eastern its window opened ([`crate::SessionHours::opens`]).
+///
+/// A window's board measures that window's move, so its price must be a
+/// trade made in it. A print stamped on the opening minute counts; at 16:00
+/// that admits the closing cross, whose change against the close it set is
+/// nil, so it never ranks.
+pub fn traded_since(f: &SnapshotFacts, opens: u32) -> bool {
+    f.last_minute_today.is_some_and(|m| m >= opens)
+}
+
+/// Build a row for `window`'s board, which opened at minute `opens` (after
+/// midnight Eastern), or `None` if the symbol cannot be honestly ranked there.
 ///
 /// Unrankable is a real outcome, not an error: a listing with no previous
-/// close has an *unknown* gap, and a symbol with no close today has no
-/// after-hours move. There is no defensible number to show for either. The
-/// caller counts these and publishes the count, so "nothing moved" and "we
-/// could not tell" stay distinguishable.
-pub fn row_from(f: &SnapshotFacts, window: Window) -> Option<ScanRow> {
+/// close has an *unknown* gap, a symbol with no close today has no
+/// after-hours move, and one with no trade since the window opened has not
+/// moved in it ([`traded_since`]). There is no defensible number to show for
+/// any of them. The caller counts these and publishes the count, so "nothing
+/// moved" and "we could not tell" stay distinguishable.
+pub fn row_from(f: &SnapshotFacts, window: Window, opens: u32) -> Option<ScanRow> {
     let last = f.last?;
+    if !traded_since(f, opens) {
+        return None;
+    }
 
     // A reference close from weeks ago is not a previous close. Ranking it
     // against a `latestTrade` frozen at some other past date produces a huge,
@@ -333,11 +358,25 @@ mod tests {
         Decimal::from_str(s).unwrap()
     }
 
+    /// 2026-10-16's hours (`calendar_2026-10-16.json`).
+    fn hours() -> crate::SessionHours {
+        crate::SessionHours::new(4 * 60, 9 * 60 + 30, 16 * 60, 20 * 60).unwrap()
+    }
+
+    /// `window`'s row on a full day.
+    fn row_at(f: &SnapshotFacts, window: Window) -> Option<ScanRow> {
+        row_from(f, window, hours().opens(window))
+    }
+
     /// The pre-market board's row, which every rule below the window tests
     /// is stated for.
     fn pre(f: &SnapshotFacts) -> Option<ScanRow> {
-        row_from(f, Window::PreMarket)
+        row_at(f, Window::PreMarket)
     }
+
+    /// A trade in the day's last minute is inside every window, so a test
+    /// that sets it is about the move alone.
+    const TRADED: Option<u32> = Some(19 * 60 + 59);
 
     /// A symbol whose daily bar HAS rolled to today: 100.00 yesterday,
     /// trading 110.00 pre-market, 1M of a normal 50M day done.
@@ -345,6 +384,7 @@ mod tests {
         SnapshotFacts {
             symbol: "ABCD".to_string(),
             last: Some(dec("110.00")),
+            last_minute_today: TRADED,
             daily_close: Some(dec("110.00")),
             daily_volume: Some(1_000_000),
             daily_is_today: true,
@@ -376,7 +416,7 @@ mod tests {
                 daily_close: Some(dec("105.00")),
                 ..rolled()
             };
-            let row = row_from(&facts, window).unwrap();
+            let row = row_at(&facts, window).unwrap();
 
             assert_eq!(row.window_vol, None, "{window:?}");
             assert_eq!(row.vol_frac_prev_day, None, "{window:?}");
@@ -528,6 +568,67 @@ mod tests {
         assert_eq!(pre(&facts), None);
     }
 
+    /// FVN on 2026-10-19 at 08:44 ET: no print since 04:00, so its latest
+    /// trade was Friday's, 13.50 against Friday's 11.05 close. Ranked, that
+    /// is a +22.17% "pre-market gap" made on Friday.
+    #[test]
+    fn a_last_trade_from_before_today_is_unrankable() {
+        let facts = SnapshotFacts {
+            symbol: "FVN".to_string(),
+            last: Some(dec("13.50")),
+            last_minute_today: None,
+            daily_close: Some(dec("11.05")),
+            daily_is_today: false,
+            ..rolled()
+        };
+        assert_eq!(pre(&facts), None);
+
+        // The same prices on a trade made this morning are a real gap.
+        let traded = SnapshotFacts {
+            last_minute_today: Some(4 * 60 + 40),
+            ..facts
+        };
+        assert_eq!(pre(&traded).unwrap().gap_pct, dec("22.1719"));
+    }
+
+    /// Each board ranks on a trade made in its own window, from its opening
+    /// minute on: a 09:00 print is a pre-market move, not a regular-session
+    /// one, until the symbol trades again after 09:30.
+    #[test]
+    fn a_board_ranks_only_on_a_trade_made_in_its_window() {
+        let at = |minute: u32| SnapshotFacts {
+            last_minute_today: Some(minute),
+            ..after_close()
+        };
+        let ranks = |minute: u32, window| row_at(&at(minute), window).is_some();
+
+        assert!(ranks(9 * 60, Window::PreMarket));
+        assert!(!ranks(9 * 60, Window::Regular));
+        assert!(!ranks(9 * 60, Window::AfterHours));
+
+        assert!(
+            !ranks(4 * 60 - 1, Window::PreMarket),
+            "03:59 is before 04:00"
+        );
+        assert!(
+            ranks(4 * 60, Window::PreMarket),
+            "the opening minute counts"
+        );
+        assert!(ranks(9 * 60 + 30, Window::Regular));
+        assert!(!ranks(16 * 60 - 1, Window::AfterHours));
+        assert!(ranks(16 * 60, Window::AfterHours));
+    }
+
+    #[test]
+    fn no_stated_trade_time_has_not_traded_since_any_minute() {
+        let none = SnapshotFacts {
+            last_minute_today: None,
+            ..rolled()
+        };
+        assert!(!traded_since(&none, 0));
+        assert!(traded_since(&rolled(), 0));
+    }
+
     #[test]
     fn a_symbol_with_no_last_trade_is_unrankable() {
         let facts = SnapshotFacts {
@@ -600,7 +701,7 @@ mod tests {
     /// values must be quoted strings.
     #[test]
     fn money_serializes_as_decimal_strings_never_json_numbers() {
-        let mut row = row_from(&rolled(), Window::AfterHours).unwrap();
+        let mut row = row_at(&rolled(), Window::AfterHours).unwrap();
         apply_window_volume(&mut row, 1_000_000);
 
         let json = serde_json::to_string(&row).unwrap();
@@ -729,7 +830,7 @@ mod tests {
     /// snapshot: +2% since today's close, +12.2% since yesterday's.
     #[test]
     fn after_hours_measures_against_todays_close_and_keeps_the_gap_on_yesterdays() {
-        let row = row_from(&after_close(), Window::AfterHours).unwrap();
+        let row = row_at(&after_close(), Window::AfterHours).unwrap();
 
         assert_eq!(row.session_close, Some(dec("110.00")));
         assert_eq!(row.chg_vs_close_pct, Some(dec("2")));
@@ -743,7 +844,7 @@ mod tests {
     #[test]
     fn no_board_but_after_hours_publishes_a_change_vs_close() {
         for window in [Window::PreMarket, Window::Regular] {
-            let row = row_from(&after_close(), window).unwrap();
+            let row = row_at(&after_close(), window).unwrap();
 
             assert_eq!(row.session_close, None, "{window:?}");
             assert_eq!(row.chg_vs_close_pct, None, "{window:?}");
@@ -762,8 +863,8 @@ mod tests {
             ..after_close()
         };
 
-        assert_eq!(row_from(&facts, Window::AfterHours), None);
-        assert!(row_from(&facts, Window::Regular).is_some());
+        assert_eq!(row_at(&facts, Window::AfterHours), None);
+        assert!(row_at(&facts, Window::Regular).is_some());
     }
 
     #[test]
@@ -773,14 +874,14 @@ mod tests {
             ..after_close()
         };
 
-        assert_eq!(row_from(&facts, Window::AfterHours), None);
+        assert_eq!(row_at(&facts, Window::AfterHours), None);
     }
 
     /// The after-hours board ranks the move since the close: a name up 50%
     /// on the day but flat since 16:00 is not an after-hours mover.
     #[test]
     fn after_hours_ranks_by_the_move_since_the_close_not_the_gap() {
-        let day_mover = row_from(
+        let day_mover = row_at(
             &SnapshotFacts {
                 symbol: "DAY".to_string(),
                 last: Some(dec("150.10")),
@@ -790,7 +891,7 @@ mod tests {
             Window::AfterHours,
         )
         .unwrap();
-        let late_mover = row_from(
+        let late_mover = row_at(
             &SnapshotFacts {
                 symbol: "LATE".to_string(),
                 last: Some(dec("95.00")),
@@ -806,7 +907,7 @@ mod tests {
 
         let regular = rank(
             vec![
-                row_from(
+                row_at(
                     &SnapshotFacts {
                         symbol: "DAY".into(),
                         last: Some(dec("150.10")),
@@ -816,7 +917,7 @@ mod tests {
                     Window::Regular,
                 )
                 .unwrap(),
-                row_from(
+                row_at(
                     &SnapshotFacts {
                         symbol: "LATE".into(),
                         last: Some(dec("95.00")),
@@ -844,7 +945,7 @@ mod tests {
         let facts = crate::vendor::parse_snapshots(body, friday).unwrap();
         let row = |sym: &str| {
             let f = facts.iter().find(|f| f.symbol == sym).unwrap();
-            row_from(f, Window::AfterHours).unwrap()
+            row_at(f, Window::AfterHours).unwrap()
         };
 
         let aapl = row("AAPL");
