@@ -3,10 +3,10 @@
 # previous close, window volume, adv20, vol_x_adv20), and fails on any
 # top-50 symbol the non-equity rule should have left out (a five-letter
 # symbol ending W, U or R, or a dotted warrant, unit or right class).
-# Sends no order.
+# Sends no order, so it needs no flat account: no preflight, and it ends
+# without the teardown `finish` would run.
 # paper-run-deadline: 120
 NEEDS_OPEN=0
-preflight
 
 field() { echo "$1" | sed -nE "s/.*\"$2\":(\"[^\"]*\"|[^,}]*).*/\1/p"; }
 
@@ -30,4 +30,5 @@ for w in premarket regular afterhours; do
   done < /tmp/rows
   pass "$w: read $n rows"
 done
-finish
+echo "RESULT failures=$failures"
+[ "$failures" -eq 0 ]
