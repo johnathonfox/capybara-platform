@@ -444,6 +444,20 @@ async fn build_routes(d: BuildRoutes) -> Router {
         assets: asset_lookup.clone(),
         followed: followed_cfg.clone(),
     });
+    // "Ask the analyst" (DECISIONS 24): the worker's claim, result and fail,
+    // and the ticket's read of an ask. The ask itself is in the submission
+    // arm beside `GET /market/levels`. Pool-only.
+    let analyst_cfg = Arc::new(core_api::analyst::AnalystConfig::from_env());
+    tracing::info!(
+        enabled = analyst_cfg.enabled,
+        daily_cap_usd = %analyst_cfg.daily_cost_cap_usd,
+        daily_max = analyst_cfg.daily_max,
+        "levels analyst"
+    );
+    let analyst_router = core_api::analyst::router(core_api::analyst::AnalystState {
+        pool: pool.clone(),
+        cfg: analyst_cfg,
+    });
     let followed_router = core_api::followed::router(core_api::followed::FollowedState {
         pool: pool.clone(),
         marketdata: core_api::marketdata_feeds::MarketdataFeedsState::lazy_pool(),
@@ -526,6 +540,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(strategy_registry_router)
         .merge(ideas_router)
         .merge(briefs_router)
+        .merge(analyst_router)
         .merge(core_api::briefs::status::router(brief_status))
         .merge(followed_router)
         .merge(leaderboard_router)

@@ -168,6 +168,109 @@ pub fn suggest(
     })
 }
 
+/// The bounds an analyst's levels are checked against (DECISIONS 24): the
+/// idea gate's own floors, so the analyst is held to what a trade idea is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalystLimits {
+    /// Recomputed reward/risk at least this (the gate's 1.5).
+    pub min_risk_reward: Decimal,
+    /// The stop at least this many ATRs from the entry (the gate's 0.5
+    /// noise floor).
+    pub min_stop_atr: Decimal,
+    /// And at most this many: a stop past it is not a bracket's.
+    pub max_stop_atr: Decimal,
+    /// |stated - recomputed| reward/risk above this is flagged.
+    pub stated_tolerance: Decimal,
+}
+
+impl Default for AnalystLimits {
+    fn default() -> Self {
+        let gate = crate::IdeaGateConfig::default();
+        Self {
+            min_risk_reward: gate.min_risk_reward,
+            min_stop_atr: gate.noise_stop_atr_fraction,
+            max_stop_atr: Decimal::from(5),
+            stated_tolerance: gate.stated_tolerance,
+        }
+    }
+}
+
+/// Check an analyst's proposed `stop` and `target` for `direction` from
+/// `entry`, recomputing everything from the prices and the ask's own ATR.
+/// Every problem is reported, never just the first. The analyst's stated
+/// reward/risk is compared and flagged, never used.
+pub fn check_analyst(
+    direction: Direction,
+    entry: Decimal,
+    atr: Decimal,
+    p: &contracts::levels_ask::AnalystProposal,
+    limits: &AnalystLimits,
+) -> contracts::levels_ask::AnalystCheck {
+    let mut out = contracts::levels_ask::AnalystCheck::default();
+    let (stop, target) = (p.stop, p.target);
+    let long = matches!(direction, Direction::Long);
+    let side = if long { "buy" } else { "sell" };
+    for (what, px) in [("stop", stop), ("target", target)] {
+        if px <= Decimal::ZERO {
+            out.reasons
+                .push(format!("the {what} is not a positive price"));
+        } else if !crate::tick_ok(px) {
+            out.reasons
+                .push(format!("the {what} {px} is not on the price tick grid"));
+        }
+    }
+    let stop_side_ok = if long { stop < entry } else { stop > entry };
+    if !stop_side_ok {
+        let want = if long { "below" } else { "above" };
+        out.reasons.push(format!(
+            "a {side}'s stop must be {want} the {entry} entry, not {stop}"
+        ));
+    }
+    let target_side_ok = if long { target > entry } else { target < entry };
+    if !target_side_ok {
+        let want = if long { "above" } else { "below" };
+        out.reasons.push(format!(
+            "a {side}'s target must be {want} the {entry} entry, not {target}"
+        ));
+    }
+    if let Some((risk, reward)) = crate::geometry(direction, entry, stop, target) {
+        let rr = reward.checked_div(risk);
+        out.risk_per_unit = Some(risk.normalize());
+        out.reward_per_unit = Some(reward.normalize());
+        out.risk_reward = rr.map(|r| r.round_dp_with_strategy(2, RoundingStrategy::ToZero));
+        if let Some(r) = rr.filter(|r| *r < limits.min_risk_reward) {
+            out.reasons.push(format!(
+                "reward/risk {} is below {}",
+                r.round_dp_with_strategy(2, RoundingStrategy::ToZero),
+                limits.min_risk_reward.normalize()
+            ));
+        }
+        if let (Some(r), Some(stated)) = (rr, p.stated_risk_reward) {
+            out.stated_differs = (stated - r).abs() > limits.stated_tolerance;
+        }
+        if atr > Decimal::ZERO {
+            if let Some(k) = risk.checked_div(atr) {
+                out.stop_atr = Some(k.round_dp(2));
+                if k < limits.min_stop_atr {
+                    out.reasons.push(format!(
+                        "the stop is {} ATR from the entry, inside the {} ATR noise floor",
+                        k.round_dp(2),
+                        limits.min_stop_atr.normalize()
+                    ));
+                } else if k > limits.max_stop_atr {
+                    out.reasons.push(format!(
+                        "the stop is {} ATR from the entry, past {} ATR",
+                        k.round_dp(2),
+                        limits.max_stop_atr.normalize()
+                    ));
+                }
+            }
+        }
+    }
+    out.ok = out.reasons.is_empty();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +402,100 @@ mod tests {
                 Err(e) => prop_assert!(false, "unexpected {:?}", e),
             }
         }
+    }
+
+    fn proposal(
+        stop: &str,
+        target: &str,
+        stated: Option<&str>,
+    ) -> contracts::levels_ask::AnalystProposal {
+        contracts::levels_ask::AnalystProposal {
+            stop: Decimal::from_str(stop).unwrap(),
+            target: Decimal::from_str(target).unwrap(),
+            stated_risk_reward: stated.map(|s| Decimal::from_str(s).unwrap()),
+            rationale: "r".into(),
+        }
+    }
+
+    /// A sound long is usable, and everything shown is recomputed.
+    #[test]
+    fn an_analyst_long_inside_the_bounds_is_usable() {
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        let c = check_analyst(
+            Direction::Long,
+            d("100"),
+            d("2"),
+            &proposal("97", "106", Some("2")),
+            &AnalystLimits::default(),
+        );
+        assert!(c.ok, "{:?}", c.reasons);
+        assert_eq!(c.risk_reward, Some(d("2")));
+        assert_eq!(c.stop_atr, Some(d("1.5")));
+        assert_eq!(
+            (c.risk_per_unit, c.reward_per_unit),
+            (Some(d("3")), Some(d("6")))
+        );
+        assert!(!c.stated_differs);
+        // A short mirrors it.
+        let s = check_analyst(
+            Direction::Short,
+            d("100"),
+            d("2"),
+            &proposal("103", "94", None),
+            &AnalystLimits::default(),
+        );
+        assert!(s.ok, "{:?}", s.reasons);
+    }
+
+    /// Every way a proposal can be wrong is named, all at once.
+    #[test]
+    fn an_analyst_proposal_is_refused_for_each_broken_bound() {
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        let lim = AnalystLimits::default();
+        let chk = |dir, stop: &str, target: &str| {
+            check_analyst(dir, d("100"), d("2"), &proposal(stop, target, None), &lim)
+        };
+        // Wrong sides for a long.
+        let c = chk(Direction::Long, "101", "99");
+        assert!(!c.ok);
+        assert!(c.reasons.iter().any(|r| r.contains("stop must be below")));
+        assert!(c.reasons.iter().any(|r| r.contains("target must be above")));
+        // Off the tick grid.
+        let c = chk(Direction::Long, "97.005", "106");
+        assert!(
+            c.reasons.iter().any(|r| r.contains("tick grid")),
+            "{:?}",
+            c.reasons
+        );
+        // Inside the noise floor (0.4 ATR) and past the far bound (6 ATR).
+        let c = chk(Direction::Long, "99.2", "110");
+        assert!(
+            c.reasons.iter().any(|r| r.contains("noise floor")),
+            "{:?}",
+            c.reasons
+        );
+        let c = chk(Direction::Long, "88", "130");
+        assert!(
+            c.reasons.iter().any(|r| r.contains("past 5 ATR")),
+            "{:?}",
+            c.reasons
+        );
+        // Reward/risk under 1.5.
+        let c = chk(Direction::Long, "97", "104");
+        assert_eq!(c.risk_reward, Some(d("1.33")));
+        assert!(
+            c.reasons.iter().any(|r| r.contains("below 1.5")),
+            "{:?}",
+            c.reasons
+        );
+        // A stated ratio the prices do not give is flagged, not trusted.
+        let c = check_analyst(
+            Direction::Long,
+            d("100"),
+            d("2"),
+            &proposal("97", "106", Some("3")),
+            &lim,
+        );
+        assert!(c.ok && c.stated_differs);
     }
 }

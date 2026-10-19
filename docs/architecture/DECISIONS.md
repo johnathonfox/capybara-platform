@@ -175,3 +175,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       seven registry instruments were the whole tradable set for bots.
       Design: `docs/superpowers/specs/2026-10-17-strategies-on-any-us-stock-design.md`.
       (2026-10-17)
+
+24. **The ticket may ask an LLM analyst for a bracket's levels.** On the
+    operator's click, core-api queues an ask with its own facts (the
+    split-adjusted daily bars, ATR(14), the rule-based suggestion, the gap
+    tails), and agent-runner's levels worker answers it with one model call.
+    core-api checks the proposed stop and target before the ticket shows them
+    as usable: sides, tick grid, and the idea gate's floors (recomputed
+    reward/risk >= 1.5, stop at least 0.5 and at most 5 ATRs away). The
+    model's stated ratio is flagged when it differs, never used. Only the
+    operator's click fills the take-profit and stop-loss, and only their own
+    submit sends the order.
+    - What it extends: decision 21. The model fills in two fields of a form;
+      it does not send it.
+    - What stands: principle 1, principle 2 and decision 7. Spend is capped
+      per ask (`LEVELS_RUN_CAP_USD`, $0.25) and per New York day by core-api
+      (`LEVELS_ANALYST_DAILY_COST_CAP_USD`, $2, at most 20 asks), and the
+      analyst is armed on the paper host only, both sides together
+      (`check_overlay_policy.py`).
+    - Rationale: the operator asked on 2026-10-09 and again on 2026-10-19
+      ("have the trading analyst suggest a bracket"). The rule-based
+      suggestion shipped first; this is the analyst, on a click, capped.
+      (2026-10-19)

@@ -17,6 +17,7 @@ from check_overlay_policy import (  # noqa: E402
     gap_stats_enabled,
     gap_stats_failures,
     history_loader_failures,
+    levels_failures,
     must_equal_failures,
 )
 
@@ -58,6 +59,44 @@ class DataSourceRule(unittest.TestCase):
         self.assertEqual(
             data_source_failures(overlays(local="replay", ci="replay", livebox="none", prod="none")),
             [])
+
+
+class LevelsAnalystRule(unittest.TestCase):
+    ARMED = {
+        "LEVELS_ANALYST_ENABLED": "true",
+        "LEVELS_WORKER_ENABLED": "true",
+        "LEVELS_RUN_CAP_USD": "0.25",
+        "LEVELS_ANALYST_DAILY_COST_CAP_USD": "2",
+        "LEVELS_LLM_PROVIDER": "anthropic",
+        "LEVELS_LLM_PRICE_FRONTIER_IN_PER_1K": "0.004",
+        "LEVELS_LLM_PRICE_FRONTIER_OUT_PER_1K": "0.02",
+    }
+
+    def configs(self, devbox):
+        off = {"LEVELS_ANALYST_ENABLED": "false", "LEVELS_WORKER_ENABLED": "false"}
+        out = {o: dict(off) for o in ["local", "ci", "livebox", "prod"]}
+        out["devbox"] = devbox
+        return out
+
+    def test_todays_overlays_pass(self):
+        self.assertEqual(levels_failures(self.configs(dict(self.ARMED))), [])
+
+    def test_one_side_armed_alone_is_refused(self):
+        half = dict(self.ARMED, LEVELS_WORKER_ENABLED="false")
+        failures = levels_failures(self.configs(half))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("armed together", failures[0])
+
+    def test_an_armed_worker_needs_its_caps_and_prices(self):
+        bare = {"LEVELS_ANALYST_ENABLED": "true", "LEVELS_WORKER_ENABLED": "true"}
+        failures = levels_failures(self.configs(bare))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("LEVELS_RUN_CAP_USD", failures[0])
+        self.assertIn("LEVELS_LLM_PRICE_FRONTIER_OUT_PER_1K", failures[0])
+
+    def test_only_the_paper_host_may_arm_it(self):
+        for key in ("LEVELS_ANALYST_ENABLED", "LEVELS_WORKER_ENABLED"):
+            self.assertEqual(MUST_EQUAL[key], ("false", {"devbox"}))
 
 
 class GapStatsRule(unittest.TestCase):

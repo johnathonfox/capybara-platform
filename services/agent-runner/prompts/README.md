@@ -14,3 +14,8 @@ updating the tests in `src/guardrail.rs`.
 bear, research manager, trader and risk manager (frontier). The trader's
 and risk manager's JSON is held to `contracts/schemas/trade_idea_v0.1`, and
 core-api re-runs the deterministic gate on it either way.
+
+`levels_analyst.md` is the ticket's "Ask the analyst" (DECISIONS 24,
+`src/levels/`): one frontier call per ask, on core-api's own facts (daily
+bars, ATR, the rule-based levels, gap tails). Its JSON is held strict, and
+core-api checks the stop and target again before the ticket offers them.

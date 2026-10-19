@@ -271,29 +271,85 @@ pub async fn market_levels(
     Path(instrument_id): Path<String>,
     Query(q): Query<LevelsQuery>,
 ) -> axum::response::Response {
+    match compute(&st, &levels, &instrument_id, &q.side, &q.entry).await {
+        Ok(c) => {
+            let outcome = if c.view.available {
+                "ok"
+            } else {
+                "unavailable"
+            };
+            metrics::counter!("levels_requests_total", "outcome" => outcome).increment(1);
+            Json(c.view).into_response()
+        }
+        Err(refused) => refused,
+    }
+}
+
+/// What one suggestion was computed from, beside the answer itself: the
+/// "Ask the analyst" route (`crate::analyst`) hands the same facts to the
+/// analyst that the rule-based answer came from.
+pub struct Computed {
+    pub view: LevelsView,
+    pub symbol: Option<String>,
+    pub direction: Direction,
+    pub entry: Decimal,
+    /// The completed daily bars, oldest first.
+    pub bars: Vec<DailyBar>,
+    pub atr: Option<Decimal>,
+    /// `(p1, p99, samples)` when the gate trusts the instrument's gap row.
+    pub gap: Option<(Decimal, Option<Decimal>, i32)>,
+}
+
+/// The suggestion for `instrument_id`, `side` and `entry`, or the refusal to
+/// answer (an unknown instrument, a crypto pair, a bad side or entry, a
+/// failed bars read). An answer without levels says why in its view.
+pub async fn compute(
+    st: &SubmitState,
+    levels: &LevelsState,
+    instrument_id: &str,
+    side_raw: &str,
+    entry_raw: &str,
+) -> Result<Computed, axum::response::Response> {
+    let instrument_id = instrument_id.to_string();
     let Some(inst) = st.registry.instrument(&instrument_id) else {
-        return refuse(StatusCode::NOT_FOUND, "unknown_instrument", "unknown");
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "unknown_instrument",
+            "unknown",
+        ));
     };
     if inst.asset_class != AssetClass::UsEquity {
         // Alpaca takes no bracket on crypto, and the ticket offers none.
-        return refuse(
+        return Err(refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_an_equity",
             "bad_request",
-        );
+        ));
     }
-    let (direction, side) = match q.side.as_str() {
+    let (direction, side) = match side_raw {
         "buy" => (Direction::Long, "buy"),
         "sell" => (Direction::Short, "sell"),
-        _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad_side", "bad_request"),
+        _ => {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "bad_side",
+                "bad_request",
+            ))
+        }
     };
-    let entry = match Decimal::from_str(q.entry.trim()) {
+    let entry = match Decimal::from_str(entry_raw.trim()) {
         Ok(e) if e > Decimal::ZERO && trade_idea::tick_ok(e) => e.normalize(),
-        _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad_entry", "bad_request"),
+        _ => {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "bad_entry",
+                "bad_request",
+            ))
+        }
     };
     let now_ns = common::time::now_unix_ns();
     let cfg = levels.cfg;
-    let mut view = LevelsView {
+    let view = LevelsView {
         instrument_id: instrument_id.clone(),
         side,
         entry: entry.to_string(),
@@ -317,14 +373,24 @@ pub async fn market_levels(
         gap_unknown_reason: None,
         gap_wider_than_stop: false,
     };
+    let mut out = Computed {
+        view,
+        symbol: None,
+        direction,
+        entry,
+        bars: Vec::new(),
+        atr: None,
+        gap: None,
+    };
     let (Some(symbol), Some(key)) = (
         inst.venues.get("alpaca").map(|v| v.symbol.clone()),
         PhaseKey::at(now_ns),
     ) else {
-        view.unavailable_reason = Some("no Alpaca symbol for this instrument".into());
-        metrics::counter!("levels_requests_total", "outcome" => "unavailable").increment(1);
-        return Json(view).into_response();
+        out.view.unavailable_reason = Some("no Alpaca symbol for this instrument".into());
+        return Ok(out);
     };
+    out.symbol = Some(symbol.clone());
+    let view = &mut out.view;
 
     let (bars, feed_refused) = {
         let mut entries = levels.entries.lock().await;
@@ -350,11 +416,11 @@ pub async fn market_levels(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, symbol = %symbol, "suggested levels: daily bars read failed");
-                    return refuse(
+                    return Err(refuse(
                         StatusCode::BAD_GATEWAY,
                         "bars_unavailable",
                         "upstream_error",
-                    );
+                    ));
                 }
             },
         }
@@ -379,8 +445,8 @@ pub async fn market_levels(
             done.len(),
             ATR_PERIOD + 1
         ));
-        metrics::counter!("levels_requests_total", "outcome" => "unavailable").increment(1);
-        return Json(view).into_response();
+        out.bars = done;
+        return Ok(out);
     };
     view.atr14 = Some(atr.round_dp(4).normalize().to_string());
     let s = match trade_idea::levels::suggest(direction, entry, atr, cfg.atr_mult, cfg.reward_mult)
@@ -388,8 +454,9 @@ pub async fn market_levels(
         Ok(s) => s,
         Err(e) => {
             view.unavailable_reason = Some(e.reason().into());
-            metrics::counter!("levels_requests_total", "outcome" => "unavailable").increment(1);
-            return Json(view).into_response();
+            out.bars = done;
+            out.atr = Some(atr);
+            return Ok(out);
         }
     };
     let stop_pct = s.risk / entry * Decimal::ONE_HUNDRED;
@@ -405,18 +472,20 @@ pub async fn market_levels(
     );
     view.stop_distance_pct = Some(stop_pct.round_dp(2).to_string());
 
-    let (gap, reason) = gap_for(&st, &instrument_id).await;
+    let (gap, reason) = gap_for(st, &instrument_id).await;
     view.gap_wider_than_stop = gap
         .as_ref()
         .is_some_and(|g| adverse_gap_wider_than_stop(direction, g, stop_pct));
-    view.gap = gap.map(|g| LevelsGap {
+    view.gap = gap.as_ref().map(|g| LevelsGap {
         p1_pct: g.0.to_string(),
         p99_pct: g.1.map(|d| d.to_string()),
         sample_count: g.2,
     });
     view.gap_unknown_reason = reason;
-    metrics::counter!("levels_requests_total", "outcome" => "ok").increment(1);
-    Json(view).into_response()
+    out.bars = done;
+    out.atr = Some(atr);
+    out.gap = gap;
+    Ok(out)
 }
 
 /// `(p1, p99, samples)` when the gate's own rules trust the row, else why not.

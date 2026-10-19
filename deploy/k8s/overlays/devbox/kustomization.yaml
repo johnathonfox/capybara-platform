@@ -172,6 +172,28 @@ configMapGenerator:
       - BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
       - BRIEF_LLM_TOKEN_FLOOR_CHEAP=2048
       - BRIEF_LLM_TOKEN_FLOOR_FRONTIER=8192
+      # "ASK THE ANALYST" RUNS HERE (DECISIONS 24, operator decision
+      # 2026-10-19: on a click, capped). An operator's ask on the order
+      # ticket queues in core-api; the levels worker answers it with one
+      # frontier call and core-api checks the stop and target before the
+      # ticket offers them. Spend: up to LEVELS_RUN_CAP_USD an ask, and
+      # core-api refuses a claim once the day's spend plus every claim in
+      # flight would pass LEVELS_ANALYST_DAILY_COST_CAP_USD; at most
+      # LEVELS_ANALYST_DAILY_MAX asks a New York day. The frontier floor is
+      # room for Opus 5.5's thinking before a short JSON answer: worst case
+      # about $0.09 a call at these prices. To stop: both flags false.
+      - LEVELS_ANALYST_ENABLED=true
+      - LEVELS_ANALYST_DAILY_COST_CAP_USD=2
+      - LEVELS_ANALYST_DAILY_MAX=20
+      - LEVELS_WORKER_ENABLED=true
+      - LEVELS_RUN_CAP_USD=0.25
+      - LEVELS_LLM_PROVIDER=anthropic
+      - LEVELS_LLM_LIVE_ENABLED=true
+      - LEVELS_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - LEVELS_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - LEVELS_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - LEVELS_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      - LEVELS_LLM_TOKEN_FLOOR_FRONTIER=4096
       # Read by the Anthropic provider wherever it is used: the factory below
       # runs on these two. A worker
       # can run its own models with BRIEF_ANTHROPIC_MODEL_* or

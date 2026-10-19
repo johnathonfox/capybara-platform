@@ -24,7 +24,10 @@ the LLM strategy factory is armed for authoring. Since 2026-10-09 an admin can
 ask the agents for a strategy on `/factory` (strategy briefs, DECISIONS 22;
 armed on the paper host only under per-run and daily LLM caps, see
 `docs/runbooks/strategy-briefs.md`); core-api's gate judges what they register
-and activation stays an admin's step. `PLAN.md`'s open work is its legacy
+and activation stays an admin's step. Since 2026-10-19 the order ticket starts
+as a bracket with rule-based levels filled in, and can "Ask the analyst" for
+them (DECISIONS 24: one capped model call, checked by core-api, paper host
+only); only the operator's click uses an answer. `PLAN.md`'s open work is its legacy
 decommission checklist (5 items, including credential rotation) and the
 nice-to-haves below it; the defect backlog is `docs/BACKLOG.md`. This line read
 "fresh scaffold — every crate/service is a stub that compiles; no phase 0 work

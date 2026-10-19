@@ -1699,6 +1699,125 @@ pub async fn market_levels(
     .await
 }
 
+/// What asking the analyst came to (DECISIONS 24).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AnalystAskOutcome {
+    /// Queued: read it again with [`analyst_ask`] until it is final.
+    Queued(Box<contracts::levels_ask::AnalystAskView>),
+    /// core-api said no (`analyst_off`, `too_many_open`, `daily_max`,
+    /// `no_levels`, ...). `message` is its own words, shown as text.
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The request may or may not have arrived.
+    Unreachable,
+}
+
+/// Whether `id` is shaped like an ask's id (`la_` and 32 lowercase hex).
+pub fn is_analyst_ask_id(id: &str) -> bool {
+    id.len() == 35
+        && id.starts_with("la_")
+        && id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// "Ask the analyst" for a bracket's levels (DECISIONS 24): queue an ask for
+/// the ticket's instrument, side and entry. It places and changes no order;
+/// the operator's own click uses an answer, and their own submit sends it.
+#[server]
+pub async fn ask_analyst(
+    instrument_id: String,
+    side: String,
+    entry: String,
+    from_quote: bool,
+    csrf_token: Option<String>,
+) -> Result<AnalystAskOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("ask_analyst")?;
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+    let side = match side.as_str() {
+        "buy" | "sell" => side,
+        _ => return Err(ServerFnError::new("invalid side")),
+    };
+    let entry = match rust_decimal::Decimal::from_str_exact(entry.trim()) {
+        Ok(e) if e > rust_decimal::Decimal::ZERO => e.normalize(),
+        _ => return Err(ServerFnError::new("invalid entry price")),
+    };
+    let body = serde_json::to_value(contracts::levels_ask::NewAnalystAsk {
+        side,
+        entry,
+        from_quote,
+    })
+    .map_err(|_| ServerFnError::new("bad ask"))?;
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        &format!("/market/levels/{instrument_id}/analyst"),
+        &body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/market/levels/{instrument_id}/analyst",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(AnalystAskOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if ok {
+        return match v
+            .get("ask")
+            .cloned()
+            .and_then(|a| serde_json::from_value(a).ok())
+        {
+            Some(view) => Ok(AnalystAskOutcome::Queued(Box::new(view))),
+            None => Ok(AnalystAskOutcome::Unreachable),
+        };
+    }
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    Ok(AnalystAskOutcome::Refused {
+        status,
+        code: text("error").unwrap_or_default(),
+        message: text("message")
+            .or_else(|| text("error"))
+            .unwrap_or_else(|| "core-api refused the request".to_string()),
+    })
+}
+
+/// One ask, as core-api has it now: queued, being answered, or answered
+/// with core-api's check of the proposal.
+#[server]
+pub async fn analyst_ask(
+    id: String,
+) -> Result<contracts::levels_ask::AnalystAskView, ServerFnError> {
+    let id = id.trim().to_string();
+    if !is_analyst_ask_id(&id) {
+        return Err(ServerFnError::new("no such ask"));
+    }
+    forward_get_json(
+        &format!("/levels-asks/{id}"),
+        "/levels-asks/{id}",
+        "analyst ask",
+        Some("no such ask"),
+    )
+    .await
+}
+
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close
 /// would act on, so it must never be silently defaulted on error — an empty
 /// list and "we could not ask" are different facts and the caller has to be

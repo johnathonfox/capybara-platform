@@ -133,11 +133,18 @@ pub fn router(state: SubmitState) -> Router {
         // bars, one paced read per symbol per session phase. Humans only.
         // LEVELS_* are read here, at boot; a bad value stops core-api
         // starting rather than suggesting levels from a typo.
+        // "Ask the analyst" (DECISIONS 24) shares those bars: it queues the
+        // same computation's facts for agent-runner's levels worker. It
+        // refuses with `analyst_off` unless LEVELS_ANALYST_ENABLED.
         .merge(
             Router::new()
                 .route(
                     "/market/levels/{instrument_id}",
                     get(crate::submit::levels::market_levels),
+                )
+                .route(
+                    "/market/levels/{instrument_id}/analyst",
+                    axum::routing::post(crate::analyst::http::create),
                 )
                 .layer(axum::Extension(std::sync::Arc::new(
                     crate::submit::levels::LevelsState::new(
@@ -145,6 +152,10 @@ pub fn router(state: SubmitState) -> Router {
                             .unwrap_or_else(|e| panic!("{e}")),
                     ),
                 )))
+                .layer(axum::Extension(crate::analyst::AnalystState {
+                    pool: state.pool.clone(),
+                    cfg: std::sync::Arc::new(crate::analyst::AnalystConfig::from_env()),
+                }))
                 .layer(axum::middleware::from_fn(
                     crate::ideas::guard::require_human,
                 )),

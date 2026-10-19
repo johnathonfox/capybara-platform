@@ -176,16 +176,29 @@ pub struct AutoLevels {
     pub side: String,
     pub take_profit: String,
     pub stop_loss: String,
+    /// Whether the ticket may refill them as the entry moves: the rule-based
+    /// levels, yes; the analyst's, which the operator chose, no.
+    pub refill: bool,
 }
 
 impl AutoLevels {
-    /// What `d` carries, as the ticket's own.
+    /// What `d` carries, as the ticket's own to refill.
     pub fn of(d: &OrderDraft) -> AutoLevels {
         AutoLevels {
             instrument_id: d.instrument_id.clone(),
             side: d.side.clone(),
             take_profit: d.take_profit_price.trim().to_string(),
             stop_loss: d.stop_loss_price.trim().to_string(),
+            refill: true,
+        }
+    }
+
+    /// What `d` carries, kept as chosen: never refilled, but still taken
+    /// off when the instrument or side changes ([`left_behind`]).
+    pub fn kept(d: &OrderDraft) -> AutoLevels {
+        AutoLevels {
+            refill: false,
+            ..AutoLevels::of(d)
         }
     }
 }
@@ -197,7 +210,7 @@ impl AutoLevels {
 pub fn auto_owned(d: &OrderDraft, last_auto: Option<&AutoLevels>) -> bool {
     let (tp, sl) = (d.take_profit_price.trim(), d.stop_loss_price.trim());
     (tp.is_empty() && sl.is_empty())
-        || last_auto.is_some_and(|a| a.take_profit == tp && a.stop_loss == sl)
+        || last_auto.is_some_and(|a| a.refill && a.take_profit == tp && a.stop_loss == sl)
 }
 
 /// The draft with the levels the ticket filled in taken off again, once the
@@ -652,6 +665,8 @@ mod tests {
         assert!(!auto_owned(&d, None));
         d.stop_loss_price = "335".into();
         assert!(!auto_owned(&d, Some(&filled)));
+        // Levels kept as chosen (the analyst's) are not refilled.
+        assert!(!auto_owned(&d, Some(&AutoLevels::kept(&d))));
         // One of the two typed and the other empty is the operator's too.
         let mut half = bracket_limit("AAPL.US", "buy", "338.20");
         half.take_profit_price = "350".into();
@@ -701,6 +716,11 @@ mod tests {
             assert_eq!(out.instrument_id, moved.instrument_id);
             assert_eq!(out.side, moved.side);
         }
+        // Kept levels still come off with their instrument.
+        let kept = AutoLevels::kept(&d);
+        let mut spy = d.clone();
+        spy.instrument_id = "SPY.US".into();
+        assert!(left_behind(&spy, Some(&kept)).is_some());
         // Typed over since: the operator's, kept.
         let mut typed = d.clone();
         typed.instrument_id = "SPY.US".into();

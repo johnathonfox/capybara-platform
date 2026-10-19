@@ -20,6 +20,9 @@
 //! - `brief_ops`: hand-written strategy briefs (DECISIONS 22): the operator's
 //!   request to author a strategy, the brief worker's report, core-api's
 //!   verdict views. Same additive-only rule.
+//! - `levels_ask`: hand-written "Ask the analyst" for a bracket's levels
+//!   (DECISIONS 24): the ask, the analyst's facts and proposal, core-api's
+//!   check. Same additive-only rule.
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -39,6 +42,7 @@ pub mod feeds;
 pub mod followed;
 pub mod idea;
 pub mod idea_ops;
+pub mod levels_ask;
 pub mod registry;
 pub mod spec;
 pub mod ws;

@@ -563,6 +563,15 @@ pub fn OrderTicket(
     // refills them as the entry moves and never what the operator typed
     // (`levels::auto_owned`).
     let mut levels_auto = use_signal(|| None::<crate::order::levels::AutoLevels>);
+    // "Ask the analyst" (DECISIONS 24): the ask, tagged with what it was
+    // asked for, and where it stands.
+    let mut analyst = use_signal(|| {
+        None::<(
+            crate::order::levels::LevelsAsk,
+            crate::order::analyst::AnalystUi,
+        )>
+    });
+    let analyst_csrf = crate::csrf::use_csrf_token();
     // Whether the operator has picked a protection on this order. Until they
     // do, it follows `default_protection`; after, it is theirs and only
     // `validate_draft` speaks to it (operator decision 2026-08-16: a control
@@ -578,6 +587,7 @@ pub fn OrderTicket(
                 // default.
                 protection_touched.set(protection_of(&d) != Protection::None);
                 levels_auto.set(None);
+                analyst.set(None);
                 draft.set(d);
             }
         }
@@ -681,6 +691,7 @@ pub fn OrderTicket(
             instrument_text.set(None);
             protection_touched.set(false);
             levels_auto.set(None);
+            analyst.set(None);
             draft.set(fresh_draft(&first_for_dismiss, &choices_for_dismiss));
         }
         on_dismiss.call(());
@@ -797,6 +808,24 @@ pub fn OrderTicket(
     };
     let choices_for_ask = choices.clone();
     let choices_for_use = choices.clone();
+    let choices_for_analyst = choices.clone();
+    let choices_for_analyst_use = choices.clone();
+    // The analyst's answer fits while the ticket is still what it was asked
+    // for; usable once core-api's check passed it and nothing strands the
+    // stop-loss limit.
+    let (analyst_stale, analyst_usable) = match analyst() {
+        Some((asked, ui)) => {
+            let fits = crate::order::levels::still_applies(&draft(), &choices, &asked);
+            let usable = match &ui {
+                crate::order::analyst::AnalystUi::Final(v) => {
+                    crate::order::analyst::apply(&draft(), &choices, &asked, v).is_some()
+                }
+                _ => false,
+            };
+            (!fits, usable)
+        }
+        None => (false, false),
+    };
     let side_now = draft().side.clone();
     let is_sell = side_now == "sell";
     let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
@@ -1054,6 +1083,43 @@ pub fn OrderTicket(
                             };
                             if let Some(next) = crate::order::levels::apply(&current, &choices_for_use, &asked, &v) {
                                 levels_auto.set(Some(crate::order::levels::AutoLevels::of(&next)));
+                                draft.set(next);
+                            }
+                        },
+                    }
+                    AnalystPanel {
+                        can_ask: levels_ask.is_ok(),
+                        state: analyst(),
+                        stale: analyst_stale,
+                        frozen,
+                        usable: analyst_usable,
+                        on_ask: {
+                            // Asked as the ticket is now: a market order from
+                            // the quote now.
+                            let quote_for_analyst = quote_ok.clone();
+                            let choices = choices_for_analyst.clone();
+                            let token = analyst_csrf.clone();
+                            move |_| {
+                                let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices, quote_for_analyst.as_ref()) else {
+                                    return;
+                                };
+                                if analyst.peek().as_ref().is_some_and(|(_, ui)| ui.in_flight()) {
+                                    return;
+                                }
+                                analyst.set(Some((asked.clone(), crate::order::analyst::AnalystUi::Asking)));
+                                let token = token.clone();
+                                spawn(async move {
+                                    ask_and_follow(analyst, asked, token).await;
+                                });
+                            }
+                        },
+                        on_use: move |_| {
+                            let current = draft.peek().clone();
+                            let Some((asked, crate::order::analyst::AnalystUi::Final(v))) = analyst.peek().clone() else {
+                                return;
+                            };
+                            if let Some(next) = crate::order::analyst::apply(&current, &choices_for_analyst_use, &asked, &v) {
+                                levels_auto.set(Some(crate::order::levels::AutoLevels::kept(&next)));
                                 draft.set(next);
                             }
                         },
@@ -1532,6 +1598,133 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
                 class: "mt-3 rounded-md border border-current px-3 py-1 text-xs font-semibold disabled:opacity-50",
                 onclick: move |_| on_dismiss.call(()),
                 "Start a new order"
+            }
+        }
+    }
+}
+
+/// Send an ask and follow it until it is final, or until a newer ask takes
+/// its place on the ticket. Reads every `POLL_MS`, at most `POLL_READS`
+/// times: past core-api's queue expiry, so the last read is final.
+async fn ask_and_follow(
+    mut analyst: Signal<
+        Option<(
+            crate::order::levels::LevelsAsk,
+            crate::order::analyst::AnalystUi,
+        )>,
+    >,
+    asked: crate::order::levels::LevelsAsk,
+    token: Option<String>,
+) {
+    use crate::order::analyst::AnalystUi;
+    let sent = crate::api::ask_analyst(
+        asked.instrument_id.clone(),
+        asked.side.clone(),
+        asked.entry.to_string(),
+        asked.from_quote,
+        token,
+    )
+    .await;
+    let view = match sent {
+        Ok(crate::api::AnalystAskOutcome::Queued(v)) => v,
+        Ok(crate::api::AnalystAskOutcome::Refused { message, .. }) => {
+            analyst.set(Some((asked, AnalystUi::Refused(message))));
+            return;
+        }
+        Ok(crate::api::AnalystAskOutcome::Unreachable) | Err(_) => {
+            analyst.set(Some((asked, AnalystUi::Unreachable)));
+            return;
+        }
+    };
+    let id = view.id.clone();
+    analyst.set(Some((asked.clone(), AnalystUi::from_view(*view))));
+    #[cfg(feature = "web")]
+    for _ in 0..crate::order::analyst::POLL_READS {
+        gloo_timers::future::TimeoutFuture::new(crate::order::analyst::POLL_MS).await;
+        // A newer ask, or a final answer, ends this one's reads.
+        let still_ours = analyst.peek().as_ref().is_some_and(|(a, ui)| {
+            *a == asked && matches!(ui, AnalystUi::Waiting(v) if v.id == id)
+        });
+        if !still_ours {
+            return;
+        }
+        if let Ok(v) = crate::api::analyst_ask(id.clone()).await {
+            let done = !AnalystUi::from_view(v.clone()).in_flight();
+            analyst.set(Some((asked.clone(), AnalystUi::from_view(v))));
+            if done {
+                return;
+            }
+        }
+    }
+    #[cfg(not(feature = "web"))]
+    let _ = id;
+}
+
+/// "Ask the analyst" under the suggested levels (DECISIONS 24): one model
+/// call on a click, checked by core-api before anything here offers to use
+/// it. The rationale is the analyst's own words, shown as text.
+#[component]
+fn AnalystPanel(
+    can_ask: bool,
+    state: Option<(
+        crate::order::levels::LevelsAsk,
+        crate::order::analyst::AnalystUi,
+    )>,
+    stale: bool,
+    frozen: bool,
+    usable: bool,
+    on_ask: EventHandler<()>,
+    on_use: EventHandler<()>,
+) -> Element {
+    let in_flight = state.as_ref().is_some_and(|(_, ui)| ui.in_flight());
+    let lines = state
+        .as_ref()
+        .map(|(_, ui)| crate::order::analyst::lines(ui));
+    let answered = matches!(
+        state.as_ref(),
+        Some((_, crate::order::analyst::AnalystUi::Final(v))) if v.proposal.is_some()
+    );
+    rsx! {
+        div { class: "mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700",
+            "aria-label": "The analyst's levels",
+            div { class: "flex flex-wrap items-center gap-2",
+                button {
+                    r#type: "button",
+                    class: "rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                    disabled: frozen || in_flight || !can_ask,
+                    onclick: move |_| on_ask.call(()),
+                    if in_flight { "Asking…" } else { "Ask the analyst" }
+                }
+                span { class: "text-slate-500", "One model call (a few cents), checked before it is offered. Nothing is sent until you submit." }
+            }
+            if let Some(l) = lines {
+                p { class: "mt-1 font-mono text-slate-900", "{l.headline}" }
+                if let Some(why) = l.rationale {
+                    p { class: "mt-1 text-slate-700", "{why}" }
+                }
+                for (i, n) in l.notes.iter().enumerate() {
+                    p { key: "n{i}", class: "mt-1 text-slate-500", "{n}" }
+                }
+                if !l.problems.is_empty() {
+                    p { class: "mt-1 text-red-700", role: "alert", "Not usable:" }
+                    for (i, pr) in l.problems.iter().enumerate() {
+                        p { key: "p{i}", class: "text-red-700", "· {pr}" }
+                    }
+                }
+                if stale {
+                    p { class: "mt-1 text-amber-800",
+                        "The entry, side or instrument changed since: ask again."
+                    }
+                }
+                if answered {
+                    button {
+                        r#type: "button",
+                        class: "mt-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                        disabled: frozen || stale || !usable,
+                        onclick: move |_| on_use.call(()),
+                        "Use the analyst's levels"
+                    }
+                }
             }
         }
     }
@@ -2652,5 +2845,128 @@ mod tests {
             protection_of(&fresh_draft("BTC-USD.X", &c)),
             Protection::None
         );
+    }
+
+    // -- "Ask the analyst" (DECISIONS 24) ------------------------------------
+
+    #[derive(Props, Clone, PartialEq)]
+    struct AnalystHarnessProps {
+        can_ask: bool,
+        state: Option<(
+            crate::order::levels::LevelsAsk,
+            crate::order::analyst::AnalystUi,
+        )>,
+        stale: bool,
+        usable: bool,
+    }
+
+    #[allow(non_snake_case)]
+    fn AnalystHarness(p: AnalystHarnessProps) -> Element {
+        rsx! {
+            AnalystPanel {
+                can_ask: p.can_ask,
+                state: p.state.clone(),
+                stale: p.stale,
+                frozen: false,
+                usable: p.usable,
+                on_ask: move |_| {},
+                on_use: move |_| {},
+            }
+        }
+    }
+
+    /// The panel offers an answer only when it can be used, and says why not.
+    #[test]
+    fn the_analyst_panel_offers_only_a_usable_current_answer() {
+        use crate::order::analyst::AnalystUi;
+        use crate::testing::render;
+        use contracts::levels_ask::{AnalystAskView, AnalystCheck, AnalystProposal};
+        let asked = crate::order::levels::LevelsAsk {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: Decimal::from(100),
+            from_quote: false,
+        };
+        let view = |ok: bool| AnalystAskView {
+            id: "la_x".into(),
+            status: "done".into(),
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: Decimal::from(100),
+            from_quote: false,
+            created_at_ns: 0,
+            proposal: Some(AnalystProposal {
+                stop: Decimal::from(97),
+                target: Decimal::from(106),
+                stated_risk_reward: None,
+                rationale: "<b>under the 3-day low</b>".into(),
+            }),
+            model: None,
+            check: Some(AnalystCheck {
+                ok,
+                reasons: if ok {
+                    vec![]
+                } else {
+                    vec!["reward/risk 1.2 is below 1.5".into()]
+                },
+                risk_reward: Some(Decimal::from(2)),
+                ..AnalystCheck::default()
+            }),
+            error: None,
+            cost_usd: None,
+        };
+        let panel = |state, stale, usable| {
+            render(
+                AnalystHarness,
+                AnalystHarnessProps {
+                    can_ask: true,
+                    state,
+                    stale,
+                    usable,
+                },
+            )
+        };
+        // Nothing asked yet: only the button.
+        let idle = panel(None, false, false);
+        assert!(idle.contains("Ask the analyst"), "{idle}");
+        assert!(!idle.contains("disabled=true"), "{idle}");
+        // A usable answer: the levels, the rationale as text, and Use.
+        let ok = panel(
+            Some((asked.clone(), AnalystUi::Final(view(true)))),
+            false,
+            true,
+        );
+        assert!(
+            ok.contains("Analyst: Stop 97 · Target 106 · R:R 2 (rechecked)"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("&#60;b&#62;under the 3-day low&#60;/b&#62;"),
+            "escaped text: {ok}"
+        );
+        assert!(ok.contains("Use the analyst&#39;s levels"), "{ok}");
+        assert!(!ok.contains("disabled=true"), "{ok}");
+        // core-api refused it: why, and Use disabled.
+        let bad = panel(
+            Some((asked.clone(), AnalystUi::Final(view(false)))),
+            false,
+            false,
+        );
+        assert!(
+            bad.contains("Not usable:") && bad.contains("below 1.5"),
+            "{bad}"
+        );
+        assert_eq!(bad.matches("disabled=true").count(), 1, "{bad}");
+        // The ticket moved since: say so, and Use disabled.
+        let stale = panel(
+            Some((asked.clone(), AnalystUi::Final(view(true)))),
+            true,
+            false,
+        );
+        assert!(stale.contains("changed since: ask again"), "{stale}");
+        // In flight: the button waits.
+        let waiting = panel(Some((asked, AnalystUi::Asking)), false, false);
+        assert!(waiting.contains("Asking…"), "{waiting}");
+        assert_eq!(waiting.matches("disabled=true").count(), 1, "{waiting}");
     }
 }
