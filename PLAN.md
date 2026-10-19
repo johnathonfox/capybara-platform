@@ -1862,7 +1862,7 @@ source adds to.
       - Units cover the 09:30 and 16:00 edges, a holiday, early closes and
         DST. Goldens read the captured calendar and the after-close snapshot
         (AAPL −0.2446% hand-checked). Nine mutations each fail them.
-- [ ] #227 paper host: one regular pass and one after-hours pass publish
+- [x] #227 paper host: one regular pass and one after-hours pass publish
       their boards, and one after-hours row's `chg_vs_close_pct` is
       hand-checked against the vendor's own after-hours print.
       - 2026-10-19: pre-market (200 passes) and regular (13:46Z, 300 ranked)
@@ -1871,10 +1871,28 @@ source adds to.
       - 2026-10-19 16:21Z: F-41 fixed by #274 and verified on the host. The
         regular board ranks today's splits on today's share basis, tagged
         (`docs/verification/2026-10-19-f41-split-board.md`).
+      - 2026-10-19 20:49Z: the after-hours board published (300 ranked).
+        SXTC, NWGL and NCPL's changes recompute to four places from `last`
+        and the official closing cross Alpaca stamps 20:00:00Z
+        (`docs/verification/2026-10-19-scanner-windows.md`). Its volume
+        column was missing until 16:30 ET: BACKLOG F-42, below.
+- [x] F-42 code: the after-hours board's volume no longer fails before
+      16:30 ET. `volume_spans` leaves out a span that has not started;
+      Alpaca refused the half-hour span from 16:30 with a 400 "end should not
+      be before start" (probe `ah-vol`, 2026-10-19), and that one refusal
+      failed the whole volume read. A unit covers 16:00, 16:01, 16:29 and
+      16:30, and fails without the filter.
+- [ ] F-42 paper host: after the deploy, the after-hours passes between
+      20:01Z and 20:29Z publish with volumes and no "window volumes
+      unavailable" warning.
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
       - Measured 2026-10-19 09:21 ET: every ticker's newest `min` bar was
         16.3 minutes old (Alpaca's SIP trades seconds old), so on this plan
         the snapshot is 15-minute delayed and cannot feed a live board.
+      - Measured again after hours, 2026-10-19 16:49 ET: the newest `min`
+        bar of any of 13,285 tickers was 16.4 minutes old, and no ticker
+        carries `lastTrade` or `lastQuote`. The same delay in every window
+        (`docs/verification/2026-10-19-scanner-windows.md`).
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
       - Each row of a board gets Buy and Sell links to
