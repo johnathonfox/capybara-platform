@@ -1938,6 +1938,13 @@ source adds to.
         bar of any of 13,285 tickers was 16.4 minutes old, and no ticker
         carries `lastTrade` or `lastQuote`. The same delay in every window
         (`docs/verification/2026-10-19-scanner-windows.md`).
+      - Real time needs Massive's Stocks Advanced plan ($199/month on
+        massive.com/pricing, 2026-10-19). The key reads as Starter ($29/month:
+        15-minute delayed, snapshots, no trades or quotes, hence no
+        `lastTrade`). Developer ($79/month) adds trades but is still delayed.
+        Not yet known on Advanced: whether `day` carries the pre-market and
+        after-hours volume, which is #228's point (on Starter it was all
+        zeros at 09:21 ET). The issue stays open on the operator's call.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
       - Each row of a board gets Buy and Sell links to
@@ -1987,12 +1994,14 @@ and chose "bots trade any stock". Design approved 2026-10-17 as recommended:
 One small PR per ticket, in order. After S4 the operator can author and
 backtest on any stock; S5 and S6 make it tradable.
 
-- [ ] #255 S0: the factory picks the bar session from the spec, as the gate
-      does; warm-up on no stored history says so at WARN.
-- [ ] #256 S1: the `followed_equities` set (asset check, cap 20, unfollow
-      only when nothing holds it) and `GET /universe/search`.
-- [ ] #257 S2: backfill, gap-stats and a loader cover the followed set.
-      Paper host: following an equity loads its history.
+- [x] #255 S0: the factory picks the bar session from the spec, as the gate
+      does; warm-up on no stored history says so at WARN. Merged 2026-10-18
+      (`f972eb3`); on the paper host.
+- [x] #256 S1: the `followed_equities` set (asset check, cap 20, unfollow
+      only when nothing holds it) and `GET /universe/search`. Merged
+      2026-10-18 (`b0c8cba`); on the paper host.
+- [x] #257 S2 code: backfill, gap-stats and a loader cover the followed set.
+      Merged 2026-10-18 (`4b82f31`); on the paper host.
       - Code (PR stacked on #263): `backfill --equities` and `gap-stats`
         cover the registry's equities then the followed set, read from the
         trading DB with the credentials the jobs already hold. A named
@@ -2002,11 +2011,11 @@ backtest on any stock; S5 and S6 make it tradable.
         history, loads 3 years of SIP minutes and the gap statistic, and
         marks each `loaded`, or `none` again with the failure counted.
         Every `history_state` write is in `crates/followed-store`.
-      - The paper-host check waits for a deploy (GitHub-hosted CI is not
-        starting jobs, see #262).
-- [ ] #258 S3: briefs on followed equities (wait for history, never fail at
-      $0), the gate's one-year history rule, activation held for
-      non-registry instruments.
+- [ ] #257 S2 paper host: following an equity loads its history.
+- [x] #258 S3 code: briefs on followed equities (wait for history, never fail
+      at $0), the gate's one-year history rule, activation held for
+      non-registry instruments. Merged 2026-10-18 (`48168af`); on the paper
+      host.
       - Code (PR stacked on #264): a brief takes `nvda` or `NVDA.US` and
         follows the stock in the transaction that queues it, under the
         followed set's lock (listing Tradable, unknown fails closed, the cap).
@@ -2017,7 +2026,7 @@ backtest on any stock; S5 and S6 make it tradable.
         never hold a year), and every verdict records `history_span`.
       - Activation of a version on a stock outside the registry is refused
         until `BOT_FOLLOWED_EQUITIES` (#261) is armed.
-      - The paper-host check is S4's end-to-end brief.
+- [ ] #258 S3 paper host: S4's end-to-end brief, below.
 - [ ] #259 S4: the searchable picker. Paper host: a brief on a non-registry
       stock end to end.
       - Code (PR stacked on #265): the brief form's dropdown is a search box
