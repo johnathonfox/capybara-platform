@@ -175,35 +175,31 @@ impl Runner {
             let refused = match m.snapshot().await {
                 // Aged against the clock as the body arrives, not the pass's
                 // start: the universe may have been refreshed in between.
-                Ok(snaps) => {
-                    match check_real_time(&snaps, common::time::now_unix_ns(), m.max_age) {
-                        Ok(()) => {
-                            let wanted: HashSet<&str> =
-                                symbols.iter().map(String::as_str).collect();
-                            let from_massive = massive::facts(snaps, &wanted, today);
-                            let named: HashSet<&str> =
-                                from_massive.iter().map(|f| f.symbol.as_str()).collect();
-                            let rest: Vec<String> = symbols
-                                .iter()
-                                .filter(|s| !named.contains(s.as_str()))
-                                .cloned()
-                                .collect();
-                            let (alpaca, failed_batches) =
-                                alpaca_facts(&mut self.data, &rest, self.cfg.batch_size, today)
-                                    .await;
-                            return PassFacts {
-                                massive: from_massive,
-                                alpaca,
-                                failed_batches,
-                                source: FactsSource::Massive,
-                            };
-                        }
-                        Err(r) => {
-                            tracing::warn!(reason = %r, "Massive snapshot not real time; this pass reads Alpaca");
-                            r.reason()
-                        }
+                Ok(snaps) => match check_real_time(&snaps, Utc::now(), m.max_age) {
+                    Ok(()) => {
+                        let wanted: HashSet<&str> = symbols.iter().map(String::as_str).collect();
+                        let from_massive = massive::facts(snaps, &wanted, today);
+                        let named: HashSet<&str> =
+                            from_massive.iter().map(|f| f.symbol.as_str()).collect();
+                        let rest: Vec<String> = symbols
+                            .iter()
+                            .filter(|s| !named.contains(s.as_str()))
+                            .cloned()
+                            .collect();
+                        let (alpaca, failed_batches) =
+                            alpaca_facts(&mut self.data, &rest, self.cfg.batch_size, today).await;
+                        return PassFacts {
+                            massive: from_massive,
+                            alpaca,
+                            failed_batches,
+                            source: FactsSource::Massive,
+                        };
                     }
-                }
+                    Err(r) => {
+                        tracing::warn!(reason = %r, "Massive snapshot not real time; this pass reads Alpaca");
+                        r.reason()
+                    }
+                },
                 Err(e) => {
                     tracing::warn!(error = %e, "Massive snapshot failed; this pass reads Alpaca");
                     "error"
@@ -404,7 +400,7 @@ async fn main() -> anyhow::Result<()> {
             let massive = match (MassiveSnapshotConfig::from_env(), MassiveKey::from_env()) {
                 (Some(mcfg), Some(key)) => {
                     tracing::info!(
-                        base = %mcfg.base,
+                        base = ?mcfg.base,
                         max_age = ?mcfg.max_age,
                         "Massive snapshot armed (#228): each pass reads it when real time, \
                          Alpaca otherwise"

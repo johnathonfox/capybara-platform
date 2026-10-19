@@ -20,7 +20,8 @@
 //! tests under `tests/` exercise against captured real responses.
 //!
 //! Dependency boundary (enforced by `tests/boundary.rs`): only this crate may
-//! depend on `massive-rs`, `finnhub-client-rs` or `fred-client-rs`.
+//! depend on `massive-rs`, `finnhub-client-rs` or `fred-client-rs`, and only
+//! the batch jobs idea-scout, universe-facts and the scanner on this crate.
 
 pub mod alpaca;
 pub mod finnhub;
@@ -148,6 +149,12 @@ pub trait SnapshotSource {
         &self,
         symbols: &[String],
     ) -> impl Future<Output = SourceResult<Vec<Snapshot>>> + Send;
+}
+
+/// Every listed US stock's latest state in one call (#228, the scanner's
+/// whole-universe source).
+pub trait AllTickersSnapshotSource {
+    fn all_tickers(&self) -> impl Future<Output = SourceResult<Vec<MarketSnapshot>>> + Send;
 }
 
 /// The newest `limit` completed daily bars for one symbol, oldest first.

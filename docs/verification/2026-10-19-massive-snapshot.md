@@ -16,7 +16,7 @@ snapshots but no trades or quotes. Pricing as listed on massive.com/pricing on
 
 **Reads:** paper-run `massive-snapshot` (runs 39259289846 and 39322489780),
 `massive-close` (run 39336979388) and `massive-split` (run 39337306717). The
-three five-symbol bodies are fixtures in `services/scanner/tests/fixtures/massive`,
+three five-symbol bodies are fixtures in `crates/context-sources/tests/fixtures/massive`,
 each matched against the sha256 the host printed.
 
 ## Freshness: 15 minutes delayed in every window

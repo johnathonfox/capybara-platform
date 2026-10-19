@@ -127,7 +127,8 @@ impl ScannerConfig {
 /// [`MassiveSnapshotConfig::max_age`] and falls back to Alpaca when it fails.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MassiveSnapshotConfig {
-    pub base: String,
+    /// `None` for the vendor's own host.
+    pub base: Option<String>,
     /// How old the newest trade in the whole snapshot may be before the pass
     /// refuses it. Two minutes: on a real-time feed some symbol in the US
     /// market prints every few seconds through all three windows, while a
@@ -141,9 +142,7 @@ impl MassiveSnapshotConfig {
             return None;
         }
         Some(Self {
-            base: base
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| "https://api.massive.com".to_string()),
+            base: base.filter(|b| !b.is_empty()),
             max_age: Duration::from_secs(max_age_secs.filter(|s| *s > 0).unwrap_or(120)),
         })
     }
@@ -151,7 +150,8 @@ impl MassiveSnapshotConfig {
     pub fn from_env() -> Option<Self> {
         Self::resolve(
             common::config::env_parse("SCANNER_MASSIVE_SNAPSHOT", false),
-            std::env::var("MASSIVE_REST_URL").ok(),
+            // The name universe-facts reads, the other Massive caller.
+            std::env::var("MASSIVE_BASE_URL").ok(),
             env_num("SCANNER_MASSIVE_MAX_AGE_SECS"),
         )
     }
@@ -340,10 +340,10 @@ mod tests {
             "a URL or an age must not arm it"
         );
         let on = MassiveSnapshotConfig::resolve(true, None, None).unwrap();
-        assert_eq!(on.base, "https://api.massive.com");
+        assert_eq!(on.base, None);
         assert_eq!(on.max_age, Duration::from_secs(120));
         let zero = MassiveSnapshotConfig::resolve(true, Some(String::new()), Some(0)).unwrap();
-        assert_eq!(zero.base, "https://api.massive.com");
+        assert_eq!(zero.base, None);
         assert_eq!(zero.max_age, Duration::from_secs(120));
     }
 

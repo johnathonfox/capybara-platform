@@ -89,6 +89,37 @@ What the run found, for whoever reads these next:
     rights (`XFLH.RT`), which the two vendors spell differently.
   - `NE.WSA` is among them.
 
+### The whole-market snapshot (#228)
+
+Captured on the paper host on 2026-10-19 by paper-run `massive-snapshot`
+([run 39259289846](https://github.com/johnathonfox/capybara-platform/actions/runs/39259289846)),
+`massive-close`
+([run 39336979388](https://github.com/johnathonfox/capybara-platform/actions/runs/39336979388))
+and `massive-split`
+([run 39337306717](https://github.com/johnathonfox/capybara-platform/actions/runs/39337306717)).
+Each run printed the body on one line with the sha256 of the response bytes,
+and each file below matched it before it was committed. Same auth, same host.
+`SnapshotApi::get_snapshot_all` in `massive-rs` 0.3 calls this path with
+`market_type=stocks`; the `tickers` parameter only narrows it to five names.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|---|
+| `massive/snapshot_premarket_2026-10-19.json` | 13:21:16Z | `GET /v2/snapshot/locale/us/markets/stocks/tickers?tickers=AAPL,SOXL,SPY,NVDA,TSLA` | 200 | 2166 | `c55f587f…2bbc40` |
+| `massive/snapshot_after_close_2026-10-19.json` | 22:44:01Z | the same, `tickers=AAPL,TSLA,SOXL,NVDA,SPY` | 200 | 2462 | `0764af86…23eddf9` |
+| `massive/snapshot_split_exdate_2026-10-19.json` | 22:46:54Z | the same, `tickers=AMTD,CAPS,OBAI,FRGT,GP` | 200 | 2216 | `2d77ba2a…ef8a7e76` |
+
+What they show (`docs/verification/2026-10-19-massive-snapshot.md`):
+- **The plan is Starter.** It is 15 minutes delayed, and no body holds
+  `lastTrade` or `lastQuote`.
+- **Before the open (09:21 ET),** `day` is all zeros and `prevDay` is
+  Friday's session.
+- **After the close,** `day.c` is the close Alpaca's `dailyBar.c` carried in
+  the same probe (AAPL 342.94, TSLA 368.06, SOXL 98.65, NVDA 217.09, SPY
+  766.48), and `prevDay.c` its `prevDailyBar.c`.
+- **On a split's ex-date,** `prevDay` is already on today's share basis:
+  AMTD 29.874, where Alpaca's unadjusted close was 0.4979 (1:60).
+- **Volumes arrive as exponent-form fractions** (`5.9946368513045e+07`).
+
 ## Finnhub
 
 Auth: `X-Finnhub-Token` header, host `https://finnhub.io/api/v1`. Paths
