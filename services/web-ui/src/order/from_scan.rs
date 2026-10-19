@@ -3,9 +3,10 @@
 //! draft with [`draft`].
 //!
 //! The row only FILLS the form (CLAUDE.md principle 1; DECISIONS 21 set the
-//! pattern for trade ideas). The operator chooses the size and the
-//! protection, reviews the order in the ordinary ticket and submits it
-//! themselves; core-api runs every risk gate on it as on any other order.
+//! pattern for trade ideas). The operator chooses the size, checks the
+//! protection the ticket defaults to, reviews the order in the ordinary
+//! ticket and submits it themselves; core-api runs every risk gate on it as
+//! on any other order.
 //!
 //! The scanner's symbols are vendor tickers, not instrument ids. A row names
 //! a US equity the ticket can trade only as its synthetic `SYM.US` id
@@ -68,8 +69,10 @@ pub fn instrument(choices: &[InstrumentChoice], symbol: &str) -> Result<Instrume
 
 /// The draft a link fills: a day limit order at the row's last price, on the
 /// tick ([`on_tick`]), for the resolved instrument, everything else as a new
-/// ticket has it. Size is left empty for the operator, and protection and
-/// extended hours are off as on every new ticket.
+/// ticket has it. Size is left empty for the operator and extended hours is
+/// off, as on every new ticket. It names no protection, so the ticket gives
+/// it its default (`components::order_ticket::default_protection`: a bracket
+/// where the order can carry one, with levels filled in).
 pub fn draft(choices: &[InstrumentChoice], p: &ScanPrefill) -> Result<OrderDraft, Refused> {
     let choice = instrument(choices, &p.symbol)?;
     let buy = match p.side.as_str() {
