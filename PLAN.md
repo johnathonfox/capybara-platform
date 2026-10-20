@@ -1877,8 +1877,11 @@ read corporate actions. The operator chose to follow broker truth.
       tick walks splits from inception and writes both legs once. Mutations
       (splits mapped as fees, FIFO ignoring legs, the walk unwired) each fail
       a test.
-- [ ] Paper host: after the deploy, reconcile logs "recorded split leg"
-      twice and "ledger disagrees with broker truth" for AMTD.US stops.
+- [x] Paper host, 2026-10-20 (`e0215b5`): core-api's first pass logged
+      "recorded split leg" for both AMTD.US legs (-10, 0.166666667) and
+      "split ingest wrote rows" (2 of 2), and no pass since has logged
+      "ledger disagrees with broker truth"; 14 of 14 passes had before the
+      deploy. Record: `docs/verification/2026-10-20-f43-split-ledger.md`.
 
 ### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
 
