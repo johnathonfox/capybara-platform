@@ -11,6 +11,12 @@
 //!
 //! Kept out of `oms_orders` deliberately: that table is the record of what the
 //! broker said filled, and an adjustment is visibly not an order.
+//!
+//! A stock split is the other correction the broker names (F-43): its `SPLIT`
+//! activity removes the old shares and adds the new ones as two signed legs,
+//! so applying both makes the quantity the broker's exactly. It changes the
+//! share count, not what the shares cost: FIFO rescales the open lots rather
+//! than selling them (`leaderboard::fifo`, `FillSource::Split`).
 
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
@@ -18,6 +24,9 @@ use sqlx::{PgPool, Row};
 /// Alpaca's in-kind crypto transaction fee (`CFEE`, "Coin Pair Transaction Fee
 /// (Non USD)"). Discriminator values are persisted — never renumber one.
 pub const KIND_CRYPTO_FEE_IN_KIND: i16 = 1;
+/// One leg of a stock split (`SPLIT`, F-43): the broker's old shares removed
+/// (negative) or its new shares added (positive).
+pub const KIND_SPLIT: i16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionAdjustment {

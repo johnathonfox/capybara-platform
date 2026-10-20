@@ -3,8 +3,9 @@
 //!
 //! # This must never correct the ledger
 //!
-//! `position_adjustments` is populated only from Alpaca's own `CFEE` activity —
-//! a fee the broker *named*, carrying a signed quantity and a stable id. That is
+//! `position_adjustments` is populated only from Alpaca's own activities: the
+//! `CFEE` in-kind fee and the `SPLIT` legs of a stock split (F-43), each named
+//! by the broker with a signed quantity and a stable id. That is
 //! why B5-BL9 needed no tolerance threshold, and why nothing can hide under one.
 //! Computing a fee from this table and subtracting it would reintroduce exactly
 //! the invented number that design removed.

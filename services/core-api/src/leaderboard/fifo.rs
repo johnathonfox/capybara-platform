@@ -58,6 +58,12 @@ pub enum FillSource {
     /// so this fill moved real money and the broker really took it — the exact
     /// opposite of `Handover`, which is a paper entry that moved nothing.
     FeeInKind(String),
+    /// One leg of a stock split, from `position_adjustments` (F-43). Carries
+    /// the Alpaca activity id. A `Sell` leg is the broker's old shares
+    /// removed, a `Buy` leg its new shares added. Not a trade: [`walk`]
+    /// applies a split's legs together, rescaling the open lots, and realizes
+    /// nothing.
+    Split(String),
 }
 
 impl FillSource {
@@ -70,6 +76,7 @@ impl FillSource {
             FillSource::Order(id) => id.clone(),
             FillSource::Handover(h) => format!("handover:{h:020}"),
             FillSource::FeeInKind(id) => format!("feeinkind:{id}"),
+            FillSource::Split(id) => format!("split:{id}"),
         }
     }
 
@@ -77,7 +84,11 @@ impl FillSource {
     /// trades from fills today (`num_trades` comes from the backtest report);
     /// this exists so that anything which starts to must exclude synthetics.
     ///
-    /// `Handover` only. **`FeeInKind` is deliberately NOT synthetic** — the
+    /// `Handover` only. A `Split` is not synthetic either: it moved no money,
+    /// but the broker's shares really changed, and dropping it from the walk
+    /// would leave the lots at their old size and price.
+    ///
+    /// **`FeeInKind` is deliberately NOT synthetic** — the
     /// broker really took that quantity, in the coin, and it is a real cost.
     /// Sweeping it in here because it is "not a real order" would silently
     /// exclude ~0.25% per crypto side from anything that later counts trades,
@@ -120,6 +131,22 @@ struct Realized {
 /// The FIFO lot walk. Per-instrument books; realized P&L accrues to whoever
 /// OPENED the matched lot.
 fn walk(fills: &[Fill]) -> Vec<Realized> {
+    // F-43: each split's legs summed per instrument and posting time, as
+    // (shares removed, shares added), so the split is applied once, whichever
+    // leg sorts first.
+    let mut splits: BTreeMap<(String, i64), (Decimal, Decimal)> = BTreeMap::new();
+    for f in fills {
+        if let FillSource::Split(_) = f.source {
+            let legs = splits
+                .entry((f.instrument_id.clone(), f.ts_ns))
+                .or_default();
+            match f.side {
+                Side::Sell => legs.0 += f.qty,
+                Side::Buy => legs.1 += f.qty,
+            }
+        }
+    }
+
     let mut sorted: Vec<&Fill> = fills.iter().collect();
     sorted.sort_by(|a, b| {
         a.ts_ns
@@ -133,6 +160,12 @@ fn walk(fills: &[Fill]) -> Vec<Realized> {
 
     for f in sorted {
         let book = books.entry(f.instrument_id.clone()).or_default();
+        if let FillSource::Split(_) = f.source {
+            if let Some((removed, added)) = splits.remove(&(f.instrument_id.clone(), f.ts_ns)) {
+                split_lots(book, removed, added);
+            }
+            continue;
+        }
         let fill_is_long = matches!(f.side, Side::Buy); // buy extends/opens long
         let mut remaining = f.qty;
 
@@ -188,6 +221,22 @@ fn walk(fills: &[Fill]) -> Vec<Realized> {
         }
     }
     out
+}
+
+/// Apply a split to one instrument's open lots: `removed` old shares became
+/// `added` new ones. Each lot's size scales by `added / removed` and its price
+/// by the inverse, so every lot keeps its cost and its owner, and nothing is
+/// realized (F-43). A split missing a leg changes nothing here; the ledger's
+/// quantity is the divergence check's to report.
+fn split_lots(book: &mut VecDeque<Lot>, removed: Decimal, added: Decimal) {
+    if removed <= Decimal::ZERO || added <= Decimal::ZERO {
+        return;
+    }
+    let ratio = added / removed;
+    for lot in book.iter_mut() {
+        lot.remaining *= ratio;
+        lot.price /= ratio;
+    }
 }
 
 /// Turns filled orders into realized P&L per attribution key via per-instrument
@@ -500,6 +549,112 @@ mod tests {
         assert_eq!(
             realized_pnl_by_strategy(&fills).get(&k),
             Some(&dec("-0.032"))
+        );
+    }
+
+    // --- splits (F-43) ---
+
+    /// One leg of a split as `fetch_fills` builds it: a `Sell` removes the
+    /// broker's old shares, a `Buy` adds its new ones.
+    fn split_leg(ts: i64, id: &str, inst: &str, side: Side, qty: &str) -> Fill {
+        Fill {
+            ts_ns: ts,
+            source: FillSource::Split(id.into()),
+            instrument_id: inst.into(),
+            side,
+            qty: dec(qty),
+            price: Decimal::ZERO,
+            strategy: None,
+        }
+    }
+
+    /// A 2:1 split doubles the shares and halves their price: nothing is
+    /// realized at the split, and the sale realizes what the cash says.
+    #[test]
+    fn a_split_realizes_nothing_and_keeps_the_cost() {
+        let before_sale = vec![
+            fill(1, "o1", "X.US", Side::Buy, "10", "100", Some("a")),
+            split_leg(2, "rm", "X.US", Side::Sell, "10"),
+            split_leg(2, "add", "X.US", Side::Buy, "20"),
+        ];
+        assert!(
+            realized_pnl_by_id(&before_sale).is_empty(),
+            "a split sells nothing"
+        );
+        let mut fills = before_sale;
+        fills.push(fill(3, "o2", "X.US", Side::Sell, "20", "55", None));
+        // $1,000 paid, $1,100 back.
+        assert_eq!(realized_pnl_by_id(&fills).get("a"), Some(&dec("100")));
+    }
+
+    /// AMTD, 2026-10-19: 10 bought at $25, then a 1:60 reverse split left
+    /// 0.166666667 shares (Alpaca's legs: REMOVE 10, ADD 0.166666667). The
+    /// $250 cost stays with the 0.166666667 shares, so selling them at $28.67
+    /// realizes what the account actually lost, about -$245.22. Booking the
+    /// REMOVE leg as a zero-price sale instead realized -$250 at the split.
+    #[test]
+    fn a_reverse_split_carries_the_whole_cost_to_the_remaining_shares() {
+        let fills = vec![
+            fill(1, "o1", "AMTD.US", Side::Buy, "10", "25", Some("a")),
+            split_leg(2, "rm", "AMTD.US", Side::Sell, "10"),
+            split_leg(2, "add", "AMTD.US", Side::Buy, "0.166666667"),
+            fill(3, "o2", "AMTD.US", Side::Sell, "0.166666667", "28.67", None),
+        ];
+        let realized = realized_pnl_by_id(&fills)["a"];
+        let cash = dec("0.166666667") * dec("28.67") - dec("250");
+        assert!(
+            (realized - cash).abs() < dec("0.000001"),
+            "{realized} vs {cash}"
+        );
+    }
+
+    /// Alpaca's AMTD ids sort the ADD leg (`…::4972…`) before the REMOVE leg
+    /// (`…::c815…`), at one posting time. The split applies once, as a whole,
+    /// whichever leg the walk meets first.
+    #[test]
+    fn a_splits_legs_apply_once_in_either_order() {
+        let run = |remove_id: &str, add_id: &str| {
+            realized_pnl_by_id(&[
+                fill(1, "o1", "X.US", Side::Buy, "10", "100", Some("a")),
+                split_leg(2, remove_id, "X.US", Side::Sell, "10"),
+                split_leg(2, add_id, "X.US", Side::Buy, "20"),
+                fill(3, "o2", "X.US", Side::Sell, "20", "55", None),
+            ])
+        };
+        assert_eq!(run("c815", "4972"), run("4972", "c815"));
+        assert_eq!(run("c815", "4972").get("a"), Some(&dec("100")));
+    }
+
+    /// Each lot keeps its opener and its place in the queue: the oldest lot
+    /// still closes first, at its own rescaled price.
+    #[test]
+    fn a_split_keeps_each_lot_with_its_opener() {
+        let fills = vec![
+            fill(1, "o1", "X.US", Side::Buy, "5", "100", Some("a")),
+            fill(2, "o2", "X.US", Side::Buy, "5", "110", Some("b")),
+            split_leg(3, "rm", "X.US", Side::Sell, "10"),
+            split_leg(3, "add", "X.US", Side::Buy, "20"),
+            fill(4, "o3", "X.US", Side::Sell, "10", "60", None),
+        ];
+        let pnl = realized_pnl_by_id(&fills);
+        assert_eq!(pnl.get("a"), Some(&dec("100")), "10 @ 50 sold at 60");
+        assert_eq!(pnl.get("b"), None, "b's lot is still open");
+    }
+
+    /// Account-wide P&L drops synthetic fills before the walk; a split must
+    /// survive that, or the lots would sell at their pre-split size.
+    #[test]
+    fn account_wide_pnl_applies_the_split_too() {
+        let fills = vec![
+            fill(1, "o1", "X.US", Side::Buy, "10", "100", None),
+            split_leg(2, "rm", "X.US", Side::Sell, "10"),
+            split_leg(2, "add", "X.US", Side::Buy, "20"),
+            fill(3, "o2", "X.US", Side::Sell, "20", "55", None),
+        ];
+        assert!(!FillSource::Split("s".into()).is_synthetic());
+        assert_eq!(
+            realized_pnl_by_instrument(&fills).get("X.US"),
+            Some(&dec("100"))
         );
     }
 

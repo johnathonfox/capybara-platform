@@ -1854,6 +1854,32 @@ last bucket or a bucket that ended during the restart.
       previous day at 08:00Z, and `aapl-us-f1fd` (15m) for the previous
       session's last bucket at 13:30Z.
 
+### A broker split reaches the ledger, `F-43` (operator request 2026-10-20: "start F-43, follow broker truth")
+
+AMTD's 1:60 reverse split (2026-10-19) left the paper account holding
+0.166666667 shares and core-api's ledger saying 10, because reconcile never
+read corporate actions. The operator chose to follow broker truth.
+
+- [x] Captured Alpaca's records read-only (paper-run `amtd-split`): a split
+      is two `SPLIT` legs sharing a `group_id`, REMOVE (old shares, negative)
+      and ADD (new shares, positive), posted after the morning's fills.
+- [x] Reconcile walks `SPLIT` from inception every pass (`ingest_splits`,
+      before the divergence check) and records each leg as a
+      `position_adjustments` row of kind `KIND_SPLIT`, signed as given:
+      `net_position` moves by exactly what the broker's position moved.
+- [x] FIFO applies a split's legs together: each open lot's size times
+      added/removed, its price divided by it, so cost and owner are kept and
+      nothing is realized (`FillSource::Split`). Mapped before, a REMOVE leg
+      would have been a zero-price sale.
+- [x] Tests: golden on the captured page; FIFO forward and reverse splits,
+      leg order, lot owners, account-wide P&L; Postgres: AMTD's fills and
+      legs give `net_position` 0.166666667 and FIFO split legs; the reconcile
+      tick walks splits from inception and writes both legs once. Mutations
+      (splits mapped as fees, FIFO ignoring legs, the walk unwired) each fail
+      a test.
+- [ ] Paper host: after the deploy, reconcile logs "recorded split leg"
+      twice and "ledger disagrees with broker truth" for AMTD.US stops.
+
 ### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
 
 Eleven issues in dependency order (#225–#235); one small PR each. The epic's

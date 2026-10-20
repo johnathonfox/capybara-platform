@@ -93,6 +93,55 @@ async fn insert_filled_at(
     .unwrap();
 }
 
+/// F-43, on the paper account's own records: 10 AMTD bought at $25 on
+/// 2026-10-19 (fills 13:53Z), then AMTD's 1:60 reverse split posted at
+/// 17:29:45Z as two legs. Ingested, they make the ledger the broker's
+/// 0.166666667, and FIFO is handed split legs, never a zero-price sale.
+#[tokio::test]
+#[ignore]
+async fn a_split_makes_the_ledger_the_brokers_quantity() {
+    let pool = pool().await;
+    let registry = contracts::registry::Registry::load_default().unwrap();
+    let fills_ns = common::time::rfc3339_to_unix_ns("2026-10-19T13:53:20.069363Z").unwrap();
+    insert_filled_at(&pool, "capy-amtd-buy", "AMTD.US", 1, "10", fills_ns).await;
+    assert_eq!(sdb::net_position(&pool, "AMTD.US").await.unwrap(), d("10"));
+
+    let page: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_str(include_str!("fixtures/alpaca_activities_split_amtd.json")).unwrap();
+    for raw in &page {
+        let leg = core_api::reconcile::activities::split_to_adjustment(raw, &registry)
+            .unwrap()
+            .unwrap();
+        assert!(insert_adjustment(&pool, &leg).await.unwrap());
+        assert!(
+            !insert_adjustment(&pool, &leg).await.unwrap(),
+            "a re-read is a no-op"
+        );
+    }
+
+    assert_eq!(
+        sdb::net_position(&pool, "AMTD.US").await.unwrap(),
+        d("0.166666667"),
+        "the broker's quantity"
+    );
+    let all = sdb::net_positions(&pool).await.unwrap();
+    assert_eq!(all, vec![("AMTD.US".to_string(), d("0.166666667"))]);
+
+    let fills = core_api::leaderboard::fetch_fills(&pool).await.unwrap();
+    let legs: Vec<_> = fills
+        .iter()
+        .filter(|f| f.instrument_id == "AMTD.US" && f.price.is_zero())
+        .map(|f| &f.source)
+        .collect();
+    assert_eq!(legs.len(), 2);
+    assert!(
+        legs.iter()
+            .all(|s| matches!(s, core_api::leaderboard::fifo::FillSource::Split(_))),
+        "split legs, not in-kind fees: {legs:?}"
+    );
+    clear(&pool).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn insert_is_idempotent_on_broker_activity_id() {

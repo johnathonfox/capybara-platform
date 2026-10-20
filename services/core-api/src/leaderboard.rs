@@ -311,7 +311,7 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     // it asks for is placed at its FILL time, as above (`F-23`): a fee posted
     // between a partial fill and that order's cancel still finds it.
     let adjustment_rows = sqlx::query(&format!(
-        "SELECT a.broker_activity_id, a.instrument_id, a.qty_delta, a.ts_ns, \
+        "SELECT a.broker_activity_id, a.instrument_id, a.qty_delta, a.ts_ns, a.kind, \
                 sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
          FROM position_adjustments a \
          LEFT JOIN LATERAL ( \
@@ -341,9 +341,15 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
         } else {
             fifo::Side::Buy
         };
+        // F-43: a split leg rescales the lots instead of selling them.
+        let source = if r.get::<i16, _>("kind") == crate::submit::adjustments::KIND_SPLIT {
+            fifo::FillSource::Split(r.get("broker_activity_id"))
+        } else {
+            fifo::FillSource::FeeInKind(r.get("broker_activity_id"))
+        };
         fills.push(fifo::Fill {
             ts_ns: r.get("ts_ns"),
-            source: fifo::FillSource::FeeInKind(r.get("broker_activity_id")),
+            source,
             instrument_id: r.get("instrument_id"),
             side,
             qty: qty_delta.abs(),
