@@ -28,6 +28,9 @@ pub struct AuthState {
     pub limiter: Arc<Mutex<RateLimiter>>,
     pub cookie_secure: bool,
     pub session_ttl_ns: i64,
+    /// A "Keep me signed in" session's length; `None` when the option is off
+    /// (`config::resolve_remember_ttl`).
+    pub remember_ttl_ns: Option<i64>,
     /// The RESOLVED dev bypass — `config::resolve_mfa_bypass`, never the raw
     /// env var, so a live deployment cannot carry it in.
     pub mfa_bypass: bool,
@@ -54,6 +57,10 @@ pub struct LoginReq {
     pub username: String,
     pub password: String,
     pub code: String,
+    /// "Keep me signed in": the session lasts `remember_ttl_ns` instead of
+    /// `session_ttl_ns`. Absent means false, so older callers are unchanged.
+    #[serde(default)]
+    pub remember: bool,
 }
 #[derive(Serialize)]
 pub struct LoginResp {
@@ -66,6 +73,7 @@ pub fn public_router(state: AuthState) -> Router {
     Router::new()
         .route("/auth/setup", post(setup))
         .route("/auth/setup-status", get(setup_status))
+        .route("/auth/login-options", get(login_options))
         .route("/auth/mfa/confirm", post(confirm))
         .route("/auth/login", post(login))
         .with_state(state)
@@ -99,6 +107,15 @@ fn now_ns() -> i64 {
     common::time::now_unix_ns()
 }
 
+/// How long a new session lasts. "Keep me signed in" gets the remember length
+/// when that option is on, and the ordinary length otherwise.
+pub fn session_ttl_ns(remember: bool, ordinary_ns: i64, remember_ns: Option<i64>) -> i64 {
+    match (remember, remember_ns) {
+        (true, Some(ns)) => ns,
+        _ => ordinary_ns,
+    }
+}
+
 fn rate_ok(st: &AuthState, key: &str) -> bool {
     let mut l = st.limiter.lock().expect("rate limiter poisoned");
     matches!(l.check(key, now_ns()), Decision::Allowed)
@@ -126,6 +143,15 @@ async fn setup_status(State(st): State<AuthState>) -> Response {
         Ok(n) => Json(json!({ "setup_required": n == 0 })).into_response(),
         Err(_) => internal(),
     }
+}
+
+/// Public, read-only: what the sign-in form may offer. `remember_secs` is how
+/// long "Keep me signed in" keeps a session, or null when the option is off,
+/// so the form labels the box with the real length or leaves it out. A
+/// configured duration is all it reveals.
+async fn login_options(State(st): State<AuthState>) -> Response {
+    Json(json!({ "remember_secs": st.remember_ttl_ns.map(|ns| ns / 1_000_000_000) }))
+        .into_response()
 }
 
 async fn setup(State(st): State<AuthState>, Json(req): Json<SetupReq>) -> Response {
@@ -236,7 +262,8 @@ async fn login(State(st): State<AuthState>, Json(req): Json<LoginReq>) -> Respon
     let raw = token::new_opaque_token();
     let csrf = token::new_csrf_token();
     let created = now_ns();
-    let expires = created + st.session_ttl_ns;
+    let ttl_ns = session_ttl_ns(req.remember, st.session_ttl_ns, st.remember_ttl_ns);
+    let expires = created + ttl_ns;
     if let Err(e) = db::create_session(
         &st.pool,
         &token::hash_token(&raw),
@@ -251,7 +278,9 @@ async fn login(State(st): State<AuthState>, Json(req): Json<LoginReq>) -> Respon
         return internal();
     }
 
-    let ttl_secs = st.session_ttl_ns / 1_000_000_000;
+    // The cookie lives as long as the session row, so a remembered sign-in
+    // survives closing the browser and an ordinary one keeps today's length.
+    let ttl_secs = ttl_ns / 1_000_000_000;
     let mut resp = (
         StatusCode::OK,
         Json(LoginResp {
@@ -318,6 +347,33 @@ mod tests {
             serde_json::from_str(r#"{"username":"a","password":"b","code":"123456"}"#).unwrap();
         assert_eq!(r.username, "a");
         assert_eq!(r.code, "123456");
+        assert!(!r.remember, "a login without the field is not remembered");
+        let r: LoginReq = serde_json::from_str(
+            r#"{"username":"a","password":"b","code":"123456","remember":true}"#,
+        )
+        .unwrap();
+        assert!(r.remember);
+    }
+
+    const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+    const MONTH_NS: i64 = 30 * 24 * HOUR_NS;
+
+    #[test]
+    fn a_remembered_sign_in_gets_the_remember_length() {
+        assert_eq!(session_ttl_ns(true, 12 * HOUR_NS, Some(MONTH_NS)), MONTH_NS);
+    }
+
+    #[test]
+    fn an_ordinary_sign_in_keeps_the_ordinary_length() {
+        assert_eq!(
+            session_ttl_ns(false, 12 * HOUR_NS, Some(MONTH_NS)),
+            12 * HOUR_NS
+        );
+    }
+
+    #[test]
+    fn asking_to_be_remembered_when_the_option_is_off_gets_the_ordinary_length() {
+        assert_eq!(session_ttl_ns(true, 12 * HOUR_NS, None), 12 * HOUR_NS);
     }
     #[test]
     fn setup_resp_serializes() {

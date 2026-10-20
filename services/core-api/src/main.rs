@@ -595,6 +595,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
             limiter,
             cookie_secure: auth_cfg.cookie_secure,
             session_ttl_ns: auth_cfg.session_ttl_ns,
+            remember_ttl_ns: auth_cfg.remember_ttl_ns,
             mfa_bypass,
         };
         let mw_state = AuthMwState {

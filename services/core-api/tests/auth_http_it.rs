@@ -18,6 +18,8 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
 const WIN: i64 = 60_000_000_000;
+/// 30 days, as the overlays default it.
+const REMEMBER_NS: i64 = 2_592_000 * 1_000_000_000;
 
 /// Shared Postgres + per-test TRUNCATE ⇒ these tests must not run concurrently.
 /// Serialize regardless of `--test-threads`; tokio's Mutex does not poison.
@@ -37,11 +39,17 @@ async fn pool() -> sqlx::PgPool {
 /// App with a stub protected `/orders` (echoes 200) and a CSRF-exempt
 /// `/hooks/ping`, so the guard is exercised without the full D submit stack.
 fn app(pool: sqlx::PgPool, rate_max: u32) -> Router {
+    app_remembering(pool, rate_max, Some(REMEMBER_NS))
+}
+
+/// `app` with "Keep me signed in" set to `remember_ttl_ns` (`None`: off).
+fn app_remembering(pool: sqlx::PgPool, rate_max: u32, remember_ttl_ns: Option<i64>) -> Router {
     let auth_state = AuthState {
         pool: pool.clone(),
         limiter: Arc::new(Mutex::new(RateLimiter::new(rate_max, WIN))),
         cookie_secure: false,
         session_ttl_ns: 3_600 * 1_000_000_000,
+        remember_ttl_ns,
         mfa_bypass: false,
     };
     let mw_state = AuthMwState {
@@ -307,6 +315,136 @@ async fn login_rate_limited_after_max() {
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// Set up and enrol `admin`/`pw`, returning the TOTP secret.
+async fn enrolled_admin(app: &Router) -> String {
+    let resp = post_json(
+        app,
+        "/auth/setup",
+        serde_json::json!({"username":"admin","password":"pw"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let secret = body["secret_base32"].as_str().unwrap().to_string();
+    let resp = post_json(
+        app,
+        "/auth/mfa/confirm",
+        serde_json::json!({"username":"admin","password":"pw","code":current_code(&secret)}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    secret
+}
+
+/// One sign-in: the `session` cookie's Max-Age in seconds, the stored
+/// session's length in ns, and the cookie pair to send back.
+async fn sign_in(
+    app: &Router,
+    pool: &sqlx::PgPool,
+    secret: &str,
+    remember: Option<bool>,
+) -> (i64, i64, String) {
+    let mut body =
+        serde_json::json!({"username":"admin","password":"pw","code":current_code(secret)});
+    if let Some(r) = remember {
+        body["remember"] = serde_json::json!(r);
+    }
+    let resp = post_json(app, "/auth/login", body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with("session="))
+        .unwrap();
+    let max_age: i64 = cookie
+        .split(';')
+        .map(str::trim)
+        .find_map(|p| p.strip_prefix("Max-Age="))
+        .expect("the session cookie carries a Max-Age")
+        .parse()
+        .unwrap();
+    let pair = cookie.split(';').next().unwrap().to_string();
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT expires_at - created_at FROM sessions ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (max_age, stored, pair)
+}
+
+async fn remember_secs(app: &Router) -> serde_json::Value {
+    let resp = send(
+        app,
+        Request::builder()
+            .uri("/auth/login-options")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "public, no session needed");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["remember_secs"].clone()
+}
+
+/// "Keep me signed in": a remembered sign-in lasts the remember length, in the
+/// cookie and in the stored session alike, and still authenticates; an
+/// ordinary one keeps the ordinary length.
+#[tokio::test]
+#[ignore]
+async fn a_remembered_sign_in_lasts_thirty_days_and_an_ordinary_one_does_not() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app(pool.clone(), 100);
+    let secret = enrolled_admin(&app).await;
+
+    assert_eq!(remember_secs(&app).await, serde_json::json!(2_592_000));
+
+    let (max_age, stored, _) = sign_in(&app, &pool, &secret, None).await;
+    assert_eq!((max_age, stored), (3_600, 3_600 * 1_000_000_000));
+    let (max_age, stored, _) = sign_in(&app, &pool, &secret, Some(false)).await;
+    assert_eq!((max_age, stored), (3_600, 3_600 * 1_000_000_000));
+
+    let (max_age, stored, pair) = sign_in(&app, &pool, &secret, Some(true)).await;
+    assert_eq!((max_age, stored), (2_592_000, REMEMBER_NS));
+    let resp = send(
+        &app,
+        Request::builder()
+            .uri("/auth/me")
+            .header(header::COOKIE, pair)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the remembered session works"
+    );
+}
+
+/// With the option off (`SESSION_REMEMBER_TTL_SECS=0`) the form is told so, and
+/// a login that asks to be remembered anyway gets the ordinary length.
+#[tokio::test]
+#[ignore]
+async fn with_the_option_off_asking_to_be_remembered_changes_nothing() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app_remembering(pool.clone(), 100, None);
+    let secret = enrolled_admin(&app).await;
+
+    assert_eq!(remember_secs(&app).await, serde_json::Value::Null);
+    let (max_age, stored, _) = sign_in(&app, &pool, &secret, Some(true)).await;
+    assert_eq!((max_age, stored), (3_600, 3_600 * 1_000_000_000));
+}
+
 /// App with the MFA dev bypass ARMED — `AUTH_DEV_BYPASS_MFA=true` resolved on
 /// a paper deployment. Separate constructor so the default `app()` keeps
 /// proving the secure path.
@@ -316,6 +454,7 @@ fn app_with_mfa_bypass(pool: sqlx::PgPool) -> Router {
         limiter: Arc::new(Mutex::new(RateLimiter::new(100, WIN))),
         cookie_secure: false,
         session_ttl_ns: 3_600 * 1_000_000_000,
+        remember_ttl_ns: Some(REMEMBER_NS),
         mfa_bypass: true,
     };
     let mw_state = AuthMwState {
@@ -393,6 +532,7 @@ fn app_with_bot_token(pool: sqlx::PgPool, token: &str) -> Router {
         limiter: Arc::new(Mutex::new(RateLimiter::new(100, WIN))),
         cookie_secure: false,
         session_ttl_ns: 3_600 * 1_000_000_000,
+        remember_ttl_ns: Some(REMEMBER_NS),
         mfa_bypass: false,
     };
     let mw_state = AuthMwState {
