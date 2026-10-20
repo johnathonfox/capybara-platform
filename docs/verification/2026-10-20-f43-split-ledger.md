@@ -70,7 +70,15 @@ soxl-us-c48c  warm-up: engine seeded from history  raw_bars 719705  timeframe_ba
 ```
 
 Each booted into an open bucket (AAPL's 16:00Z 15m bucket, SOXL's daily),
-so neither logged the F-40 owed line, as expected. F-40's own check is a
-restart between 00:00Z and 08:00Z; it has its own record.
+so neither logged the F-40 owed line, as expected. AAPL decided the bucket it
+booted into once, when the 16:15Z minute closed it (devbox-diagnostics run
+39456425476, 16:19Z):
+
+```
+{"timestamp":"2026-10-20T16:16:00.970378Z","level":"INFO","fields":{"message":"bar closed: decision","symbol":"AAPL.US","bar_open":"2026-10-20T16:00:00.000000Z","close":"340.5434","position":"34","signals":"rsi_soft_dip: RSI(14) 41.46 (enter below 50) -> entry","decision":"no order"},"target":"bot_runtime::driver"}
+```
+
+F-40's own check is a restart between 00:00Z and 08:00Z; it has its own
+record.
 
 Account untouched: this check placed no order.
