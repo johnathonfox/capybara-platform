@@ -84,6 +84,7 @@ pub async fn login(
     username: String,
     password: String,
     totp: Option<String>,
+    remember: bool,
 ) -> Result<LoginOutcome, ServerFnError> {
     // Layer one: this call must have come from our own page. core-api cannot
     // help here — `POST /auth/login` is a public route, never wrapped by
@@ -105,6 +106,9 @@ pub async fn login(
         username: &'a str,
         password: &'a str,
         code: &'a str,
+        /// "Keep me signed in". core-api decides what it means
+        /// (`remember_ttl_ns`), including nothing when the option is off.
+        remember: bool,
     }
 
     let code = totp.as_deref().unwrap_or("");
@@ -112,6 +116,7 @@ pub async fn login(
         username: &username,
         password: &password,
         code,
+        remember,
     };
 
     let resp = crate::server::proxy::forward_post_json("/auth/login", &body)
@@ -179,6 +184,39 @@ pub async fn setup_required() -> Result<bool, ServerFnError> {
         .await
         .map_err(|_| ServerFnError::new("unexpected setup-status response"))?;
     Ok(status.setup_required)
+}
+
+/// How long core-api keeps a "Keep me signed in" session, in seconds, or
+/// `None` when it has the option off. Public, like [`setup_required`]: the
+/// sign-in form reads it to label the box with the real length, or leave the
+/// box out.
+#[server]
+pub async fn remember_secs() -> Result<Option<i64>, ServerFnError> {
+    #[derive(serde::Deserialize)]
+    struct Options {
+        remember_secs: Option<i64>,
+    }
+    let resp = crate::server::proxy::forward_get("/auth/login-options")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/login-options",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!(
+            "core-api returned {}",
+            resp.status()
+        )));
+    }
+    let options: Options = resp
+        .json()
+        .await
+        .map_err(|_| ServerFnError::new("unexpected login-options response"))?;
+    Ok(options.remember_secs)
 }
 
 /// What `POST /auth/setup` did. `Created` carries what the operator needs to

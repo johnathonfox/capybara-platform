@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::icons::ld_icons::LdLock;
 use dioxus_free_icons::Icon;
 
-use crate::api::{login, setup_required, LoginOutcome};
+use crate::api::{login, remember_secs, setup_required, LoginOutcome};
 use crate::app::Route;
 
 fn field(data: &FormData, name: &str) -> String {
@@ -57,12 +57,47 @@ pub(crate) fn login_result(outcome: Result<LoginOutcome, ServerFnError>) -> Logi
     }
 }
 
+/// The "Keep me signed in" label, with the length core-api will actually give.
+pub(crate) fn remember_label(secs: i64) -> String {
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    if secs % 86_400 == 0 {
+        format!("Keep me signed in for {}", plural(secs / 86_400, "day"))
+    } else if secs % 3_600 == 0 {
+        format!("Keep me signed in for {}", plural(secs / 3_600, "hour"))
+    } else {
+        "Keep me signed in".to_string()
+    }
+}
+
+/// The opt-in box. Unticked unless the operator ticks it, and carries no
+/// `value` attribute (a ticked box submits the browser's default, "on").
+#[component]
+fn RememberMe(secs: i64) -> Element {
+    rsx! {
+        label { class: "flex items-center gap-2 text-sm text-slate-700", r#for: "login-remember",
+            input {
+                r#type: "checkbox",
+                class: "h-4 w-4 accent-brand",
+                id: "login-remember",
+                name: "remember",
+            }
+            "{remember_label(secs)}"
+        }
+    }
+}
+
 #[component]
 pub fn Login() -> Element {
     // A fresh deployment has no account to sign in to: say so and link to the
     // first-run wizard. Only `Ok(true)` shows it; an error or a pending check
     // shows the ordinary form alone.
     let needs_setup = use_resource(|| async move { setup_required().await });
+    // Shown only once core-api says the option is on, and for how long.
+    let remember_for = use_resource(|| async move { remember_secs().await });
+    let remember_offer = match &*remember_for.read() {
+        Some(Ok(Some(secs))) => Some(*secs),
+        _ => None,
+    };
     let mut error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
     let navigator = use_navigator();
@@ -109,9 +144,11 @@ pub fn Login() -> Element {
         } else {
             Some(totp_raw)
         };
+        // A ticked checkbox is in the form data; an unticked one is absent.
+        let remember = !field(&evt, "remember").is_empty();
 
         async move {
-            let outcome = login(username, password, totp).await;
+            let outcome = login(username, password, totp, remember).await;
             submitting.set(false);
             match login_result(outcome) {
                 LoginResult::Navigate => {
@@ -167,6 +204,9 @@ pub fn Login() -> Element {
                         name: "totp",
                         autocomplete: "one-time-code",
                     }
+                }
+                if let Some(secs) = remember_offer {
+                    RememberMe { secs }
                 }
                 button {
                     r#type: "submit",
@@ -295,6 +335,27 @@ mod tests {
             !html.contains("value="),
             "no input on this form may carry a rendered value: {html}"
         );
+    }
+
+    #[test]
+    fn the_remember_label_names_the_length_core_api_will_give() {
+        assert_eq!(remember_label(2_592_000), "Keep me signed in for 30 days");
+        assert_eq!(remember_label(86_400), "Keep me signed in for 1 day");
+        assert_eq!(remember_label(43_200), "Keep me signed in for 12 hours");
+        assert_eq!(remember_label(90), "Keep me signed in");
+    }
+
+    #[test]
+    fn the_remember_box_is_opt_in_and_named_for_the_form_reader() {
+        let html = crate::testing::render(RememberMe, RememberMeProps { secs: 2_592_000 });
+        assert!(html.contains("type=\"checkbox\""), "{html}");
+        assert!(html.contains("name=\"remember\""), "{html}");
+        assert!(html.contains("Keep me signed in for 30 days"), "{html}");
+        assert!(
+            !html.contains("checked"),
+            "never ticked for the operator: {html}"
+        );
+        assert!(!html.contains("value="), "{html}");
     }
 
     #[test]

@@ -1258,6 +1258,23 @@ measured from the quote; the analyst on a click (slices 2-3 above).
       both legs; cancelled or closed, the touched symbol left flat. Covers
       slice 1's paper box and #230's click-through too.
 
+### Keep me signed in for 30 days (operator request 2026-10-20)
+
+The operator: "can we add the ability to have my login saved for 30 days in
+a browser session". Chosen: an opt-in box on the sign-in form. A ticked
+sign-in gets a 30-day session, in the stored session and the cookie alike, so
+it survives closing the browser; an unticked one keeps today's 12 hours.
+
+- [x] core-api: `POST /auth/login` takes `remember` (additive; absent is
+      false). `SESSION_REMEMBER_TTL_SECS` sets the length (default 2,592,000;
+      0 turns the option off, and a login asking for it gets the ordinary
+      length). Public `GET /auth/login-options` returns `remember_secs`, or
+      null when off.
+- [x] web-ui: a "Keep me signed in for 30 days" checkbox, never pre-ticked,
+      labelled from `login-options` and left out when the option is off.
+- [ ] Paper host: after the deploy, sign in with the box ticked; the
+      `session` cookie expires 30 days out and survives closing the browser.
+
 ### Dormant bracket legs and market-entry gap pricing, `F-20` + `F-22` (operator choice 2026-10-10)
 
 The operator asked what else was in the backlog and chose these two. Both are

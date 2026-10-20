@@ -11,6 +11,10 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 pub struct AuthConfig {
     pub enabled: bool,
     pub session_ttl_ns: i64,
+    /// The session length when the operator ticks "Keep me signed in" at
+    /// sign-in. `None` turns the option off: the box is not shown, and a login
+    /// asking for it gets `session_ttl_ns`. See [`resolve_remember_ttl`].
+    pub remember_ttl_ns: Option<i64>,
     pub cookie_secure: bool,
     pub rate_max: u32,
     pub rate_window_ns: i64,
@@ -40,6 +44,12 @@ pub fn resolve_mfa_bypass(requested: bool, mode: &str) -> bool {
     requested && mode == MODE_PAPER
 }
 
+/// `SESSION_REMEMBER_TTL_SECS` as a session length: zero or less turns the
+/// "Keep me signed in" option off.
+pub fn resolve_remember_ttl(secs: i64) -> Option<i64> {
+    (secs > 0).then(|| secs.saturating_mul(NS_PER_SEC))
+}
+
 pub(crate) fn parse_prefixes(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -51,10 +61,13 @@ pub(crate) fn parse_prefixes(raw: &str) -> Vec<String> {
 impl AuthConfig {
     pub fn from_env() -> Self {
         let ttl_secs: i64 = env_parse("SESSION_TTL_SECS", 43_200);
+        // 30 days, operator request 2026-10-20. Opt-in per sign-in.
+        let remember_secs: i64 = env_parse("SESSION_REMEMBER_TTL_SECS", 2_592_000);
         let window_secs: i64 = env_parse("AUTH_RATE_WINDOW_SECS", 60);
         Self {
             enabled: env_parse("AUTH_ENABLED", true),
             session_ttl_ns: ttl_secs.saturating_mul(NS_PER_SEC),
+            remember_ttl_ns: resolve_remember_ttl(remember_secs),
             cookie_secure: env_parse("COOKIE_SECURE", true),
             rate_max: env_parse("AUTH_RATE_MAX", 5u32),
             rate_window_ns: window_secs.saturating_mul(NS_PER_SEC),
@@ -83,6 +96,16 @@ mod tests {
     fn the_mfa_bypass_is_off_unless_asked_for() {
         assert!(!resolve_mfa_bypass(false, "paper"));
         assert!(!resolve_mfa_bypass(false, "live"));
+    }
+
+    #[test]
+    fn a_zero_or_negative_remember_ttl_turns_the_option_off() {
+        assert_eq!(resolve_remember_ttl(0), None);
+        assert_eq!(resolve_remember_ttl(-1), None);
+        assert_eq!(
+            resolve_remember_ttl(2_592_000),
+            Some(2_592_000 * 1_000_000_000)
+        );
     }
 
     #[test]
