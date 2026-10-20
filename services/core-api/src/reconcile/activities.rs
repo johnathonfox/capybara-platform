@@ -24,7 +24,7 @@ use contracts::registry::Registry;
 
 use crate::submit::account_costs::{AccountCost, KIND_CRYPTO_CASH_FEE, KIND_EQUITY_REG_FEE};
 use crate::submit::account_funding::AccountFunding;
-use crate::submit::adjustments::{PositionAdjustment, KIND_CRYPTO_FEE_IN_KIND};
+use crate::submit::adjustments::{PositionAdjustment, KIND_CRYPTO_FEE_IN_KIND, KIND_SPLIT};
 
 /// Alpaca's venue key in the instrument registry.
 const VENUE: &str = "alpaca";
@@ -205,12 +205,150 @@ pub fn cfee_to_adjustment(
     }))
 }
 
+/// One leg of a `SPLIT` activity (F-43).
+#[derive(Debug, Deserialize)]
+struct SplitRow {
+    id: String,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    qty: Option<String>,
+    created_at: String,
+}
+
+/// One leg of an Alpaca `SPLIT` activity -> [`PositionAdjustment`] (F-43).
+///
+/// Alpaca records a split as two legs sharing a `group_id`, each with a
+/// signed `qty`: `REMOVE` takes the old shares off the position (`-10`) and
+/// `ADD` puts the new ones on (`0.166666667` for AMTD's 1:60 on 2026-10-19).
+/// Recording both, signed as given, moves our quantity by exactly what the
+/// broker's moved, so the ledger follows broker truth with no ratio of ours.
+///
+/// `Ok(None)` = a leg that moves nothing. `Err` = malformed or unresolvable;
+/// the caller counts and logs it.
+pub fn split_to_adjustment(
+    raw: &serde_json::value::RawValue,
+    registry: &Registry,
+) -> Result<Option<PositionAdjustment>, String> {
+    let row: SplitRow = serde_json::from_str(raw.get()).map_err(|e| format!("split parse: {e}"))?;
+    let (Some(symbol), Some(qty_s)) = (row.symbol.as_deref(), row.qty.as_deref()) else {
+        return Err(format!("split {}: no symbol or qty", row.id));
+    };
+    let qty_delta =
+        Decimal::from_str(qty_s).map_err(|e| format!("split {} qty {qty_s:?}: {e}", row.id))?;
+    if qty_delta.is_zero() {
+        return Ok(None);
+    }
+    // A split row carries no asset class, and only equities split, so it is
+    // resolved as one: a registry instrument, or the synthetic `SYM.US` id
+    // the rest of the platform uses for that stock (DECISIONS 20).
+    let instrument_id = registry
+        .resolve_broker(VENUE, symbol, Some("us_equity"))
+        .ok_or_else(|| format!("split {}: unresolvable symbol {symbol:?}", row.id))?
+        .into_owned();
+    // The posting time. AMTD's legs posted at 17:29:45Z on the ex-date, after
+    // that morning's fills, so the guard in `net_position` (an adjustment
+    // counts only after a fill) admits them.
+    let ts_ns = common::time::rfc3339_to_unix_ns(&row.created_at)
+        .map_err(|e| format!("split {} created_at {:?}: {e}", row.id, row.created_at))?;
+    Ok(Some(PositionAdjustment {
+        broker_activity_id: row.id,
+        instrument_id,
+        qty_delta,
+        // A split has no price: the cost of the position is unchanged.
+        price: Decimal::ZERO,
+        kind: KIND_SPLIT,
+        ts_ns,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn reg() -> Registry {
         Registry::load_default().expect("registry loads")
+    }
+
+    // --- splits (F-43) ---
+
+    /// The split walk's real page from the paper account: AMTD's 1:60.
+    const SPLIT_PAGE: &str = include_str!("../../tests/fixtures/alpaca_activities_split_amtd.json");
+
+    fn split_rows() -> Vec<Box<serde_json::value::RawValue>> {
+        serde_json::from_str(SPLIT_PAGE).expect("the captured page parses as list_activities does")
+    }
+
+    /// Golden (F-43): both legs become adjustments, signed as Alpaca gave
+    /// them, on `AMTD.US` (not in the registry, so the synthetic equity id),
+    /// at their posting time. Together they move the ledger from 10 to the
+    /// broker's 0.166666667.
+    #[test]
+    fn amtds_split_legs_become_signed_adjustments() {
+        let legs: Vec<PositionAdjustment> = split_rows()
+            .iter()
+            .map(|raw| {
+                split_to_adjustment(raw, &reg())
+                    .unwrap()
+                    .expect("a leg moves shares")
+            })
+            .collect();
+        assert_eq!(legs.len(), 2);
+        let ts = common::time::rfc3339_to_unix_ns("2026-10-19T17:29:45.063112Z").unwrap();
+        for leg in &legs {
+            assert_eq!(leg.instrument_id, "AMTD.US");
+            assert_eq!(leg.kind, KIND_SPLIT);
+            assert_eq!(leg.price, Decimal::ZERO);
+            assert_eq!(leg.ts_ns, ts);
+        }
+        assert_eq!(
+            legs[0].broker_activity_id,
+            "20261019000000000::c815d17b-30be-4aff-927a-e6d96d02005d"
+        );
+        assert_eq!(
+            legs[0].qty_delta,
+            Decimal::from_str("-10").unwrap(),
+            "REMOVE"
+        );
+        assert_eq!(
+            legs[1].qty_delta,
+            Decimal::from_str("0.166666667").unwrap(),
+            "ADD"
+        );
+        let ledger: Decimal = Decimal::from(10) + legs.iter().map(|l| l.qty_delta).sum::<Decimal>();
+        assert_eq!(
+            ledger,
+            Decimal::from_str("0.166666667").unwrap(),
+            "the broker's quantity"
+        );
+    }
+
+    /// The real REMOVE leg, with one field changed.
+    fn remove_leg_with(from: &str, to: &str) -> Box<serde_json::value::RawValue> {
+        let first = split_rows().remove(0).get().to_string();
+        assert!(first.contains(from), "{from} not in {first}");
+        serde_json::value::RawValue::from_string(first.replacen(from, to, 1)).unwrap()
+    }
+
+    #[test]
+    fn a_split_leg_that_moves_nothing_is_skipped() {
+        let raw = remove_leg_with("\"qty\":\"-10\"", "\"qty\":\"0\"");
+        assert_eq!(split_to_adjustment(&raw, &reg()), Ok(None));
+    }
+
+    /// A leg without its quantity cannot be applied, and guessing would put
+    /// the ledger somewhere the broker is not: it is an error, counted and
+    /// logged by the walk.
+    #[test]
+    fn a_split_leg_without_a_quantity_is_an_error() {
+        let raw = remove_leg_with("\"qty\":\"-10\",", "");
+        assert!(split_to_adjustment(&raw, &reg()).is_err());
+    }
+
+    #[test]
+    fn a_split_leg_on_an_unresolvable_symbol_is_an_error() {
+        let raw = remove_leg_with("\"symbol\":\"AMTD\"", "\"symbol\":\"AM TD\"");
+        assert!(split_to_adjustment(&raw, &reg()).is_err());
     }
 
     fn raw(s: &str) -> Box<serde_json::value::RawValue> {

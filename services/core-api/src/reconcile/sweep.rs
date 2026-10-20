@@ -102,6 +102,99 @@ pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
 /// rare, and `ON CONFLICT DO NOTHING` makes the re-read free.
 const FUNDING_AFTER: &str = "2000-01-01T00:00:00Z";
 
+/// What one walk over `SPLIT` activities did (F-43).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SplitStats {
+    pub seen: u64,
+    pub inserted: u64,
+    pub skipped: u64,
+    pub errors: u64,
+}
+
+/// The `after` bound for the split walk: none, like [`FUNDING_AFTER`] and for
+/// the same reason. A split missed once leaves the position wrong for good,
+/// and AMTD's 2026-10-19 legs were already older than the 24-hour lookback
+/// the fee walk uses by the time a deploy could have read them. Splits are
+/// rare, so re-reading from inception is one page.
+const SPLITS_AFTER: &str = FUNDING_AFTER;
+
+/// Ingest `SPLIT` activities into `position_adjustments` (F-43): each leg, as
+/// signed, so `net_position` moves by what the broker's position moved.
+pub async fn ingest_splits(deps: &ReconcileDeps) -> SplitStats {
+    let mut stats = SplitStats::default();
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..ACTIVITY_PAGE_CAP {
+        let rows = match deps
+            .client
+            .list_activities("SPLIT", SPLITS_AFTER, page_token.as_deref())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                metrics::counter!("split_fetch_errors_total").increment(1);
+                tracing::error!(error = %e, "split ingest: fetch failed; retrying next interval");
+                stats.errors += 1;
+                return stats;
+            }
+        };
+        if rows.is_empty() {
+            return stats;
+        }
+
+        // Advanced across every row, skipped ones included, as in the other
+        // walks: a page of unusable rows must not wedge the walk.
+        let mut last_id: Option<String> = None;
+        for raw in &rows {
+            stats.seen += 1;
+            if let Some(id) = crate::reconcile::activities::activity_id(raw.get()) {
+                last_id = Some(id);
+            }
+            match crate::reconcile::activities::split_to_adjustment(raw, &deps.registry) {
+                Ok(Some(a)) => {
+                    match crate::submit::adjustments::insert_adjustment(&deps.pool, &a).await {
+                        Ok(true) => {
+                            stats.inserted += 1;
+                            tracing::info!(
+                                instrument_id = %a.instrument_id,
+                                qty_delta = %a.qty_delta,
+                                activity_id = %a.broker_activity_id,
+                                "recorded split leg"
+                            );
+                        }
+                        Ok(false) => stats.skipped += 1, // already ingested
+                        Err(e) => {
+                            stats.errors += 1;
+                            tracing::error!(
+                                error = %e,
+                                activity_id = %a.broker_activity_id,
+                                "split leg insert failed"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => stats.skipped += 1,
+                Err(e) => {
+                    stats.errors += 1;
+                    metrics::counter!("split_parse_errors_total").increment(1);
+                    tracing::warn!(error = %e, "skipping unusable SPLIT activity");
+                }
+            }
+        }
+
+        if rows.len() < ACTIVITY_PAGE_SIZE {
+            return stats;
+        }
+        page_token = last_id;
+        if page_token.is_none() {
+            tracing::warn!("split ingest: no page token available; stopping early");
+            return stats;
+        }
+    }
+    tracing::warn!(cap = ACTIVITY_PAGE_CAP, "split ingest hit the page cap");
+    stats
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FundingStats {
     pub seen: u64,
@@ -585,6 +678,7 @@ pub struct TickStats {
     pub protect: crate::submit::protect::ProtectStats,
     pub extended_expiry: crate::submit::extended_expiry::ExpiryStats,
     pub adjustments: AdjustmentStats,
+    pub splits: SplitStats,
     pub funding: FundingStats,
     pub divergence: DivergenceStats,
 }
@@ -646,9 +740,17 @@ pub async fn tick(
     // unrelated broker fetch failed would leave that number wrong at exactly
     // the moment it is being relied on.
     out.adjustments = ingest_adjustments(deps).await;
+    // F-43. Before the divergence check like the fee walk, so a split posted
+    // since the last pass is in the ledger the check reads.
+    out.splits = ingest_splits(deps).await;
     out.funding = ingest_funding(deps).await;
     if out.adjustments.seen > 0 {
         tracing::info!(adj = ?out.adjustments, "adjustment ingest complete");
+    }
+    // Only when something was written: like funding, this re-reads every
+    // split since inception each pass.
+    if out.splits.inserted > 0 || out.splits.errors > 0 {
+        tracing::info!(splits = ?out.splits, "split ingest wrote rows");
     }
     // Logged only when something was actually WRITTEN. Unlike the adjustment
     // walk this re-reads the same rows every sweep by design, so `seen > 0` is

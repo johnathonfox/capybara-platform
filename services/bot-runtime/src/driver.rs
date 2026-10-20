@@ -171,6 +171,72 @@ impl BarGate {
     }
 }
 
+/// A 1m bar is published only once its minute has ended.
+const MINUTE_NS: i64 = 60 * 1_000_000_000;
+
+/// Whether the 1m bar that closed a bucket had ENDED before this runner booted
+/// (F-40). It could then have been published, and the bucket decided, while
+/// the previous runner was still up, so deciding it here could repeat an
+/// order. A minute that ended after boot reached no earlier runner.
+fn ended_before_boot(trigger_ts_ns: i64, boot_ns: i64) -> bool {
+    trigger_ts_ns.saturating_add(MINUTE_NS) <= boot_ns
+}
+
+/// What one in-session minute did, as the live loop acts on it.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// A minute warm-up already seeded, or a redelivered one (#87).
+    Duplicate,
+    /// The minute joined the bucket being built.
+    Building,
+    /// A bucket closed, for the indicators only.
+    Warm(Bar, WarmOnly),
+    /// A bucket closed, to decide live.
+    Decide(Bar),
+}
+
+/// Why a closed bucket goes to the indicators only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WarmOnly {
+    /// It was closed by a minute from a backlog replay (F-8).
+    Backlog,
+    /// It is the ended bucket warm-up handed over, closed by a minute that
+    /// ended before boot: the previous runner's to decide (F-40).
+    BeforeBoot,
+}
+
+/// The live loop's bucket bookkeeping, apart from Kafka and core-api, so a
+/// restart can be replayed in a test (F-40).
+struct Buckets {
+    roller: spec_engine::timeframe::Roller,
+    gate: BarGate,
+    boot_ns: i64,
+    /// The roller holds the newest stored bucket, which had ENDED by boot with
+    /// no later minute stored: its decision is owed, and the first bucket the
+    /// roller closes is that one (`warmup::SeedSplit::newest_ended`).
+    owed: bool,
+}
+
+impl Buckets {
+    fn minute(&mut self, bar: Bar, now_ns: i64) -> Step {
+        if !self.gate.admit(bar.ts_ns) {
+            return Step::Duplicate;
+        }
+        let Some(closed) = self.roller.push(bar) else {
+            return Step::Building;
+        };
+        // Both judged by the 1m bar that CLOSED the bucket, not the bucket
+        // (#84): a daily bucket is closed by the next session's first minute.
+        if std::mem::take(&mut self.owed) && ended_before_boot(bar.ts_ns, self.boot_ns) {
+            return Step::Warm(closed, WarmOnly::BeforeBoot);
+        }
+        if is_backlog(bar.ts_ns, now_ns) {
+            return Step::Warm(closed, WarmOnly::Backlog);
+        }
+        Step::Decide(closed)
+    }
+}
+
 // One more independent scalar of the bar being evaluated (the spec's own
 // sessions). Bundling these would move the same fields one level down for no
 // clarity gain — the same judgement `sink::build_entry_body` records.
@@ -515,8 +581,10 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
         Some(s) => common::session::Session::for_equity(s == contracts::spec::Sessions::Extended),
         None => common::session::Session::Any,
     };
+    let boot_ns = common::time::now_unix_ns();
     let mut roller = spec_engine::timeframe::Roller::new(inputs.timeframe);
     let mut gate = BarGate::default();
+    let mut owed = false;
     let mut peak = PeakTracker::new();
     let mut halted = false;
     // Counts buckets skipped as too old since the last live one, so the
@@ -535,13 +603,22 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
             symbol,
             session,
             inputs.timeframe,
-            common::time::now_unix_ns(),
+            boot_ns,
         )
         .await
         {
             Some(seeded) => {
                 if let Some(through) = seeded.through_ns {
                     gate.seed_through(through);
+                }
+                owed = seeded.newest_ended;
+                if owed {
+                    tracing::info!(
+                        symbol,
+                        minutes = seeded.open_minutes,
+                        "warm-up: the newest stored bucket has ended but was never decided; \
+                         it will be decided when the next minute arrives (F-40)"
+                    );
                 }
                 if seeded.is_cold() {
                     // #255: the fetch worked but found nothing to warm on.
@@ -572,6 +649,12 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
             ),
         }
     }
+    let mut buckets = Buckets {
+        roller,
+        gate,
+        boot_ns,
+        owed,
+    };
 
     loop {
         match consumer.recv().await {
@@ -599,7 +682,8 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                 // #87: a minute warm-up already seeded, or one redelivered
                 // after a restart, must not be rolled into a second copy of
                 // its bucket.
-                if !gate.admit(bar.ts_ns) {
+                let step = buckets.minute(bar, common::time::now_unix_ns());
+                if step == Step::Duplicate {
                     metrics::counter!("bot_bars_duplicate_total").increment(1);
                     continue;
                 }
@@ -608,54 +692,71 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                 // "receiving nothing at all" looked identical from outside, and
                 // I diagnosed the wrong one.
                 metrics::counter!("bot_bars_accepted_total").increment(1);
-                let trigger_ts_ns = bar.ts_ns;
-                if let Some(closed) = roller.push(bar) {
-                    metrics::counter!("bot_timeframe_bars_total").increment(1);
-                    // Gated HERE rather than inside `on_closed_bar`, because
-                    // that function reads positions and equity from core-api
-                    // before it evaluates anything: the replay that exposed
-                    // this fired two HTTP calls per historical bucket.
-                    if is_backlog(trigger_ts_ns, common::time::now_unix_ns()) {
-                        if replayed == 0 {
-                            tracing::info!(
-                                symbol = %proto_bar.instrument_id,
-                                bar_ts_ns = closed.ts_ns,
-                                "backlog replay: warming indicators without trading"
-                            );
+                // Gated in `Buckets::minute` rather than inside
+                // `on_closed_bar`, because that function reads positions and
+                // equity from core-api before it evaluates anything: the
+                // replay that exposed this fired two HTTP calls per historical
+                // bucket.
+                let closed = match step {
+                    Step::Duplicate | Step::Building => continue,
+                    Step::Warm(closed, why) => {
+                        metrics::counter!("bot_timeframe_bars_total").increment(1);
+                        match why {
+                            WarmOnly::Backlog => {
+                                if replayed == 0 {
+                                    tracing::info!(
+                                        symbol = %proto_bar.instrument_id,
+                                        bar_ts_ns = closed.ts_ns,
+                                        "backlog replay: warming indicators without trading"
+                                    );
+                                }
+                                replayed += 1;
+                                metrics::counter!("bot_stale_bars_skipped_total").increment(1);
+                            }
+                            WarmOnly::BeforeBoot => {
+                                tracing::info!(
+                                    symbol = %proto_bar.instrument_id,
+                                    bar_ts_ns = closed.ts_ns,
+                                    "the bucket warm-up left undecided was closed by a minute \
+                                     from before this runner started, so the previous runner \
+                                     may have decided it: warming it without trading (F-40)"
+                                );
+                                metrics::counter!("bot_owed_bucket_before_boot_total").increment(1);
+                            }
                         }
-                        replayed += 1;
-                        metrics::counter!("bot_stale_bars_skipped_total").increment(1);
                         // Indicators only (#84): `warm` never touches position
                         // tracking or buy counters, and returns no intents, so
                         // nothing can reach the sink.
                         engine.warm(&proto_bar.instrument_id, &closed);
                         continue;
                     }
-                    if replayed > 0 {
-                        tracing::info!(
-                            replayed,
-                            "backlog replay complete; trading on live bars from here"
-                        );
-                        replayed = 0;
-                    }
-                    let reporter = first_bar.as_mut().map(|(state, client)| (state, &*client));
-                    on_closed_bar(
-                        engine,
-                        client,
-                        sink,
-                        &mut peak,
-                        &proto_bar.instrument_id,
-                        &inputs.symbols,
-                        &closed,
-                        inputs.stop_loss_pct,
-                        inputs.take_profit_pct,
-                        inputs.protection,
-                        common::time::now_unix_ns(),
-                        &mut halted,
-                        reporter,
-                    )
-                    .await;
+                    Step::Decide(closed) => closed,
+                };
+                metrics::counter!("bot_timeframe_bars_total").increment(1);
+                if replayed > 0 {
+                    tracing::info!(
+                        replayed,
+                        "backlog replay complete; trading on live bars from here"
+                    );
+                    replayed = 0;
                 }
+                let reporter = first_bar.as_mut().map(|(state, client)| (state, &*client));
+                on_closed_bar(
+                    engine,
+                    client,
+                    sink,
+                    &mut peak,
+                    &proto_bar.instrument_id,
+                    &inputs.symbols,
+                    &closed,
+                    inputs.stop_loss_pct,
+                    inputs.take_profit_pct,
+                    inputs.protection,
+                    common::time::now_unix_ns(),
+                    &mut halted,
+                    reporter,
+                )
+                .await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "bar recv/decode failed");
@@ -729,6 +830,163 @@ mod tests {
     fn an_unseeded_gate_admits_the_first_bar() {
         let mut gate = BarGate::default();
         assert!(gate.admit(0));
+    }
+
+    // --- restarts (F-40) ---
+
+    #[test]
+    fn a_minute_that_ended_before_boot_could_have_reached_the_last_runner() {
+        let boot = 100 * MIN_NS;
+        assert!(ended_before_boot(98 * MIN_NS, boot));
+        assert!(ended_before_boot(99 * MIN_NS, boot), "ended at boot itself");
+        assert!(!ended_before_boot(99 * MIN_NS + 1, boot));
+        assert!(!ended_before_boot(100 * MIN_NS, boot), "still open at boot");
+    }
+
+    fn minute(n: i64, close: i64) -> Bar {
+        let d = Decimal::from(close);
+        Bar {
+            open: d,
+            high: d,
+            low: d,
+            close: d,
+            volume: Decimal::ONE,
+            ts_ns: n * MIN_NS,
+        }
+    }
+
+    /// A minute's 1m bar is published the moment that minute ends.
+    fn published(bar: &Bar) -> i64 {
+        bar.ts_ns + MIN_NS
+    }
+
+    /// What one runner, up since before the first minute and fed each minute
+    /// as it is published, decides.
+    fn decided_uninterrupted(tf: Timeframe, minutes: &[Bar]) -> Vec<Bar> {
+        let mut buckets = Buckets {
+            roller: spec_engine::timeframe::Roller::new(tf),
+            gate: BarGate::default(),
+            boot_ns: i64::MIN,
+            owed: false,
+        };
+        minutes
+            .iter()
+            .filter_map(|m| match buckets.minute(*m, published(m)) {
+                Step::Decide(closed) => Some(closed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The same minutes with the runner replaced at `boot_ns`. The old runner
+    /// decides what was published before it stopped. The new one seeds from
+    /// what was stored by `boot_ns` (the store `lag_ns` behind the feed), as
+    /// `run_consumer_loop` does, is redelivered everything published so far,
+    /// and takes the rest live.
+    fn decided_across_restart(
+        tf: Timeframe,
+        minutes: &[Bar],
+        boot_ns: i64,
+        lag_ns: i64,
+    ) -> Vec<Bar> {
+        let before: Vec<Bar> = minutes
+            .iter()
+            .copied()
+            .filter(|m| published(m) < boot_ns)
+            .collect();
+        let mut decided = decided_uninterrupted(tf, &before);
+        let stored: Vec<Bar> = before
+            .iter()
+            .copied()
+            .filter(|m| published(m) + lag_ns <= boot_ns)
+            .collect();
+        let split = crate::warmup::split_seed(&stored, tf, boot_ns);
+        let mut roller = spec_engine::timeframe::Roller::new(tf);
+        crate::warmup::hand_over(&split, &mut roller);
+        let mut gate = BarGate::default();
+        if let Some(through) = split.through_ns {
+            gate.seed_through(through);
+        }
+        let mut new = Buckets {
+            roller,
+            gate,
+            boot_ns,
+            owed: split.newest_ended,
+        };
+        for m in minutes {
+            if let Step::Decide(closed) = new.minute(*m, published(m).max(boot_ns)) {
+                decided.push(closed);
+            }
+        }
+        decided
+    }
+
+    /// F-40, as seen 2026-10-19: a daily runner restarted on Sunday never
+    /// decided Friday's bar. Friday's bucket had ended, so warm-up fed it to
+    /// the indicators, and Monday's first minute found no bucket to close.
+    #[test]
+    fn a_daily_bucket_that_ended_before_the_restart_is_decided_at_the_next_session() {
+        const DAY: i64 = 24 * 60;
+        // Friday 13:30-19:59 UTC, then Monday's first minute.
+        let minutes = [minute(810, 1), minute(1199, 2), minute(3 * DAY + 810, 3)];
+        let sunday = 2 * DAY * MIN_NS + 22 * 60 * MIN_NS;
+        let decided = decided_across_restart(Timeframe::D1, &minutes, sunday, 0);
+        assert_eq!(
+            decided.len(),
+            1,
+            "Friday's bar, decided at Monday's first minute"
+        );
+        assert_eq!(decided[0].ts_ns, minutes[0].ts_ns);
+        assert_eq!(decided[0].close, Decimal::from(2));
+        assert_eq!(decided, decided_uninterrupted(Timeframe::D1, &minutes));
+    }
+
+    /// The other side of F-40's rule. The store can lag the feed: here the
+    /// minute that closed [0, 5) reached the old runner, which decided the
+    /// bucket, but was not stored when the new runner booted. The new runner
+    /// holds [0, 5) as undecided, and the redelivered minute closes it. That
+    /// minute ended before boot, so the bucket is warmed, not decided twice.
+    #[test]
+    fn an_owed_bucket_closed_by_a_minute_from_before_boot_is_not_decided_again() {
+        let minutes: Vec<Bar> = (0..=10).map(|n| minute(n, n + 1)).collect();
+        let boot = 6 * MIN_NS + 30 * 1_000_000_000;
+        let decided = decided_across_restart(Timeframe::M5, &minutes, boot, MIN_NS);
+        assert_eq!(decided, decided_uninterrupted(Timeframe::M5, &minutes));
+        let starts: Vec<i64> = decided.iter().map(|b| b.ts_ns / MIN_NS).collect();
+        assert_eq!(starts, vec![0, 5], "each bucket once");
+    }
+
+    proptest::proptest! {
+        /// Principle 8 across a restart (F-40): replacing the runner at any
+        /// moment, mid-session or in a gap between sessions, decides exactly
+        /// what one uninterrupted runner decides. Each bucket is decided once,
+        /// by one runner, from the same bars.
+        #[test]
+        fn a_restart_decides_what_an_uninterrupted_runner_decides(
+            gaps in proptest::collection::vec(
+                proptest::prop_oneof![8 => 1i64..4, 1 => 300i64..3_000], 1..300),
+            tf in proptest::sample::select(vec![
+                Timeframe::M5, Timeframe::M15, Timeframe::H1, Timeframe::D1,
+            ]),
+            restart_after in 0usize..300,
+            delay_minutes in 0i64..3_000,
+        ) {
+            let mut n = 0;
+            let minutes: Vec<Bar> = gaps
+                .iter()
+                .map(|gap| {
+                    n += gap;
+                    minute(n, n % 97 + 1)
+                })
+                .collect();
+            let after = &minutes[restart_after.min(minutes.len() - 1)];
+            // Half a minute off the grid, so no minute is published at boot.
+            let boot = published(after) + delay_minutes * MIN_NS + 30 * 1_000_000_000;
+            proptest::prop_assert_eq!(
+                decided_across_restart(tf, &minutes, boot, 0),
+                decided_uninterrupted(tf, &minutes)
+            );
+        }
     }
 
     use super::*;

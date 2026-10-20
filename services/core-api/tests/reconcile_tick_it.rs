@@ -28,8 +28,12 @@ use core_api::submit::alpaca::TradingClient;
 use core_api::submit::protect::ProtectDeps;
 
 /// Shared slot the stub writes the `after` bound it was called with into, so
-/// the test can assert the funding walk's window rather than infer it.
+/// the test can assert a walk's window rather than infer it (funding, and the
+/// split walk's, F-43).
 type FundingAfter = Arc<std::sync::Mutex<Option<String>>>;
+
+/// The split walk's real page from the paper account: AMTD's 1:60 (F-43).
+const SPLIT_PAGE: &str = include_str!("fixtures/alpaca_activities_split_amtd.json");
 
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
@@ -57,7 +61,10 @@ async fn pool() -> sqlx::PgPool {
 ///   and asserted: that bound is a design decision (`F-14a`), not a detail --
 ///   the 24h reconcile lookback would silently report lifetime funding as zero
 ///   forever, and nothing else in the suite would notice.
-async fn spawn_stub_alpaca(seen_funding_after: FundingAfter) -> String {
+async fn spawn_stub_alpaca(
+    seen_funding_after: FundingAfter,
+    seen_split_after: FundingAfter,
+) -> String {
     let app = Router::new()
         // `/v2/orders` serves TWO different callers here, so it discriminates
         // on the query the way the activities route does. Only
@@ -109,8 +116,14 @@ async fn spawn_stub_alpaca(seen_funding_after: FundingAfter) -> String {
             "/v2/account/activities",
             get({
                 let seen = seen_funding_after.clone();
+                let seen_split = seen_split_after.clone();
                 move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
                     match q.get("activity_types").map(String::as_str) {
+                        Some("SPLIT") => {
+                            *seen_split.lock().unwrap() =
+                                Some(q.get("after").cloned().unwrap_or_default());
+                            Json(serde_json::from_str(SPLIT_PAGE).unwrap())
+                        }
                         Some("CFEE") => Json(json!([{
                             "id": "20260806000000000::tick-test-cfee",
                             "activity_type": "CFEE",
@@ -195,7 +208,8 @@ async fn spawn_stub_alpaca(seen_funding_after: FundingAfter) -> String {
 async fn tick_runs_every_pass() {
     let pool = pool().await;
     let seen_funding_after: FundingAfter = Arc::new(std::sync::Mutex::new(None));
-    let base = spawn_stub_alpaca(seen_funding_after.clone()).await;
+    let seen_split_after: FundingAfter = Arc::new(std::sync::Mutex::new(None));
+    let base = spawn_stub_alpaca(seen_funding_after.clone(), seen_split_after.clone()).await;
 
     let client = Arc::new(TradingClient::new(
         base.clone(),
@@ -353,8 +367,29 @@ async fn tick_runs_every_pass() {
         "the funding walk must not be bounded by the reconcile lookback"
     );
 
+    // 3c. The split walk ran (F-43) and recorded both of AMTD's legs, from
+    //     account inception like funding: AMTD's legs were already older than
+    //     the 24h lookback when a deploy could first have read them.
+    assert_eq!(
+        stats.splits.inserted, 2,
+        "the split walk must have run and written both legs"
+    );
+    let split_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM position_adjustments WHERE instrument_id='AMTD.US' AND kind=2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(split_rows, 2, "the split walk must write through");
+    assert_eq!(
+        seen_split_after.lock().unwrap().as_deref(),
+        Some("2000-01-01T00:00:00Z"),
+        "the split walk must not be bounded by the reconcile lookback"
+    );
+
     // 4. The divergence check ran: ledger 0.0001995 (0.0002 less the applied
-    //    fee) vs the stub broker's 0.5.
+    //    fee) vs the stub broker's 0.5. AMTD's legs are not applied: this
+    //    ledger never bought AMTD (`net_position`'s fill guard).
     assert_eq!(
         stats.divergence.diverged, 1,
         "the divergence pass must have run"
@@ -391,6 +426,11 @@ async fn tick_runs_every_pass() {
     assert_eq!(
         second.adjustments.costs_recorded, 0,
         "nor duplicate the account cost"
+    );
+    assert_eq!(
+        (second.splits.seen, second.splits.inserted),
+        (2, 0),
+        "the split walk re-reads both legs every sweep and writes neither again"
     );
     // The funding walk re-reads from inception on EVERY sweep by design, so its
     // idempotency is not a nicety -- it is what makes that design affordable.
