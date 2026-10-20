@@ -216,6 +216,12 @@ configMapGenerator:
       - SCANNER_DATA_FEED=sip
       - SCANNER_INTERVAL_SECS=60
       - SCANNER_TOP_N=300
+      # Massive's all-tickers snapshot as the scan's source (#228): OFF until
+      # the Massive plan is Stocks Advanced. On the current Starter plan it
+      # is 15 minutes delayed and carries no trades (measured 2026-10-19), so
+      # an armed scanner would refuse it every pass and read Alpaca anyway.
+      # Arming steps: PLAN, #228.
+      - SCANNER_MASSIVE_SNAPSHOT=false
       # Promotion gate policy lives in BASE (#96) so every overlay judges alike.
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.

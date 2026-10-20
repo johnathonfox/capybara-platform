@@ -1944,7 +1944,33 @@ source adds to.
         `lastTrade`). Developer ($79/month) adds trades but is still delayed.
         Not yet known on Advanced: whether `day` carries the pre-market and
         after-hours volume, which is #228's point (on Starter it was all
-        zeros at 09:21 ET). The issue stays open on the operator's call.
+        zeros at 09:21 ET). The operator chose (2026-10-19) to build it now,
+        off behind a flag, until the plan is upgraded.
+- [x] #228 code, off everywhere: `SCANNER_MASSIVE_SNAPSHOT=true` makes each
+      pass read Massive's whole-market snapshot (`services/scanner/src/
+      massive.rs`) when its newest trade is under
+      `SCANNER_MASSIVE_MAX_AGE_SECS` (120) old, with Alpaca's batches for any
+      symbol it does not name. Otherwise the pass reads Alpaca as today, and
+      counts the refusal (`scanner_massive_refused_total`). Each board says
+      which (`facts_source`). The overlays set it `false`.
+      - Measured first (`docs/verification/2026-10-19-massive-snapshot.md`):
+        after the close `day.c` and `prevDay.c` equal Alpaca's daily bars on
+        five symbols. `prevDay` is split-adjusted (AMTD 29.874 = 0.4979 × 60),
+        so a Massive row is tagged with today's split, never rescaled
+        (`rank::apply_splits`).
+      - Goldens on three captured Starter bodies (pre-market, after close,
+        a split ex-date); units for the real-time check, the mapping and the
+        splits. Six mutations each fail them.
+- [ ] #228 arming, after upgrading to Stocks Advanced:
+      1. paper-run `massive-snapshot` in each window: most tickers carry
+         `lastTrade`, the newest under a minute old. Keep one body as a
+         fixture, with a golden for `lastTrade` and `lastQuote`.
+      2. Before the open, `min.av` against Alpaca's pre-market volume for
+         the same symbols. If they match, every row can carry a pre-market
+         volume, which is what #228 was for.
+      3. `SCANNER_MASSIVE_SNAPSHOT=true` in devbox. Read the scanner's log
+         for `facts_source=massive`, and compare a board row for row with an
+         Alpaca pass in the same minute.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
       - Each row of a board gets Buy and Sell links to

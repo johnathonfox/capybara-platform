@@ -56,6 +56,30 @@ pub struct TradeFacts {
     pub at: DateTime<Utc>,
 }
 
+/// One session's close and volume, as a whole-market snapshot states them.
+/// No date: Massive's snapshot bars carry none (`day` is today's session,
+/// `prev_day` the previous one).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionTotals {
+    pub close: Decimal,
+    /// Shares. Can be fractional (Massive's previous-session volume is).
+    pub volume: Decimal,
+}
+
+/// One ticker of a vendor's whole-market snapshot (#228). Like [`Snapshot`],
+/// every part is optional.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarketSnapshot {
+    pub symbol: String,
+    pub last_trade: Option<TradeFacts>,
+    pub quote: Option<QuoteFacts>,
+    /// Today's session so far; all zeros before the open on Massive.
+    pub day: Option<SessionTotals>,
+    /// The previous session. On Massive it is split-adjusted to today's
+    /// shares (measured on 2026-10-19's ex-dates).
+    pub prev_day: Option<SessionTotals>,
+}
+
 /// Latest state of one symbol. Every part is optional: a halted or thinly
 /// traded name can lack any of them, and the vendor omits what it lacks.
 #[derive(Debug, Clone, PartialEq, Serialize)]

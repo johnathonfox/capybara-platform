@@ -34,6 +34,26 @@ use chrono::NaiveDate;
 use crate::rank::ScanRow;
 use crate::Window;
 
+/// Which vendor's snapshot the board's moves were read from (#228).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactsSource {
+    /// Alpaca's batched snapshots, the default.
+    Alpaca,
+    /// Massive's all-tickers snapshot, where armed and found real time
+    /// (`crate::massive`), with Alpaca for any symbol Massive did not name.
+    Massive,
+}
+
+impl FactsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FactsSource::Alpaca => "alpaca",
+            FactsSource::Massive => "massive",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanDocument {
     /// Which board this is. Also the key it is stored under, so a document
@@ -44,6 +64,10 @@ pub struct ScanDocument {
     /// so. On `iex` a pre-market scan sees ~0.65% of real volume.
     pub feed: String,
     pub full_tape: bool,
+    /// Whose snapshot the moves came from this pass. `feed` and `full_tape`
+    /// describe Alpaca's data either way: they also cover the window volume
+    /// and any symbol Massive did not name.
+    pub facts_source: FactsSource,
     /// Symbols the vendor answered for.
     pub scanned: usize,
     /// Rows on the board after ranking and truncation.
@@ -90,6 +114,7 @@ mod tests {
             generated_at_ns: 1_755_600_000_000_000_000,
             feed: "sip".to_string(),
             full_tape: true,
+            facts_source: FactsSource::Alpaca,
             scanned: 13_104,
             ranked: 2,
             unrankable: 41,
@@ -108,6 +133,13 @@ mod tests {
         assert!(json.contains(r#""window":"afterhours""#), "{json}");
         assert!(json.contains(r#""feed":"sip""#), "{json}");
         assert!(json.contains(r#""full_tape":true"#), "{json}");
+        assert!(json.contains(r#""facts_source":"alpaca""#), "{json}");
+        let massive = ScanDocument {
+            facts_source: FactsSource::Massive,
+            ..doc()
+        };
+        let json_m = serde_json::to_string(&massive).unwrap();
+        assert!(json_m.contains(r#""facts_source":"massive""#), "{json_m}");
         assert!(json.contains(r#""scanned":13104"#), "{json}");
         assert!(json.contains(r#""unrankable":41"#), "{json}");
         assert!(json.contains(r#""dropped_non_equity":905"#), "{json}");

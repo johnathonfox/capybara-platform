@@ -561,8 +561,10 @@ spec:
           # A pass holds one 2,000-symbol batch at a time, not the whole
           # universe: the snapshot response is decoded, reduced to rows, and
           # dropped before the next request. The ranked board is ~300 rows.
-          # Nothing here approaches the 1Gi the factory needs for a three-year
-          # bar window.
+          # With SCANNER_MASSIVE_SNAPSHOT armed (#228, off everywhere) a pass
+          # holds Massive's whole-market body instead: 5.6 MB and ~13k decoded
+          # tickers. Nothing here approaches the 1Gi the factory needs for a
+          # three-year bar window.
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 256Mi }

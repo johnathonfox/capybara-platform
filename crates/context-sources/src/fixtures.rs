@@ -22,6 +22,21 @@ struct Results<T> {
     results: Vec<T>,
 }
 
+/// One of the three captured Massive whole-market snapshot bodies
+/// (2026-10-19, Starter plan): `"premarket"`, `"after_close"` or
+/// `"split_exdate"`.
+pub fn market_snapshot(which: &str) -> Vec<MarketSnapshot> {
+    #[derive(Deserialize)]
+    struct Tickers {
+        tickers: Vec<massive::models::snapshot::TickerSnapshot>,
+    }
+    let raw: Tickers = load(&format!("massive/snapshot_{which}_2026-10-19.json"));
+    raw.tickers
+        .iter()
+        .filter_map(crate::massive::map_ticker_snapshot)
+        .collect()
+}
+
 /// Massive grouped daily for 2026-10-01: the whole US market.
 pub fn grouped_daily() -> Vec<DailyBar> {
     let raw: Results<massive::models::aggs::GroupedDailyAgg> = load("massive/grouped_daily.json");

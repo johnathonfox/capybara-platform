@@ -9,6 +9,8 @@
 //! zero gap and an unknown gap look identical in a table and mean opposite
 //! things.
 
+use std::collections::HashMap;
+
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -145,6 +147,43 @@ pub fn adjust_for_split(f: &mut SnapshotFacts, s: Split) {
         f.daily_volume = f.daily_volume.and_then(shares);
     }
     f.split = Some(s);
+}
+
+/// Tag `f` with today's split without rescaling it, for a reference session
+/// the vendor has already put on today's share basis.
+///
+/// Massive's snapshot does that to `prevDay` (measured on 2026-10-19's
+/// ex-dates: AMTD's previous close is 29.874 there, Alpaca's unadjusted
+/// 0.4979 × 60, and its volume 5,683 against 341,003 ÷ 60), so
+/// [`adjust_for_split`] on it would scale it twice. The tag still says the
+/// row's reference is on today's basis.
+pub fn note_split(f: &mut SnapshotFacts, s: Split) {
+    f.split = Some(s);
+}
+
+/// Put today's splits on a pass's facts (F-41), and return how many symbols
+/// they touched: `unadjusted`'s reference sessions are scaled
+/// ([`adjust_for_split`], Alpaca's bars), `vendor_adjusted`'s only tagged
+/// ([`note_split`], Massive's, which that vendor has scaled already).
+pub fn apply_splits(
+    unadjusted: &mut [SnapshotFacts],
+    vendor_adjusted: &mut [SnapshotFacts],
+    splits: &HashMap<String, Split>,
+) -> usize {
+    let mut touched = 0;
+    for f in unadjusted.iter_mut() {
+        if let Some(s) = splits.get(&f.symbol) {
+            adjust_for_split(f, *s);
+            touched += 1;
+        }
+    }
+    for f in vendor_adjusted.iter_mut() {
+        if let Some(s) = splits.get(&f.symbol) {
+            note_split(f, *s);
+            touched += 1;
+        }
+    }
+    touched
 }
 
 /// One ranked row. Money is emitted as decimal strings, never JSON numbers
@@ -734,6 +773,38 @@ mod tests {
         assert_eq!(row.reference_volume, Some(5_683));
         // Today's bar is already post-split.
         assert_eq!(f.daily_close, Some(dec("26.21")));
+    }
+
+    /// The same AMTD from Massive, whose previous close is already on
+    /// today's basis (29.874, measured 2026-10-19): only tagged, it ranks on
+    /// exactly the move Alpaca's adjusted bar gives; scaled again, it would
+    /// sit at 1,792.44 and show a 98.5% crash.
+    #[test]
+    fn a_vendor_adjusted_reference_is_tagged_not_scaled_again() {
+        let mut alpaca = vec![amtd()];
+        let mut massive = vec![SnapshotFacts {
+            prev_close: Some(dec("29.874")),
+            prev_volume: Some(5_683),
+            ..amtd()
+        }];
+        let splits: HashMap<String, Split> = [("AMTD".to_string(), ONE_FOR_SIXTY)].into();
+
+        assert_eq!(apply_splits(&mut alpaca, &mut massive, &splits), 2);
+
+        let (a, m) = (
+            row_at(&alpaca[0], Window::Regular).unwrap(),
+            row_at(&massive[0], Window::Regular).unwrap(),
+        );
+        assert_eq!(m.prev_close, dec("29.874"));
+        assert_eq!(m.reference_volume, Some(5_683));
+        assert_eq!((m.prev_close, m.gap_pct), (a.prev_close, a.gap_pct));
+        assert_eq!(m.split.as_deref(), Some("1:60"));
+        assert_eq!(a.split.as_deref(), Some("1:60"));
+
+        // A symbol with no split today is left alone on both sides.
+        let mut other = vec![rolled()];
+        assert_eq!(apply_splits(&mut other, &mut [], &splits), 0);
+        assert_eq!(other[0], rolled());
     }
 
     /// Before the open `dailyBar` has not rolled, so IT is the reference

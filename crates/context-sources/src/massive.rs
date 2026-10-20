@@ -4,22 +4,31 @@
 //! aggregates are served `DELAYED`, which is fine for the post-close scan; the
 //! reference endpoints answer on the same plan (paper-run
 //! `massive-reference`, 2026-10-17).
+//!
+//! The whole-market snapshot (#228, [`AllTickersSnapshotSource`]) is the
+//! scanner's, and on that plan it is 15 minutes delayed with no trades or
+//! quotes: the scanner refuses it there. What its blocks hold, measured
+//! 2026-10-19 against Alpaca (`docs/verification/2026-10-19-massive-snapshot.md`):
+//! `day` is today's session (all zeros before the open; after the close its
+//! `c` is Alpaca's daily close), `prev_day` the previous one, split-adjusted
+//! to today's shares, and volumes are the whole day's.
 
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use massive::models::aggs::{Agg, GroupedDailyAgg};
+use massive::models::snapshot::TickerSnapshot;
 use massive::models::tickers::{Ticker, TickerDetails, TickerNews};
-use massive::{AggsApi, Client, ReferenceApi};
+use massive::{AggsApi, Client, ReferenceApi, SnapshotApi};
 use rust_decimal::Decimal;
 
 use crate::pace::Pacer;
 use crate::text::{clean, clean_opt, TextLimits};
 use crate::types::*;
 use crate::{
-    DailyBarSource, FailureKind, GroupedDailySource, NewsSource, SourceError, SourceResult,
-    TickerFactsSource, TickerListSource, Vendor,
+    AllTickersSnapshotSource, DailyBarSource, FailureKind, GroupedDailySource, NewsSource,
+    SourceError, SourceResult, TickerFactsSource, TickerListSource, Vendor,
 };
 
 /// Tickers per reference-list page: the endpoint's maximum, so the ~13k
@@ -71,6 +80,20 @@ fn vendor_err(e: massive::Error) -> SourceError {
             None,
             other.to_string(),
         ),
+    }
+}
+
+impl AllTickersSnapshotSource for Massive {
+    /// One GET for the whole US stock market (13,285 tickers, 5.6 MB in
+    /// 0.8 s after hours on 2026-10-19).
+    async fn all_tickers(&self) -> SourceResult<Vec<MarketSnapshot>> {
+        self.pacer.slot().await;
+        let rows = self
+            .client
+            .get_snapshot_all("stocks", None, None, None)
+            .await
+            .map_err(vendor_err)?;
+        Ok(rows.iter().filter_map(map_ticker_snapshot).collect())
     }
 }
 
@@ -212,6 +235,48 @@ impl TickerFactsSource for Massive {
 }
 
 // ---------- pure mapping ----------
+
+/// One ticker of the whole-market snapshot. A row without a ticker is
+/// skipped. A trade, quote or session missing any of its parts is absent,
+/// never filled in: the Starter plan sends no trade or quote at all.
+pub fn map_ticker_snapshot(s: &TickerSnapshot) -> Option<MarketSnapshot> {
+    let symbol = s.ticker.as_deref().filter(|t| !t.is_empty())?;
+    let at = |ns: i64| {
+        DateTime::<Utc>::from_timestamp(
+            ns.div_euclid(1_000_000_000),
+            ns.rem_euclid(1_000_000_000) as u32,
+        )
+    };
+    let last_trade = s.last_trade.as_ref().and_then(|t| {
+        Some(TradeFacts {
+            price: t.price?,
+            size: t.size?,
+            at: at(t.sip_timestamp?)?,
+        })
+    });
+    let quote = s.last_quote.as_ref().and_then(|q| {
+        Some(QuoteFacts {
+            bid: q.bid_price?,
+            ask: q.ask_price?,
+            bid_size: Decimal::from(q.bid_size?),
+            ask_size: Decimal::from(q.ask_size?),
+            at: at(q.sip_timestamp?)?,
+        })
+    });
+    let session = |a: &Agg| {
+        Some(SessionTotals {
+            close: a.close?,
+            volume: a.volume?,
+        })
+    };
+    Some(MarketSnapshot {
+        symbol: symbol.to_string(),
+        last_trade,
+        quote,
+        day: s.day.as_ref().and_then(session),
+        prev_day: s.prev_day.as_ref().and_then(session),
+    })
+}
 
 /// One reference-list entry. An entry without a ticker is skipped: one broken
 /// row in thirteen thousand must not cost the list.

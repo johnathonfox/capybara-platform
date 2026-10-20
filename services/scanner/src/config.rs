@@ -117,6 +117,60 @@ impl ScannerConfig {
     }
 }
 
+/// Massive's all-tickers snapshot as the scan's fact source (#228).
+///
+/// `None` unless `SCANNER_MASSIVE_SNAPSHOT=true`, and it stays unset in every
+/// overlay until the Massive plan is real time: on the operator's Stocks
+/// Starter plan the snapshot is 15 minutes delayed and carries no trades
+/// (measured 2026-10-19, `crate::massive`). Arming it on such a plan is safe
+/// all the same: each pass checks the snapshot's newest trade against
+/// [`MassiveSnapshotConfig::max_age`] and falls back to Alpaca when it fails.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MassiveSnapshotConfig {
+    /// `None` for the vendor's own host.
+    pub base: Option<String>,
+    /// How old the newest trade in the whole snapshot may be before the pass
+    /// refuses it. Two minutes: on a real-time feed some symbol in the US
+    /// market prints every few seconds through all three windows, while a
+    /// 15-minute-delayed feed is never under ~15.
+    pub max_age: Duration,
+}
+
+impl MassiveSnapshotConfig {
+    pub fn resolve(enabled: bool, base: Option<String>, max_age_secs: Option<u64>) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        Some(Self {
+            base: base.filter(|b| !b.is_empty()),
+            max_age: Duration::from_secs(max_age_secs.filter(|s| *s > 0).unwrap_or(120)),
+        })
+    }
+
+    pub fn from_env() -> Option<Self> {
+        Self::resolve(
+            common::config::env_parse("SCANNER_MASSIVE_SNAPSHOT", false),
+            // The name universe-facts reads, the other Massive caller.
+            std::env::var("MASSIVE_BASE_URL").ok(),
+            env_num("SCANNER_MASSIVE_MAX_AGE_SECS"),
+        )
+    }
+}
+
+/// The Massive API key, kept apart from [`MassiveSnapshotConfig`] so the
+/// config can be logged and this cannot.
+#[derive(Clone)]
+pub struct MassiveKey(pub String);
+
+impl MassiveKey {
+    pub fn from_env() -> Option<Self> {
+        std::env::var("MASSIVE_API_KEY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(Self)
+    }
+}
+
 impl Credentials {
     /// `None` when either half is absent — a half-configured client would fail
     /// on every request instead of at startup.
@@ -276,6 +330,21 @@ mod tests {
         )
         .unwrap();
         assert!(sip.full_tape());
+    }
+
+    #[test]
+    fn the_massive_snapshot_is_off_unless_asked_for() {
+        assert_eq!(
+            MassiveSnapshotConfig::resolve(false, Some("https://x".into()), Some(60)),
+            None,
+            "a URL or an age must not arm it"
+        );
+        let on = MassiveSnapshotConfig::resolve(true, None, None).unwrap();
+        assert_eq!(on.base, None);
+        assert_eq!(on.max_age, Duration::from_secs(120));
+        let zero = MassiveSnapshotConfig::resolve(true, Some(String::new()), Some(0)).unwrap();
+        assert_eq!(zero.base, None);
+        assert_eq!(zero.max_age, Duration::from_secs(120));
     }
 
     #[test]

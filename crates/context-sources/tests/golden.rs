@@ -469,3 +469,68 @@ fn fred_missing_value_is_none_not_an_error() {
     let labor_day = obs.iter().find(|o| o.date == d(2026, 9, 7)).unwrap();
     assert_eq!(labor_day.value, None);
 }
+
+/// Massive's whole-market snapshot wraps its rows as `{"tickers": [...]}`;
+/// the client unwraps that internally, so the test does the same.
+#[derive(Deserialize)]
+struct Tickers {
+    tickers: Vec<massive::models::snapshot::TickerSnapshot>,
+}
+
+fn market_snapshot(which: &str) -> HashMap<String, cs::MarketSnapshot> {
+    let raw: Tickers = fixture(&format!("massive/snapshot_{which}_2026-10-19.json"));
+    raw.tickers
+        .iter()
+        .filter_map(cs::massive::map_ticker_snapshot)
+        .map(|s| (s.symbol.clone(), s))
+        .collect()
+}
+
+/// After the close (22:44Z): today's close and the previous one, exactly as
+/// Alpaca's daily bars held them in the same probe; a fractional exponent-form
+/// volume decoded exactly; no trade or quote on this plan.
+#[test]
+fn massive_market_snapshot_after_the_close() {
+    let snaps = market_snapshot("after_close");
+    assert_eq!(snaps.len(), 5);
+    let aapl = &snaps["AAPL"];
+    let day = aapl.day.as_ref().unwrap();
+    let prev = aapl.prev_day.as_ref().unwrap();
+    assert_eq!((day.close, day.volume), (dec!(342.94), dec!(34591752)));
+    assert_eq!(
+        (prev.close, prev.volume),
+        (dec!(343.46), dec!(59946368.513045))
+    );
+    for s in snaps.values() {
+        assert_eq!((&s.last_trade, &s.quote), (&None, &None), "{}", s.symbol);
+    }
+    let closes: Vec<_> = ["TSLA", "SOXL", "NVDA", "SPY"]
+        .iter()
+        .map(|t| snaps[*t].day.as_ref().unwrap().close)
+        .collect();
+    assert_eq!(
+        closes,
+        [dec!(368.06), dec!(98.65), dec!(217.09), dec!(766.48)]
+    );
+}
+
+/// Before the open (09:21 ET): `day` is all zeros and `prev_day` is Friday.
+#[test]
+fn massive_market_snapshot_before_the_open() {
+    let snaps = market_snapshot("premarket");
+    let soxl = &snaps["SOXL"];
+    let day = soxl.day.as_ref().unwrap();
+    assert_eq!((day.close, day.volume), (Decimal::ZERO, Decimal::ZERO));
+    assert_eq!(soxl.prev_day.as_ref().unwrap().close, dec!(93.67));
+}
+
+/// On AMTD's 1:60 ex-date the previous session is already on today's share
+/// basis: 0.4979 × 60, and 341,003 ÷ 60 shares.
+#[test]
+fn massive_market_snapshot_prev_day_is_split_adjusted() {
+    let snaps = market_snapshot("split_exdate");
+    let prev = snaps["AMTD"].prev_day.as_ref().unwrap();
+    assert_eq!(prev.close, dec!(29.874));
+    assert_eq!(prev.close, dec!(0.4979) * dec!(60));
+    assert_eq!(prev.volume, dec!(5683.315495));
+}
