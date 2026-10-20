@@ -1233,6 +1233,11 @@ Alpaca's daily bars (any US stock).
 - [ ] Slices 2-3 paper: on the paper host, ask the analyst for a stock,
       see the answer and its check, use it on a 1-share bracket that
       reaches Alpaca with both legs; cancel, flat. The ask's cost recorded.
+      - Partly seen 2026-10-20: two asks from the operator's ticket (BRZE,
+        SOXL) were answered in 6 to 8 s at $0.014304 and $0.01758, and a
+        BRZE bracket followed with both legs. Whether it used the analyst's
+        levels was not read, and the position is open
+        (`docs/verification/2026-10-20-ticket-click-through.md`).
 
 ### Bracket by default (operator request 2026-10-19)
 
@@ -1257,6 +1262,11 @@ measured from the quote; the analyst on a click (slices 2-3 above).
       levels; a 1-share market bracket placed from it reaches Alpaca with
       both legs; cancelled or closed, the touched symbol left flat. Covers
       slice 1's paper box and #230's click-through too.
+      - Partly seen 2026-10-20: the operator's BRZE *limit* bracket from the
+        ticket reached Alpaca with both legs, filled, and was guarded by a
+        GTC stop when its DAY legs ended at the close. It is still open by
+        choice, so this box stays open
+        (`docs/verification/2026-10-20-ticket-click-through.md`).
 
 ### Keep me signed in for 30 days (operator request 2026-10-20)
 
@@ -1272,8 +1282,11 @@ it survives closing the browser; an unticked one keeps today's 12 hours.
       null when off.
 - [x] web-ui: a "Keep me signed in for 30 days" checkbox, never pre-ticked,
       labelled from `login-options` and left out when the option is off.
-- [ ] Paper host: after the deploy, sign in with the box ticked; the
-      `session` cookie expires 30 days out and survives closing the browser.
+- [x] Paper host, 2026-10-20: after main's run 822 (`bce6f4c`, #283)
+      deployed at 13:18Z, the operator signed in with the box ticked: "deployed,
+      signed in with the box ticked, it works". The cookie's 30-day Max-Age
+      and stored expiry are checked by `auth_http_it`. A Max-Age cookie
+      persists across a browser restart; that was not observed separately.
 
 ### Dormant bracket legs and market-entry gap pricing, `F-20` + `F-22` (operator choice 2026-10-10)
 
@@ -2015,9 +2028,12 @@ source adds to.
       be before start" (probe `ah-vol`, 2026-10-19), and that one refusal
       failed the whole volume read. A unit covers 16:00, 16:01, 16:29 and
       16:30, and fails without the filter.
-- [ ] F-42 paper host: after the deploy, the after-hours passes between
-      20:01Z and 20:29Z publish with volumes and no "window volumes
-      unavailable" warning.
+- [x] F-42 paper host, 2026-10-20 (`e0215b5`): all 27 after-hours passes
+      from 20:00:36Z to 20:29:50Z published (300 ranked) with no "window
+      volumes unavailable" warning, which is the only path to a board without
+      volumes. On 10-19 all 26 had it. At 16:39 ET the top 10 carry
+      `window_vol` (`docs/verification/2026-10-19-scanner-windows.md`, "F-42
+      on the host").
 - [ ] #228 Massive all-tickers snapshot as the whole-universe fact source.
       - Measured 2026-10-19 09:21 ET: every ticker's newest `min` bar was
         16.3 minutes old (Alpaca's SIP trades seconds old), so on this plan

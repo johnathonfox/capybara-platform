@@ -83,6 +83,39 @@ and 16:29 (the minute span only) and 16:30 (both). It fails if the filter is
 removed. **Still to see on the host:** after the deploy, the after-hours
 passes between 20:01Z and 20:29Z publish with volumes and no warning (PLAN).
 
+### F-42 on the host, Tuesday 2026-10-20: the volume column from 16:00 ET
+
+**Build:** the scanner on `e0215b5` (main, which contains #279's `10cdab0`),
+running since 16:05:53Z with restart count 0. **Reads:** devbox-diagnostics
+run 39493700999 (`service=scanner tail=500`, 20:38Z). The log covers the
+container from boot, 240 lines. paper-run `ah-check` ran at 20:39Z, run
+39493817536 (read-only).
+
+- **27 after-hours passes from 20:00:36Z to 20:29:50Z.** Each logged
+  `published scan` with `window: afterhours`, `ranked: 300`,
+  `failed_batches: 0`. The first two:
+
+  ```
+  {"timestamp":"2026-10-20T20:00:36.260951Z","level":"INFO","fields":{"message":"published scan","window":"afterhours","facts_source":"alpaca","massive_named":0,"scanned":12341,"ranked":300,"unrankable":851,"no_window_trade":81,"split_adjusted":3,"failed_batches":0,"with_adv20":262,"facts_as_of":"Some(2026-10-19)"},"target":"scanner"}
+  {"timestamp":"2026-10-20T20:01:44.978272Z","level":"INFO","fields":{"message":"published scan","window":"afterhours","facts_source":"alpaca","massive_named":0,"scanned":12341,"ranked":300,"unrankable":843,"no_window_trade":81,"split_adjusted":3,"failed_batches":0,"with_adv20":248,"facts_as_of":"Some(2026-10-19)"},"target":"scanner"}
+  ```
+
+- **No "window volumes unavailable" line, in that half hour or anywhere in the
+  log since boot.** The log has no WARN or ERROR at all after 20:00Z. That
+  warning is the only way the scanner publishes a board without volumes
+  (`main.rs`: the volume read's `Err` arm). So every one of the 27 passes read
+  the window's volumes. On 10-19 all 26 passes in the same half hour logged
+  it, with Alpaca's 400.
+- **The board at 20:39Z (16:39 ET)** (`ah-check`): 300 rows, ordered by
+  |change|, and all of the top 10 carry `window_vol` (SHFS 27,332,368, FVN
+  301, SMCL 51,797 … GP 2,414). The read came after 16:30 ET, so it shows the
+  column is still there once both spans run. It is not the before-16:30
+  evidence; the log above is.
+
+Not read: the board's own rows during 20:00Z to 20:30Z. The published board
+replaces the previous one each pass, so this is the scanner's account of
+those passes, not a snapshot of them.
+
 ## Not checked
 
 - **`unrankable` fell from 797 to 153** over the window's first quarter hour
