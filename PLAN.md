@@ -1827,6 +1827,33 @@ it had decided not to trade or seen nothing.
       57.26, flat, no order. Until this branch merges, any push to `main`
       does the same.
 
+### A restarted runner decides the bucket it was owed, `F-40` (operator request 2026-10-20: "start on F-40")
+
+Live, a bucket is decided when the next bucket's first minute arrives. Warm-up
+fed every bucket that had ended by boot to the indicators, so a runner
+restarted between a bucket's end and that minute never decided the bucket:
+a daily runner lost the last session, and an intraday one lost the session's
+last bucket or a bucket that ended during the restart.
+
+- [x] Warm-up hands the newest stored bucket to the live roller even when it
+      has ended (`warmup::SeedBuilder::finish`, `SeedSplit::newest_ended`),
+      and the next minute decides it. Nothing is persisted: with no later
+      minute stored, no runner has decided it.
+- [x] If the minute that closes it ended before boot, the previous runner may
+      have received it from the feed while the store lagged, so the bucket is
+      warmed, never decided twice (`driver::Buckets`, `ended_before_boot`).
+- [x] Tests: a daily bucket is decided at the next session across a Sunday
+      restart; a lagging store does not decide a bucket twice; a proptest
+      replaces the runner at random moments (M5 to D1, mid-session and
+      between sessions) and the two runners decide exactly what one
+      uninterrupted runner does. Restoring the old warm-up fails the first
+      and the proptest; dropping the guard fails the second.
+- [ ] Paper host: restart the runners between 00:00Z and 08:00Z. Each logs
+      "the newest stored bucket has ended but was never decided"; then
+      `soxl-us-c48c` (1d, extended) logs "bar closed: decision" for the
+      previous day at 08:00Z, and `aapl-us-f1fd` (15m) for the previous
+      session's last bucket at 13:30Z.
+
 ### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
 
 Eleven issues in dependency order (#225–#235); one small PR each. The epic's

@@ -64,8 +64,10 @@ fn window_ns(timeframe: contracts::spec::Timeframe) -> i64 {
 pub struct Seeded {
     pub raw_bars: usize,
     pub timeframe_bars: usize,
-    /// Minutes of the still-open bucket handed to the live roller.
+    /// Minutes of the newest bucket handed to the live roller.
     pub open_minutes: usize,
+    /// That bucket had ended by boot, so its decision is still owed (F-40).
+    pub newest_ended: bool,
     /// The last seeded 1m bar; the live loop drops anything at or before it.
     pub through_ns: Option<i64>,
 }
@@ -83,21 +85,32 @@ impl Seeded {
 /// History split at the boundary the live feed takes over from (#87).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeedSplit {
-    /// Timeframe buckets that have ENDED, newest `SEED_BARS` of them.
+    /// Timeframe buckets to warm the engine with, newest `SEED_BARS` of them:
+    /// every stored bucket but the newest.
     pub complete: Vec<Bar>,
-    /// The 1m bars of the bucket still open at `now`, oldest first. They belong
-    /// to the live roller, which completes that bucket from the live minutes.
+    /// The 1m bars of the newest stored bucket, oldest first. They belong to
+    /// the live roller, which completes that bucket from the live minutes and
+    /// hands it on when a later bucket's first minute arrives.
     pub open_minutes: Vec<Bar>,
+    /// Whether that bucket had ended at `now`: it is complete, but its
+    /// decision has not been taken (F-40).
+    pub newest_ended: bool,
     /// The last stored 1m bar.
     pub through_ns: Option<i64>,
 }
 
 /// Split stored 1m history into buckets to warm the engine with and the
-/// minutes of the bucket that is still open.
+/// minutes of the newest bucket, which go to the live roller.
 ///
 /// Seeding the open bucket as if complete made it reach the engine twice: once
 /// here, partial, and again when the live roller rebuilt it from later minutes
-/// with the wrong open, high and low.
+/// with the wrong open, high and low (#87).
+///
+/// The newest bucket goes to the roller even when it has ENDED (F-40). Live, a
+/// bucket is decided when the first minute of a later bucket arrives, so a
+/// bucket with no later minute stored has not been decided yet. Warming it
+/// skipped that decision for good: a daily runner restarted between one
+/// session and the next lost the last session's bar.
 pub fn split_seed(raw: &[Bar], timeframe: contracts::spec::Timeframe, now_ns: i64) -> SeedSplit {
     let mut seed = SeedBuilder::new(timeframe);
     for bar in raw {
@@ -165,21 +178,14 @@ impl SeedBuilder {
         self.raw
     }
 
-    /// The split as of `now_ns`. The last bucket is still open when it ends
-    /// after `now_ns`: its minutes go to the live roller, not the engine
-    /// (#87). Otherwise it has ended and is the newest complete bucket.
-    pub fn finish(mut self, now_ns: i64) -> SeedSplit {
-        let mut open_minutes = Vec::new();
-        if let Some(bucket) = self.bucket {
-            if bucket + self.width > now_ns {
-                open_minutes = std::mem::take(&mut self.bucket_minutes);
-            } else if let Some(ended) = self.roller.flush() {
-                self.keep(ended);
-            }
-        }
+    /// The split as of `now_ns`. The newest bucket's minutes go to the live
+    /// roller, never the engine, whether it is still open (#87) or has ended
+    /// (F-40). On 1m nothing is held: each minute is decided as it arrives.
+    pub fn finish(self, now_ns: i64) -> SeedSplit {
         SeedSplit {
             complete: self.complete.into(),
-            open_minutes,
+            open_minutes: self.bucket_minutes,
+            newest_ended: self.bucket.is_some_and(|b| b + self.width <= now_ns),
             through_ns: self.through_ns,
         }
     }
@@ -189,6 +195,14 @@ impl SeedBuilder {
             self.complete.pop_front();
         }
         self.complete.push_back(bucket);
+    }
+}
+
+/// Give the newest bucket's minutes to the live roller. Nothing is emitted,
+/// because every one of them falls in the same bucket.
+pub fn hand_over(split: &SeedSplit, roller: &mut Roller) {
+    for minute in &split.open_minutes {
+        let _ = roller.push(*minute);
     }
 }
 
@@ -236,11 +250,7 @@ pub async fn seed_engine(
     for bar in &split.complete {
         engine.warm(symbol, bar);
     }
-    // The open bucket continues in the live roller; nothing is emitted, because
-    // every one of these minutes falls in the same bucket.
-    for minute in &split.open_minutes {
-        let _ = roller.push(*minute);
-    }
+    hand_over(&split, roller);
     let seed = &split.complete;
 
     metrics::counter!("bot_warmup_bars_total").increment(seed.len() as u64);
@@ -248,6 +258,7 @@ pub async fn seed_engine(
         raw_bars,
         timeframe_bars: seed.len(),
         open_minutes: split.open_minutes.len(),
+        newest_ended: split.newest_ended,
         through_ns: split.through_ns,
     })
 }
@@ -262,6 +273,7 @@ mod tests {
             raw_bars,
             timeframe_bars,
             open_minutes,
+            newest_ended: false,
             through_ns: None,
         }
     }
@@ -322,17 +334,39 @@ mod tests {
         assert_eq!(split.complete.len(), 1);
         assert_eq!(split.complete[0].close, rust_decimal::Decimal::from(2));
         assert_eq!(split.open_minutes.len(), 2);
+        assert!(!split.newest_ended);
         assert_eq!(split.through_ns, Some(16 * 60 * 1_000_000_000));
     }
 
-    /// A bucket that has ENDED (the market closed, or no minute arrived since)
-    /// is complete even though no later bar closed it.
+    /// F-40. A bucket that has ENDED with no later minute stored has not been
+    /// decided: live, it is decided when a later bucket's first minute
+    /// arrives. It used to be warmed here as complete, so a daily runner
+    /// restarted overnight never decided the last session's bar. It now goes
+    /// to the roller like an open bucket, marked as ended.
     #[test]
-    fn an_ended_bucket_is_complete() {
-        let raw = [m(0, 1), m(14, 2)];
+    fn the_newest_bucket_goes_to_the_roller_even_when_it_has_ended() {
+        let raw = [m(0, 1), m(14, 2), m(15, 3), m(29, 4)];
         let split = split_seed(&raw, Timeframe::M15, 40 * 60 * 1_000_000_000);
-        assert_eq!(split.complete.len(), 1);
-        assert!(split.open_minutes.is_empty());
+        assert_eq!(
+            split.complete.len(),
+            1,
+            "[0,15) is followed by a stored minute"
+        );
+        assert_eq!(split.complete[0].close, rust_decimal::Decimal::from(2));
+        assert_eq!(split.open_minutes, vec![m(15, 3), m(29, 4)]);
+        assert!(split.newest_ended, "[15,30) ended at 30");
+    }
+
+    /// The same history read at the moment the bucket ends: ended at its
+    /// boundary, open a nanosecond before it, and handed over either way.
+    #[test]
+    fn a_bucket_has_ended_from_its_boundary_on() {
+        let raw = [m(15, 3), m(29, 4)];
+        let at = |now_ns: i64| split_seed(&raw, Timeframe::M15, now_ns);
+        let boundary = 30 * 60 * 1_000_000_000;
+        assert!(at(boundary).newest_ended);
+        assert!(!at(boundary - 1).newest_ended);
+        assert_eq!(at(boundary).open_minutes, at(boundary - 1).open_minutes);
     }
 
     /// 1m is a pass-through: every stored minute is a closed bar.
@@ -342,6 +376,7 @@ mod tests {
         let split = split_seed(&raw, Timeframe::M1, 2 * 60 * 1_000_000_000);
         assert_eq!(split.complete.len(), 2);
         assert!(split.open_minutes.is_empty());
+        assert!(!split.newest_ended);
     }
 
     #[test]
@@ -376,22 +411,20 @@ mod tests {
         assert_eq!(split.open_minutes.len(), open_day);
     }
 
-    /// The pre-F-38 `split_seed`, verbatim, over a whole slice: the oracle the
-    /// streaming builder must match.
+    /// The slice algorithm over a whole slice, the pre-F-38 `split_seed` with
+    /// F-40's newest-bucket rule: the oracle the streaming builder must match.
     fn reference_split(raw: &[Bar], timeframe: Timeframe, now_ns: i64) -> SeedSplit {
         let through_ns = raw.last().map(|b| b.ts_ns);
         let width = spec_engine::timeframe::bucket_width_ns(timeframe);
-        let open_from = match (timeframe, raw.last()) {
-            (Timeframe::M1, _) | (_, None) => raw.len(),
+        let (open_from, newest_ended) = match (timeframe, raw.last()) {
+            (Timeframe::M1, _) | (_, None) => (raw.len(), false),
             (_, Some(last)) => {
                 let bucket = last.ts_ns.div_euclid(width) * width;
-                if bucket + width > now_ns {
-                    raw.iter()
-                        .position(|b| b.ts_ns.div_euclid(width) * width == bucket)
-                        .unwrap_or(raw.len())
-                } else {
-                    raw.len()
-                }
+                let from = raw
+                    .iter()
+                    .position(|b| b.ts_ns.div_euclid(width) * width == bucket)
+                    .unwrap_or(raw.len());
+                (from, bucket + width <= now_ns)
             }
         };
         let rolled = spec_engine::timeframe::roll_up(&raw[..open_from], timeframe);
@@ -405,6 +438,7 @@ mod tests {
         SeedSplit {
             complete,
             open_minutes: raw[open_from..].to_vec(),
+            newest_ended,
             through_ns,
         }
     }
