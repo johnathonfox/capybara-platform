@@ -1752,6 +1752,21 @@ Reverses the operator's 2026-10-10 choice to keep DCA unchecked.
 - [ ] Paper host: the next run (Monday 2026-10-19 20:40 ET) counts no
       differing minute in its overlap with the first. `--resume` now
       anchors on the replaced bars, so that overlap is the 16th only.
+      - 2026-10-20 00:40Z: **did not hold.** The 16th shows 18 new
+        differing minutes across the five equities, none the first run
+        listed.
+      - Our prints did not change, and none carries a correction.
+        Alpaca's bars did: where the print can be named, Alpaca's bar now
+        leaves out an average-price (`W`), qualified-contingent (`7`),
+        prior-reference (`P`) or derivatively-priced (`4`) trade it held on
+        10-17 (MSFT 18:25, 500,000 shares).
+      - `replaced` = `differed` again (AAPL 10, SPY 13, SOXL 9, SOXS 7,
+        MSFT 12), and SOXS 10-15 19:59 still reads 608626 / 2305.
+      - Record: "Nightly repair, second run" in
+        `docs/verification/2026-10-15-f36-slow-client.md`.
+      - As worded the box cannot hold, since Alpaca revises a day's bars
+        after its first read. The operator decides whether that closes
+        F-36 (each day is read twice).
 - [x] Deploy handover (operator request 2026-10-16): feed-handlers reads
       ready only once each armed Alpaca market-data stream has read Alpaca's
       answer to its subscribe (bounded, `FEED_READY_MAX_WAIT_SECS`), and the

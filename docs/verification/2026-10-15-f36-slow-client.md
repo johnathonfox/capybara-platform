@@ -452,3 +452,79 @@ The bar is Alpaca's: 608,626 shares in 2,305 trades. md_trades still holds only 
   - that the 16th has no differing minute left;
   - that SOXS 10-15 19:59 still reads 608626 / 2305;
   - Monday's own minutes, replaced the same way.
+
+## Nightly repair, second run (gap-stats, 2026-10-20 00:40Z)
+
+The second gap-stats run with `backfill --repair-live`, for Monday 2026-10-19's session.
+- **Job:** `gap-stats-29874280`, 00:40:01–00:40:10Z, image `ae77dd5` (main).
+- **The CronJob's backfill args** still include `--resume --repair-live`.
+- **Read with:** devbox-diagnostics runs 39351558855 (`service=gap-stats`), 39351562143 (`prints=SOXS.US@2026-10-15T19:59`) and 39351661076 (`prints=` for eight of the 16th's minutes).
+- **Window:** every SIP equity resumed at **10-15 20:00Z**, as expected: `--resume` anchored on the bars the first run replaced (newest backfill-written minute 10-16 20:00Z).
+
+### `replaced` = `differed` for every equity, again
+
+| Equity | compared | matched | differed | **replaced** | short / long / price only | `stored_as_bar` | by date: 10-16 / 10-19 |
+|---|---|---|---|---|---|---|---|
+| AAPL | 1834 | 1824 | 10 | **10** | 6 / 4 / 0 | 10 | 4 / 6 |
+| SPY | 2029 | 2016 | 13 | **13** | 7 / 5 / 1 | 13 | 6 / 7 |
+| SOXL | 2150 | 2141 | 9 | **9** | 7 / 1 / 1 | 9 | 2 / 7 |
+| SOXS | 2147 | 2140 | 7 | **7** | 6 / 1 / 0 | 7 | 1 / 6 |
+| MSFT | 1610 | 1598 | 12 | **12** | 7 / 5 / 0 | 12 | 5 / 7 |
+
+- `live_only` 0, `mixed` 0 and `stored_beyond_bar` 0 everywhere. Every differing live bar still folded exactly the prints md_trades holds.
+- **None of the first run's eight replaced minutes on the 16th is listed again.** That holds by construction, since a replaced bar is no longer a live bar.
+- **SOXS 10-15 19:59 still reads 608626 | 2305**, with `emitted_trade_count` empty, so nothing overwrote a repaired bar.
+
+### The 16th: 18 new differing minutes, because Alpaca's bars changed
+
+The expectation was no differing minute on the 16th. Instead there are 18, none of them a minute the first run listed:
+
+| Equity | 10-16 minutes (Z) |
+|---|---|
+| AAPL | 12:26, 14:25, 19:42, 20:07 |
+| SPY | 13:36, 19:42, 19:46, 20:02, 20:06, 20:53 |
+| SOXL | 09:26, 19:42 |
+| SOXS | 19:42 |
+| MSFT | 18:25, 19:42, 19:46, 20:02, 20:07 |
+
+The first run, on 10-17 at 00:40Z, compared all of these minutes and found them matching. **Our side of each did not move:**
+- md_trades holds the same prints, every one received about 40 ms after its event time;
+- none carries a correction (`replaces_seq` is empty on all of them);
+- the live bar still folded exactly those prints.
+
+**So Alpaca's REST bar for the minute changed after the first run.** Eight of the minutes, print by print against Alpaca's bar as it now stands (run 39351661076):
+
+| Minute | Ours / Alpaca's now (volume, trades) | The difference |
+|---|---|---|
+| MSFT 18:25 | 522,861 / 22,861; 777 / 776 | one 500,000-share print, conditions `@,7,V` (qualified contingent) |
+| MSFT 20:07 | 26,031 / 267; 35 / 34 | one 25,764-share print, `@,T,W` (average price) |
+| AAPL 20:07 | 52,150 / 1,510; 29 / 27 | two prints, 47,746 + 2,894 shares, `@,T,W` |
+| SPY 20:02 | 143,955 / 125,732; 503 / 502 | one 18,223-share print, `,T,P` (prior reference price) |
+| SPY 13:36 | 123,901 / 120,021; 1,900 / 1,899 | one 3,880-share print, `,4,B` (derivatively priced) |
+| AAPL 12:26 | 128,470 / 128,455; 2,072 / 2,071 | one 15-share print; the minute holds 33 of that size, so it cannot be named |
+| SOXS 19:42 | 96,367 / 96,365; 581 / 579 | two 1-share prints; four `,4,I` prints of that size, so they cannot be named |
+| SOXL 09:26 | 8,898 / 8,898; 143 / 143 | open 105.45 / 105.44, volume and trades equal |
+
+- **Where the print can be named,** Alpaca's bar now leaves out a trade reported with an average-price, qualified-contingent, prior-reference or derivatively-priced condition. On 10-17 its bar still held it.
+- **Why is not established.** Alpaca may have recomputed the session's bars excluding those conditions, or the trades may have been cancelled upstream after the session without a correction reaching our stream.
+- **This run replaced all 18,** so the stored 16th now holds Alpaca's bars as they stand tonight.
+
+### Monday 10-19: the same pattern as the 14th–16th
+
+- **Every equity's 10-19 minutes are 13:30, 15:56, 17:43, 19:50, 19:59 and 20:00Z.** SPY, SOXL and MSFT also have 19:55. That is the open, the closing minutes and the closing cross, plus two in-session minutes (15:56, 17:43) common to all five, like the 16th's 16:13, 17:41 and 18:08.
+- **None falls at a deploy's minute.** 10-19 had five in-session rollouts:
+  - 14:20:28–14:20:37Z (`7021604`);
+  - 15:51:12–15:51:28Z (`655d1a9`);
+  - 15:54:34–15:54:48Z (`1036c90`);
+  - 16:15:57–16:16:13Z (`d3f1920`);
+  - 19:52:40–19:52:56Z (`cab28f7`).
+- **15:56 begins 72 s after the 15:54 rollout ended, and 4.5 minutes after the 15:51 one.** These were two handovers 3 minutes apart. Whether 15:56 is a handover loss is not established: the pods' start and stop times were not read. Its size, SOXL short 110 of 2,243 trades, is like 17:43's, 133 of 2,959, which falls at no deploy.
+
+### What this changes
+
+- **The PLAN box "the next run counts no differing minute in its overlap with the first" did not hold, and cannot as worded.** Alpaca revises its bars after the first night's read, so a later read of the same day can differ again with nothing lost on our side.
+- **What did hold:**
+  - `replaced` = `differed` on both nights;
+  - a replaced bar is never overwritten (SOXS);
+  - the stored bars follow Alpaca's as they stand at each night's read.
+- **Each session gets two reads.** `--resume` anchors a day before the newest backfill-written minute, so tonight's run covers the 16th and the 19th, and tomorrow's will cover the 19th again. A revision Alpaca makes after a day's second read is not followed.
