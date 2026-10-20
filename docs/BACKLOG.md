@@ -673,6 +673,13 @@ Each mutation fails at least one of them. A further race, a cancel that loses to
   - SOXS 10-15 19:59 now reads Alpaca's 608,626 shares in 2,305 trades, with `emitted_trade_count` cleared. md_trades still holds the 1,823 prints the stream delivered.
   - Record: "Nightly repair, first run" in `docs/verification/2026-10-15-f36-slow-client.md`.
   - The next run is Monday 2026-10-19 20:40 ET. `--resume` now anchors on the replaced bars, so its overlap with this run is the 16th only.
+- **Second host run, 2026-10-20 00:40Z: `replaced` = `differed` again, but the 16th was not clean.**
+  - AAPL 10, SPY 13, SOXL 9, SOXS 7, MSFT 12 bars were replaced over the 16th and 19th, from a window starting 10-15 20:00Z. SOXS 10-15 19:59 still reads 608626 / 2305.
+  - The 16th showed 18 new differing minutes, none the first run listed.
+  - Our prints did not change and carry no correction. Alpaca's bars did: where the print can be named, Alpaca's bar now leaves out an average-price, qualified-contingent, prior-reference or derivatively-priced trade it held on 10-17. For example, MSFT 10-16 18:25 dropped a 500,000-share `@,7,V` print.
+  - The 19th has the usual open and closing minutes, plus 15:56 and 17:43 in session, none at a deploy's minute.
+  - So the repair follows Alpaca's bars as they stand at each night's read, and each day is read twice. Whether that closes F-36 is the operator's call.
+  - Record: "Nightly repair, second run" in `docs/verification/2026-10-15-f36-slow-client.md`.
 - **The deploy handover, fixed in code 2026-10-16** (operator: "do the deploy handover fix too"). feed-handlers rolls with a surge pod, and Kubernetes stopped the old pod as soon as the new one read ready, which was as soon as it served, before its Alpaca socket was live.
   - feed-handlers now boots deferred (`run_service_deferred`). Its feeds start at once, but `/feeds` and `/readyz` wait until each armed Alpaca market-data stream has read its first frame after subscribing (`ready.rs`), which is Alpaca's `subscription` answer and comes out of hours too.
   - The SDK's `subscribe` only sends the request, so the "feed authenticated and subscribed" line is not proof.
