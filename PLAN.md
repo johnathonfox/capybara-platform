@@ -2142,7 +2142,10 @@ backtest on any stock; S5 and S6 make it tradable.
         history, loads 3 years of SIP minutes and the gap statistic, and
         marks each `loaded`, or `none` again with the failure counted.
         Every `history_state` write is in `crates/followed-store`.
-- [ ] #257 S2 paper host: following an equity loads its history.
+- [x] #257 S2 paper host, 2026-10-21: the operator's WORX brief followed
+      WORX at 13:02:38Z, and the 13:10Z history-loader run loaded it
+      (`history_state: loaded`; the 13:30Z run found nothing missing). Record:
+      `docs/verification/2026-10-21-followed-equity-worx.md`.
 - [x] #258 S3 code: briefs on followed equities (wait for history, never fail
       at $0), the gate's one-year history rule, activation held for
       non-registry instruments. Merged 2026-10-18 (`48168af`); on the paper
@@ -2157,9 +2160,15 @@ backtest on any stock; S5 and S6 make it tradable.
         never hold a year), and every verdict records `history_span`.
       - Activation of a version on a stock outside the registry is refused
         until `BOT_FOLLOWED_EQUITIES` (#261) is armed.
-- [ ] #258 S3 paper host: S4's end-to-end brief, below.
-- [ ] #259 S4: the searchable picker. Paper host: a brief on a non-registry
-      stock end to end.
+- [x] #258 S3 paper host, 2026-10-21: S4's end-to-end brief, below. The
+      WORX brief waited for history, then the agents authored and registered
+      `worx-us-e8ca` v1 ($0.13). The gate judged it and refused it on Sharpe
+      (`SharpeBelowMin`): a verdict on the strategy, not on missing history
+      (`docs/verification/2026-10-21-followed-equity-worx.md`).
+- [x] #259 S4: the searchable picker. Paper host: a brief on a non-registry
+      stock end to end. Done 2026-10-21 with the operator's WORX brief from
+      `/factory` (S3 above). The picker's labels on the host were not
+      observed.
       - Code (PR stacked on #265): the brief form's dropdown is a search box
         over `GET /universe/search`, settled 200 ms after typing. Each hit
         says what a brief on it will do (in the registry; followed, history
@@ -2189,9 +2198,11 @@ backtest on any stock; S5 and S6 make it tradable.
         - A reconnect's REST backfill takes followed symbols within a 10 s
           budget, after the registry's.
         - `GET /feeds` and the dashboard card list the followed ids.
-      - Still open, after a deploy, in regular hours: live bars for a
-        followed equity match Alpaca's, and a reconnect is measured with the
-        set at its cap.
+      - 2026-10-21: feed-handlers subscribed WORX at 13:02:59Z, the poll
+        after the follow, with no reconnect. Its stored live bars for
+        13:31-13:37Z equal Alpaca's SIP bars on volume and trade count,
+        7 of 7 minutes (`docs/verification/2026-10-21-followed-equity-worx.md`).
+      - Still open: a reconnect measured with the set at its cap (20).
 - [ ] #261 S6: bots open followed equities (`BOT_FOLLOWED_EQUITIES`, gap
       gate fails closed), the CLAUDE.md line. Live paper run: a bot on a
       non-registry stock opens one bracket-protected position, then 0/0.
