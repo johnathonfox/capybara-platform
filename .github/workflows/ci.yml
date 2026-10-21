@@ -934,6 +934,11 @@ jobs:
           # deploy/build/Dockerfile.services.
           - service: consolidator
             tools: gap-stats backfill universe-facts
+          # Likewise for agent-runner: its image also carries `idea_replay`,
+          # the F-44 dry run. Mirrors SERVICE_BINS in
+          # deploy/build/Dockerfile.services.
+          - service: agent-runner
+            bins: idea_replay
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -948,11 +953,12 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile || 'Dockerfile' }}
-          # One arg per line; an empty line is dropped, so web-ui gets none
-          # and only the consolidator gets TOOLS.
+          # One arg per line; an empty line is dropped, so web-ui gets none,
+          # only the consolidator gets TOOLS and only agent-runner BINS.
           build-args: |
             ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
             ${{ matrix.tools && format('TOOLS={0}', matrix.tools) || '' }}
+            ${{ matrix.bins && format('BINS={0}', matrix.bins) || '' }}
           platforms: linux/amd64   # arm64 (QEMU emulation) disabled until live/Graviton deploy
           # Build ONCE here; every environment pulls this exact artifact.
           # `push: false` used to mean this job proved the code compiled and then
