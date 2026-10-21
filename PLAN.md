@@ -1934,10 +1934,19 @@ change what idea-scout hands the committee, as its own PR.
       key and no core-api token: only agent-runner's ConfigMaps, PGPASSWORD,
       ANTHROPIC_API_KEY (the one key allowed in that mode), the live prompts
       and a candidate set. `f44-replay` is that run.
-- [ ] Paper host: replay every completed run (to 2026-10-20, plus 2026-10-21's)
-      under the candidate within $13 in total, with a sample under the live
-      prompt; record in `docs/verification/` and report to the operator
-      before the live prompt changes.
+- [x] Paper host, 2026-10-21 (`f9fb872`, paper-run run 39662299077): all 125
+      completed runs replayed for $9.24. Under the live prompt the sampled 25
+      repeat their stored `no_trade`. Under the candidate:
+      - 109 reach the trader and the risk manager;
+      - the risk manager approves 50 and rejects 52, mostly on stops too
+        close for the stock's ATR;
+      - all 50 approved ideas pass the gate.
+
+      10 replies were cut at their token limit (manager 4, risk manager 6).
+      Record: `docs/verification/2026-10-21-f44-replay.md`. Reported to the
+      operator; the live prompt is unchanged.
+- [ ] Before the candidate goes live: raise the manager's and the risk
+      manager's token limits (or tighten the thesis), so no reply is cut.
 - [ ] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Separate PR.
