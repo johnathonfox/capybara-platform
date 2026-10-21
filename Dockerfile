@@ -9,6 +9,11 @@ ARG SERVICE
 # (deploy/k8s/base/jobs.yaml); ci.yml's `images` matrix passes it. Mirrors
 # TOOLS in deploy/build/Dockerfile.services.
 ARG TOOLS=""
+# Further binaries of SERVICE's own package (its src/bin/), shipped beside it
+# at /usr/local/bin/<binary>. Empty for every service but agent-runner, whose
+# image carries `idea_replay` (the F-44 dry run); ci.yml's `images` matrix
+# passes it. Mirrors SERVICE_BINS in deploy/build/Dockerfile.services.
+ARG BINS=""
 RUN apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler cmake build-essential pkg-config \
         libcurl4-openssl-dev libssl-dev libsasl2-dev zlib1g-dev libzstd-dev \
@@ -18,7 +23,7 @@ COPY . .
 RUN set -eu; args="-p ${SERVICE}"; for t in $TOOLS; do args="$args -p $t"; done; \
     cargo build --release $args; \
     cp "target/release/${SERVICE}" /service; \
-    mkdir -p /tools; for t in $TOOLS; do cp "target/release/$t" "/tools/$t"; done
+    mkdir -p /tools; for t in $TOOLS $BINS; do cp "target/release/$t" "/tools/$t"; done
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

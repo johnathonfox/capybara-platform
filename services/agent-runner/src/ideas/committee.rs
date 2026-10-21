@@ -209,8 +209,39 @@ pub fn check_idea_json(raw: &str, symbol: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-fn section(title: &str, body: &str) -> String {
+pub(crate) fn section(title: &str, body: &str) -> String {
     format!("\n## {title}\n{body}\n")
+}
+
+/// What steps 3 to 5 read: the brief's header, the analysts' reports, the
+/// bull/bear debate, and the technical report again for the trader. `run`
+/// builds it from its own calls; the F-44 replay rebuilds it from a stored
+/// transcript (`ideas::replay`), so a candidate prompt is judged on the
+/// inputs the live committee had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionInputs {
+    pub header: String,
+    pub reports: String,
+    pub debate: String,
+    pub technical: String,
+}
+
+/// Steps 3 to 5 alone (research manager, trader, risk manager) on inputs
+/// that were already gathered. The outcome's transcript holds only these
+/// calls.
+pub async fn decide<P: Provider, S: Sleeper>(
+    router: &Router<P, S>,
+    prompts: &PromptStore,
+    symbol: &str,
+    inputs: &DecisionInputs,
+) -> Result<Outcome, CommitteeError> {
+    let mut cx = Ctx {
+        router,
+        prompts,
+        out: Outcome::default(),
+    };
+    decide_steps(&mut cx, symbol, inputs).await?;
+    Ok(cx.out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,6 +335,34 @@ pub async fn run<P: Provider, S: Sleeper>(
         .await?;
     let debate = [section("Bull case", &bull), section("Bear case", &bear)].concat();
 
+    decide_steps(
+        &mut cx,
+        symbol,
+        &DecisionInputs {
+            header,
+            reports,
+            debate,
+            technical,
+        },
+    )
+    .await?;
+    Ok(cx.out)
+}
+
+/// Steps 3 to 5, writing into `cx.out`: the research manager decides long,
+/// short or no trade; the trader writes the idea; the risk manager approves,
+/// tightens or rejects it.
+async fn decide_steps<P: Provider, S: Sleeper>(
+    cx: &mut Ctx<'_, P, S>,
+    symbol: &str,
+    inputs: &DecisionInputs,
+) -> Result<(), CommitteeError> {
+    let DecisionInputs {
+        header,
+        reports,
+        debate,
+        technical,
+    } = inputs;
     // 3. Research manager.
     let mgr_raw = cx
         .call(
@@ -318,11 +377,11 @@ pub async fn run<P: Provider, S: Sleeper>(
         Some(d) if d.decision == "long" || d.decision == "short" => (d.decision, d.thesis),
         Some(d) => {
             cx.out.rejection_reason = Some(format!("research manager: no trade. {}", d.thesis));
-            return Ok(cx.out);
+            return Ok(());
         }
         None => {
             cx.out.rejection_reason = Some("research manager reply was not a decision".into());
-            return Ok(cx.out);
+            return Ok(());
         }
     };
 
@@ -330,14 +389,14 @@ pub async fn run<P: Provider, S: Sleeper>(
     let trader_user = format!(
         "{header}{}{}\nWrite the trade idea for direction: {direction}.",
         section("Research manager plan", &thesis),
-        section("Technical analyst", &technical),
+        section("Technical analyst", technical),
     );
     let idea = match cx.strict_idea(roles::TRADER, trader_user, symbol).await? {
         Ok(v) => v,
         Err(errors) => {
             cx.out.rejection_reason =
                 Some(format!("trader idea failed the schema twice: {errors}"));
-            return Ok(cx.out);
+            return Ok(());
         }
     };
 
@@ -373,5 +432,5 @@ pub async fn run<P: Provider, S: Sleeper>(
             cx.out.rejection_reason = Some("risk manager reply was not a verdict".into());
         }
     }
-    Ok(cx.out)
+    Ok(())
 }

@@ -6,6 +6,7 @@ use serde_json::json;
 
 use agent_runner::ideas::client::Claimed;
 use agent_runner::ideas::committee::{self, roles, MacroCache};
+use agent_runner::ideas::replay;
 use agent_runner::ideas::worker;
 use agent_runner::prompts::PromptStore;
 use llm::{
@@ -424,4 +425,207 @@ fn a_long_turn_is_cut_and_marked() {
         serde_json::to_value(committee::Turn::new("guardrail_paraphrase", "cheap", "ok")).unwrap();
     assert_eq!(v["truncated"], false);
     assert!(v.get("model").is_none() && v.get("tokens_in").is_none());
+}
+
+// ---------- F-44 replay: the rebuild reproduces what the manager read ----------
+
+fn capturing_router(p: MockProvider) -> Router<BudgetedProvider<Capturing>, NoopSleeper> {
+    let budget = BudgetConfig {
+        run_cap: Decimal::from(2),
+        price_frontier: zero_price(),
+        price_cheap: zero_price(),
+        allow_zero_prices: true,
+    };
+    Router::new(
+        BudgetedProvider::new(
+            Capturing {
+                inner: p,
+                seen: Default::default(),
+            },
+            budget,
+        )
+        .unwrap(),
+        router_cfg(zero_price()),
+        NoopSleeper,
+    )
+}
+
+/// The user text each role received, in call order.
+fn sent_to(r: &Router<BudgetedProvider<Capturing>, NoopSleeper>, role: &str) -> Vec<String> {
+    r.provider()
+        .inner()
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(label, _)| label == role)
+        .map(|(_, body)| body.clone())
+        .collect()
+}
+
+/// A transcript as `idea_runs.transcript` stores it (the worker's `json!`),
+/// read back the way the replay reads it.
+fn stored(out: &committee::Outcome) -> Vec<replay::StoredTurn> {
+    serde_json::from_value(json!(out.transcript)).unwrap()
+}
+
+#[tokio::test]
+async fn a_stored_transcript_rebuilds_exactly_what_the_manager_read() {
+    let r = capturing_router(mock(LONG, GOOD_IDEA, APPROVE));
+    let mut cache = MacroCache::default();
+    let out = committee::run(&r, &prompts(), &claimed(), &mut cache, 4000)
+        .await
+        .unwrap();
+
+    let rebuilt = replay::rebuild(&claimed(), &stored(&out), None).unwrap();
+    let committee::DecisionInputs {
+        header,
+        reports,
+        debate,
+        technical,
+    } = &rebuilt.inputs;
+    assert_eq!(
+        sent_to(&r, roles::MANAGER),
+        [format!("{header}{reports}{debate}")]
+    );
+    // The risk manager reads the same text with the idea appended.
+    assert!(sent_to(&r, roles::RISK)[0].starts_with(&format!("{header}{reports}{debate}")));
+    assert!(sent_to(&r, roles::TRADER)[0].contains(technical.as_str()));
+    assert!(rebuilt.exact);
+    assert_eq!(rebuilt.macro_source, replay::MacroSource::Own);
+    assert_eq!(
+        replay::manager_decision(rebuilt.old_manager.as_deref().unwrap()).as_deref(),
+        Some("long")
+    );
+
+    // A second idea of the session reuses the cached macro note and writes
+    // no macro turn; the session's earlier turn fills it in.
+    let r2 = capturing_router(mock(LONG, GOOD_IDEA, APPROVE));
+    let out2 = committee::run(&r2, &prompts(), &claimed(), &mut cache, 4000)
+        .await
+        .unwrap();
+    let first = stored(&out);
+    let session_macro = first.iter().find(|t| t.role == roles::MACRO);
+    let rebuilt2 = replay::rebuild(&claimed(), &stored(&out2), session_macro).unwrap();
+    assert_eq!(rebuilt2.macro_source, replay::MacroSource::Session);
+    let i = &rebuilt2.inputs;
+    assert_eq!(
+        sent_to(&r2, roles::MANAGER),
+        [format!("{}{}{}", i.header, i.reports, i.debate)]
+    );
+}
+
+#[tokio::test]
+async fn decide_alone_sends_what_the_full_committee_sends() {
+    let full = capturing_router(mock(LONG, GOOD_IDEA, APPROVE));
+    let out = committee::run(
+        &full,
+        &prompts(),
+        &claimed(),
+        &mut MacroCache::default(),
+        4000,
+    )
+    .await
+    .unwrap();
+    let rebuilt = replay::rebuild(&claimed(), &stored(&out), None).unwrap();
+
+    let alone = capturing_router(mock(LONG, GOOD_IDEA, APPROVE));
+    let replayed = committee::decide(&alone, &prompts(), "NVDA", &rebuilt.inputs)
+        .await
+        .unwrap();
+    for role in [roles::MANAGER, roles::TRADER, roles::RISK] {
+        assert_eq!(sent_to(&alone, role), sent_to(&full, role), "{role}");
+    }
+    assert_eq!(
+        roles_called(&replayed),
+        [roles::MANAGER, roles::TRADER, roles::RISK]
+    );
+    assert_eq!(replayed.idea, out.idea);
+    // Judged by the runner's gate, the same check core-api runs.
+    let gate = worker::runner_gate(replayed.idea.as_ref().unwrap(), &claimed()).unwrap();
+    assert_eq!(gate["verdict"], "Pass");
+}
+
+// ---------- F-44 replay on two real stored runs (tests/fixtures) ----------
+
+/// A captured `GET /ideas/{id}` body: the claim the run read (payload aside,
+/// see the fixtures' PROVENANCE) and its stored transcript.
+fn captured(body: &str) -> (Claimed, Vec<replay::StoredTurn>) {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let run = &v["runs"][0];
+    let mut context = v["context"].clone();
+    context["payload"] = json!({});
+    let claimed = serde_json::from_value(json!({
+        "run_id": run["run_id"],
+        "idea": v["idea"],
+        "context": context,
+        "macro": null,
+    }))
+    .unwrap();
+    (
+        claimed,
+        serde_json::from_value(run["transcript"].clone()).unwrap(),
+    )
+}
+
+fn output<'a>(turns: &'a [replay::StoredTurn], role: &str) -> &'a str {
+    &turns.iter().find(|t| t.role == role).unwrap().output
+}
+
+#[test]
+fn real_stored_runs_rebuild_with_their_own_or_the_sessions_macro_note() {
+    let (saiq, saiq_turns) = captured(include_str!("fixtures/idea_run_saiq.json"));
+    let (gm, gm_turns) = captured(include_str!("fixtures/idea_run_gm.json"));
+    assert_eq!((saiq.run_id, gm.run_id), (120, 123));
+
+    // SAIQ wrote the session's macro note itself.
+    let r = replay::rebuild(&saiq, &saiq_turns, None).unwrap();
+    assert_eq!(r.macro_source, replay::MacroSource::Own);
+    assert!(r.exact);
+    let macro_note = output(&saiq_turns, roles::MACRO);
+    assert!(r
+        .inputs
+        .reports
+        .ends_with(&format!("\n## Macro\n{macro_note}\n")));
+    assert!(r.inputs.header.contains("Shortable: false\n"));
+    assert_eq!(
+        replay::manager_decision(r.old_manager.as_deref().unwrap()).as_deref(),
+        Some("no_trade")
+    );
+
+    // GM, later in the same session, reused it and stored no macro turn.
+    assert!(gm_turns.iter().all(|t| t.role != roles::MACRO));
+    assert_eq!(
+        replay::rebuild(&gm, &gm_turns, None).unwrap().macro_source,
+        replay::MacroSource::None
+    );
+    let session_macro = saiq_turns.iter().find(|t| t.role == roles::MACRO);
+    let r = replay::rebuild(&gm, &gm_turns, session_macro).unwrap();
+    assert_eq!(r.macro_source, replay::MacroSource::Session);
+    assert!(r.exact);
+    // Every stored output is passed on whole, in the committee's order.
+    let reports = format!(
+        "\n## Technical analyst\n{}\n\n## News analyst\n{}\n\n## Fundamentals analyst\n{}\n\n## Macro\n{macro_note}\n",
+        output(&gm_turns, roles::TECHNICAL),
+        output(&gm_turns, roles::NEWS),
+        output(&gm_turns, roles::FUNDAMENTALS),
+    );
+    assert_eq!(r.inputs.reports, reports);
+    assert_eq!(
+        r.inputs.debate,
+        format!(
+            "\n## Bull case\n{}\n\n## Bear case\n{}\n",
+            output(&gm_turns, roles::BULL),
+            output(&gm_turns, roles::BEAR)
+        )
+    );
+    assert_eq!(r.inputs.technical, output(&gm_turns, roles::TECHNICAL));
+    assert!(r
+        .inputs
+        .header
+        .starts_with("Symbol: GM\nSession: 2026-10-20 (last completed)\nReference price: 77.15 "));
+    assert_eq!(
+        replay::manager_decision(r.old_manager.as_deref().unwrap()).as_deref(),
+        Some("no_trade")
+    );
 }

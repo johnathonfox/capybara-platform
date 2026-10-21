@@ -19,3 +19,10 @@ core-api re-runs the deterministic gate on it either way.
 `src/levels/`): one frontier call per ask, on core-api's own facts (daily
 bars, ATR, the rule-based levels, gap tails). Its JSON is held strict, and
 core-api checks the stop and target again before the ticket offers them.
+
+`candidates/` holds prompt sets under trial, never live: the `agent-prompts`
+ConfigMap is built from this directory's top-level files only, so nothing
+in a subdirectory reaches the worker. `candidates/f44/` is the research
+manager the F-44 replay judges (`src/bin/idea_replay.rs`, PLAN F-44). A
+candidate goes live only by replacing the top-level file, after the
+operator has seen the replay's record.

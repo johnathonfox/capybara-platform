@@ -1897,6 +1897,46 @@ read corporate actions. The operator chose to follow broker truth.
       "ledger disagrees with broker truth"; 14 of 14 passes had before the
       deploy. Record: `docs/verification/2026-10-20-f43-split-ledger.md`.
 
+### The committee that never passes an idea, `F-44` (operator request 2026-10-20: "do both, start with the replay tomorrow")
+
+Since 2026-10-04 every completed committee run has ended at the research
+manager with `no_trade` (`docs/verification/2026-10-20-idea-committee-census.md`).
+The operator chose both fixes, in order: first recalibrate the manager,
+judged by a dry run on the stored runs before any live prompt changes; then
+change what idea-scout hands the committee, as its own PR.
+
+- [x] Replay tool: `ideas::replay` rebuilds what the manager read on a stored
+      run (the brief's header plus the stored analysts' and debate's outputs,
+      assembled as `committee::run` assembles them), flags a run whose
+      outputs were cut to the transcript limit as inexact, and takes the
+      session's macro note for a run that reused it. `committee::decide`
+      runs steps 3 to 5 alone, and `run` calls it, so the replay and the
+      live committee send the same requests.
+- [x] `idea_replay` (agent-runner's second binary, in its image): replays
+      every completed run under a candidate prompt set and judges each idea
+      with `worker::runner_gate` (the same `check_idea` core-api runs). Dry
+      run: a read-only session, SELECTs only, and no claim or report. Spend
+      is capped per run and in total (`REPLAY_CAP_USD`), and the total can
+      never be exceeded.
+- [x] Tests: the rebuilt input equals what the manager was sent, and
+      `decide` alone sends what the full committee sends; golden on two real
+      stored runs (SAIQ with its own macro turn, GM reusing the session's;
+      `services/agent-runner/tests/fixtures/PROVENANCE.md`). Swapping two
+      reports or preferring the session's macro note over the run's own each
+      fails a test.
+- [x] Candidate prompt: `prompts/candidates/f44/idea_research_manager.md`. It
+      has no default to no trade; it plans an entry zone within 5% instead
+      of chasing; and it leaves the filtering to the risk manager and the
+      gate. A subdirectory is never deployed (the ConfigMap takes top-level
+      files only).
+- [ ] Paper host: replay every completed run (to 2026-10-20, plus 2026-10-21's)
+      under the candidate within $13 in total, with a sample under the live
+      prompt; record in `docs/verification/` and report to the operator
+      before the live prompt changes.
+- [ ] idea-scout: rank swing setups rather than top movers, and leave out
+      corporate-action repricings, non-shortable names as shorts and sub-$5
+      frenzies (with #235). Separate PR.
+
 ### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
 
 Eleven issues in dependency order (#225–#235); one small PR each. The epic's

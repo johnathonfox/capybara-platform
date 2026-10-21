@@ -111,8 +111,11 @@ pub fn build_router(
 }
 
 /// The local gate run, sent as `runner_gate` for comparison only: core-api
-/// re-runs the gate and stores its own verdict.
-fn runner_gate(idea: &Value, c: &Claimed) -> Option<Value> {
+/// re-runs the gate and stores its own verdict. The F-44 replay judges its
+/// ideas with it too: the same `trade_idea::check_idea` core-api runs, on
+/// the same stored context, with core-api's default config (the devbox sets
+/// none of `IDEA_MIN_RISK_REWARD` and its siblings).
+pub fn runner_gate(idea: &Value, c: &Claimed) -> Option<Value> {
     let parsed: contracts::idea::TradeIdea = serde_json::from_value(idea.clone()).ok()?;
     let ctx = trade_idea::GateContext {
         expected_symbol: c.idea.symbol.clone(),

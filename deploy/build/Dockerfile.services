@@ -29,9 +29,16 @@ ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runn
 # does the same through its TOOLS arg; keep the two lists in step.
 ARG TOOLS="gap-stats backfill universe-facts"
 ARG TOOLS_IMAGE=consolidator
+# Further binaries of a service's own package (its src/bin/), as
+# `service:binary` pairs, shipped in that service's image at
+# /usr/local/bin/<binary>: agent-runner's `idea_replay`, the F-44 dry run the
+# paper-run harness starts from that image. The root `Dockerfile` does the
+# same through its BINS arg; keep the two lists in step.
+ARG SERVICE_BINS="agent-runner:idea_replay"
 # The target dir is a cache mount, so binaries are copied to /out to land in
 # the layer. /out/extra/<service>/ is what that service's image gains besides
-# its own binary: empty for all but TOOLS_IMAGE.
+# its own binary: TOOLS for TOOLS_IMAGE, its SERVICE_BINS for a service that
+# has any, empty for the rest.
 RUN --mount=type=cache,id=capybara-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=capybara-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=capybara-target-services,target=/app/target,sharing=locked \
@@ -39,7 +46,8 @@ RUN --mount=type=cache,id=capybara-cargo-registry,target=/usr/local/cargo/regist
     cargo build --release $args; \
     mkdir -p /out "/out/extra/$TOOLS_IMAGE"; \
     for s in $SERVICES; do cp "target/release/$s" "/out/$s"; mkdir -p "/out/extra/$s"; done; \
-    for t in $TOOLS; do cp "target/release/$t" "/out/extra/$TOOLS_IMAGE/$t"; done
+    for t in $TOOLS; do cp "target/release/$t" "/out/extra/$TOOLS_IMAGE/$t"; done; \
+    for sb in $SERVICE_BINS; do cp "target/release/${sb#*:}" "/out/extra/${sb%%:*}/${sb#*:}"; done
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
