@@ -178,13 +178,27 @@ struct Ledger {
     reserved: Decimal,
 }
 
+/// What a reservation found.
+#[derive(Debug, PartialEq, Eq)]
+enum Reserve {
+    Granted,
+    /// Room frees up as in-flight runs settle below their caps.
+    Wait,
+    /// Even with nothing in flight the run's cap does not fit: spent only
+    /// grows, so it never will.
+    Exhausted,
+}
+
 impl Ledger {
-    fn reserve(&mut self, run_cap: Decimal) -> bool {
+    fn reserve(&mut self, run_cap: Decimal) -> Reserve {
+        if self.spent + run_cap > self.cap {
+            return Reserve::Exhausted;
+        }
         if self.spent + self.reserved + run_cap > self.cap {
-            return false;
+            return Reserve::Wait;
         }
         self.reserved += run_cap;
-        true
+        Reserve::Granted
     }
     fn settle(&mut self, run_cap: Decimal, spent: Decimal) {
         self.reserved -= run_cap;
@@ -204,8 +218,13 @@ async fn pass(
     inputs: &committee::DecisionInputs,
     ledger: &Mutex<Ledger>,
 ) -> Value {
-    if !ledger.lock().unwrap().reserve(cfg.run_cap_usd) {
-        return json!({"status": "skipped_cap"});
+    loop {
+        let r = ledger.lock().unwrap().reserve(cfg.run_cap_usd);
+        match r {
+            Reserve::Granted => break,
+            Reserve::Wait => tokio::time::sleep(Duration::from_millis(250)).await,
+            Reserve::Exhausted => return json!({"status": "skipped_cap"}),
+        }
     }
     let result = match worker::build_router(cfg) {
         Ok((router, _)) => {
@@ -388,4 +407,35 @@ fn summary(lines: &[Value], ledger: &Ledger) -> Value {
         "spent_usd": ledger.spent,
         "cap_usd": ledger.cap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_total_is_never_exceeded_and_a_run_waits_for_in_flight_room() {
+        let mut l = Ledger {
+            cap: d("1.00"),
+            spent: Decimal::ZERO,
+            reserved: Decimal::ZERO,
+        };
+        assert_eq!(l.reserve(d("0.40")), Reserve::Granted);
+        assert_eq!(l.reserve(d("0.40")), Reserve::Granted);
+        // 0.80 held: a third run waits rather than being skipped...
+        assert_eq!(l.reserve(d("0.40")), Reserve::Wait);
+        // ...and fits once the first settles below its cap.
+        l.settle(d("0.40"), d("0.10"));
+        assert_eq!(l.reserve(d("0.40")), Reserve::Granted);
+        l.settle(d("0.40"), d("0.40"));
+        l.settle(d("0.40"), d("0.40"));
+        // 0.90 spent: a 0.40 run can never fit.
+        assert_eq!(l.reserve(d("0.40")), Reserve::Exhausted);
+        assert_eq!(l.reserve(d("0.10")), Reserve::Granted);
+        assert!(l.spent + l.reserved <= l.cap);
+    }
 }

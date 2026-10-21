@@ -27,7 +27,17 @@
 #     scenario may name; it reads market data and cannot place an order;
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
-#     SELECT).
+#     SELECT);
+#   - run a scenario that declares `# paper-run-image: agent-runner` in the
+#     DEPLOYED agent-runner image instead (F-44's dry-run replay, which keeps
+#     every LLM call inside agent-runner). That pod gets no broker key and no
+#     core-api token: only agent-runner's own ConfigMaps, PGPASSWORD, the
+#     model keys it declares (ANTHROPIC_API_KEY, the only key allowed in this
+#     mode), the live `agent-prompts` ConfigMap at /etc/agent-runner/prompts,
+#     and, with `# paper-run-candidate: NAME`, the prompt files under
+#     services/agent-runner/prompts/candidates/NAME/ at /candidate (a
+#     ConfigMap made for the run and deleted after it). It runs without
+#     lib.sh, and is not flat-checked: it cannot send an order.
 # Secrets never reach argv or a log line: curl reads them from its
 # environment (`--variable %NAME`, `--expand-header`), as
 # deploy/runners/probe-quote-feed.sh does.
@@ -80,12 +90,27 @@ for k in BOT_SERVICE_TOKEN ALPACA_KEY_ID ALPACA_SECRET_KEY; do
 done
 # Declared vendor data keys, checked for every scenario before any runs.
 secrets_of() { sed -n 's/^# paper-run-secrets: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
+image_of() { sed -n 's/^# paper-run-image: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
+candidate_of() { sed -n 's/^# paper-run-candidate: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
+CANDIDATES=services/agent-runner/prompts/candidates
 for s in "$@"; do
+  mode="$(image_of "$s")"
+  case "$mode" in
+    "") allowed=MASSIVE_API_KEY ;;
+    agent-runner) allowed=ANTHROPIC_API_KEY
+      c="$(candidate_of "$s")"
+      if [ -n "$c" ] && { ! [[ "$c" =~ ^[a-z0-9-]+$ ]] || [ ! -d "$CANDIDATES/$c" ]; }; then
+        echo "::error::scenario $s names candidate '$c'; no directory $CANDIDATES/$c"; exit 1
+      fi
+      if ! grep -qx POSTGRES_PASSWORD <<<"$secret_keys"; then
+        echo "::error::trading-secrets has no POSTGRES_PASSWORD (scenario $s reads the database)"; exit 1
+      fi ;;
+    *) echo "::error::scenario $s asks for image '$mode'; only agent-runner may be named"; exit 1 ;;
+  esac
   for k in $(secrets_of "$s"); do
-    case "$k" in
-      MASSIVE_API_KEY) ;;
-      *) echo "::error::scenario $s declares $k; only MASSIVE_API_KEY may be declared"; exit 1 ;;
-    esac
+    if [ "$k" != "$allowed" ]; then
+      echo "::error::scenario $s declares $k; only $allowed may be declared${mode:+ in $mode mode}"; exit 1
+    fi
     if ! grep -qx "$k" <<<"$secret_keys"; then
       echo "::error::trading-secrets has no $k (declared by scenario $s)"
       exit 1
@@ -98,6 +123,38 @@ echo "core-api trades on $PAPER; image $image"
 status=0
 for s in "$@"; do
   pod="paper-run-$s-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}"
+  cm=""
+  if [ "$(image_of "$s")" = agent-runner ]; then
+    run_image="$(kubectl -n "$NS" get deploy agent-runner -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    ar_cms="$(kubectl -n "$NS" get deploy agent-runner -o jsonpath='{.spec.template.spec.containers[0].envFrom[*].configMapRef.name}')"
+    c="$(candidate_of "$s")"
+    if [ -n "$c" ]; then
+      cm="paper-run-candidate-$c"
+      kubectl -n "$NS" create configmap "$cm" --from-file="$CANDIDATES/$c/" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      echo "candidate $c: $(cd "$CANDIDATES/$c" && sha256sum -- *.md | tr '\n' ' ')"
+    fi
+    echo "scenario $s runs in $run_image (ConfigMaps: $ar_cms)"
+    overrides="$(POD="$pod" IMAGE="$run_image" SCRIPT="$(cat "$DIR/$s.sh")" EXTRA="$(secrets_of "$s")" CMS="$ar_cms" CM="$cm" python3 -c '
+import json, os
+key = lambda name, as_=None: {"name": as_ or name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
+mounts = [{"name": "agent-prompts", "mountPath": "/etc/agent-runner/prompts", "readOnly": True}]
+volumes = [{"name": "agent-prompts", "configMap": {"name": "agent-prompts"}}]
+if os.environ["CM"]:
+    mounts.append({"name": "candidate", "mountPath": "/candidate", "readOnly": True})
+    volumes.append({"name": "candidate", "configMap": {"name": os.environ["CM"]}})
+print(json.dumps({"spec": {"automountServiceAccountToken": False, "volumes": volumes, "containers": [{
+    "name": os.environ["POD"],
+    "image": os.environ["IMAGE"],
+    "command": ["sh", "-c", os.environ["SCRIPT"]],
+    "envFrom": [{"configMapRef": {"name": n}} for n in os.environ["CMS"].split()],
+    "env": [key("POSTGRES_PASSWORD", "PGPASSWORD")] + [key(k) for k in os.environ["EXTRA"].split()],
+    "volumeMounts": mounts,
+    "resources": {"requests": {"cpu": "25m", "memory": "32Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
+}]}}))
+')"
+  else
+  run_image="$IMAGE"
   script="$(cat "$DIR/lib.sh" "$DIR/$s.sh")"
   overrides="$(POD="$pod" IMAGE="$IMAGE" PAPER="$PAPER" SCRIPT="$script" EXTRA="$(secrets_of "$s")" python3 -c '
 import json, os
@@ -113,12 +170,17 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
            + [key(k) for k in os.environ["EXTRA"].split()],
 }]}}))
 ')"
-  cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
-  cleanup
+  fi
+  cleanup() {
+    kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    if [ -n "$cm" ]; then kubectl -n "$NS" delete configmap "$cm" --ignore-not-found >/dev/null 2>&1 || true; fi
+  }
+  # A pod left by an earlier attempt; the candidate ConfigMap was just made.
+  kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   trap cleanup EXIT
   start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "::group::scenario $s (pod $pod, from $start)"
-  kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" --overrides="$overrides" >/dev/null
+  kubectl -n "$NS" run "$pod" --restart=Never --image="$run_image" --overrides="$overrides" >/dev/null
   # 420 s unless the scenario declares more with a `# paper-run-deadline: N`
   # line (F-3's missed-exit path waits out a 300 s age bound and a sweep).
   # Capped well inside the job's 30-minute timeout, so the pod's own teardown
