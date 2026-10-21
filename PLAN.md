@@ -1861,11 +1861,12 @@ last bucket or a bucket that ended during the restart.
       between sessions) and the two runners decide exactly what one
       uninterrupted runner does. Restoring the old warm-up fails the first
       and the proptest; dropping the guard fails the second.
-- [ ] Paper host: restart the runners between 00:00Z and 08:00Z. Each logs
-      "the newest stored bucket has ended but was never decided"; then
-      `soxl-us-c48c` (1d, extended) logs "bar closed: decision" for the
-      previous day at 08:00Z, and `aapl-us-f1fd` (15m) for the previous
-      session's last bucket at 13:30Z.
+- [x] Paper host, 2026-10-21: the runners restarted at 00:44Z (`2095b0c`,
+      `devbox/f40-overnight`) and each logged "the newest stored bucket has
+      ended but was never decided". `soxl-us-c48c` decided Tuesday's bar at
+      08:01:00Z and `aapl-us-f1fd` Tuesday's 19:45Z bucket at 13:31:00Z,
+      once each and with no order
+      (`docs/verification/2026-10-21-f40-owed-bucket.md`).
 
 ### A broker split reaches the ledger, `F-43` (operator request 2026-10-20: "start F-43, follow broker truth")
 
