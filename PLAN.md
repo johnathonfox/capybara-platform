@@ -1929,6 +1929,11 @@ change what idea-scout hands the committee, as its own PR.
       of chasing; and it leaves the filtering to the risk manager and the
       gate. A subdirectory is never deployed (the ConfigMap takes top-level
       files only).
+- [x] paper-run harness: a scenario that declares `# paper-run-image:
+      agent-runner` runs in the deployed agent-runner image, with no broker
+      key and no core-api token: only agent-runner's ConfigMaps, PGPASSWORD,
+      ANTHROPIC_API_KEY (the one key allowed in that mode), the live prompts
+      and a candidate set. `f44-replay` is that run.
 - [ ] Paper host: replay every completed run (to 2026-10-20, plus 2026-10-21's)
       under the candidate within $13 in total, with a sample under the live
       prompt; record in `docs/verification/` and report to the operator
