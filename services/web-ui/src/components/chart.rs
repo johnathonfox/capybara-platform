@@ -14,8 +14,10 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use trading_charts_dioxus::chart::Chart;
-use trading_charts_dioxus::data::{Candlestick, UTCTimestamp};
+use trading_charts_dioxus::data::{Candlestick, HistogramData, UTCTimestamp};
+use trading_charts_dioxus::panel::ChartPanel;
 use trading_charts_dioxus::series::candlesticks::CandleStickSeries;
+use trading_charts_dioxus::series::histograms::HistogramSeries;
 
 /// One OHLC candle for rendering. `ts_ns` is nanoseconds since the epoch,
 /// matching the repo-wide `ts_event_ns` convention; `open`/`high`/`low`/
@@ -115,6 +117,74 @@ pub fn CandleChart(candles: Vec<Candle>) -> Element {
     }
 }
 
+/// One period's volume for the volume pane, coloured by the candle's
+/// direction. A chart-render value, like [`Candle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VolumeBar {
+    pub ts_ns: i64,
+    pub volume: f64,
+    /// Closed at or above its open.
+    pub up: bool,
+}
+
+/// Parses a decimal-string volume and the period's open and close into a
+/// [`VolumeBar`]. `None` on any unparseable field.
+pub fn volume_from_strings(ts_ns: i64, volume: &str, open: &str, close: &str) -> Option<VolumeBar> {
+    let volume = Decimal::from_str(volume).ok()?.to_f64()?;
+    let up = Decimal::from_str(close).ok()? >= Decimal::from_str(open).ok()?;
+    Some(VolumeBar { ts_ns, volume, up })
+}
+
+fn to_histogram(v: &VolumeBar) -> HistogramData {
+    let time = UTCTimestamp::from_value(v.ts_ns / 1_000_000).unwrap_or_default();
+    let color = if v.up {
+        "rgba(16, 185, 129, 0.5)"
+    } else {
+        "rgba(239, 68, 68, 0.5)"
+    };
+    HistogramData::new(time, v.volume).with_color(color.to_string())
+}
+
+/// Daily candles over a volume pane, for the idea screen. Each series sits
+/// in its own panel, the candles first, so the volume never shares the price
+/// scale. Empty input renders the same "No data" placeholder as
+/// [`CandleChart`].
+///
+/// Drawn in the browser only. The chart's JS bindings panic off wasm, so a
+/// server render (or a host test) gets a placeholder rather than a crashed
+/// page. Today the idea screen's data arrives through `use_resource` and
+/// never renders on the server; this keeps that true by construction.
+#[component]
+pub fn DailyChart(candles: Vec<Candle>, volumes: Vec<VolumeBar>) -> Element {
+    if candles.is_empty() {
+        return rsx! {
+            div { class: "flex h-80 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                "No data"
+            }
+        };
+    }
+    if cfg!(not(target_arch = "wasm32")) {
+        return rsx! {
+            div { class: "flex h-96 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                "Loading chart…"
+            }
+        };
+    }
+    let data: Vec<Candlestick> = candles.iter().map(to_candlestick).collect();
+    let vols: Vec<HistogramData> = volumes.iter().map(to_histogram).collect();
+
+    rsx! {
+        Chart { class: "h-96 w-full rounded-lg border border-slate-200 bg-white",
+            ChartPanel {
+                CandleStickSeries { data, markers: vec![] }
+            }
+            ChartPanel {
+                HistogramSeries { data: vols, markers: vec![] }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +205,16 @@ mod tests {
         assert_eq!(candle.high, 101.25);
         assert_eq!(candle.low, 99.75);
         assert_eq!(candle.close, 100.90);
+    }
+
+    #[test]
+    fn a_volume_bar_is_coloured_by_its_candle() {
+        let up = volume_from_strings(1, "1200.5", "10.00", "10.00").unwrap();
+        assert_eq!((up.volume, up.up), (1200.5, true));
+        let down = volume_from_strings(1, "300", "10.00", "9.99").unwrap();
+        assert!(!down.up);
+        assert_eq!(volume_from_strings(1, "", "10", "11"), None);
+        assert_eq!(volume_from_strings(1, "5", "x", "11"), None);
     }
 
     #[test]

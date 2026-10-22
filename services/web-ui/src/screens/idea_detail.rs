@@ -7,13 +7,27 @@
 //! news). They render as text nodes only, never as HTML, and are labelled as
 //! the agents' words. The verdict shown is always core-api's own gate;
 //! agent-runner's advisory gate appears only to flag a disagreement.
+//!
+//! The market data (daily chart, indicators, latest trade, news) is what
+//! idea-scout gathered for the agents, labelled with when; the news in it is
+//! third-party text, rendered the same way. While the idea is still being
+//! worked the page re-reads it, so the data and the committee's steps appear
+//! as they land.
 use dioxus::prelude::*;
 
-use crate::api::{self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaRunView};
+use crate::api::{
+    self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaMarketView, IdeaRunView,
+};
 use crate::app::Route;
+use crate::components::chart::{candle_from_strings, volume_from_strings, DailyChart};
 use crate::components::ui::Tone;
 use crate::ideas;
-use crate::ideas::agents;
+use crate::ideas::{agents, market};
+
+/// Re-read cadence while an idea is in progress. Each step of an analysis
+/// takes seconds to minutes.
+#[cfg(feature = "web")]
+const WORKING_REFRESH_MS: u32 = 15_000;
 
 #[component]
 pub fn IdeaDetail(id: String) -> Element {
@@ -21,6 +35,20 @@ pub fn IdeaDetail(id: String) -> Element {
     let mut detail = use_resource(move || {
         let id = fetch_id.clone();
         async move { api::idea(id).await }
+    });
+    // Re-read only while the idea is being worked; a finished one stays put.
+    #[cfg(feature = "web")]
+    use_future(move || async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(WORKING_REFRESH_MS).await;
+            let working = matches!(
+                &*detail.peek(),
+                Some(Ok(d)) if ideas::Tab::InProgress.contains(&d.idea.effective_status)
+            );
+            if working {
+                detail.restart();
+            }
+        }
     });
 
     rsx! {
@@ -151,11 +179,22 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             }
         }
 
-        TranscriptSection { runs: detail.runs.clone() }
-
-        if let Some(ctx) = detail.context.clone() {
-            ContextSection { ctx }
+        match detail.context.clone() {
+            Some(ctx) => rsx! {
+                if let Some(m) = ctx.market.clone() {
+                    MarketSection { market: m, gathered_at: ctx.gathered_at.clone() }
+                }
+                ContextSection { ctx }
+            },
+            None if ideas::Tab::InProgress.contains(&status) => rsx! {
+                Section { title: "Market data the agents read",
+                    p { class: "text-sm text-slate-500", "Gathering prices, indicators and news for {i.symbol}…" }
+                }
+            },
+            None => rsx! {},
         }
+
+        TranscriptSection { runs: detail.runs.clone() }
 
         if i.rank_facts.is_some() {
             RankSection { score: i.rank_score.clone(), facts: i.rank_facts.clone() }
@@ -332,6 +371,108 @@ pub fn source_chip(name: &str, status: &serde_json::Value) -> (bool, String, Str
         format!("{name}: {what}"),
         format!("{name} was not used. {why}{detail}"),
     )
+}
+
+/// What idea-scout gathered for the agents, as of `gathered_at`: the daily
+/// chart with the snapshot's session, the screener's indicators, the latest
+/// trade and quote, and the news.
+#[component]
+fn MarketSection(market: IdeaMarketView, gathered_at: String) -> Element {
+    let bars = market::bars(&market.daily_bars, &market.snapshot);
+    let candles: Vec<_> = bars
+        .iter()
+        .filter_map(|b| {
+            let ts = market::session_ts_ns(&b.session)?;
+            candle_from_strings(ts, &b.open, &b.high, &b.low, &b.close)
+        })
+        .collect();
+    let volumes: Vec<_> = bars
+        .iter()
+        .filter_map(|b| {
+            let ts = market::session_ts_ns(&b.session)?;
+            volume_from_strings(ts, &b.volume, &b.open, &b.close)
+        })
+        .collect();
+    let span = match (bars.first(), bars.last()) {
+        (Some(a), Some(z)) => format!("{} sessions, {} to {}", bars.len(), a.session, z.session),
+        _ => "no sessions".to_string(),
+    };
+    let indicators = market::indicators(&market.signals);
+    let latest = market::latest(&market.snapshot);
+    let news = market::news(&market.news);
+    let dash = || "—".to_string();
+    let gathered = ideas::utc_minute(&gathered_at);
+
+    rsx! {
+        Section { title: "Market data the agents read",
+            p { class: "mb-3 text-xs text-slate-500",
+                "Gathered {gathered} for the committee. A record of what it read, not a live feed."
+            }
+            div { class: "mb-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-4",
+                Fact { label: "Last trade", value: latest.last.clone().unwrap_or_else(dash) }
+                Fact { label: "Traded at", value: latest.last_at.as_deref().map(ideas::utc_minute).unwrap_or_else(dash) }
+                Fact { label: "Bid", value: latest.bid.clone().unwrap_or_else(dash) }
+                Fact { label: "Ask", value: latest.ask.clone().unwrap_or_else(dash) }
+            }
+
+            p { class: "mb-1 text-xs font-medium text-slate-500", "Daily bars ({span}), volume below" }
+            DailyChart { candles, volumes }
+
+            p { class: "mt-4 mb-1 text-xs font-medium text-slate-500", "Technical indicators (from the daily bars)" }
+            if indicators.is_empty() {
+                p { class: "text-sm text-slate-500", "None: too little price history, or none were stored." }
+            } else {
+                div { class: "grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5",
+                    for ind in indicators.iter() {
+                        div { key: "{ind.label}", class: "rounded border border-slate-200 bg-white p-2", title: "{ind.hint}",
+                            div { class: "text-xs text-slate-500", "{ind.label}" }
+                            div { class: "font-mono text-sm text-slate-900",
+                                "{ind.value}"
+                                if let Some(r) = ind.reading {
+                                    span { class: "ml-2 rounded bg-slate-100 px-1.5 py-0.5 font-sans text-xs text-slate-600", "{r}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            p { class: "mt-4 mb-1 text-xs font-medium text-slate-500", "News" }
+            if news.is_empty() {
+                p { class: "text-sm text-slate-500", "No news was gathered." }
+            } else {
+                ul { class: "divide-y divide-slate-100",
+                    for (n, item) in news.iter().enumerate() {
+                        li { key: "{n}", class: "py-2",
+                            match item.link.clone() {
+                                Some(href) => rsx! {
+                                    a {
+                                        class: "text-sm font-medium text-slate-900 hover:underline",
+                                        href: "{href}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer nofollow",
+                                        "{item.headline}"
+                                    }
+                                },
+                                None => rsx! { span { class: "text-sm font-medium text-slate-900", "{item.headline}" } },
+                            }
+                            div { class: "text-xs text-slate-500",
+                                {item.publisher.clone().unwrap_or_else(|| "Unknown outlet".to_string())}
+                                " · "
+                                {item.published_at.as_deref().map(ideas::utc_minute).unwrap_or_else(|| "undated".to_string())}
+                            }
+                            if let Some(sm) = item.summary.clone() {
+                                p { class: "mt-1 line-clamp-2 text-sm text-slate-600", "{sm}" }
+                            }
+                        }
+                    }
+                }
+                p { class: "mt-2 text-xs text-slate-400",
+                    "Headlines and summaries are the news vendor's words, as gathered. The agents read a paraphrase."
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -616,6 +757,55 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_market_section_renders_the_data_and_links_only_safe_news() {
+        use crate::testing::{count, render};
+        let bar = |session: &str, close: &str| {
+            serde_json::json!({"session": session, "open": "10.00", "high": "11.00",
+                               "low": "9.50", "close": close, "volume": "1200"})
+        };
+        let market = IdeaMarketView {
+            signals: serde_json::json!({"rsi_14": "72.4", "sma_cross": -1, "volume_breakout": true}),
+            snapshot: serde_json::json!({
+                "last_trade": {"price": "10.60", "at": "2026-10-22T19:59:58Z"},
+                "quote": {"bid": "10.59", "ask": "10.61"},
+                "daily": bar("2026-10-22", "10.60"),
+            }),
+            daily_bars: serde_json::json!([bar("2026-10-20", "10.20"), bar("2026-10-21", "10.40")]),
+            news: serde_json::json!([
+                {"headline": "Safe <b>story</b>", "url": "https://news.example/a", "publisher": "Benzinga",
+                 "published_at": "2026-10-22T12:00:00Z", "summary": "A summary."},
+                {"headline": "Script story", "url": "javascript:alert(1)", "published_at": "2026-10-21T12:00:00Z"},
+            ]),
+        };
+        let html = render(
+            MarketSection,
+            MarketSectionProps {
+                market,
+                gathered_at: "2026-10-22T20:01:00Z".into(),
+            },
+        );
+        assert!(html.contains("Gathered 2026-10-22 20:01 UTC"), "{html}");
+        assert!(html.contains("not a live feed"));
+        // Two daily bars and today's session from the snapshot.
+        assert!(
+            html.contains("3 sessions, 2026-10-20 to 2026-10-22"),
+            "{html}"
+        );
+        assert!(html.contains("10.60") && html.contains("10.59") && html.contains("10.61"));
+        assert!(html.contains("RSI (14)") && html.contains("overbought"));
+        assert!(html.contains("death cross") && html.contains("Volume breakout"));
+        // News: third-party text is escaped, and only the http(s) item links.
+        assert!(html.contains("Safe &#60;b&#62;story&#60;/b&#62;"), "{html}");
+        assert!(!html.contains("<b>"));
+        // The chart draws in the browser only; a server render gets a placeholder.
+        assert!(html.contains("Loading chart…"));
+        assert_eq!(count(&html, "href=\"https://news.example/a\""), 1, "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("Script story"));
+        assert!(html.contains("noopener noreferrer nofollow"));
+    }
 
     #[test]
     fn source_chips_name_the_outcome_not_raw_json() {

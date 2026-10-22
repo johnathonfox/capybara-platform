@@ -8,6 +8,7 @@
 //! only to flag a mismatch.
 pub mod agents;
 pub mod load;
+pub mod market;
 
 use rust_decimal::Decimal;
 use serde_json::Value;
