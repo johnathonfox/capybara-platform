@@ -21,6 +21,12 @@ pub struct Turn {
     pub tokens_in: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_out: Option<u32>,
+    /// Of `tokens_in`, those written to and read from the prompt cache.
+    /// Absent when the call used no cache (added 2026-10-22, F-44).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u32>,
     /// Wall time of the call, pacing and retries included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -41,6 +47,8 @@ impl Turn {
             model: None,
             tokens_in: None,
             tokens_out: None,
+            cache_write_tokens: None,
+            cache_read_tokens: None,
             elapsed_ms: None,
             truncated: text.chars().count() > TRANSCRIPT_CHARS,
             cut_at_token_limit: false,

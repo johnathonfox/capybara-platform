@@ -61,6 +61,7 @@ pub async fn run_debate<P: Provider, S: Sleeper>(
         tier: Tier::Cheap,
         system: bull_system,
         messages: vec![Message {
+            cache: false,
             role: Role::User,
             content: analyst_summary.clone(),
         }],
@@ -76,6 +77,7 @@ pub async fn run_debate<P: Provider, S: Sleeper>(
         tier: Tier::Cheap,
         system: bear_system,
         messages: vec![Message {
+            cache: false,
             role: Role::User,
             content: analyst_summary,
         }],
@@ -92,6 +94,7 @@ pub async fn run_debate<P: Provider, S: Sleeper>(
         tier: Tier::Cheap,
         system: judge_system,
         messages: vec![Message {
+            cache: false,
             role: Role::User,
             content: judge_content,
         }],
@@ -144,14 +147,8 @@ mod tests {
             retry_backoff_ms: 0,
             cot_start: "<think>".to_string(),
             cot_end: "</think>".to_string(),
-            price_frontier: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
-            price_cheap: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
+            price_frontier: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
+            price_cheap: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
         }
     }
 
@@ -246,6 +243,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
             })
         }

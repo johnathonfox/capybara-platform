@@ -79,10 +79,7 @@ fn mock(manager: &str, trader: &str, risk: &str) -> MockProvider {
 }
 
 fn zero_price() -> TierPrice {
-    TierPrice {
-        input_per_1k: Decimal::ZERO,
-        output_per_1k: Decimal::ZERO,
-    }
+    TierPrice::new(Decimal::ZERO, Decimal::ZERO)
 }
 
 fn router_cfg(price: TierPrice) -> RouterConfig {
@@ -183,6 +180,7 @@ async fn full_committee_produces_a_valid_idea() {
 struct Capturing {
     inner: MockProvider,
     seen: std::sync::Mutex<Vec<(String, String)>>,
+    requests: std::sync::Mutex<Vec<llm::CompletionRequest>>,
 }
 
 impl llm::Provider for Capturing {
@@ -190,8 +188,15 @@ impl llm::Provider for Capturing {
         &self,
         req: &llm::CompletionRequest,
     ) -> Result<llm::CompletionResponse, llm::LlmError> {
-        let body: String = req.messages.iter().map(|m| m.content.as_str()).collect();
+        // The text the role read: its user content, not its instructions.
+        let body: String = req
+            .messages
+            .iter()
+            .filter(|m| m.role == llm::Role::User)
+            .map(|m| m.content.as_str())
+            .collect();
         self.seen.lock().unwrap().push((req.label.clone(), body));
+        self.requests.lock().unwrap().push(req.clone());
         self.inner.complete(req).await
     }
 }
@@ -201,6 +206,7 @@ async fn untrusted_news_reaches_only_the_guardrail_call() {
     let cap = Capturing {
         inner: mock(LONG, GOOD_IDEA, APPROVE),
         seen: Default::default(),
+        requests: Default::default(),
     };
     let budget = BudgetConfig {
         run_cap: Decimal::from(2),
@@ -307,10 +313,8 @@ async fn risk_manager_can_reject_or_adjust() {
 
 #[tokio::test]
 async fn the_run_cap_stops_the_committee_and_is_not_retried() {
-    let price = TierPrice {
-        input_per_1k: Decimal::new(1, 0), // $1 per 1k tokens: the cap trips fast
-        output_per_1k: Decimal::new(1, 0),
-    };
+    // $1 per 1k tokens: the cap trips fast.
+    let price = TierPrice::new(Decimal::new(1, 0), Decimal::new(1, 0));
     let budget = BudgetConfig {
         run_cap: Decimal::new(1, 2), // $0.01
         price_frontier: price,
@@ -441,6 +445,7 @@ fn capturing_router(p: MockProvider) -> Router<BudgetedProvider<Capturing>, Noop
             Capturing {
                 inner: p,
                 seen: Default::default(),
+                requests: Default::default(),
             },
             budget,
         )
@@ -463,6 +468,22 @@ fn sent_to(r: &Router<BudgetedProvider<Capturing>, NoopSleeper>, role: &str) -> 
         .collect()
 }
 
+/// Every request sent for `role`, in call order.
+fn requests_for(
+    r: &Router<BudgetedProvider<Capturing>, NoopSleeper>,
+    role: &str,
+) -> Vec<llm::CompletionRequest> {
+    r.provider()
+        .inner()
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.label == role)
+        .cloned()
+        .collect()
+}
+
 /// A transcript as `idea_runs.transcript` stores it (the worker's `json!`),
 /// read back the way the replay reads it.
 fn stored(out: &committee::Outcome) -> Vec<replay::StoredTurn> {
@@ -478,19 +499,12 @@ async fn a_stored_transcript_rebuilds_exactly_what_the_manager_read() {
         .unwrap();
 
     let rebuilt = replay::rebuild(&claimed(), &stored(&out), None).unwrap();
-    let committee::DecisionInputs {
-        header,
-        reports,
-        debate,
-        technical,
-    } = &rebuilt.inputs;
-    assert_eq!(
-        sent_to(&r, roles::MANAGER),
-        [format!("{header}{reports}{debate}")]
-    );
+    let i = &rebuilt.inputs;
+    let case = format!("{}{}{}", i.brief(), i.bull_case, i.bear_case);
+    assert_eq!(sent_to(&r, roles::MANAGER), std::slice::from_ref(&case));
     // The risk manager reads the same text with the idea appended.
-    assert!(sent_to(&r, roles::RISK)[0].starts_with(&format!("{header}{reports}{debate}")));
-    assert!(sent_to(&r, roles::TRADER)[0].contains(technical.as_str()));
+    assert!(sent_to(&r, roles::RISK)[0].starts_with(&case));
+    assert!(sent_to(&r, roles::TRADER)[0].contains(i.technical.as_str()));
     assert!(rebuilt.exact);
     assert_eq!(rebuilt.macro_source, replay::MacroSource::Own);
     assert_eq!(
@@ -511,7 +525,7 @@ async fn a_stored_transcript_rebuilds_exactly_what_the_manager_read() {
     let i = &rebuilt2.inputs;
     assert_eq!(
         sent_to(&r2, roles::MANAGER),
-        [format!("{}{}{}", i.header, i.reports, i.debate)]
+        [format!("{}{}{}", i.brief(), i.bull_case, i.bear_case)]
     );
 }
 
@@ -533,8 +547,13 @@ async fn decide_alone_sends_what_the_full_committee_sends() {
     let replayed = committee::decide(&alone, &prompts(), "NVDA", &rebuilt.inputs)
         .await
         .unwrap();
+    // The whole request: system prompt, blocks, breakpoints, instructions.
     for role in [roles::MANAGER, roles::TRADER, roles::RISK] {
-        assert_eq!(sent_to(&alone, role), sent_to(&full, role), "{role}");
+        assert_eq!(
+            requests_for(&alone, role),
+            requests_for(&full, role),
+            "{role}"
+        );
     }
     assert_eq!(
         roles_called(&replayed),
@@ -544,6 +563,74 @@ async fn decide_alone_sends_what_the_full_committee_sends() {
     // Judged by the runner's gate, the same check core-api runs.
     let gate = worker::runner_gate(replayed.idea.as_ref().unwrap(), &claimed()).unwrap();
     assert_eq!(gate["verdict"], "Pass");
+}
+
+// ---------- prompt caching: the case-file roles share one cached prefix ----------
+
+/// The bull, bear, research manager and risk manager send the shared
+/// committee prompt, then the case file as cached blocks, each call's
+/// blocks a byte-identical extension of the one before (so it reads what
+/// that call wrote), then their own instructions as a system message.
+/// The analysts and the trader are sent as before: their own prompt as the
+/// system prompt, one user message, no breakpoint.
+#[tokio::test]
+async fn the_case_file_roles_share_a_cached_prefix_and_the_others_are_unchanged() {
+    let r = capturing_router(mock(LONG, GOOD_IDEA, APPROVE));
+    committee::run(&r, &prompts(), &claimed(), &mut MacroCache::default(), 4000)
+        .await
+        .unwrap();
+    let p = prompts();
+    let committee_prompt = p.get(roles::COMMITTEE).expect("idea_committee.md");
+    let one = |role: &str| {
+        let q = requests_for(&r, role);
+        assert_eq!(q.len(), 1, "{role}");
+        q.into_iter().next().unwrap()
+    };
+
+    let mut prefix: Vec<llm::Message> = Vec::new();
+    for (role, cached_blocks, uncached_tail) in [
+        (roles::BULL, 1, false),
+        (roles::BEAR, 2, false),
+        (roles::MANAGER, 3, false),
+        (roles::RISK, 3, true),
+    ] {
+        let q = one(role);
+        assert_eq!(q.system, committee_prompt, "{role}: the shared prompt");
+        let (last, blocks) = q.messages.split_last().unwrap();
+        assert_eq!(
+            *last,
+            llm::Message::system(p.get(role).unwrap()),
+            "{role}: its own instructions come last"
+        );
+        let (cached, tail) = blocks.split_at(cached_blocks);
+        assert!(
+            cached.iter().all(|m| m.role == llm::Role::User && m.cache),
+            "{role}: the case file is cached"
+        );
+        assert_eq!(tail.len(), usize::from(uncached_tail), "{role}");
+        assert!(tail.iter().all(|m| !m.cache), "{role}: the idea is not");
+        // Each call extends the case file the call before it cached.
+        assert!(cached.starts_with(&prefix), "{role}: shares the prefix");
+        prefix = cached.to_vec();
+    }
+    assert!(one(roles::RISK).messages[3]
+        .content
+        .starts_with("\n## Proposed idea (JSON)\n"));
+    assert_eq!(one(roles::MANAGER).max_tokens, 2048);
+    assert_eq!(one(roles::RISK).max_tokens, 4096);
+
+    for role in [
+        roles::TECHNICAL,
+        roles::FUNDAMENTALS,
+        roles::NEWS,
+        roles::MACRO,
+        roles::TRADER,
+    ] {
+        let q = one(role);
+        assert_eq!(q.system, p.get(role).unwrap(), "{role}");
+        assert_eq!(q.messages.len(), 1, "{role}");
+        assert!(!q.messages[0].cache && q.messages[0].role == llm::Role::User);
+    }
 }
 
 // ---------- F-44 replay on two real stored runs (tests/fixtures) ----------
@@ -612,12 +699,12 @@ fn real_stored_runs_rebuild_with_their_own_or_the_sessions_macro_note() {
     );
     assert_eq!(r.inputs.reports, reports);
     assert_eq!(
-        r.inputs.debate,
-        format!(
-            "\n## Bull case\n{}\n\n## Bear case\n{}\n",
-            output(&gm_turns, roles::BULL),
-            output(&gm_turns, roles::BEAR)
-        )
+        r.inputs.bull_case,
+        format!("\n## Bull case\n{}\n", output(&gm_turns, roles::BULL))
+    );
+    assert_eq!(
+        r.inputs.bear_case,
+        format!("\n## Bear case\n{}\n", output(&gm_turns, roles::BEAR))
     );
     assert_eq!(r.inputs.technical, output(&gm_turns, roles::TECHNICAL));
     assert!(r

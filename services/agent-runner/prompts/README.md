@@ -20,9 +20,16 @@ core-api re-runs the deterministic gate on it either way.
 bars, ATR, the rule-based levels, gap tails). Its JSON is held strict, and
 core-api checks the stop and target again before the ticket offers them.
 
+`idea_committee.md` is the system prompt the bull, bear, research manager
+and risk manager share (F-44, prompt caching). Each of them reads the case
+file as cached blocks and then gets its own `idea_*.md` as a system message
+after it, so the case file is paid for once per run. Editing
+`idea_committee.md` changes all four.
+
 `candidates/` holds prompt sets under trial, never live: the `agent-prompts`
 ConfigMap is built from this directory's top-level files only, so nothing
-in a subdirectory reaches the worker. `candidates/f44/` is the research
-manager the F-44 replay judges (`src/bin/idea_replay.rs`, PLAN F-44). A
-candidate goes live only by replacing the top-level file, after the
-operator has seen the replay's record.
+in a subdirectory reaches the worker. A candidate is judged by the replay
+(`src/bin/idea_replay.rs`, a paper-run scenario with `# paper-run-candidate:`)
+and goes live only by replacing the top-level file, after the operator has
+seen the replay's record. The F-44 research manager went live that way on
+2026-10-22 (`docs/verification/2026-10-21-f44-replay.md`).

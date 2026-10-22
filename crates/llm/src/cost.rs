@@ -1,5 +1,6 @@
 //! Per-call cost metering (design doc Router step 5): `cost = (input_tokens
-//! × in_price + output_tokens × out_price)` as `Decimal` — money is never a
+//! × in_price + output_tokens × out_price)`, plus prompt-cache writes and
+//! reads at their own prices, as `Decimal` — money is never a
 //! float (CLAUDE.md principle #4). `cost_micros` converts to an integer
 //! micro-unit count ONLY at the final `metrics`-emission boundary
 //! (Prometheus counters are integer-only); the actual cost arithmetic stays
@@ -11,12 +12,15 @@ use rust_decimal::Decimal;
 use crate::router::TierPrice;
 use crate::types::Usage;
 
-/// Cost of one call: tokens per thousand × the tier's price. Public so a
-/// caller's budget charges exactly what the router meters.
+/// Cost of one call: tokens per thousand × the tier's price, cache writes
+/// and reads each at their own price. Public so a caller's budget charges
+/// exactly what the router meters.
 pub fn compute_cost(usage: &Usage, price: &TierPrice) -> Decimal {
-    let input_thousands = Decimal::from(usage.input_tokens) / Decimal::from(1000);
-    let output_thousands = Decimal::from(usage.output_tokens) / Decimal::from(1000);
-    input_thousands * price.input_per_1k + output_thousands * price.output_per_1k
+    let k = |tokens: u32| Decimal::from(tokens) / Decimal::from(1000);
+    k(usage.input_tokens) * price.input_per_1k
+        + k(usage.output_tokens) * price.output_per_1k
+        + k(usage.cache_write_tokens) * price.cache_write_per_1k
+        + k(usage.cache_read_tokens) * price.cache_read_per_1k
 }
 
 pub(crate) fn cost_micros(cost: Decimal) -> u64 {
@@ -36,15 +40,41 @@ mod tests {
         let usage = Usage {
             input_tokens: 2_000,
             output_tokens: 500,
+            ..Default::default()
         };
-        let price = TierPrice {
-            input_per_1k: Decimal::from_str("3.00").unwrap(),
-            output_per_1k: Decimal::from_str("15.00").unwrap(),
-        };
+        let price = TierPrice::new(
+            Decimal::from_str("3.00").unwrap(),
+            Decimal::from_str("15.00").unwrap(),
+        );
         // (2000/1000)*3.00 + (500/1000)*15.00 = 6.00 + 7.50 = 13.50
         assert_eq!(
             compute_cost(&usage, &price),
             Decimal::from_str("13.50").unwrap()
+        );
+    }
+
+    /// Opus 5.5 at $4 / $20 per million, with Anthropic's cache prices:
+    /// $5 to write, $0.20 to read.
+    #[test]
+    fn cache_writes_and_reads_are_each_charged_at_their_own_price() {
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        let price = TierPrice {
+            cache_read_per_1k: d("0.0002"),
+            ..TierPrice::new(d("0.004"), d("0.02"))
+        };
+        assert_eq!(price.cache_write_per_1k, d("0.005"), "1.25x the input");
+        let usage = Usage {
+            input_tokens: 300,
+            output_tokens: 400,
+            cache_write_tokens: 2_000,
+            cache_read_tokens: 10_000,
+        };
+        // 0.3*0.004 + 0.4*0.02 + 2*0.005 + 10*0.0002 = 0.0012 + 0.008 + 0.01 + 0.002
+        assert_eq!(compute_cost(&usage, &price), d("0.0212"));
+        // Unset, the read price is 0.1x the input: metered high, never low.
+        assert_eq!(
+            TierPrice::new(d("0.004"), d("0.02")).cache_read_per_1k,
+            d("0.0004")
         );
     }
 
@@ -53,11 +83,9 @@ mod tests {
         let usage = Usage {
             input_tokens: 999_999,
             output_tokens: 999_999,
+            ..Default::default()
         };
-        let price = TierPrice {
-            input_per_1k: Decimal::ZERO,
-            output_per_1k: Decimal::ZERO,
-        };
+        let price = TierPrice::new(Decimal::ZERO, Decimal::ZERO);
         assert_eq!(compute_cost(&usage, &price), Decimal::ZERO);
     }
 

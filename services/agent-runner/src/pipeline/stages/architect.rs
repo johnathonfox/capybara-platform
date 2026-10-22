@@ -197,6 +197,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
         tier: Tier::Frontier,
         system: system.clone(),
         messages: vec![Message {
+            cache: false,
             role: Role::User,
             content: user_content.clone(),
         }],
@@ -227,14 +228,17 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
                 system,
                 messages: vec![
                     Message {
+                        cache: false,
                         role: Role::User,
                         content: user_content.clone(),
                     },
                     Message {
+                        cache: false,
                         role: Role::Assistant,
                         content: response.text.clone(),
                     },
                     Message {
+                        cache: false,
                         role: Role::User,
                         content: reask_hint(&first_attempt_error.to_string()),
                     },
@@ -310,14 +314,8 @@ mod tests {
             retry_backoff_ms: 0,
             cot_start: "<think>".to_string(),
             cot_end: "</think>".to_string(),
-            price_frontier: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
-            price_cheap: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
+            price_frontier: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
+            price_cheap: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
         }
     }
 
@@ -747,6 +745,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
             })
         }
@@ -1024,6 +1023,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
             })
         }

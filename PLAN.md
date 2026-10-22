@@ -1945,8 +1945,35 @@ change what idea-scout hands the committee, as its own PR.
       10 replies were cut at their token limit (manager 4, risk manager 6).
       Record: `docs/verification/2026-10-21-f44-replay.md`. Reported to the
       operator; the live prompt is unchanged.
-- [ ] Before the candidate goes live: raise the manager's and the risk
-      manager's token limits (or tighten the thesis), so no reply is cut.
+- [x] Live (operator 2026-10-22: "raise the limits and switch the manager
+      live"): `prompts/idea_research_manager.md` is the replayed candidate
+      (sha256 `1855ed76…`), and the limits rise from 800 (1024 after the
+      frontier floor) to 2048 for the manager and from 1500 to 4096 for the
+      risk manager.
+- [x] Prompt caching on committee runs (operator 2026-10-22). The bull,
+      bear, manager and risk manager share `prompts/idea_committee.md` as
+      their system prompt. They read the case file as cached blocks (the
+      header and reports, then the bull case, then the bear case), and get
+      their own instructions after it as a system message. So each reads
+      what the one before it wrote to the cache. The analysts and the
+      trader are sent as before.
+      - The llm crate's `Message` takes a breakpoint, and `Usage` reports
+        cache writes and reads. The Anthropic provider sends `cache_control`
+        blocks and mid-conversation system messages. A model that rejects
+        those messages (400) gets them folded into its system prompt instead,
+        learned per model like `temperature`.
+      - Metering and the per-run cap price cache writes and reads
+        (`LLM_PRICE_*_CACHE_{WRITE,READ}_PER_1K`; derived 1.25x and 0.1x of
+        input when unset). The worst case reserves input at the dearer
+        cache-write price.
+      - Transcripts record `cache_write_tokens` and `cache_read_tokens`.
+      - Tests: the wire format, the usage, the pricing and the cap; the four
+        roles share a byte-identical cached prefix, and the others are
+        unchanged. Mutations (no `cache_control`, an unpriced write, the
+        bear's blocks reordered, the case file uncached) each fail a test.
+- [ ] Paper host: a live committee run records cache reads on the bear,
+      the manager and the risk manager; `f44-replay` (live prompts, runs
+      since 2026-10-14, $4 cap) decides as the candidate replay did.
 - [ ] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Separate PR.
