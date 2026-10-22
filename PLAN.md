@@ -1971,9 +1971,22 @@ change what idea-scout hands the committee, as its own PR.
         roles share a byte-identical cached prefix, and the others are
         unchanged. Mutations (no `cache_control`, an unpriced write, the
         bear's blocks reordered, the case file uncached) each fail a test.
-- [ ] Paper host: a live committee run records cache reads on the bear,
-      the manager and the risk manager; `f44-replay` (live prompts, runs
-      since 2026-10-14, $4 cap) decides as the candidate replay did.
+- [x] Paper host, 2026-10-22 (`408f9b8`, paper-run run 39806077435):
+      `f44-replay` under the live prompts on 51 runs since 10-14 ($3.53).
+      - Decisions: 29 approved, all gate Pass; 0 replies cut; the manager
+        decided as the candidate replay did on 46 of 51.
+      - Every risk-manager call read the cache, and metering matched to the
+        cent.
+      - The fault it found: a breakpoint on the turn's last block is not
+        read by a later request that adds a block after it, so the risk
+        manager re-wrote the bear case.
+      Record: `docs/verification/2026-10-22-f44-live-caching.md`.
+- [x] Fix: the case file ends on an uncached block (`CASE_END`) for every
+      role that adds nothing after it. A test holds the invariant, and
+      removing the block fails it.
+- [ ] Paper host, after the fix: the risk manager reads the whole case file
+      (`f44-replay`, 6 runs, $1 cap), and a live run records reads on the
+      bear, the manager and the risk manager.
 - [ ] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Separate PR.
