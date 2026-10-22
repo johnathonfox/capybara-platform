@@ -33,6 +33,43 @@ pub fn normalize_symbol(raw: &str) -> Option<String> {
     contracts::registry::is_equity_symbol(&s).then_some(s)
 }
 
+/// What a screen does once an Analyze request comes back. Shared by the
+/// Ideas screen's form and the scanner's rows, so both read core-api's answer
+/// the same way.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnalyzeNext {
+    /// Open this idea: a new one, or the open idea the symbol already had.
+    Open(String),
+    /// core-api refused because the account holds the symbol (409). Analyzing
+    /// it anyway is a deliberate second step (`allow_held`), never automatic.
+    Held,
+    /// Stay, and say this. `true` when nothing went wrong.
+    Notice(bool, String),
+}
+
+/// Read an Analyze outcome for `symbol`. `Err` is the server function's own
+/// failure, already a message.
+pub fn after_analyze(
+    symbol: &str,
+    outcome: Result<crate::api::IdeaActionOutcome, String>,
+) -> AnalyzeNext {
+    use crate::api::IdeaActionOutcome as O;
+    match outcome {
+        Ok(O::Ok { id, .. }) if is_idea_id(&id) => AnalyzeNext::Open(id),
+        Ok(O::Ok { existing: true, .. }) => {
+            AnalyzeNext::Notice(true, format!("{symbol} already has an open idea."))
+        }
+        Ok(O::Ok { .. }) => AnalyzeNext::Notice(true, format!("{symbol} queued for analysis.")),
+        Ok(O::Refused { status: 409, .. }) => AnalyzeNext::Held,
+        Ok(O::Refused { message, .. }) => AnalyzeNext::Notice(false, message),
+        Ok(O::Unreachable) => AnalyzeNext::Notice(
+            false,
+            "Could not reach the server. The request MAY have arrived; check the In progress tab on Ideas before trying again.".to_string(),
+        ),
+        Err(e) => AnalyzeNext::Notice(false, format!("Failed: {e}")),
+    }
+}
+
 /// The tabs on the Ideas screen, each a set of effective statuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -352,6 +389,69 @@ pub fn reason_label(reason: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_analyze_answer_opens_the_idea_or_says_why_not() {
+        use crate::api::IdeaActionOutcome as O;
+        let id = format!("idea_{}", "a".repeat(32));
+        // New or already open: either way the idea is opened.
+        for existing in [false, true] {
+            assert_eq!(
+                after_analyze(
+                    "NVDA",
+                    Ok(O::Ok {
+                        id: id.clone(),
+                        existing
+                    })
+                ),
+                AnalyzeNext::Open(id.clone())
+            );
+        }
+        // An id core-api never mints is not spliced into a route.
+        assert_eq!(
+            after_analyze(
+                "NVDA",
+                Ok(O::Ok {
+                    id: "../x".into(),
+                    existing: false
+                })
+            ),
+            AnalyzeNext::Notice(true, "NVDA queued for analysis.".into())
+        );
+        assert_eq!(
+            after_analyze(
+                "NVDA",
+                Ok(O::Ok {
+                    id: "../x".into(),
+                    existing: true
+                })
+            ),
+            AnalyzeNext::Notice(true, "NVDA already has an open idea.".into())
+        );
+        // Held is its own answer, so a screen can offer "anyway" explicitly.
+        let held = O::Refused {
+            status: 409,
+            message: "you already hold this symbol; send allow_held to analyze it anyway".into(),
+        };
+        assert_eq!(after_analyze("NVDA", Ok(held)), AnalyzeNext::Held);
+        // Any other refusal is core-api's own words.
+        let capped = O::Refused {
+            status: 429,
+            message: "10 analyses requested today; the limit is 10".into(),
+        };
+        assert_eq!(
+            after_analyze("NVDA", Ok(capped)),
+            AnalyzeNext::Notice(false, "10 analyses requested today; the limit is 10".into())
+        );
+        assert!(matches!(
+            after_analyze("NVDA", Ok(O::Unreachable)),
+            AnalyzeNext::Notice(false, m) if m.contains("MAY have arrived")
+        ));
+        assert_eq!(
+            after_analyze("NVDA", Err("boom".into())),
+            AnalyzeNext::Notice(false, "Failed: boom".into())
+        );
+    }
 
     #[test]
     fn the_scan_line_counts_per_tab_and_reads_as_a_funnel() {

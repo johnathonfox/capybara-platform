@@ -15,11 +15,11 @@
 //! three different states and must not look alike.
 use dioxus::prelude::*;
 
-use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView, LatestScan};
+use crate::api::{self, IdeaBudget, IdeaView, LatestScan};
 use crate::app::Route;
 use crate::components::idea_runs::IdeaRuns;
 use crate::components::idea_status::{self, PipelineStrip};
-use crate::ideas::{self, Tab, TABS};
+use crate::ideas::{self, AnalyzeNext, Tab, TABS};
 
 /// Re-fetch cadence. Analyses take minutes; 20s is fresh enough to watch one
 /// finish without hammering core-api.
@@ -255,28 +255,28 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
                 let token = token.clone();
                 let held = allow_held();
                 spawn(async move {
-                    match api::analyze_idea(sym.clone(), held, token).await {
-                        Ok(IdeaActionOutcome::Ok { id, existing }) => {
+                    let outcome = api::analyze_idea(sym.clone(), held, token)
+                        .await
+                        .map_err(|e| e.to_string());
+                    match ideas::after_analyze(&sym, outcome) {
+                        AnalyzeNext::Open(id) => {
                             symbol.set(String::new());
                             allow_held.set(false);
                             on_queued.call(());
-                            if existing {
-                                notice.set(Some((true, format!("{sym} already has an open idea; opening it."))));
-                            }
-                            if ideas::is_idea_id(&id) {
-                                navigator.push(Route::IdeaDetail { id });
-                            } else {
-                                notice.set(Some((true, format!("{sym} queued for analysis."))));
-                            }
+                            navigator.push(Route::IdeaDetail { id });
                         }
-                        Ok(IdeaActionOutcome::Refused { message, .. }) => {
-                            notice.set(Some((false, message)))
+                        // Only an accepted request reads as good news.
+                        AnalyzeNext::Notice(true, text) => {
+                            symbol.set(String::new());
+                            allow_held.set(false);
+                            on_queued.call(());
+                            notice.set(Some((true, text)));
                         }
-                        Ok(IdeaActionOutcome::Unreachable) => notice.set(Some((
+                        AnalyzeNext::Notice(false, text) => notice.set(Some((false, text))),
+                        AnalyzeNext::Held => notice.set(Some((
                             false,
-                            "Could not reach the server. The request MAY have arrived; check the In progress tab before trying again.".to_string(),
+                            format!("You already hold {sym}. Tick \"Even if I already hold it\" to analyze it anyway."),
                         ))),
-                        Err(e) => notice.set(Some((false, format!("Failed: {e}")))),
                     }
                     busy.set(false);
                 });
