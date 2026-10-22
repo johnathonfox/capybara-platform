@@ -501,7 +501,10 @@ async fn a_stored_transcript_rebuilds_exactly_what_the_manager_read() {
     let rebuilt = replay::rebuild(&claimed(), &stored(&out), None).unwrap();
     let i = &rebuilt.inputs;
     let case = format!("{}{}{}", i.brief(), i.bull_case, i.bear_case);
-    assert_eq!(sent_to(&r, roles::MANAGER), std::slice::from_ref(&case));
+    assert_eq!(
+        sent_to(&r, roles::MANAGER),
+        [format!("{case}{}", committee::CASE_END)]
+    );
     // The risk manager reads the same text with the idea appended.
     assert!(sent_to(&r, roles::RISK)[0].starts_with(&case));
     assert!(sent_to(&r, roles::TRADER)[0].contains(i.technical.as_str()));
@@ -525,7 +528,13 @@ async fn a_stored_transcript_rebuilds_exactly_what_the_manager_read() {
     let i = &rebuilt2.inputs;
     assert_eq!(
         sent_to(&r2, roles::MANAGER),
-        [format!("{}{}{}", i.brief(), i.bull_case, i.bear_case)]
+        [format!(
+            "{}{}{}{}",
+            i.brief(),
+            i.bull_case,
+            i.bear_case,
+            committee::CASE_END
+        )]
     );
 }
 
@@ -588,11 +597,11 @@ async fn the_case_file_roles_share_a_cached_prefix_and_the_others_are_unchanged(
     };
 
     let mut prefix: Vec<llm::Message> = Vec::new();
-    for (role, cached_blocks, uncached_tail) in [
-        (roles::BULL, 1, false),
-        (roles::BEAR, 2, false),
-        (roles::MANAGER, 3, false),
-        (roles::RISK, 3, true),
+    for (role, cached_blocks) in [
+        (roles::BULL, 1),
+        (roles::BEAR, 2),
+        (roles::MANAGER, 3),
+        (roles::RISK, 3),
     ] {
         let q = one(role);
         assert_eq!(q.system, committee_prompt, "{role}: the shared prompt");
@@ -607,8 +616,14 @@ async fn the_case_file_roles_share_a_cached_prefix_and_the_others_are_unchanged(
             cached.iter().all(|m| m.role == llm::Role::User && m.cache),
             "{role}: the case file is cached"
         );
-        assert_eq!(tail.len(), usize::from(uncached_tail), "{role}");
-        assert!(tail.iter().all(|m| !m.cache), "{role}: the idea is not");
+        // One uncached block closes the case file, so no breakpoint is the
+        // turn's last block: the idea for the risk manager, CASE_END for
+        // the others.
+        assert_eq!(tail.len(), 1, "{role}");
+        assert!(!tail[0].cache && tail[0].role == llm::Role::User, "{role}");
+        if role != roles::RISK {
+            assert_eq!(tail[0].content, committee::CASE_END, "{role}");
+        }
         // Each call extends the case file the call before it cached.
         assert!(cached.starts_with(&prefix), "{role}: shares the prefix");
         prefix = cached.to_vec();

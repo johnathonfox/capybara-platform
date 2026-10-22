@@ -114,6 +114,10 @@ struct RiskVerdict {
     idea: Option<Value>,
 }
 
+/// Closes the case file for a role that adds nothing after it, so no cache
+/// breakpoint is the turn's last block (`Ctx::call_case`).
+pub const CASE_END: &str = "\nEnd of the case file.\n";
+
 /// Appended to an answer that stopped at its token limit before it is passed
 /// to the next role.
 pub const CUT_MARKER: &str = "[This analysis was cut short at its token limit.]";
@@ -146,8 +150,13 @@ impl<P: Provider, S: Sleeper> Ctx<'_, P, S> {
 
     /// A role that reads the case file (frontier): the shared committee
     /// prompt, the case file's blocks with a cache breakpoint after each,
-    /// then `tail` (uncached), then the role's own prompt as a system
-    /// message.
+    /// then `tail` (uncached; [`CASE_END`] when the role adds nothing), then
+    /// the role's own prompt as a system message.
+    ///
+    /// A breakpoint is never on the turn's last block: an entry written
+    /// there is not read by a later call that adds a block after it (the
+    /// 2026-10-22 replay: the risk manager re-wrote the bear case the
+    /// manager had cached, every run).
     async fn call_case(
         &mut self,
         role: &str,
@@ -158,7 +167,7 @@ impl<P: Provider, S: Sleeper> Ctx<'_, P, S> {
         let system = self.prompt(roles::COMMITTEE)?;
         let instructions = self.prompt(role)?;
         let mut messages: Vec<Message> = case.iter().map(|b| Message::user(*b).cached()).collect();
-        messages.extend(tail.map(Message::user));
+        messages.push(Message::user(tail.unwrap_or_else(|| CASE_END.to_string())));
         messages.push(Message::system(instructions));
         self.send(role, Tier::Frontier, system, messages, max_tokens)
             .await
