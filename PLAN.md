@@ -351,8 +351,41 @@ run; a live paper feed streams into Grafana on the dev box.
       seeds, and Plaid tokens, and production runs live money
 - [ ] Archive to a read-only S3 bucket with a Glacier lifecycle; do not import
       legacy rows into the new system's tables
-- [ ] Rotate Alpaca, Plaid, and every credential that ever touched the legacy
-      repo; then freeze the repo read-only
+- [x] Rotate Alpaca, Plaid, and every credential that ever touched the legacy
+      repo (operator, reported 2026-10-22)
+- [ ] Freeze the legacy repo read-only
+
+## Go-live: the `livebox` host, manual trading first (operator question 2026-10-22)
+
+"Is this stable enough to stand up a live instance?" Answer: not yet for bots
+or agent-sourced trades; a manual-only instance on a small account after the
+items below. Live is still the values-file promotion of principle 7, and no
+real-money run happens without the operator's explicit go-ahead.
+
+- [ ] Alerts outside the app: a push or email when a position is
+      unprotected, risk checks are degraded, or the data feed or broker
+      stream drops. Nothing pages anyone today.
+- [ ] Database backups: **deferred by the operator 2026-10-22** ("this isn't
+      a system of record"; to be fixed, not yet). The broker holds orders,
+      positions and cash, and reconcile rebuilds from it. A lost disk would
+      cost the platform's own history: the order and decision log, realized
+      P&L per version, past ideas, the strategy registry, and the
+      idempotency keys of any order in flight. Nothing archives WAL or
+      snapshots Postgres today, though OVERVIEW describes both;
+      `deploy/terraform` is a README.
+- [x] Credentials that touched the legacy repo rotated (operator,
+      2026-10-22).
+- [ ] Arm `livebox` as its overlay header lists: its own broker account
+      with credentials supplied out of band; `ALPACA_TRADING_REST_URL` on
+      the live host; the `gap-stats` CronJob with this host's data keys,
+      run once before orders are armed (CI enforces it); and a decision on
+      two stacks trading one account.
+- [ ] Stage 1, manual only: `SUBMIT_ENABLED`, `BROKER_STREAM_ENABLED` and
+      `RECONCILE_ENABLED` on; no bot runners; `AGENT_SUBMIT_ENABLED` off; a
+      small funded account with risk limits below paper's.
+- [ ] Before bots trade live: F-3 items 2 and 3 proven live; the operator
+      decides again on F-26's resting half (accepted for paper on
+      2026-10-15); a stretch on paper with no new order-path defect.
 
 ## Post-Phase-4 delivered (as of 2026-09-08)
 
