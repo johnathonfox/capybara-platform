@@ -3778,6 +3778,26 @@ pub struct IdeaContextView {
     pub earnings_in_days: Option<i64>,
     #[serde(default)]
     pub source_status: serde_json::Value,
+    /// What idea-scout gathered for the agents: signals, snapshot, daily bars
+    /// and news (`crate::ideas::market` reads it). Absent from a core-api
+    /// that predates it.
+    #[serde(default)]
+    pub market: Option<IdeaMarketView>,
+}
+
+/// The context's market view, each part as idea-scout stored it (or null).
+/// Kept as JSON: `crate::ideas::market` reads it field by field and leaves
+/// out what it cannot read.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct IdeaMarketView {
+    #[serde(default)]
+    pub signals: serde_json::Value,
+    #[serde(default)]
+    pub snapshot: serde_json::Value,
+    #[serde(default)]
+    pub daily_bars: serde_json::Value,
+    #[serde(default)]
+    pub news: serde_json::Value,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

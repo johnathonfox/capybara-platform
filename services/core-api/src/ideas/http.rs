@@ -375,6 +375,24 @@ async fn idea_orders(State(st): State<IdeasState>, Path(id): Path<String>) -> Re
     }
 }
 
+/// What the idea screen shows of the data the agents read (operator
+/// 2026-10-22: news, technical indicators and a chart while a stock is
+/// analyzed): idea-scout's screener signals, the snapshot (latest trade,
+/// quote and session), the daily bars and the news items, each as idea-scout
+/// stored it. The profile, the asset record and anything else stay out.
+///
+/// The news is third-party text (`news_untrusted`). The UI renders it as
+/// text nodes only and links only an http(s) URL; no model reads it from
+/// here.
+fn market_view(payload: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "signals": payload.get("signals"),
+        "snapshot": payload.get("snapshot"),
+        "daily_bars": payload.get("daily_bars"),
+        "news": payload.get("news_untrusted"),
+    })
+}
+
 /// An idea is loaded into the ticket by hand: fifty attempts is far past
 /// any real one.
 const IDEA_ORDERS_LIMIT: i64 = 50;
@@ -396,8 +414,8 @@ async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Respon
         Ok(r) => r,
         Err(e) => return internal(e, "runs"),
     };
-    // The facts and per-source status, not the raw payload: the payload
-    // holds third-party news text, which the UI has no reason to render.
+    // The facts, the per-source status and the market view, never the raw
+    // payload.
     let context = context.map(|c| {
         json!({
             "context_id": c.context_id,
@@ -408,6 +426,7 @@ async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Respon
             "atr14": c.atr14,
             "earnings_in_days": c.earnings_in_days,
             "source_status": c.source_status,
+            "market": market_view(&c.payload),
         })
     });
     Json(json!({ "idea": view(&row), "context": context, "runs": runs })).into_response()
@@ -912,6 +931,28 @@ async fn fail(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_market_view_carries_what_the_screen_shows_and_nothing_else() {
+        let payload = json!({
+            "symbol": "NVDA",
+            "signals": {"rsi_14": "61.20", "sma_cross": 1, "volume_breakout": false},
+            "snapshot": {"last_trade": {"price": "181.20"}},
+            "daily_bars": [{"session": "2026-10-21", "close": "180.00"}],
+            "news_untrusted": [{"headline": "h", "url": "https://example.com/a"}],
+            "profile": {"name": "NVIDIA"},
+            "asset": {"shortable": true},
+        });
+        let v = market_view(&payload);
+        assert_eq!(v["signals"]["rsi_14"], "61.20");
+        assert_eq!(v["snapshot"]["last_trade"]["price"], "181.20");
+        assert_eq!(v["daily_bars"][0]["close"], "180.00");
+        assert_eq!(v["news"][0]["headline"], "h");
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["daily_bars", "news", "signals", "snapshot"]);
+        // A payload without a part says so with a null, never an error.
+        assert!(market_view(&json!({}))["news"].is_null());
+    }
 
     #[test]
     fn a_run_log_window_defaults_to_new_york_days_and_is_clamped() {

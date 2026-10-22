@@ -252,13 +252,18 @@ async fn the_full_lifecycle_and_core_api_judges_for_itself() {
         assert_eq!(v["status"], "loaded");
     }
 
-    // The detail shows the run's cost and the context facts, not the payload.
+    // The detail shows the run's cost, the context facts and the market
+    // view, not the payload.
     let (s, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["runs"][0]["cost_usd"], "0.37");
     assert_eq!(v["runs"][0]["outcome"], "analyzed");
     assert_eq!(v["context"]["reference_px"], "99.50");
     assert!(v["context"].get("payload").is_none());
+    // This context stored no bars, signals or news: each is a null.
+    let market = v["context"]["market"].as_object().expect("a market view");
+    assert_eq!(market.len(), 4, "{market:?}");
+    assert!(market.values().all(|x| x.is_null()), "{market:?}");
 
     // A late duplicate result is refused, but its cost still counts.
     let body = json!({"run": {"run_id": run, "cost_usd": "0.10"}, "idea": good_idea(&sym)});
