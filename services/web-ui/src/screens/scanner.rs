@@ -30,6 +30,7 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 use crate::api::{scan_board, ScanDocument, ScanRow};
+use crate::ideas::AnalyzeNext;
 
 /// One board. The scanner service publishes each under its own key, and
 /// core-api serves it at `/scanner/{name}`.
@@ -558,6 +559,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             th { class: "px-4 py-2", title: "{adv20_title}", "Vol / ADV20" }
                             th { class: "px-4 py-2", "Spread %" }
                             th { class: "px-4 py-2", title: "Fill the order ticket with this row: a day limit at its last price. Nothing is sent.", "Ticket" }
+                            th { class: "px-4 py-2", title: "Ask the agents for a trade idea on this symbol, as Analyze on the Ideas screen does. It uses one of today's analyses; nothing is sent to the broker.", "Idea" }
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
@@ -614,6 +616,14 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                                 },
                                             }
                                         }
+                                        td { class: "px-4 py-2 text-xs",
+                                            match crate::ideas::normalize_symbol(&row.symbol) {
+                                                Some(symbol) => rsx! { AnalyzeCell { symbol } },
+                                                None => rsx! {
+                                                    span { class: "text-slate-400", title: "Not a US stock or ETF symbol", "—" }
+                                                },
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -621,6 +631,60 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                     }
                 }
             }
+        }
+    }
+}
+
+/// One row's Analyze: asks the agents for a trade idea on `symbol` exactly as
+/// the Ideas screen's form does (`analyze_idea`), then opens the idea. It
+/// spends one of today's analyses, which core-api counts and caps; nothing
+/// is sent to the broker.
+///
+/// A symbol the account holds is refused first (409). Analyzing it anyway is
+/// a second, explicit click, as the form's "Even if I already hold it" is.
+#[component]
+fn AnalyzeCell(symbol: String) -> Element {
+    let csrf = crate::csrf::use_csrf_state();
+    let mut busy = use_signal(|| false);
+    let mut held = use_signal(|| false);
+    let mut notice = use_signal(|| Option::<(bool, String)>::None);
+    let navigator = use_navigator();
+    let token = csrf.token().map(str::to_string);
+    let shown = symbol.clone();
+
+    rsx! {
+        button {
+            r#type: "button",
+            disabled: busy() || csrf.is_pending(),
+            class: "font-semibold text-brand-strong underline disabled:opacity-50",
+            onclick: move |_| {
+                if busy() { return; }
+                busy.set(true);
+                notice.set(None);
+                let sym = symbol.clone();
+                let allow_held = held();
+                let token = token.clone();
+                spawn(async move {
+                    let outcome = crate::api::analyze_idea(sym.clone(), allow_held, token)
+                        .await
+                        .map_err(|e| e.to_string());
+                    match crate::ideas::after_analyze(&sym, outcome) {
+                        AnalyzeNext::Open(id) => {
+                            navigator.push(crate::app::Route::IdeaDetail { id });
+                        }
+                        AnalyzeNext::Held => held.set(true),
+                        AnalyzeNext::Notice(ok, text) => notice.set(Some((ok, text))),
+                    }
+                    busy.set(false);
+                });
+            },
+            if busy() { "Queuing…" } else if held() { "Analyze anyway" } else { "Analyze" }
+        }
+        if held() {
+            span { class: "ml-2 text-amber-700", "You hold {shown}" }
+        }
+        if let Some((ok, text)) = notice() {
+            span { class: if ok { "ml-2 text-slate-600" } else { "ml-2 text-red-600" }, "{text}" }
         }
     }
 }
