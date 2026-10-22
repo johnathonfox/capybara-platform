@@ -1984,9 +1984,16 @@ change what idea-scout hands the committee, as its own PR.
 - [x] Fix: the case file ends on an uncached block (`CASE_END`) for every
       role that adds nothing after it. A test holds the invariant, and
       removing the block fails it.
-- [ ] Paper host, after the fix: the risk manager reads the whole case file
-      (`f44-replay`, 6 runs, $1 cap), and a live run records reads on the
-      bear, the manager and the risk manager.
+- [x] Live, 2026-10-22 21:58Z to 22:08Z (operator's Analyze, `408f9b8`):
+      the committee's first approvals. NVDA, SOXL and MU short, each gate
+      Pass; SOXS rejected by the risk manager. Their transcripts show the
+      cache fault live: the bear read nothing the bull cached.
+- [x] Paper host, after the fix (`6bc5c59`, paper-run run 39863753317): the
+      risk manager read the whole case file and wrote none of it (runs 110
+      and 111: 2,190 of 2,190 and 2,415 of 2,415 tokens). The other 4 runs
+      failed: Anthropic credit balance too low.
+- [ ] A live run after the fix records reads on the bear, the manager and
+      the risk manager. Needs Anthropic credit.
 - [ ] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Separate PR.
