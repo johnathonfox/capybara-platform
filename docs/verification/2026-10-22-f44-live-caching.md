@@ -105,12 +105,59 @@ cached.
   that adds nothing after it, so no breakpoint is a turn's last block. A
   test holds that invariant, and removing the closing block fails it.
 
+## The first live approvals, before the fix (operator's Analyze, 21:58Z to 22:08Z)
+
+The operator ran four ad hoc analyses on build `408f9b8`, before the fix
+deployed (paper-run `idea-live-cache`, run 39863753317, read through
+`GET /ideas/{id}`):
+
+| Symbol | Outcome | Gate | Recomputed reward to risk | Run cost |
+|---|---|---|---|---|
+| NVDA | short, approved | Pass | 2.29 | $0.110 |
+| SOXL | short, approved | Pass | 1.63 | $0.131 |
+| MU | short, approved | Pass | 1.75 | $0.104 |
+| SOXS | rejected by the risk manager (stop 0.74 ATR on a 3x ETF) | n/a | n/a | $0.112 |
+
+These are the committee's first live approvals. Every one of the 125 runs
+before 2026-10-22 ended at the manager with `no_trade`. The broker's asset
+record had SOXL as shortable on 10-22 (the context's `shortable: true`),
+which is why the gate passed a short on it.
+
+Their transcripts show the fault live, as predicted (tokens, median of the 4):
+
+| Turn | Written to the cache | Read from it |
+|---|---|---|
+| bull | 1,506 (the brief) | 0 |
+| bear | 1,967 (brief and bull case) | **0**: missed the bull's entry |
+| research manager | 962 (the bear case, again) | 1,507 (the brief) |
+| risk manager | 466 (the bear case, a third time) | 1,968 (brief and bull case) |
+
+Each role read only what the previous role cached *before* its own last
+block, and the entry on that last block was written again by the next role.
+
+## After the fix (`6bc5c59`, deployed 22:14:30Z)
+
+**Replay:** `f44-replay`, paper-run run 39863753317, pod 22:16:47Z to
+22:17:22Z, six runs from 2026-10-20.
+- **The 2 runs that completed:** the risk manager read the whole case file
+  and wrote none of it.
+  - Run 110, OLOX: 2,190 written, 2,190 read.
+  - Run 111, SOXL: 2,415 written, 2,415 read.
+  - Each run's writes are the manager's, and the risk manager read every
+    one of those tokens. Before the fix it re-wrote 400 to 550 of them.
+  - Both ideas were rejected by the risk manager, so no gate verdict.
+- **The other 4 failed:** Anthropic answered 400, "Your credit balance is
+  too low to access the Anthropic API". They cost nothing.
+  - The account's credit ran out during this check.
+  - Until it is topped up, every model call fails the same way: live
+    analyses, Ask the analyst and strategy briefs.
+- **Spend:** $0.1439 of the $1 cap.
+
 ## Still open
 
-- **A live run, after the fix deploys:** the bear reads the brief, the
-  manager reads the brief and the bull case, and the risk manager reads all
-  three. The replay sees only the manager and the risk manager.
-- **The replay after the fix:** the risk manager should read the whole case
-  file and write nothing.
+- **A live run after the fix:** the bear reads the brief, the manager reads
+  the brief and the bull case, and the risk manager reads all three. The
+  replay sees only the manager and the risk manager. This needs Anthropic
+  credit first.
 
 Account untouched: nothing was sent.
