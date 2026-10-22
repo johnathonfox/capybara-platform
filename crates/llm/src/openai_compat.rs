@@ -302,6 +302,7 @@ impl Provider for OpenAiCompatProvider {
             usage: Usage {
                 input_tokens: parsed.usage.prompt_tokens,
                 output_tokens: parsed.usage.completion_tokens,
+                ..Default::default()
             },
         })
     }
@@ -329,6 +330,7 @@ mod tests {
             tier: Tier::Cheap,
             system: "you are a strategy analyst".to_string(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "analyze BTC".to_string(),
             }],

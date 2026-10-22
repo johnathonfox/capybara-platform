@@ -111,11 +111,6 @@ pub fn rebuild(
         section("Macro", &macro_text),
     ]
     .concat();
-    let debate = [
-        section("Bull case", &bull.passed_on()),
-        section("Bear case", &bear.passed_on()),
-    ]
-    .concat();
 
     let read = [
         Some(technical),
@@ -131,7 +126,8 @@ pub fn rebuild(
         inputs: DecisionInputs {
             header: brief::header(claimed),
             reports,
-            debate,
+            bull_case: section("Bull case", &bull.passed_on()),
+            bear_case: section("Bear case", &bear.passed_on()),
             technical: technical.passed_on(),
         },
         exact,
@@ -233,10 +229,10 @@ mod tests {
         let mut turns = base();
         turns[2].cut_at_token_limit = true;
         let r = rebuild(&claimed(), &turns, None).unwrap();
-        assert!(r
-            .inputs
-            .debate
-            .starts_with(&format!("\n## Bull case\nbull\n{CUT_MARKER}\n")));
+        assert_eq!(
+            r.inputs.bull_case,
+            format!("\n## Bull case\nbull\n{CUT_MARKER}\n")
+        );
         assert!(r.exact, "a cut answer is still stored whole");
         turns[3].truncated = true;
         assert!(!rebuild(&claimed(), &turns, None).unwrap().exact);

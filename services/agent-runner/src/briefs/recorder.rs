@@ -89,6 +89,7 @@ mod tests {
             tier,
             system: "a system prompt that is never recorded".into(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "a user message that is never recorded".into(),
             }],

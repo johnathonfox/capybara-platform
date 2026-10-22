@@ -41,7 +41,9 @@ impl Provider for MockProvider {
         let text = self.fixtures.get(&key).cloned().unwrap_or_else(|| {
             let last_user_content = req
                 .messages
-                .last()
+                .iter()
+                .rev()
+                .find(|m| m.role == crate::types::Role::User)
                 .map(|m| m.content.as_str())
                 .unwrap_or("");
             format!(
@@ -65,6 +67,7 @@ impl Provider for MockProvider {
             usage: Usage {
                 input_tokens,
                 output_tokens,
+                ..Default::default()
             },
         })
     }
@@ -81,6 +84,7 @@ mod tests {
             tier,
             system: "sys".to_string(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: content.to_string(),
             }],

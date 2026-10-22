@@ -32,6 +32,7 @@ mod tests {
             tier: Tier::Cheap,
             system: "boot smoke".to_string(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "ping".to_string(),
             }],

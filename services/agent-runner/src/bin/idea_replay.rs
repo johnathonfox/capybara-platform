@@ -229,8 +229,7 @@ async fn pass(
     let result = match worker::build_router(cfg) {
         Ok((router, _)) => {
             let out = committee::decide(&router, prompts, &run.claimed.idea.symbol, inputs).await;
-            let spent = router.provider().snapshot().spent;
-            (out, spent)
+            (out, router.provider().snapshot())
         }
         Err(e) => {
             ledger
@@ -240,10 +239,17 @@ async fn pass(
             return json!({"status": "error", "error": cut(&e.to_string(), 300)});
         }
     };
-    let (out, spent) = result;
+    let (out, snap) = result;
+    let spent = snap.spent;
     ledger.lock().unwrap().settle(cfg.run_cap_usd, spent);
+    // Input read, and the share of it written to and read from the cache.
+    let tokens = json!({
+        "input": snap.input_tokens, "output": snap.output_tokens,
+        "cache_write": snap.cache_write_tokens, "cache_read": snap.cache_read_tokens,
+    });
     match out {
-        Err(e) => json!({"status": "error", "error": cut(&e.to_string(), 300), "cost_usd": spent}),
+        Err(e) => json!({"status": "error", "error": cut(&e.to_string(), 300),
+                         "cost_usd": spent, "tokens": tokens}),
         Ok(o) => {
             let manager = o
                 .transcript
@@ -269,6 +275,7 @@ async fn pass(
                 "rejection_reason": o.rejection_reason.as_deref().map(|r| cut(r, 400)),
                 "gate": gate.map(|g| json!({"verdict": g["verdict"], "violations": g["violations"]})),
                 "cost_usd": spent,
+                "tokens": tokens,
                 "models": o.models,
             })
         }
@@ -387,6 +394,16 @@ fn summary(lines: &[Value], ledger: &Ledger) -> Value {
         other => other.to_string(),
     };
     let new_ok = |l: &Value| l["new"]["status"] == "ok";
+    let tokens: BTreeMap<&str, u64> = ["input", "output", "cache_write", "cache_read"]
+        .into_iter()
+        .map(|k| {
+            let sum = lines
+                .iter()
+                .map(|l| l["new"]["tokens"][k].as_u64().unwrap_or(0))
+                .sum();
+            (k, sum)
+        })
+        .collect();
     json!({
         "runs": lines.len(),
         "rebuild_errors": lines.iter().filter(|l| l.get("rebuild_error").is_some()).count(),
@@ -404,6 +421,7 @@ fn summary(lines: &[Value], ledger: &Ledger) -> Value {
             .map(|b| label(&b["decision"]))),
         "baseline_repeats_old": lines.iter().filter(|l| l.get("baseline")
             .is_some_and(|b| b["status"] == "ok" && b["decision"] == l["old"]["decision"])).count(),
+        "tokens": tokens,
         "spent_usd": ledger.spent,
         "cap_usd": ledger.cap,
     })

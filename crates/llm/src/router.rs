@@ -20,6 +20,31 @@ use crate::types::{CompletionRequest, CompletionResponse, StopReason, Tier};
 pub struct TierPrice {
     pub input_per_1k: Decimal,
     pub output_per_1k: Decimal,
+    /// Input written to the prompt cache (Anthropic, 5-minute TTL).
+    pub cache_write_per_1k: Decimal,
+    /// Input read from the prompt cache.
+    pub cache_read_per_1k: Decimal,
+}
+
+impl TierPrice {
+    /// Anthropic's published ratio for a 5-minute cache write, to the input
+    /// price.
+    pub const CACHE_WRITE_RATIO: Decimal = Decimal::from_parts(125, 0, 0, false, 2);
+    /// The general ratio for a cache read. A model that reads for less
+    /// (Opus 5.5: 0.05) is metered high, never low; set
+    /// `LLM_PRICE_*_CACHE_READ_PER_1K` to meter it exactly.
+    pub const CACHE_READ_RATIO: Decimal = Decimal::from_parts(1, 0, 0, false, 1);
+
+    /// Input and output prices, with the cache prices derived from the
+    /// input price.
+    pub fn new(input_per_1k: Decimal, output_per_1k: Decimal) -> Self {
+        Self {
+            input_per_1k,
+            output_per_1k,
+            cache_write_per_1k: input_per_1k * Self::CACHE_WRITE_RATIO,
+            cache_read_per_1k: input_per_1k * Self::CACHE_READ_RATIO,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +78,28 @@ impl RouterConfig {
         let parse_u64 = |k: &str, d: u64| read(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         let text = |k: &str, d: &str| read(k).unwrap_or_else(|| d.to_string());
         let dec = |k: &str| parse_decimal(k, read(k), "0");
+        // A tier's cache prices: set, or derived from its input price.
+        let tier_price = |tier: &str| {
+            let base = TierPrice::new(
+                dec(&format!("LLM_PRICE_{tier}_IN_PER_1K")),
+                dec(&format!("LLM_PRICE_{tier}_OUT_PER_1K")),
+            );
+            let or = |k: String, derived: Decimal| match read(&k) {
+                Some(v) => parse_decimal(&k, Some(v), &derived.to_string()),
+                None => derived,
+            };
+            TierPrice {
+                cache_write_per_1k: or(
+                    format!("LLM_PRICE_{tier}_CACHE_WRITE_PER_1K"),
+                    base.cache_write_per_1k,
+                ),
+                cache_read_per_1k: or(
+                    format!("LLM_PRICE_{tier}_CACHE_READ_PER_1K"),
+                    base.cache_read_per_1k,
+                ),
+                ..base
+            }
+        };
         Self {
             token_floor_frontier: parse_u32("LLM_TOKEN_FLOOR_FRONTIER", 1024),
             token_floor_cheap: parse_u32("LLM_TOKEN_FLOOR_CHEAP", 256),
@@ -60,14 +107,8 @@ impl RouterConfig {
             retry_backoff_ms: parse_u64("LLM_RETRY_BACKOFF_MS", 500),
             cot_start: text("LLM_COT_START_MARKER", "<think>"),
             cot_end: text("LLM_COT_END_MARKER", "</think>"),
-            price_frontier: TierPrice {
-                input_per_1k: dec("LLM_PRICE_FRONTIER_IN_PER_1K"),
-                output_per_1k: dec("LLM_PRICE_FRONTIER_OUT_PER_1K"),
-            },
-            price_cheap: TierPrice {
-                input_per_1k: dec("LLM_PRICE_CHEAP_IN_PER_1K"),
-                output_per_1k: dec("LLM_PRICE_CHEAP_OUT_PER_1K"),
-            },
+            price_frontier: tier_price("FRONTIER"),
+            price_cheap: tier_price("CHEAP"),
         }
     }
 
@@ -169,6 +210,22 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
             "model" => resp.model.0.clone()
         )
         .increment(resp.usage.output_tokens as u64);
+        for (name, tokens) in [
+            (
+                "llm_tokens_cache_write_total",
+                resp.usage.cache_write_tokens,
+            ),
+            ("llm_tokens_cache_read_total", resp.usage.cache_read_tokens),
+        ] {
+            if tokens > 0 {
+                metrics::counter!(
+                    name,
+                    "label" => req.label.clone(),
+                    "model" => resp.model.0.clone()
+                )
+                .increment(u64::from(tokens));
+            }
+        }
 
         if let StopReason::Refusal { category } = &resp.stop {
             tracing::warn!(
@@ -264,6 +321,26 @@ mod tests {
         assert_eq!(cfg.token_floor_frontier, 1024);
     }
 
+    /// A cache price is read like the others (scoped first), and derived
+    /// from the tier's input price when unset.
+    #[test]
+    fn cache_prices_are_read_or_derived_from_the_input_price() {
+        let map: std::collections::HashMap<&str, &str> = [
+            ("IDEA_LLM_PRICE_FRONTIER_IN_PER_1K", "0.004"),
+            ("IDEA_LLM_PRICE_FRONTIER_CACHE_READ_PER_1K", "0.0002"),
+            ("LLM_PRICE_CHEAP_IN_PER_1K", "0.0001"),
+        ]
+        .into_iter()
+        .collect();
+        let read = |k: &str| map.get(k).map(|v| v.to_string());
+        let cfg = RouterConfig::from_reads(|k| crate::gate::scoped_lookup(read, "IDEA_", k));
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        assert_eq!(cfg.price_frontier.cache_read_per_1k, d("0.0002"));
+        assert_eq!(cfg.price_frontier.cache_write_per_1k, d("0.005"));
+        assert_eq!(cfg.price_cheap.cache_write_per_1k, d("0.000125"));
+        assert_eq!(cfg.price_cheap.cache_read_per_1k, d("0.00001"));
+    }
+
     use crate::sleeper::NoopSleeper;
     use crate::types::{Message, ModelId, Role, Usage};
     use rust_decimal::Decimal;
@@ -279,14 +356,8 @@ mod tests {
             retry_backoff_ms: 0,
             cot_start: "<think>".to_string(),
             cot_end: "</think>".to_string(),
-            price_frontier: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
-            price_cheap: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
+            price_frontier: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
+            price_cheap: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
         }
     }
 
@@ -295,6 +366,7 @@ mod tests {
             tier,
             system: "sys".to_string(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "ping".to_string(),
             }],
@@ -312,6 +384,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 5,
                 output_tokens: 5,
+                ..Default::default()
             },
         }
     }
@@ -504,10 +577,10 @@ mod tests {
     #[tokio::test]
     async fn a_completed_call_computes_the_decimal_cost_from_known_tokens_and_prices() {
         let mut config = test_config();
-        config.price_cheap = TierPrice {
-            input_per_1k: Decimal::from_str("3.00").unwrap(),
-            output_per_1k: Decimal::from_str("15.00").unwrap(),
-        };
+        config.price_cheap = TierPrice::new(
+            Decimal::from_str("3.00").unwrap(),
+            Decimal::from_str("15.00").unwrap(),
+        );
         // CapturingProvider replies with usage {input: 5, output: 5} — the
         // known token counts we assert the cost against.
         let provider = ScriptedProvider::new(vec![Ok(CompletionResponse {
@@ -517,6 +590,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 2_000,
                 output_tokens: 500,
+                ..Default::default()
             },
         })]);
         let router = Router::new(provider, config, NoopSleeper);

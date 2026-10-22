@@ -105,6 +105,7 @@ pub async fn ask<P: Provider, S: Sleeper>(
         .ok_or_else(|| AskError::MissingPrompt(ROLE.to_string()))?;
     let facts = render(c);
     let mut messages = vec![Message {
+        cache: false,
         role: Role::User,
         content: facts,
     }];
@@ -125,10 +126,12 @@ pub async fn ask<P: Provider, S: Sleeper>(
             Err(e) => {
                 last_err = e.clone();
                 messages.push(Message {
+                    cache: false,
                     role: Role::Assistant,
                     content: resp.text,
                 });
                 messages.push(Message {
+                    cache: false,
                     role: Role::User,
                     content: format!(
                         "That answer could not be used: {e}. Reply with only the JSON object \

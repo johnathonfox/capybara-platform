@@ -27,6 +27,38 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// A prompt-cache breakpoint after this message: the request up to here
+    /// is written to (or read from) the provider's cache. Only Anthropic
+    /// acts on it (`cache_control`); other providers ignore it.
+    pub cache: bool,
+}
+
+impl Message {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            cache: false,
+        }
+    }
+
+    /// An operator instruction placed among the messages, after the user
+    /// content it refers to (Anthropic: a mid-conversation system message).
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: content.into(),
+            cache: false,
+        }
+    }
+
+    /// The same message with a cache breakpoint after it.
+    pub fn cached(self) -> Self {
+        Self {
+            cache: true,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,10 +73,25 @@ pub struct CompletionRequest {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
+    /// Input billed at the full price: with prompt caching, only what came
+    /// after the last cache hit or write.
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Input written to the prompt cache (billed above the input price).
+    pub cache_write_tokens: u32,
+    /// Input read from the prompt cache (billed far below it).
+    pub cache_read_tokens: u32,
+}
+
+impl Usage {
+    /// Every input token the model read, cached or not.
+    pub fn total_input(&self) -> u32 {
+        self.input_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens)
+    }
 }
 
 /// Why the model stopped. Providers that do not report it say `Complete`.
@@ -92,6 +139,7 @@ mod tests {
             tier: Tier::Frontier,
             system: "you are a strategy analyst".to_string(),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "analyze AAPL".to_string(),
             }],
@@ -119,6 +167,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 1,
+                ..Default::default()
             },
         };
         let b = a.clone();

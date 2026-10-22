@@ -6,8 +6,9 @@
 //!
 //! - **Worst case first.** Before a call, its worst-case cost is reserved:
 //!   input estimated at one token per 3 characters (conservative; English
-//!   averages about 4) plus the full `max_tokens` of output, at the tier's
-//!   price. The call is refused if `spent + reserved + worst > cap`, so the
+//!   averages about 4), priced as if all of it were written to the prompt
+//!   cache (the dearest input), plus the full `max_tokens` of output, at the
+//!   tier's price. The call is refused if `spent + reserved + worst > cap`, so the
 //!   cap can't be overshot by "one more call". Wrapping at the provider
 //!   level means the router's token floor has already been applied to
 //!   `max_tokens`, and every retry is checked and charged on its own.
@@ -75,8 +76,12 @@ pub struct RunLedger {
     pub reserved: Decimal,
     pub calls: u32,
     pub refused: u32,
+    /// Every input token read, cached or not.
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Of `input_tokens`, those written to and read from the prompt cache.
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
 }
 
 pub struct BudgetedProvider<P: Provider> {
@@ -97,7 +102,15 @@ impl<P: Provider> BudgetedProvider<P> {
                 ("frontier", config.price_frontier),
                 ("cheap", config.price_cheap),
             ] {
-                if p.input_per_1k <= Decimal::ZERO || p.output_per_1k <= Decimal::ZERO {
+                if [
+                    p.input_per_1k,
+                    p.output_per_1k,
+                    p.cache_write_per_1k,
+                    p.cache_read_per_1k,
+                ]
+                .iter()
+                .any(|v| *v <= Decimal::ZERO)
+                {
                     return Err(LlmError::Misconfig(format!(
                         "LLM_PRICE_{}_* must be set above zero for a spend cap to mean anything",
                         tier.to_uppercase()
@@ -141,11 +154,24 @@ impl<P: Provider> BudgetedProvider<P> {
                 .map(|m| m.content.chars().count() as u64)
                 .sum::<u64>();
         let input_tokens = chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE);
-        let usage = Usage {
-            input_tokens: u32::try_from(input_tokens).unwrap_or(u32::MAX),
-            output_tokens: req.max_tokens,
+        let input_tokens = u32::try_from(input_tokens).unwrap_or(u32::MAX);
+        let price = self.config.price(req.tier);
+        // Priced at whichever input rate is dearer: a cache write costs more
+        // than plain input.
+        let usage = if price.cache_write_per_1k > price.input_per_1k {
+            Usage {
+                cache_write_tokens: input_tokens,
+                output_tokens: req.max_tokens,
+                ..Default::default()
+            }
+        } else {
+            Usage {
+                input_tokens,
+                output_tokens: req.max_tokens,
+                ..Default::default()
+            }
         };
-        compute_cost(&usage, &self.config.price(req.tier))
+        compute_cost(&usage, &price)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RunLedger> {
@@ -210,8 +236,10 @@ impl<P: Provider> Provider for BudgetedProvider<P> {
         let mut l = self.lock();
         l.spent += cost;
         l.calls += 1;
-        l.input_tokens += u64::from(resp.usage.input_tokens);
+        l.input_tokens += u64::from(resp.usage.total_input());
         l.output_tokens += u64::from(resp.usage.output_tokens);
+        l.cache_write_tokens += u64::from(resp.usage.cache_write_tokens);
+        l.cache_read_tokens += u64::from(resp.usage.cache_read_tokens);
         Ok(resp)
     }
 }
@@ -254,6 +282,7 @@ mod tests {
             usage: Usage {
                 input_tokens: input,
                 output_tokens: output,
+                ..Default::default()
             },
             calls: AtomicU32::new(0),
             fail: false,
@@ -264,14 +293,8 @@ mod tests {
         BudgetConfig {
             run_cap: d(cap),
             // $1 per 1k in, $2 per 1k out — round numbers for the arithmetic.
-            price_frontier: TierPrice {
-                input_per_1k: d("1"),
-                output_per_1k: d("2"),
-            },
-            price_cheap: TierPrice {
-                input_per_1k: d("0.1"),
-                output_per_1k: d("0.2"),
-            },
+            price_frontier: TierPrice::new(d("1"), d("2")),
+            price_cheap: TierPrice::new(d("0.1"), d("0.2")),
             allow_zero_prices: false,
         }
     }
@@ -282,6 +305,7 @@ mod tests {
             tier,
             system: "s".repeat(100),
             messages: vec![Message {
+                cache: false,
                 role: Role::User,
                 content: "u".repeat(200),
             }],
@@ -294,9 +318,33 @@ mod tests {
     #[test]
     fn worst_case_counts_full_output_and_conservative_input() {
         let b = BudgetedProvider::new(fixed(0, 0), cfg("10")).unwrap();
-        // 300 chars / 3 = 100 tokens × $1/1k = 0.1; 1000 out × $2/1k = 2.0
-        assert_eq!(b.worst_case_cost(&req(Tier::Frontier, 1000)), d("2.1"));
-        assert_eq!(b.worst_case_cost(&req(Tier::Cheap, 1000)), d("0.21"));
+        // 300 chars / 3 = 100 tokens at the cache-write price ($1.25/1k, the
+        // dearest input) = 0.125; 1000 out × $2/1k = 2.0
+        assert_eq!(b.worst_case_cost(&req(Tier::Frontier, 1000)), d("2.125"));
+        assert_eq!(b.worst_case_cost(&req(Tier::Cheap, 1000)), d("0.2125"));
+    }
+
+    /// A cached call is charged for what it wrote and read, each at its own
+    /// price, and the ledger counts every input token.
+    #[tokio::test]
+    async fn cache_writes_and_reads_are_charged_and_counted() {
+        let p = Fixed {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_write_tokens: 1_000,
+                cache_read_tokens: 4_000,
+            },
+            calls: AtomicU32::new(0),
+            fail: false,
+        };
+        let b = BudgetedProvider::new(p, cfg("10")).unwrap();
+        b.complete(&req(Tier::Frontier, 100)).await.unwrap();
+        let l = b.snapshot();
+        // 0.1*1 + 0.05*2 + 1*1.25 + 4*0.1 = 0.1 + 0.1 + 1.25 + 0.4
+        assert_eq!(l.spent, d("1.85"));
+        assert_eq!(l.input_tokens, 5_100);
+        assert_eq!((l.cache_write_tokens, l.cache_read_tokens), (1_000, 4_000));
     }
 
     /// Billed but answered with a refusal (Haiku 5.5 safety classifiers).
@@ -313,6 +361,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 500,
                     output_tokens: 250,
+                    ..Default::default()
                 },
             })
         }
@@ -435,6 +484,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 0,
                         output_tokens: 0,
+                        ..Default::default()
                     },
                 })
             }
@@ -443,7 +493,7 @@ mod tests {
             open: tokio::sync::Semaphore::new(0),
             entered: AtomicU32::new(0),
         });
-        // Worst case 2.1 each; cap 5 admits two in flight, not three.
+        // Worst case 2.125 each; cap 5 admits two in flight, not three.
         let b = Arc::new(BudgetedProvider::new(gate.clone(), cfg("5")).unwrap());
         let r = req(Tier::Frontier, 1000);
         let (b1, b2, r1, r2) = (b.clone(), b.clone(), r.clone(), r.clone());
@@ -452,7 +502,7 @@ mod tests {
         while gate.entered.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(b.snapshot().reserved, d("4.2"));
+        assert_eq!(b.snapshot().reserved, d("4.25"));
         let third = b.complete(&r).await.unwrap_err();
         assert!(matches!(third, LlmError::BudgetExceeded { .. }));
         gate.open.add_permits(2);
@@ -471,6 +521,13 @@ mod tests {
         ));
         c.allow_zero_prices = true;
         assert!(BudgetedProvider::new(fixed(0, 0), c).is_ok());
+        // A zero cache price would meter cached input as free.
+        let mut c = cfg("2");
+        c.price_frontier.cache_read_per_1k = Decimal::ZERO;
+        assert!(matches!(
+            BudgetedProvider::new(fixed(0, 0), c),
+            Err(LlmError::Misconfig(_))
+        ));
         assert!(matches!(
             BudgetedProvider::new(fixed(0, 0), cfg("0")),
             Err(LlmError::Misconfig(_))
@@ -480,10 +537,7 @@ mod tests {
     #[test]
     fn from_router_uses_the_router_prices() {
         let mut rc = RouterConfig::from_env();
-        rc.price_frontier = TierPrice {
-            input_per_1k: d("3"),
-            output_per_1k: d("15"),
-        };
+        rc.price_frontier = TierPrice::new(d("3"), d("15"));
         let c = BudgetConfig::from_router(&rc, d("2"));
         assert_eq!(c.price_frontier, rc.price_frontier);
         assert_eq!(c.price_cheap, rc.price_cheap);

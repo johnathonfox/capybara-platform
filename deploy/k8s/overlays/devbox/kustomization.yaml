@@ -139,6 +139,12 @@ configMapGenerator:
       - IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
       - IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
       - IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      # Prompt caching (F-44): the case-file roles write the case file to
+      # the cache at $5 per MTok (1.25x, 5-minute TTL) and read it at
+      # $0.20 (Opus 5.5 reads at 0.05x). Unset, a cache price is derived
+      # from the input price (1.25x, 0.1x), which meters reads high.
+      - IDEA_LLM_PRICE_FRONTIER_CACHE_WRITE_PER_1K=0.005
+      - IDEA_LLM_PRICE_FRONTIER_CACHE_READ_PER_1K=0.0002
       # Room for Haiku 5.5's adaptive thinking (default effort `medium`)
       # before the 500-700-token answers the committee asks for; thinking
       # counts toward max_tokens. Worst case ~$0.001 a call at these prices.

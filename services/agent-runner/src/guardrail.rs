@@ -130,6 +130,7 @@ pub async fn neutralize<P: Provider, S: Sleeper>(
         tier: Tier::Cheap,
         system,
         messages: vec![Message {
+            cache: false,
             role: Role::User,
             content: format!("[UNTRUSTED DATA — source: {source_label}]\n{cleaned}"),
         }],
@@ -251,14 +252,8 @@ mod tests {
             retry_backoff_ms: 0,
             cot_start: "<think>".to_string(),
             cot_end: "</think>".to_string(),
-            price_frontier: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
-            price_cheap: TierPrice {
-                input_per_1k: Decimal::ZERO,
-                output_per_1k: Decimal::ZERO,
-            },
+            price_frontier: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
+            price_cheap: TierPrice::new(Decimal::ZERO, Decimal::ZERO),
         }
     }
 
@@ -283,6 +278,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
             })
         }
