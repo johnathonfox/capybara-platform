@@ -89,8 +89,10 @@ pub fn order_path(v: &Value, armed: bool) -> Vec<Observation> {
     let since = age
         .map(|a| format!(" (last pass {a} s ago)"))
         .unwrap_or_default();
+    // `reconcile:`, not `protection:`: the protection source clears every
+    // `protection:` key it stops reporting, and it never reports this one.
     out.push(obs(
-        "protection:sweep",
+        "reconcile:protection_sweep",
         "POSITION UNPROTECTED",
         Severity::Page,
         if kind == "protection_failing" {
@@ -200,21 +202,29 @@ pub fn protection(v: &Value) -> Vec<Observation> {
             rows.iter()
                 .map(|p| {
                     let id = s(&p["instrument_id"]);
+                    // `status: unknown` is core-api saying it could not read
+                    // the broker's orders for this symbol (or did not try):
+                    // a failed check, which must never resolve a page.
+                    let verdict = if p["alarm"].as_bool() == Some(true) {
+                        Verdict::Firing(format!(
+                            "{id} {} ({}), uncovered {}: {}",
+                            s(&p["qty"]),
+                            s(&p["status"]),
+                            s(&p["uncovered_qty"]),
+                            s(&p["reason"])
+                        ))
+                    } else if p["status"].as_str() == Some("unknown") {
+                        Verdict::Unknown(
+                            p["reason"].as_str().unwrap_or("status unknown").to_string(),
+                        )
+                    } else {
+                        Verdict::Clear
+                    };
                     obs(
                         format!("protection:{id}"),
                         "POSITION UNPROTECTED",
                         Severity::Page,
-                        if p["alarm"].as_bool() == Some(true) {
-                            Verdict::Firing(format!(
-                                "{id} {} ({}), uncovered {}: {}",
-                                s(&p["qty"]),
-                                s(&p["status"]),
-                                s(&p["uncovered_qty"]),
-                                s(&p["reason"])
-                            ))
-                        } else {
-                            Verdict::Clear
-                        },
+                        verdict,
                     )
                 })
                 .collect()
@@ -308,6 +318,19 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
     }
     let state = v["state"].as_str().unwrap_or("");
     let class = v["last_error_class"].as_str().unwrap_or("");
+    // agent-runner never clears `last_error_class` on a later success; a
+    // success shows only as `last_finished_at_ns` moving past
+    // `last_error_at_ns`. So "the latest run failed" is a timestamp
+    // comparison, not a state (the worker is `idle` between runs, failed or
+    // not, and `retrying` only inside one run's own backoff).
+    let last_err = v["last_error_at_ns"].as_i64();
+    let last_fin = v["last_finished_at_ns"].as_i64();
+    let latest_run_failed = match (last_err, last_fin) {
+        (Some(e), Some(f)) => e >= f,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let provider_class = matches!(class, "provider_status" | "throttled" | "misconfigured");
     let mut out = Vec::new();
     out.push(obs(
         format!("worker:{which}:stopped"),
@@ -323,9 +346,22 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
         format!("worker:{which}:provider"),
         "LLM PROVIDER FAILING",
         Severity::Warn,
-        if state == "retrying" && class == "provider_status" {
+        if latest_run_failed && provider_class {
             Verdict::Firing(format!(
-                "{which} worker retrying on a provider error (class {class}): check the provider account and key"
+                "{which} worker's last run failed on the provider (class {class}): check the provider account and key"
+            ))
+        } else {
+            Verdict::Clear
+        },
+    ));
+    out.push(obs(
+        format!("worker:{which}:stalled"),
+        "LLM WORKER NOT POLLING",
+        Severity::Warn,
+        if v["stalled"].as_bool() == Some(true) {
+            Verdict::Firing(format!(
+                "{which} worker has not asked for work in over {} s; its task is alive but its loop is not turning",
+                s(&v["stale_after_secs"])
             ))
         } else {
             Verdict::Clear
@@ -496,7 +532,9 @@ mod tests {
             "broker_updates": {"kind": "unconfirmed", "last_submitted_age_secs": 130}
         });
         let o = order_path(&v, true);
-        assert!(firing(&o, "protection:sweep").unwrap().contains("failed 1"));
+        assert!(firing(&o, "reconcile:protection_sweep")
+            .unwrap()
+            .contains("failed 1"));
         assert!(firing(&o, "reconcile").is_none());
         assert!(firing(&o, "broker_updates").unwrap().contains("130 s"));
         let stalled = order_path(
@@ -533,12 +571,17 @@ mod tests {
     fn protection_alarms_submissions_drift_and_budget_read_their_rows() {
         let p = protection(&json!({"positions": [
             {"instrument_id": "BTC-USD.X", "qty": "0.04", "status": "unprotected", "uncovered_qty": "0.04", "reason": "protect_failed", "alarm": true},
-            {"instrument_id": "AAPL.US", "qty": "10", "status": "protected", "alarm": false}
+            {"instrument_id": "AAPL.US", "qty": "10", "status": "protected", "alarm": false},
+            {"instrument_id": "SPY.US", "qty": "3", "status": "unknown", "alarm": false, "reason": "the broker's orders for it could not be read"}
         ]}));
         assert!(firing(&p, "protection:BTC-USD.X")
             .unwrap()
             .contains("protect_failed"));
         assert!(firing(&p, "protection:AAPL.US").is_none());
+        assert!(
+            matches!(&p.iter().find(|o| o.key == "protection:SPY.US").unwrap().verdict, Verdict::Unknown(r) if r.contains("could not be read")),
+            "a row core-api could not judge is unknown, never clear"
+        );
 
         let sub = submissions(&json!({"submissions": [
             {"client_order_id": "capy-1", "status": "pending", "settled": true, "oms_status": null, "instrument_id": "SPY.US", "side": "buy", "qty": "5"},
@@ -577,10 +620,23 @@ mod tests {
 
     #[test]
     fn worker_reports_show_only_the_error_class() {
-        let v = json!({"enabled": true, "state": "retrying", "last_error_class": "provider_status", "last_error": "Your credit balance is too low"});
+        // The real shape: idle between runs, the class left behind, the
+        // timestamps saying the last run failed.
+        let v = json!({"enabled": true, "state": "idle", "last_error_class": "provider_status", "last_error": "Your credit balance is too low", "last_error_at_ns": 200, "last_finished_at_ns": 200});
         let o = worker("ideas", &v);
         let d = firing(&o, "worker:ideas:provider").unwrap();
         assert!(d.contains("provider_status") && !d.contains("credit"));
+        // A later success moves last_finished_at_ns past the error: clear.
+        let v = json!({"enabled": true, "state": "idle", "last_error_class": "provider_status", "last_error_at_ns": 200, "last_finished_at_ns": 300});
+        assert!(firing(&worker("ideas", &v), "worker:ideas:provider").is_none());
+        // A non-provider class is not this alert.
+        let v = json!({"enabled": true, "state": "idle", "last_error_class": "gate_rejected", "last_error_at_ns": 200, "last_finished_at_ns": 200});
+        assert!(firing(&worker("ideas", &v), "worker:ideas:provider").is_none());
+        // A loop that stopped polling while the task lives.
+        let v = json!({"enabled": true, "state": "idle", "stalled": true, "stale_after_secs": 220});
+        assert!(firing(&worker("ideas", &v), "worker:ideas:stalled")
+            .unwrap()
+            .contains("220"));
         assert!(worker("ideas", &json!({"enabled": false, "state": "stopped"})).is_empty());
         let stopped = worker(
             "briefs",

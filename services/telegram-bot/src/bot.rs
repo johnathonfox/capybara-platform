@@ -88,8 +88,15 @@ pub struct Deps {
     pub health: Arc<Health>,
 }
 
+/// Telegram's own client: the long poll is held 10 s server-side
+/// (`run_dispatcher`), so the deadline must clear it. teloxide's defaults
+/// (connect 5 s, total 17 s) do; `core::client()`'s 10 s total is for
+/// core-api, and would turn every idle poll into a timeout and a backoff.
 pub fn new_bot(token: &str) -> Tg {
-    Bot::with_client(token, crate::core::client()).throttle(Limits::default())
+    let client = teloxide::net::default_reqwest_settings()
+        .build()
+        .expect("reqwest client");
+    Bot::with_client(token, client).throttle(Limits::default())
 }
 
 /// Send one HTML message to the alert chat. INFO is delivered silently.
@@ -147,7 +154,8 @@ pub async fn run_poller(bot: Tg, deps: Deps, build: String) {
             deps.health
                 .last_cycle_ns
                 .store(common::time::now_unix_ns(), Ordering::Relaxed);
-            let startup = first.then(|| render::startup(&build, p.mode.as_deref(), &p.firing()));
+            let startup = first
+                .then(|| render::startup(&build, p.mode.as_deref(), &p.firing(), &p.unchecked()));
             let digest = digest_due(deps.cfg.digest_at_et, now_ns, last_digest).map(|date| {
                 let failed = deps.health.sends_failed.swap(0, Ordering::Relaxed);
                 let text = render::digest(
@@ -157,6 +165,7 @@ pub async fn run_poller(bot: Tg, deps: Deps, build: String) {
                     0,
                     failed,
                     &p.firing(),
+                    &p.unchecked(),
                 );
                 (date, text)
             });
@@ -339,7 +348,17 @@ pub async fn run_dispatcher(bot: Tg, deps: Deps) {
             f.await;
         }
     });
-    dispatcher.dispatch_with_listener(listener, errors).await;
+    if let Err(e) = dispatcher
+        .try_dispatch_with_listener(listener, errors)
+        .await
+    {
+        // The dispatcher's own getMe failed after main's succeeded: no update
+        // would ever be read, and nothing else (poller, /livez, /readyz)
+        // would notice. Exit so the Deployment restarts the pod; a token that
+        // is really bad lands health-only through main's own getMe.
+        tracing::error!(error = %e, "telegram dispatcher could not start; exiting");
+        std::process::exit(1);
+    }
 }
 
 /// Register the command list with Telegram so the client offers it.

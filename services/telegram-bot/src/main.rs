@@ -15,6 +15,9 @@ use tokio::sync::Mutex;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The subscriber first, or the posture and "cannot serve" lines below are
+    // written to nothing (common's runtimes init it too; it is idempotent).
+    common::telemetry::init();
     let cfg = TelegramConfig::from_env();
     tracing::info!(?cfg, "telegram-bot posture");
 
@@ -32,13 +35,20 @@ async fn main() -> anyhow::Result<()> {
     }
     let missing = cfg.missing();
     if !missing.is_empty() {
+        // Armed but unable to serve: alive, never ready, so the rollout wait
+        // fails by name instead of a Ready pod that answers nobody. (Disabled
+        // above is different: a host that chose not to run it is healthy.)
         tracing::warn!(
             ?missing,
-            "telegram-bot cannot serve: set the named variables (serving health only)"
+            "telegram-bot cannot serve: set the named variables (serving health only, not ready)"
         );
-        return common::server::run_service(
+        let livez = bot::router(Arc::new(Health::idle(now)));
+        return common::server::run_service_deferred_with(
             "telegram-bot",
-            bot::router(Arc::new(Health::idle(now))),
+            livez,
+            move || async move {
+                anyhow::bail!("telegram-bot cannot serve: set {}", missing.join(", "))
+            },
         )
         .await;
     }
