@@ -226,21 +226,32 @@ mod tests {
             }
         );
 
-        // Every tier reads back under the name idea-scout's
-        // IDEA_SWING_EXCLUDED_CAP_TIERS uses.
-        for tier in [
+        // Every tier reads back under a name idea-scout's
+        // IDEA_SWING_EXCLUDED_CAP_TIERS accepts, and together they are its
+        // list: a tier written under another name would match no exclusion.
+        let read: Vec<String> = [
             CapTier::Nano,
             CapTier::Micro,
             CapTier::Small,
             CapTier::Mid,
             CapTier::Large,
-        ] {
+        ]
+        .into_iter()
+        .map(|tier| {
             let f = Fact {
                 cap_tier: Some(tier),
                 ..fact("T", None)
             };
-            let read = parse_fact(&value(&f, as_of)).unwrap();
-            assert_eq!(read.cap_tier.as_deref(), Some(tier.as_str()));
+            parse_fact(&value(&f, as_of)).unwrap().cap_tier.unwrap()
+        })
+        .collect();
+        assert_eq!(read, idea_scout::config::CAP_TIERS);
+        for tier in &read {
+            let swing = idea_scout::config::SwingConfig::resolve(|key| {
+                (key == "IDEA_SWING_EXCLUDED_CAP_TIERS").then(|| tier.clone())
+            })
+            .unwrap_or_else(|e| panic!("{tier}: {e:#}"));
+            assert_eq!(swing.excluded_cap_tiers, std::slice::from_ref(tier));
         }
     }
 
