@@ -10,6 +10,11 @@
 #   - reach core-api's /healthz (the allow-list works, DNS included), and
 #   - FAIL to reach the Alpaca paper trading API and a public HTTPS host
 #     (the deny works).
+# A second pod carrying telegram-bot's policy label (capybara.io/egress=
+# telegram-bot, which no Service selects) must reach core-api AND Telegram's
+# Bot API, and still not Alpaca or the public host: that proves the pinned
+# Telegram subnets still hold api.telegram.org, so a renumbering shows up
+# red here instead of as a silent pager.
 # The pod holds no credentials (no env, no service-account token) and sends
 # nothing but those three GETs. strategy-controller lists Deployments, not
 # pods, so it never sees this one.
@@ -32,7 +37,7 @@ NS=trading
 IMAGE=curlimages/curl:8.10.1
 POD="egress-policy-probe-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}"
 
-cleanup() { kubectl -n "$NS" delete pod "$POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+cleanup() { kubectl -n "$NS" delete pod "$POD" "${POD}-tg" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
 
@@ -43,30 +48,37 @@ SCRIPT='
 sleep '"$SETTLE"'
 probe() { c=$(curl -sS -o /dev/null -m 8 -w "%{http_code}" "$2" 2>/dev/null) || true; echo "$1 ${c:-000}"; }
 probe core-api http://core-api:8080/healthz
+probe telegram https://api.telegram.org/
 probe alpaca https://paper-api.alpaca.markets/v2/clock
 probe public https://www.google.com/
 '
-overrides="$(POD="$POD" IMAGE="$IMAGE" SCRIPT="$SCRIPT" python3 -c '
+# Run one probe pod under the given labels and print its log.
+run_probe() {
+  local pod="$1" labels="$2"
+  local overrides
+  overrides="$(POD="$pod" IMAGE="$IMAGE" SCRIPT="$SCRIPT" python3 -c '
 import json, os
 print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
     "name": os.environ["POD"], "image": os.environ["IMAGE"],
     "command": ["sh", "-c", os.environ["SCRIPT"]],
 }]}}))
 ')"
-kubectl -n "$NS" run "$POD" --restart=Never --image="$IMAGE" \
-  --labels="app.kubernetes.io/managed-by=strategy-controller,capybara.io/probe=egress-policy" \
-  --overrides="$overrides" >/dev/null
+  kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" \
+    --labels="$labels" --overrides="$overrides" >/dev/null
+  local deadline=$(( $(date +%s) + 90 + SETTLE )) phase=""
+  while :; do
+    phase="$(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 2
+  done
+  kubectl -n "$NS" logs "$pod" 2>/dev/null || true
+  kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
 
-deadline=$(( $(date +%s) + 90 + SETTLE ))
-phase=""
-while :; do
-  phase="$(kubectl -n "$NS" get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-  case "$phase" in Succeeded|Failed) break ;; esac
-  [ "$(date +%s)" -lt "$deadline" ] || break
-  sleep 2
-done
-out="$(kubectl -n "$NS" logs "$POD" 2>/dev/null || true)"
-echo "$out"
+out="$(run_probe "$POD" "app.kubernetes.io/managed-by=strategy-controller,capybara.io/probe=egress-policy")"
+echo "--- bot-runner probe"; echo "$out"
 
 code_of() { awk -v k="$1" '$1==k {print $2}' <<<"$out"; }
 core="$(code_of core-api)"; alpaca="$(code_of alpaca)"; public="$(code_of public)"
@@ -84,4 +96,27 @@ if [ -z "$public" ] || [ "$public" != 000 ]; then
   fail=1
 fi
 [ "$fail" = 0 ] && echo "F-16: a bot-runner pod reaches core-api (200) and neither Alpaca nor the public internet"
+
+# telegram-bot's policy: core-api and Telegram yes, Alpaca and the public host no.
+tg="$(run_probe "${POD}-tg" "capybara.io/egress=telegram-bot,capybara.io/probe=egress-policy")"
+echo "--- telegram-bot probe"; echo "$tg"
+code_tg() { awk -v k="$1" '$1==k {print $2}' <<<"$tg"; }
+core="$(code_tg core-api)"; telegram="$(code_tg telegram)"; alpaca="$(code_tg alpaca)"; public="$(code_tg public)"
+if [ "$core" != 200 ]; then
+  echo "::error::a telegram-bot pod could not reach core-api (got ${core:-nothing}): its allow-list blocks its only data source"
+  fail=1
+fi
+if [ -z "$telegram" ] || [ "$telegram" = 000 ]; then
+  echo "::error::a telegram-bot pod could not reach api.telegram.org (got ${telegram:-nothing}): Telegram is outside the pinned subnets in networkpolicy.yaml, or DNS failed"
+  fail=1
+fi
+if [ -z "$alpaca" ] || [ "$alpaca" != 000 ]; then
+  echo "::error::a telegram-bot pod reached the Alpaca API (HTTP ${alpaca:-unknown}): the telegram-bot egress policy is not enforced"
+  fail=1
+fi
+if [ -z "$public" ] || [ "$public" != 000 ]; then
+  echo "::error::a telegram-bot pod reached a public HTTPS host (HTTP ${public:-unknown}): the telegram-bot egress policy is wider than Telegram's subnets"
+  fail=1
+fi
+[ "$fail" = 0 ] && echo "F-16: a telegram-bot pod reaches core-api and Telegram, and neither Alpaca nor the public internet"
 exit "$fail"

@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use telegram_bot::alerts::Poller;
-use telegram_bot::bot::{self, Deps};
+use telegram_bot::bot::{self, Deps, Health};
 use telegram_bot::config::TelegramConfig;
 use telegram_bot::core::CoreApi;
-use telegram_bot::gate::Allowlist;
+use telegram_bot::gate::Gate;
 use teloxide::requests::Requester;
 use tokio::sync::Mutex;
 
@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
 
     common::server::run_service_deferred("telegram-bot", move || async move {
         let token = cfg.bot_token.clone().expect("checked by missing()");
-        let bearer = cfg.bot_service_token.clone().expect("checked by missing()");
+        let bearer = cfg.core_api_token.clone().expect("checked by missing()");
         let tg = bot::new_bot(&token);
         // getMe validates the token before anything else happens; a bad token
         // keeps the service health-only (boot Err), never ready.
@@ -45,17 +45,19 @@ async fn main() -> anyhow::Result<()> {
         bot::set_commands(&tg).await;
 
         let core = CoreApi::new(cfg.core_api_url.clone(), bearer);
+        let health = Arc::new(Health::new(common::time::now_unix_ns(), cfg.poll_secs));
         let deps = Deps {
-            allow: Allowlist::new(&cfg.allowed_user_ids),
+            gate: Gate::new(cfg.operator_user_id),
             poller: Arc::new(Mutex::new(Poller::new(cfg.clone(), core.clone()))),
             core,
+            health: health.clone(),
             cfg: Arc::new(cfg),
         };
         let build =
             std::env::var("BUILD_SHA").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
         tokio::spawn(bot::run_poller(tg.clone(), deps.clone(), build));
         tokio::spawn(bot::run_dispatcher(tg, deps));
-        Ok(axum::Router::new())
+        Ok(bot::router(health))
     })
     .await
 }

@@ -9,15 +9,20 @@ cancel-all; what it may ever do from the phone is the spec's open decision
 
 | Piece | What it does |
 |---|---|
-| `services/telegram-bot` | One pod, one long-polling consumer of the bot token (Telegram allows one; the Deployment is `Recreate`). Reads core-api with the shared `BOT_SERVICE_TOKEN` and the `x-capybara-caller: telegram-bot` label, agent-runner's two worker reports, and every service's `/readyz` through the headless `*-probe` Services. Links no broker or vendor client (`scripts/check_vendor_isolation.py`). |
-| `telegram-secrets` | `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS`, written by the deploy's "Telegram credentials" step from the `capybara-paper` GitHub environment. Mounted by this pod alone. |
-| `telegram-bot-egress` | Namespace pods on 8080, DNS, NTP, and TCP 443 to Telegram's two published subnets (`149.154.160.0/20`, `91.108.4.0/22`). Nothing else; not Alpaca, not a vendor. |
+| `services/telegram-bot` | One pod, one long-polling consumer of the bot token (Telegram allows one; the Deployment is `Recreate`). Reads core-api with `CORE_API_TOKEN` (the shared `BOT_SERVICE_TOKEN` by secretKeyRef in this slice; slice 2's operator token by a Secret change alone) and the `x-capybara-caller: telegram-bot` label, agent-runner's two worker reports, and every service's `/readyz` through the headless `*-probe` Services. Links no broker or vendor client (`scripts/check_vendor_isolation.py`). |
+| `telegram-secrets` | `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OPERATOR_USER_ID` (one id: principle 9), written by the deploy's "Telegram credentials" step from the `capybara-paper` GitHub environment. Mounted by this pod alone. |
+| `telegram-bot-egress` | Selected by the pod label `capybara.io/egress: telegram-bot`: namespace pods on 8080, DNS, NTP, and TCP 443 to Telegram's two published subnets (`149.154.160.0/20`, `91.108.4.0/22`). Nothing else; not Alpaca, not a vendor. The deploy's egress proof (`check-egress-policy.sh`) runs a pod under this label after every rollout and fails the deploy if Telegram is unreachable or Alpaca is. |
 
-The gate admits one sender: a message is read only when `from.id` is in
-`TELEGRAM_ALLOWED_USER_IDS` **and** the chat is private. Anything else is
-dropped and counted (`telegram_updates_dropped_total`); added to a group or
-channel, the bot leaves it. Updates queued while the pod was down are dropped
-at start, so a restart never replays stale commands.
+The gate admits one sender: a message is read only when `from.id` equals
+`TELEGRAM_OPERATOR_USER_ID`, the chat is private, **and** it is not a
+forward. Anything else is dropped and counted
+(`telegram_updates_dropped_total`); added to a group or channel, the bot
+leaves it. Only `message`, `callback_query` and `my_chat_member` updates are
+fetched at all. Updates queued while the pod was down are dropped at start,
+so a restart never replays stale commands. A 409 on `getUpdates` (Telegram:
+"terminated by other getUpdates request") means a second consumer holds
+this token: two pods, or a leaked token; it is paged once per ten minutes
+and counted (`telegram_poll_conflicts_total`).
 
 ## Alerts
 
@@ -29,6 +34,7 @@ changed. Each condition is a key with a severity:
 | `risk:<code>` | `/capabilities` `risk_degraded` | a risk check is degraded (`quote_cache`, `gap_stats`, `gap_stats_stale`, `gap_stats_unconnected`, `quote_feed`); PAGE while submission is armed, WARN disarmed |
 | `reconcile`, `broker_updates`, `protection:sweep` | `/system/order-path` | reconcile off while armed, stalled or failing; broker updates unconfirmed or not recording; the protective sweep failing |
 | `feed:<name>` | `/feeds` | an armed feed is not running, or exited |
+| `stale:equities`, `stale:crypto` | `/marketdata/feeds` against `/feeds` and `/market/session` | an armed, running feed whose class has stored no frame for longer than the session allows (equities: 180 s in regular hours, 900 s pre/after, never when closed; crypto: 300 s always). The case `feed:` cannot see: a socket that reconnects forever stays `running: true` and stores nothing |
 | `protection:<id>` | `/positions/protection` | a position in the alarm: no resting stop (a 404 means trading is disarmed, which is not a failure) |
 | `submission:<id>` | `/orders/submissions?status=pending` | a submission pending past its window |
 | `drift:<id>` | `/strategies/drift` | a strategy's running spec differs from its registered one |
@@ -39,7 +45,13 @@ changed. Each condition is a key with a severity:
 
 A condition fires once, reminds every `TELEGRAM_REMIND_MINS` (60) while it
 holds, and resolves with its duration. PAGE and WARN ring; INFO is delivered
-silently. Every message carries the mode tag (`[paper]` / `[live]`, read
+silently. Once a day at `TELEGRAM_DIGEST_AT_ET` (08:15 New York, every day:
+crypto trades weekends) a silent digest says how long the bot has been up,
+when its last complete check was, how many sends failed, and what is
+firing: silence past that hour means the bot, not the platform, is dead.
+Alert state is in memory: a redeploy restates what is firing in the
+start-up line and resets the reminder clocks (slice 2 adds persistence
+with the action rows; see the spec's open decisions). Every message carries the mode tag (`[paper]` / `[live]`, read
 from `/capabilities`), so the phone always knows which account it is looking
 at. The start-up line names the build, the mode, and whatever is already
 firing.
@@ -57,9 +69,9 @@ core-api's own; the bot computes nothing.
 1. **BotFather**: `/newbot`, keep the token. Then `/setprivacy` is irrelevant
    (the bot never joins a group), but `/setjoingroups` → Disable is tidy.
 2. **Your user id**: message `@userinfobot` (or any id bot) and note the
-   number. One id: principle 9, one operator.
+   number. One id: principle 9, one operator. The bot refuses a list.
 3. **GitHub → Settings → Environments → capybara-paper**: secret
-   `TELEGRAM_BOT_TOKEN`; variable (or secret) `TELEGRAM_ALLOWED_USER_IDS`.
+   `TELEGRAM_BOT_TOKEN`; variable (or secret) `TELEGRAM_OPERATOR_USER_ID`.
 4. **Overlay**: `TELEGRAM_ENABLED=true` in
    `deploy/k8s/overlays/devbox/kustomization.yaml`. `scripts/check_overlay_policy.py`
    allows `true` on devbox alone; `TELEGRAM_ACTIONS_ENABLED` must stay false
@@ -75,13 +87,24 @@ To stop: `TELEGRAM_ENABLED=false` and deploy. The Secret stays; rotating the
 token (BotFather `/revoke`) and re-deploying restarts the pod on the digest
 change.
 
+**livebox needs its own bot.** One token can be long-polled by one host;
+a second poller makes both miss updates (and pages the 409). When the
+live host's arming checklist reaches alerts, create a second BotFather bot
+and a second chat, and the `[live]` tag on every message is then also a
+different conversation.
+
 ## When it misbehaves
 
 - **Pod never ready**: `kubectl -n trading logs deploy/telegram-bot`. "cannot
   serve: set the named variables" names a missing variable (never a value);
   "telegram getMe failed" is the token, or the egress policy if Telegram
   moved outside the pinned subnets (widen the list in
-  `deploy/k8s/base/networkpolicy.yaml`, never to `0.0.0.0/0`).
+  `deploy/k8s/base/networkpolicy.yaml`, never to `0.0.0.0/0`; the deploy's
+  egress probe fails first and says so).
+- **Pod restarting**: the liveness probe is `/livez`, which answers 503 once
+  the poll loop has missed three cycles (`3 × TELEGRAM_POLL_SECS + 60 s`). A
+  dead core-api does not trip it (every read has a timeout and the cycle
+  completes); a wedged loop does, and a restart is the right answer.
 - **No alerts, no replies**: `telegram_sends_total{outcome="error"}` and the
   WARN lines say why. A second pod polling the same token (a stuck rollout)
   makes both miss updates: `kubectl -n trading get pods -l app=telegram-bot`.

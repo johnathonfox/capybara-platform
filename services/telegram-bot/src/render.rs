@@ -128,6 +128,48 @@ pub fn startup(build: &str, mode: Option<&str>, firing: &[&Entry]) -> String {
     cap(text)
 }
 
+/// The daily line that proves the bot is alive. Silent (INFO).
+pub fn digest(
+    mode: Option<&str>,
+    build: &str,
+    up_secs: i64,
+    last_cycle_age_secs: i64,
+    sends_failed: u64,
+    firing: &[&Entry],
+) -> String {
+    let mut t = format!(
+        "<b>daily</b>  {}\nup {}, build <code>{}</code>; last complete check {} s ago; sends failed since the last digest: {}.\n",
+        mode_tag(mode),
+        duration(0, up_secs * 1_000_000_000),
+        esc(build),
+        last_cycle_age_secs,
+        sends_failed
+    );
+    if firing.is_empty() {
+        t.push_str("Nothing is firing.");
+    } else {
+        t.push_str(&format!("Firing ({}):\n", firing.len()));
+        for e in firing {
+            t.push_str(&format!(
+                "• {} <code>{}</code>\n",
+                e.severity.label(),
+                esc(&e.key)
+            ));
+        }
+    }
+    cap(t)
+}
+
+/// Telegram answered getUpdates with 409: another consumer holds this token.
+pub fn conflict(mode: Option<&str>) -> String {
+    format!(
+        "<b>PAGE</b> {} another consumer is polling this bot token (Telegram 409). \
+         Either two pods are running, or the token has leaked and someone else is reading your commands: \
+         check <code>kubectl -n trading get pods -l app=telegram-bot</code>, then revoke the token with BotFather if it is not a second pod.",
+        mode_tag(mode)
+    )
+}
+
 pub fn help(actions_enabled: bool) -> String {
     let mut t = String::from(
         "<b>Commands</b>\n\
@@ -142,7 +184,7 @@ pub fn help(actions_enabled: bool) -> String {
     if actions_enabled {
         t.push_str("Actions are armed on this host; their commands arrive in the next slice.\n");
     } else {
-        t.push_str("This bot places no orders. It never will run a panic, a flatten-all, a cancel-all, or activate a strategy: those stay on the admin screens.\n");
+        t.push_str("This slice places no orders. Actions, if they come, are a later slice behind TELEGRAM_ACTIONS_ENABLED and the operator's own token; strategy activation stays on the admin screens.\n");
     }
     cap(t)
 }

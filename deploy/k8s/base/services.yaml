@@ -692,8 +692,9 @@ spec:
 # (`scripts/check_vendor_isolation.py`) and reaches nothing but this
 # namespace's pods on 8080 and Telegram's own subnets (`telegram-bot-egress`).
 # Its token lives in its OWN Secret, `telegram-secrets`, mounted by this pod
-# alone; the bearer it presents to core-api is the shared BOT_SERVICE_TOKEN,
-# by secretKeyRef. Off unless the overlay sets TELEGRAM_ENABLED=true;
+# alone; the bearer it presents to core-api (CORE_API_TOKEN, its own slot) is
+# the shared BOT_SERVICE_TOKEN by secretKeyRef in this slice, and slice 2's
+# operator token by a Secret change alone. Off unless the overlay sets TELEGRAM_ENABLED=true;
 # disabled, or missing a credential, it serves health only. One replica,
 # replaced rather than rolled: Telegram allows one getUpdates consumer per
 # token, and two pollers make both miss updates.
@@ -709,8 +710,12 @@ spec:
     matchLabels: { app: telegram-bot }
   template:
     metadata:
-      labels: { app: telegram-bot }
+      # `capybara.io/egress` selects the NetworkPolicy; `app` selects the
+      # Services. The egress probe pod carries only the first, so it never
+      # lands in a Service's endpoints.
+      labels: { app: telegram-bot, capybara.io/egress: telegram-bot }
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: telegram-bot
           image: capybara/telegram-bot:dev
@@ -721,7 +726,7 @@ spec:
             - secretRef: { name: telegram-secrets, optional: true }
           env:
             - { name: CORE_API_URL, value: "http://core-api:8080" }
-            - name: BOT_SERVICE_TOKEN
+            - name: CORE_API_TOKEN
               valueFrom:
                 secretKeyRef: { name: trading-secrets, key: BOT_SERVICE_TOKEN, optional: true }
             # Each service's own /readyz through the headless `*-probe`
@@ -729,8 +734,11 @@ spec:
             # core-api's GET /system/health probes, plus core-api itself.
             - name: TELEGRAM_READYZ_TARGETS
               value: "core-api=http://core-api-probe:8080,feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080"
+          # /livez is the bot's own: 503 once the poll loop has missed three
+          # cycles (common's /healthz is a fixed 200 and would never restart a
+          # wedged poller).
           livenessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /livez, port: http }
             initialDelaySeconds: 3
             periodSeconds: 10
           readinessProbe:
