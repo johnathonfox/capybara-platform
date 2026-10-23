@@ -160,6 +160,17 @@ pub async fn run_with_ledger(
     // Stage 1.
     let rows = stage1::bar_rules(&today, &prev, held, swing, &mut drops);
     let asset_list = match assets.assets().await {
+        // An empty list is not an answer: the broker lists thousands of
+        // active US equities, so none at all means the read went wrong, and
+        // taking it would drop the whole market as not tradable with no
+        // marker. It counts as down, like the facts hash gone missing.
+        Ok(list) if list.is_empty() => {
+            tracing::warn!(
+                "asset list came back empty; no tradability check and no short this scan"
+            );
+            drops.record_degraded(degraded::ASSET_LIST_UNAVAILABLE);
+            None
+        }
         Ok(list) => Some(list),
         Err(e) => {
             tracing::warn!(error = %e, "asset list unavailable; no tradability check and no short this scan");
