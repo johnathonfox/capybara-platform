@@ -21,7 +21,8 @@
 //! - a corporate action carries the one date its kind is dated by, and
 //!   every symbol its vendor model names except an acquirer (a reverse
 //!   split that renames names only its old ticker: the SDK's model lacks
-//!   the new one).
+//!   the new one); a merger's acquirer rides apart, so a fund
+//!   reorganization (acquirer == acquiree) can be told from a takeover.
 //!
 //! Each vendor module splits into a thin async adapter (one vendor-client call
 //! per method, paced through [`common::rate::RateGate`]) and pure `map_*`
