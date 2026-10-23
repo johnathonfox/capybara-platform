@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use chrono::{NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use context_sources::fixtures as fx;
 use context_sources::{
     DailyBar, DailyBarSource, EarningsEvent, EarningsSource, FailureKind, GroupedDailySource,
@@ -17,6 +17,7 @@ use rust_decimal_macros::dec;
 
 use idea_scout::config::{ContextConfig, ScanConfig};
 use idea_scout::context::{self, Gathered};
+use idea_scout::core_api::CandidatesReq;
 use idea_scout::scan;
 
 const LIMITS: TextLimits = TextLimits {
@@ -316,6 +317,227 @@ async fn a_premarket_run_walks_back_to_the_latest_session() {
             session()
         ]
     );
+}
+
+// The movers funnel's equality oracle (F-44 D, "The shape"). The flow test
+// above pins counts and order; these pin the whole `CandidatesReq` the movers
+// funnel posts, byte for byte, so the swing funnel can be built beside it
+// with proof that `movers` did not move.
+//
+// The scenario is pinned rather than learned from a run: fixed symbols, a
+// fixed `now`, the captured 2026-10-01 responses. Each pinned symbol below
+// is reached by the funnel on that day's data and drops for its own reason.
+
+/// Held: `held` at the shortlist. SSM is the session's top mover.
+const HELD: [&str; 2] = ["SSM", "NVDA"];
+/// No recent news: `no_recent_news` in the walk. NAMM is reached only when
+/// the movers screener is down.
+const QUIET: [&str; 2] = ["XRPNW", "NAMM"];
+/// The bars vendor errors: `bars_unavailable` at rank. FHTX is shortlisted
+/// only when the movers screener is down.
+const BARS_DOWN: [&str; 2] = ["RPGL", "FHTX"];
+/// Only the last four bars: `insufficient_history` at rank (movers down only).
+const SHORT_HISTORY: [&str; 1] = ["AMOD"];
+/// Reports two trading days after the session: `earnings_blackout`.
+const BLACKOUT: &str = "RIBBU";
+/// Quoted with SOXL's captured spread (8.4 bps) against the scenario's 5 bps
+/// ceiling: `spread_too_wide`. Every other name gets NVDA's (1.3 bps).
+const WIDE: [&str; 1] = ["COLA"];
+
+/// 17:00 New York on the session: the configured run time.
+fn pinned_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 1, 21, 0, 0).unwrap()
+}
+
+fn pinned_cfg() -> ScanConfig {
+    ScanConfig {
+        max_spread_bps: dec!(5),
+        ..scan_cfg()
+    }
+}
+
+fn upstream_down() -> SourceError {
+    SourceError {
+        vendor: Vendor::Alpaca,
+        kind: FailureKind::Upstream,
+        status: Some(503),
+        message: "service unavailable".into(),
+    }
+}
+
+/// `FakeAlpaca`'s bars (NVDA's, relabeled), but with the pinned failures.
+struct PinnedBars;
+
+impl DailyBarSource for PinnedBars {
+    async fn daily_bars(&self, symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
+        if BARS_DOWN.contains(&symbol) {
+            return Err(upstream_down());
+        }
+        let mut bars = FakeAlpaca.daily_bars(symbol, limit).await?;
+        if SHORT_HISTORY.contains(&symbol) {
+            bars.drain(..bars.len() - 4);
+        }
+        Ok(bars)
+    }
+}
+
+/// The captured NVDA snapshot for every symbol asked, relabeled, and SOXL's
+/// for `WIDE`. Both quotes are stamped after the close, which the movers
+/// funnel's spread rule does not look at.
+struct CapturedQuotes;
+
+impl SnapshotSource for CapturedQuotes {
+    async fn snapshots(&self, symbols: &[String]) -> SourceResult<Vec<Snapshot>> {
+        let captured = fx::snapshots();
+        let of = |s: &str| captured.iter().find(|x| x.symbol == s).unwrap().clone();
+        Ok(symbols
+            .iter()
+            .map(|sym| {
+                let mut s = of(if WIDE.contains(&sym.as_str()) {
+                    "SOXL"
+                } else {
+                    "NVDA"
+                });
+                s.symbol = sym.clone();
+                s
+            })
+            .collect())
+    }
+}
+
+/// A vendor that is down: the scan's fail-open sources, all at once.
+struct Down;
+
+impl MoversSource for Down {
+    async fn movers(&self, _top: u32) -> SourceResult<Movers> {
+        Err(upstream_down())
+    }
+}
+
+impl EarningsSource for Down {
+    async fn earnings(&self, _f: NaiveDate, _t: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
+        Err(upstream_down())
+    }
+}
+
+impl SnapshotSource for Down {
+    async fn snapshots(&self, _symbols: &[String]) -> SourceResult<Vec<Snapshot>> {
+        Err(upstream_down())
+    }
+}
+
+/// The captured earnings calendar (WCT reports on the 15th, outside the
+/// blackout) plus `BLACKOUT` on Monday the 5th.
+fn pinned_earnings() -> FakeEarnings {
+    let mut calendar = fx::earnings_calendar();
+    calendar.push(earnings_on(
+        BLACKOUT,
+        NaiveDate::from_ymd_opt(2026, 10, 5).unwrap(),
+    ));
+    FakeEarnings(calendar)
+}
+
+async fn pinned_scan(
+    movers: &impl MoversSource,
+    snaps: &impl SnapshotSource,
+    earnings: &impl EarningsSource,
+) -> CandidatesReq {
+    let grouped = FakeGrouped {
+        asked: Mutex::new(Vec::new()),
+    };
+    scan::run(
+        session(),
+        pinned_now(),
+        &HELD.iter().map(|s| s.to_string()).collect(),
+        &grouped,
+        movers,
+        &PinnedBars,
+        snaps,
+        earnings,
+        &FakeNews(QUIET.iter().map(|s| s.to_string()).collect()),
+        &pinned_cfg(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Compares the request with its committed snapshot. The text is the same
+/// `Serialize` impl `CoreApi::post_candidates` sends (reqwest's `.json` is
+/// `serde_json::to_vec`); pretty-printing only adds whitespace, so a diff
+/// reads line by line.
+fn assert_matches_snapshot(file: &str, req: &CandidatesReq) {
+    let path = format!("{}/tests/snapshots/{file}", env!("CARGO_MANIFEST_DIR"));
+    let actual = serde_json::to_string_pretty(req).unwrap() + "\n";
+    let expected = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    assert!(
+        actual.as_bytes() == expected.as_slice(),
+        "tests/snapshots/{file} is the equality oracle for the movers funnel (F-44 D spec, \
+         docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md). The \
+         CandidatesReq this pinned scenario posts no longer matches it byte for byte, so \
+         the movers funnel's output changed. If that change is intended, commit a NEW \
+         snapshot file and name it in the PR; never edit or regenerate this one.\n\
+         --- actual ---\n{actual}--- end actual ---"
+    );
+}
+
+#[tokio::test]
+async fn the_movers_funnel_posts_exactly_its_snapshot() {
+    let req = pinned_scan(&FakeAlpaca, &CapturedQuotes, &pinned_earnings()).await;
+    assert_matches_snapshot("movers_candidates_2026-10-01.json", &req);
+
+    // What the scenario is built to exercise, so a snapshot that stops
+    // covering a rule says which.
+    for reason in [
+        "not_equity_symbol",
+        "price_below_floor",
+        "below_shortlist",
+        "bars_unavailable",
+        "earnings_blackout",
+        "no_recent_news",
+        "spread_too_wide",
+    ] {
+        assert!(req.dropped.get(reason) > Some(&0), "no {reason} drop");
+    }
+    assert_eq!(req.dropped["held"], 2);
+    assert_eq!(req.candidates.len(), 5);
+    assert!(req
+        .candidates
+        .iter()
+        .any(|c| c.rank_facts["next_earnings"].is_string()));
+    assert!(req
+        .candidates
+        .iter()
+        .all(|c| c.rank_facts["spread_bps"].is_string()));
+}
+
+#[tokio::test]
+async fn the_movers_funnel_fails_open_exactly_as_its_snapshot() {
+    let req = pinned_scan(&Down, &Down, &Down).await;
+    assert_matches_snapshot("movers_candidates_degraded_2026-10-01.json", &req);
+
+    for marker in [
+        "movers_unavailable",
+        "earnings_calendar_unavailable",
+        "snapshots_unavailable",
+    ] {
+        assert_eq!(req.dropped.get(marker), Some(&1), "{marker}");
+    }
+    for reason in [
+        "below_shortlist",
+        "bars_unavailable",
+        "insufficient_history",
+        "no_recent_news",
+    ] {
+        assert!(req.dropped.get(reason) > Some(&0), "no {reason} drop");
+    }
+    assert_eq!(req.dropped["held"], 2);
+    assert_eq!(req.candidates.len(), 5);
+    assert!(req
+        .candidates
+        .iter()
+        .all(|c| c.rank_facts["is_top_mover"] == false
+            && c.rank_facts["spread_bps"].is_null()
+            && c.rank_facts["next_earnings"].is_null()));
 }
 
 fn nvda_gathered() -> Gathered {
