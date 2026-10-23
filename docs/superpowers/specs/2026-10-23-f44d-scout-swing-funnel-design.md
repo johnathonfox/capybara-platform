@@ -143,8 +143,13 @@ hand-rolled wrapper.
 - The affected symbols are every symbol the action names except an
   acquirer: `symbol`, `source_symbol`, `new_symbol`, `old_symbol`,
   `alternate_symbol` and `acquiree_symbol`. The SDK's reverse-split model
-  drops the wire's `new_symbol`; every one captured was an OTC rename to a
-  `D` suffix, outside the listed universe.
+  drops the wire's `new_symbol`, so a reverse split that renames is named
+  by its old ticker only. Of 23 captured, 22 were OTC renames to a `D`
+  suffix; one, VTAK to VJET, was listed, and Alpaca lists no name change for
+  it (slice 1's review). Until the SDK's model carries `new_symbol`, a listed
+  renaming reverse split escapes `corporate_action` under its new ticker.
+  VJET itself sits under the $5 floor; the record names any such case the
+  dry run meets.
 - An action counts when its own date falls in the windows below. The date
   is the one the SDK's model carries for that type:
   - `ex_date` for forward and reverse splits, spin-offs and stock dividends;
@@ -382,7 +387,10 @@ F-44's last box close.
      mutation per setup; the new filters.
    - Config and validation; `rank_facts`, the hint and the board's `funnel`;
      the idea page's two rows.
-   - The movers snapshot stays green.
+   - The movers snapshot stays green. Its files are never edited: movers'
+     one intended change, `rank_facts.funnel = "movers_v1"`, is checked as
+     exactly that key added to each committed candidate, and anything else
+     that differs fails.
 3. **Evidence.** `idea_scan_dryrun` and `compare`; the harness's idea-scout
    mode; scenario `f44d-scan-dryrun.sh` with G0–G4 in its header; the run;
    the record. A threshold commit follows only if G3's loosening order was
@@ -440,6 +448,12 @@ the default is `movers`.
    announced split, spin-off, stock dividend or worthless removal goes ex.
    Alpaca lists those ahead (slice 0 saw them up to two months out), but
    never a merger. Wanted, or the 30-day lookback only?
+4. **Mergers whose acquirer is the acquiree.** Slice 1's review of the
+   captured frame found nine stock mergers naming the same symbol on both
+   sides (DCOR, DFAC, DFAR, DFAS, DFAT, DFSV, DUHP, DXUV, PLMNF): fund
+   reorganizations, three of them liquid Dimensional ETFs. The source maps
+   them as they are. Proposed: slice 2's rule skips a merger whose acquirer
+   is its acquiree, so a reorganized fund is not excluded for 30 days.
 
 The panel's other questions are decided above, each with its reason:
 - dollar volume as the stage-1 key;

@@ -549,6 +549,60 @@ fn alpaca_corporate_actions_market_map() {
         (d(2026, 9, 16), d(2026, 10, 8))
     );
 
+    // One row per kind whose dates tell its rule's field apart from when it
+    // was processed or paid. Each is dated by its own field (values read off
+    // the capture).
+    let distinct = [
+        // HENI: ex 10-19, processed and paid 10-20.
+        (
+            "7b655e08-8cb9-4d1a-8121-bac360b33a9d",
+            CorporateActionKind::ReverseSplit,
+            d(2026, 10, 19),
+            d(2026, 10, 20),
+            symbols(&["HENI"]),
+        ),
+        // IBIDY: ex 10-09, processed and paid 10-08.
+        (
+            "63b1d1dc-3495-41bf-9ef6-78ee528ba9ab",
+            CorporateActionKind::ForwardSplit,
+            d(2026, 10, 9),
+            d(2026, 10, 8),
+            symbols(&["IBIDY"]),
+        ),
+        // XRPNU into XRPN and XRPNW: effective 10-09, processed 10-12, paid 10-13.
+        (
+            "a3daf35e-9bf1-40e5-a0f2-0be12fbb8ff0",
+            CorporateActionKind::UnitSplit,
+            d(2026, 10, 9),
+            d(2026, 10, 12),
+            symbols(&["XRPN", "XRPNU", "XRPNW"]),
+        ),
+        // BCON into CCNB: effective 10-01, processed and paid 10-02.
+        (
+            "cfea9276-364c-4841-8294-ca5a271d61c1",
+            CorporateActionKind::StockMerger,
+            d(2026, 10, 1),
+            d(2026, 10, 2),
+            symbols(&["BCON"]),
+        ),
+        // QRVO into SWKS: effective 10-05, processed and paid 10-06.
+        (
+            "e0cc33ee-36ff-4123-b580-73e83acd0be2",
+            CorporateActionKind::StockAndCashMerger,
+            d(2026, 10, 5),
+            d(2026, 10, 6),
+            symbols(&["QRVO"]),
+        ),
+    ];
+    for (id, kind, date, process_date, named) in distinct {
+        let a = by_id(id);
+        assert_eq!(
+            (a.kind, a.date, a.process_date, &a.symbols),
+            (kind, date, process_date, &named),
+            "{id}"
+        );
+    }
+
     // Every merger maps to exactly its acquiree, so an acquirer appears only
     // where it is the acquiree too: nine fund reorganizations in this page
     // (DCOR into DCOR, DFAC into DFAC, ...).
@@ -592,6 +646,155 @@ fn alpaca_corporate_actions_market_map() {
     assert_eq!(
         same_symbol,
         ["DCOR", "DFAC", "DFAR", "DFAS", "DFAT", "DFSV", "DUHP", "DXUV", "PLMNF"]
+    );
+}
+
+/// Every row of every captured frame, mapped: dated by its kind's own field,
+/// with its processing date, naming exactly the symbols its kind names. The
+/// rule is written out here a second time, field by field, so a mapping that
+/// reads the wrong field for any kind fails on the rows where they differ.
+#[test]
+fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
+    use CorporateActionKind as K;
+    let mut total = 0;
+    for (which, rows) in [("named", 7), ("market", 249), ("ahead", 34)] {
+        let raw = corporate_actions(which);
+        let mapped = cs::alpaca::map_corporate_actions(&raw);
+        assert_eq!(mapped.len(), rows, "{which}");
+        let mut checked = 0;
+        let mut expect =
+            |id: &str, kind: K, date: NaiveDate, process: NaiveDate, named: &[&str]| {
+                let a = mapped
+                    .iter()
+                    .find(|a| a.id == id)
+                    .unwrap_or_else(|| panic!("{which} {id} not mapped"));
+                let mut want: Vec<String> = named
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                want.sort();
+                want.dedup();
+                assert_eq!(
+                    (a.kind, a.date, a.process_date, &a.symbols),
+                    (kind, date, process, &want),
+                    "{which} {id}"
+                );
+                checked += 1;
+            };
+        for r in &raw.reverse_splits {
+            expect(
+                &r.id,
+                K::ReverseSplit,
+                r.ex_date,
+                r.process_date,
+                &[&r.symbol],
+            );
+        }
+        for r in &raw.forward_splits {
+            expect(
+                &r.id,
+                K::ForwardSplit,
+                r.ex_date,
+                r.process_date,
+                &[&r.symbol],
+            );
+        }
+        for r in &raw.unit_splits {
+            let named = [
+                r.old_symbol.as_str(),
+                r.new_symbol.as_str(),
+                r.alternate_symbol.as_str(),
+            ];
+            expect(
+                &r.id,
+                K::UnitSplit,
+                r.effective_date,
+                r.process_date,
+                &named,
+            );
+        }
+        for r in &raw.stock_dividends {
+            expect(
+                &r.id,
+                K::StockDividend,
+                r.ex_date,
+                r.process_date,
+                &[&r.symbol],
+            );
+        }
+        for r in &raw.spin_offs {
+            let named = [r.source_symbol.as_str(), r.new_symbol.as_str()];
+            expect(&r.id, K::SpinOff, r.ex_date, r.process_date, &named);
+        }
+        for r in &raw.cash_mergers {
+            let named = [r.acquiree_symbol.as_str()];
+            expect(
+                &r.id,
+                K::CashMerger,
+                r.effective_date,
+                r.process_date,
+                &named,
+            );
+        }
+        for r in &raw.stock_mergers {
+            let named = [r.acquiree_symbol.as_str()];
+            expect(
+                &r.id,
+                K::StockMerger,
+                r.effective_date,
+                r.process_date,
+                &named,
+            );
+        }
+        for r in &raw.stock_and_cash_mergers {
+            let named = [r.acquiree_symbol.as_str()];
+            let (date, process) = (r.effective_date, r.process_date);
+            expect(&r.id, K::StockAndCashMerger, date, process, &named);
+        }
+        for r in &raw.redemptions {
+            let date = r.payable_date.unwrap_or(r.process_date);
+            expect(&r.id, K::Redemption, date, r.process_date, &[&r.symbol]);
+        }
+        for r in &raw.worthless_removals {
+            let (date, process) = (r.process_date, r.process_date);
+            expect(&r.id, K::WorthlessRemoval, date, process, &[&r.symbol]);
+        }
+        assert_eq!(checked, rows, "{which}: every row checked once");
+        total += checked;
+    }
+    assert_eq!(total, 7 + 249 + 34);
+}
+
+/// A known gap, pinned so it changes on purpose. VTAK's reverse split
+/// renamed the listed ticker to VJET, and the wire says so (`new_symbol`),
+/// but the SDK's reverse-split model has no `new_symbol`, so the mapping
+/// names VTAK only. When the SDK carries it, this fails, and the mapping
+/// should name both.
+#[test]
+fn alpaca_corporate_actions_a_renaming_reverse_split_names_its_old_ticker_only() {
+    let wire: serde_json::Value = fixture("alpaca/corporate_actions_market_2026-10-23.json");
+    let on_wire = wire["corporate_actions"]["reverse_splits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["symbol"] == "VTAK")
+        .unwrap();
+    assert_eq!(on_wire["new_symbol"], "VJET");
+    assert_eq!(on_wire["id"], "2706e283-dbb1-4c01-94a8-670f08f35914");
+
+    let mapped = cs::alpaca::map_corporate_actions(&corporate_actions("market"));
+    let vtak = mapped
+        .iter()
+        .find(|a| a.id == "2706e283-dbb1-4c01-94a8-670f08f35914")
+        .unwrap();
+    assert_eq!(
+        (vtak.kind, vtak.date, vtak.symbols.clone()),
+        (
+            CorporateActionKind::ReverseSplit,
+            d(2026, 10, 5),
+            symbols(&["VTAK"])
+        )
     );
 }
 

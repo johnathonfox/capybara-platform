@@ -500,7 +500,8 @@ pub fn map_listed_asset(a: &Asset) -> ListedAsset {
 /// Each kind is dated as [`CorporateAction::date`] says, and names its
 /// symbols from the fields its model has: `symbol`, `source_symbol`,
 /// `new_symbol`, `old_symbol`, `alternate_symbol` and `acquiree_symbol`,
-/// never `acquirer_symbol`.
+/// never `acquirer_symbol`. The SDK's reverse split has no `new_symbol`, so
+/// a reverse split that renames names only its old ticker (see below).
 pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction> {
     use CorporateActionKind as K;
     // Destructured in full, so an SDK that adds a group fails to compile
@@ -523,9 +524,13 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
         rights_distributions: _,
     } = raw;
     let mut out = Vec::new();
-    // The wire's reverse split can carry a `new_symbol` that the SDK's model
-    // drops. All 23 in slice 0's market page were OTC renames to a `D`
-    // suffix (`ABEPF` to `ABEPD`), outside a listed-exchange universe.
+    // A reverse split that also changes the ticker carries `new_symbol` on
+    // the wire, but the SDK's model (alpaca-rs-client 0.4.2) has no such
+    // field, so only the old ticker is named. Of the 23 in slice 0's market
+    // page, 22 were OTC renames to a `D` suffix (`ABEPF` to `ABEPD`); one was
+    // a listed rename, VTAK to VJET (ex 2026-10-05), and Alpaca lists no name
+    // change for it either (paper-run `ca-renames`, 2026-10-23). The new
+    // ticker is a known gap until the SDK's model carries `new_symbol`.
     out.extend(reverse_splits.iter().map(|a| {
         action(
             &a.id,

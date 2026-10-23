@@ -76,8 +76,14 @@ What they show, for the corporate-actions mapping (slice 1):
   rows is left out of `corporate_actions`, so an empty answer is `{}`.
 - **Six weeks of the whole market is one page** (249 actions, 56 KB).
 - **A reverse split can carry `new_symbol`, which the SDK's model drops.**
-  All 23 in the market page are OTC renames to a `D` suffix (`ABEPF` to
-  `ABEPD`), outside a listed-exchange universe.
+  The market page holds 23. Twenty-two are OTC renames to a `D` suffix
+  (`ABEPF` to `ABEPD`). One is a listed rename, VTAK to VJET (ex 2026-10-05).
+  An earlier version of this note said all 23 were OTC; slice 1's review
+  found VTAK. Alpaca lists no name change for VTAK or VJET either: paper-run
+  `ca-renames`
+  ([run 40005513401](https://github.com/johnathonfox/capybara-platform/actions/runs/40005513401)),
+  asking for both tickers across the ten types plus `name_change`, got the
+  reverse split alone (328 bytes, sha256 `17df7eee…c14f5f98`).
 - **A unit split names three symbols** (`VACI.U` into `VACI` and `VACI.WS`),
   and a cash merger can come without an acquirer.
 

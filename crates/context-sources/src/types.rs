@@ -245,7 +245,8 @@ pub struct CorporateAction {
     /// Every symbol the action names except an acquirer, de-duplicated and
     /// sorted: an acquirer's own shares carry on. A merger whose acquirer and
     /// acquiree are the same symbol (a fund reorganization) still names it,
-    /// as the acquiree.
+    /// as the acquiree. A reverse split that renames names only its old
+    /// ticker: the wire's `new_symbol` is not in the SDK's model.
     pub symbols: Vec<String>,
 }
 

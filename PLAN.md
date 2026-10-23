@@ -2046,10 +2046,14 @@ change what idea-scout hands the committee, as its own PR.
         selects by processing date, which lags by up to 22 days; it lists
         announced splits, spin-offs and removals ahead but never a merger;
         no redemption in 2026 so far. The spec took all three.
-  - [ ] 1. Sources and vocabulary, no behaviour change: bars with
+  - [x] 1. Sources and vocabulary, no behaviour change: bars with
         `until`, the asset list's shortability, the corporate-actions
         source, the drop reasons, the drops ledger, a byte-for-byte
-        snapshot of today's funnel.
+        snapshot of today's funnel. The snapshot came first, from main's
+        code, and stays byte-identical. The review found that a listed
+        reverse split can rename (VTAK to VJET) and the SDK's model drops
+        the new ticker; Alpaca lists no name change for it either, so it
+        is a recorded gap until the SDK carries `new_symbol`.
   - [ ] 2. The swing funnel behind the switch (default `movers`).
   - [ ] 3. `idea_scan_dryrun` through a new harness mode; the record
         against pre-registered criteria G0–G4.
