@@ -248,6 +248,12 @@ pub struct CorporateAction {
     /// as the acquiree. A reverse split that renames names only its old
     /// ticker: the wire's `new_symbol` is not in the SDK's model.
     pub symbols: Vec<String>,
+    /// The merger's acquirer as the vendor names it (`acquirer_symbol`), so
+    /// a reader can tell a fund reorganization (acquirer == acquiree) from a
+    /// takeover. `None` for every kind but the three mergers, and for a
+    /// merger that names none: a cash merger may have no acquirer symbol (an
+    /// unlisted or private buyer). An empty name reads as `None`.
+    pub acquirer: Option<String>,
 }
 
 /// When in the day a company reports.

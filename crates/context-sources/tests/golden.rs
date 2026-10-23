@@ -453,6 +453,10 @@ fn alpaca_corporate_actions_named_map() {
     );
     assert_eq!(spin.symbols, symbols(&["CTVA", "VYLR"]));
     assert_eq!(spin.id, "76d237c3-9b37-4f23-a04f-001b16dd28bb");
+    assert!(
+        mapped.iter().all(|a| a.acquirer.is_none()),
+        "no merger here"
+    );
 
     let oct19 = d(2026, 10, 19);
     let reverse: Vec<(Vec<String>, NaiveDate)> = mapped[1..]
@@ -529,16 +533,33 @@ fn alpaca_corporate_actions_market_map() {
         None
     );
     assert_eq!(
-        (wbd.kind, wbd.symbols.clone(), wbd.date),
+        (
+            wbd.kind,
+            wbd.symbols.clone(),
+            wbd.date,
+            wbd.acquirer.clone()
+        ),
         (
             CorporateActionKind::CashMerger,
             symbols(&["WBD"]),
-            d(2026, 10, 6)
+            d(2026, 10, 6),
+            None
         )
     );
-    // With one (PRYMF acquiring ATKR), still only the acquiree.
+    // With one (PRYMF acquiring ATKR), still only the acquiree; the
+    // acquirer rides apart.
     let atkr = by_id("db83d5b0-e517-400b-8599-bdda4616eede");
     assert_eq!(atkr.symbols, symbols(&["ATKR"]));
+    assert_eq!(
+        raw.cash_mergers
+            .iter()
+            .find(|m| m.id == atkr.id)
+            .unwrap()
+            .acquirer_symbol
+            .as_deref(),
+        Some("PRYMF")
+    );
+    assert_eq!(atkr.acquirer.as_deref(), Some("PRYMF"));
 
     // HPTO's cash merger is dated by its effective date, 22 days before it
     // was processed.
@@ -603,9 +624,10 @@ fn alpaca_corporate_actions_market_map() {
         );
     }
 
-    // Every merger maps to exactly its acquiree, so an acquirer appears only
-    // where it is the acquiree too: nine fund reorganizations in this page
-    // (DCOR into DCOR, DFAC into DFAC, ...).
+    // Every merger maps to exactly its acquiree, so an acquirer appears in
+    // `symbols` only where it is the acquiree too: nine fund reorganizations
+    // in this page (DCOR into DCOR, DFAC into DFAC, ...). Each carries its
+    // acquirer, which is then its only symbol.
     let mergers: Vec<(&str, Option<&str>, &str)> = raw
         .cash_mergers
         .iter()
@@ -636,6 +658,7 @@ fn alpaca_corporate_actions_market_map() {
     for (id, acquirer, acquiree) in mergers {
         let a = by_id(id);
         assert_eq!(a.symbols, symbols(&[acquiree]), "{id}");
+        assert_eq!(a.acquirer.as_deref(), acquirer, "{id}");
         match acquirer {
             Some(acq) if acq == acquiree => same_symbol.push(acq),
             Some(acq) => assert!(!a.symbols.iter().any(|s| s == acq), "{id}"),
@@ -643,10 +666,30 @@ fn alpaca_corporate_actions_market_map() {
         }
     }
     same_symbol.sort();
-    assert_eq!(
-        same_symbol,
-        ["DCOR", "DFAC", "DFAR", "DFAS", "DFAT", "DFSV", "DUHP", "DXUV", "PLMNF"]
-    );
+    let nine = [
+        "DCOR", "DFAC", "DFAR", "DFAS", "DFAT", "DFSV", "DUHP", "DXUV", "PLMNF",
+    ];
+    assert_eq!(same_symbol, nine);
+    // Read off the mapped side alone: exactly those nine have an acquirer
+    // that is their only symbol.
+    let mut reorganized: Vec<&str> = mapped
+        .iter()
+        .filter_map(|a| {
+            let acquirer = a.acquirer.as_deref()?;
+            (a.symbols == [acquirer]).then_some(acquirer)
+        })
+        .collect();
+    reorganized.sort();
+    assert_eq!(reorganized, nine);
+    // No kind but a merger carries an acquirer.
+    let merger = [
+        CorporateActionKind::CashMerger,
+        CorporateActionKind::StockMerger,
+        CorporateActionKind::StockAndCashMerger,
+    ];
+    assert!(mapped
+        .iter()
+        .all(|a| a.acquirer.is_none() || merger.contains(&a.kind)));
 }
 
 /// Every row of every captured frame, mapped: dated by its kind's own field,
@@ -662,26 +705,39 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
         let mapped = cs::alpaca::map_corporate_actions(&raw);
         assert_eq!(mapped.len(), rows, "{which}");
         let mut checked = 0;
-        let mut expect =
-            |id: &str, kind: K, date: NaiveDate, process: NaiveDate, named: &[&str]| {
-                let a = mapped
-                    .iter()
-                    .find(|a| a.id == id)
-                    .unwrap_or_else(|| panic!("{which} {id} not mapped"));
-                let mut want: Vec<String> = named
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect();
-                want.sort();
-                want.dedup();
-                assert_eq!(
-                    (a.kind, a.date, a.process_date, &a.symbols),
-                    (kind, date, process, &want),
-                    "{which} {id}"
-                );
-                checked += 1;
-            };
+        // `acquirer` is a merger's as sent (an empty one reads as none), and
+        // none for every other kind.
+        let mut expect = |id: &str,
+                          kind: K,
+                          date: NaiveDate,
+                          process: NaiveDate,
+                          named: &[&str],
+                          acquirer: Option<&str>| {
+            let a = mapped
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("{which} {id} not mapped"));
+            let mut want: Vec<String> = named
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            want.sort();
+            want.dedup();
+            let acquirer = acquirer.filter(|s| !s.is_empty());
+            assert_eq!(
+                (
+                    a.kind,
+                    a.date,
+                    a.process_date,
+                    &a.symbols,
+                    a.acquirer.as_deref()
+                ),
+                (kind, date, process, &want, acquirer),
+                "{which} {id}"
+            );
+            checked += 1;
+        };
         for r in &raw.reverse_splits {
             expect(
                 &r.id,
@@ -689,6 +745,7 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.ex_date,
                 r.process_date,
                 &[&r.symbol],
+                None,
             );
         }
         for r in &raw.forward_splits {
@@ -698,6 +755,7 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.ex_date,
                 r.process_date,
                 &[&r.symbol],
+                None,
             );
         }
         for r in &raw.unit_splits {
@@ -712,6 +770,7 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.effective_date,
                 r.process_date,
                 &named,
+                None,
             );
         }
         for r in &raw.stock_dividends {
@@ -721,11 +780,12 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.ex_date,
                 r.process_date,
                 &[&r.symbol],
+                None,
             );
         }
         for r in &raw.spin_offs {
             let named = [r.source_symbol.as_str(), r.new_symbol.as_str()];
-            expect(&r.id, K::SpinOff, r.ex_date, r.process_date, &named);
+            expect(&r.id, K::SpinOff, r.ex_date, r.process_date, &named, None);
         }
         for r in &raw.cash_mergers {
             let named = [r.acquiree_symbol.as_str()];
@@ -735,6 +795,7 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.effective_date,
                 r.process_date,
                 &named,
+                r.acquirer_symbol.as_deref(),
             );
         }
         for r in &raw.stock_mergers {
@@ -745,20 +806,43 @@ fn alpaca_corporate_actions_every_row_follows_its_kinds_rule() {
                 r.effective_date,
                 r.process_date,
                 &named,
+                Some(r.acquirer_symbol.as_str()),
             );
         }
         for r in &raw.stock_and_cash_mergers {
             let named = [r.acquiree_symbol.as_str()];
             let (date, process) = (r.effective_date, r.process_date);
-            expect(&r.id, K::StockAndCashMerger, date, process, &named);
+            let acquirer = Some(r.acquirer_symbol.as_str());
+            expect(
+                &r.id,
+                K::StockAndCashMerger,
+                date,
+                process,
+                &named,
+                acquirer,
+            );
         }
         for r in &raw.redemptions {
             let date = r.payable_date.unwrap_or(r.process_date);
-            expect(&r.id, K::Redemption, date, r.process_date, &[&r.symbol]);
+            expect(
+                &r.id,
+                K::Redemption,
+                date,
+                r.process_date,
+                &[&r.symbol],
+                None,
+            );
         }
         for r in &raw.worthless_removals {
             let (date, process) = (r.process_date, r.process_date);
-            expect(&r.id, K::WorthlessRemoval, date, process, &[&r.symbol]);
+            expect(
+                &r.id,
+                K::WorthlessRemoval,
+                date,
+                process,
+                &[&r.symbol],
+                None,
+            );
         }
         assert_eq!(checked, rows, "{which}: every row checked once");
         total += checked;
@@ -948,6 +1032,57 @@ fn alpaca_multi_symbol_daily_bars_map_per_symbol_up_to_until() {
 
     // Before the window opens: every symbol is absent, not empty.
     assert!(cs::alpaca::map_bars_many(&merged, 80, d(2026, 6, 12)).is_empty());
+}
+
+/// The `fixtures` helpers that downstream tests read (idea-scout's swing
+/// funnel) are these same captures, decoded and mapped the same way.
+/// `cargo test -p context-sources --features fixtures`; a workspace test run
+/// turns the feature on through idea-scout's dev-dependency.
+#[cfg(feature = "fixtures")]
+#[test]
+fn the_fixture_helpers_are_the_captures_mapped() {
+    for (which, rows) in [
+        ("named", 7),
+        ("market", 249),
+        ("ahead", 34),
+        ("redemptions", 0),
+    ] {
+        let helper = cs::fixtures::corporate_actions(which);
+        assert_eq!(helper.len(), rows, "{which}");
+        assert_eq!(
+            helper,
+            cs::alpaca::map_corporate_actions(&corporate_actions(which)),
+            "{which}"
+        );
+    }
+
+    let mut merged: HashMap<String, Vec<alpaca_rs_client::data::models::Bar>> = HashMap::new();
+    for p in 1..=3 {
+        let page: alpaca_rs_client::data::models::BarsResponse =
+            fixture(&format!("alpaca/bars_1d_multi_p{p}_2026-10-23.json"));
+        for (symbol, bars) in page.bars {
+            merged.entry(symbol).or_default().extend(bars);
+        }
+    }
+    for (limit, until) in [
+        (80, d(2026, 10, 22)),
+        (80, d(2026, 10, 1)),
+        (20, d(2026, 9, 30)),
+    ] {
+        assert_eq!(
+            cs::fixtures::multi_daily_bars(limit, until),
+            cs::alpaca::map_bars_many(&merged, limit, until),
+            "{limit} until {until}"
+        );
+    }
+    let spin_off_day = cs::fixtures::multi_daily_bars(80, d(2026, 10, 1));
+    assert_eq!(
+        spin_off_day.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["CTVA", "NVDA", "SPY"]
+    );
+    let ctva = &spin_off_day["CTVA"];
+    assert_eq!(ctva.len(), 76);
+    assert_eq!(ctva.last().unwrap().close, dec!(12.57));
 }
 
 /// The bound a bars request's `end` gets for `until`: 23:59:59 New York,

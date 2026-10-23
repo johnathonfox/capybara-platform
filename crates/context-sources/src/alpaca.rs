@@ -501,7 +501,8 @@ pub fn map_listed_asset(a: &Asset) -> ListedAsset {
 /// symbols from the fields its model has: `symbol`, `source_symbol`,
 /// `new_symbol`, `old_symbol`, `alternate_symbol` and `acquiree_symbol`,
 /// never `acquirer_symbol`. The SDK's reverse split has no `new_symbol`, so
-/// a reverse split that renames names only its old ticker (see below).
+/// a reverse split that renames names only its old ticker (see below). A
+/// merger carries its `acquirer_symbol` apart, as [`CorporateAction::acquirer`].
 pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction> {
     use CorporateActionKind as K;
     // Destructured in full, so an SDK that adds a group fails to compile
@@ -538,6 +539,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.ex_date,
             a.process_date,
             &[&a.symbol],
+            None,
         )
     }));
     out.extend(forward_splits.iter().map(|a| {
@@ -547,6 +549,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.ex_date,
             a.process_date,
             &[&a.symbol],
+            None,
         )
     }));
     out.extend(unit_splits.iter().map(|a| {
@@ -557,6 +560,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.effective_date,
             a.process_date,
             &named,
+            None,
         )
     }));
     out.extend(stock_dividends.iter().map(|a| {
@@ -566,13 +570,16 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.ex_date,
             a.process_date,
             &[&a.symbol],
+            None,
         )
     }));
     out.extend(spin_offs.iter().map(|a| {
         let named = [&a.source_symbol, &a.new_symbol];
-        action(&a.id, K::SpinOff, a.ex_date, a.process_date, &named)
+        action(&a.id, K::SpinOff, a.ex_date, a.process_date, &named, None)
     }));
-    // A merger names its acquiree only: the acquirer's shares carry on.
+    // A merger names its acquiree only: the acquirer's shares carry on. The
+    // acquirer rides apart, so a reader can tell a fund reorganization (the
+    // same symbol on both sides) from a takeover.
     out.extend(cash_mergers.iter().map(|a| {
         let named = [&a.acquiree_symbol];
         action(
@@ -581,6 +588,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.effective_date,
             a.process_date,
             &named,
+            a.acquirer_symbol.as_deref(),
         )
     }));
     out.extend(stock_mergers.iter().map(|a| {
@@ -591,6 +599,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.effective_date,
             a.process_date,
             &named,
+            Some(a.acquirer_symbol.as_str()),
         )
     }));
     out.extend(stock_and_cash_mergers.iter().map(|a| {
@@ -601,11 +610,19 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.effective_date,
             a.process_date,
             &named,
+            Some(a.acquirer_symbol.as_str()),
         )
     }));
     out.extend(redemptions.iter().map(|a| {
         let date = a.payable_date.unwrap_or(a.process_date);
-        action(&a.id, K::Redemption, date, a.process_date, &[&a.symbol])
+        action(
+            &a.id,
+            K::Redemption,
+            date,
+            a.process_date,
+            &[&a.symbol],
+            None,
+        )
     }));
     out.extend(worthless_removals.iter().map(|a| {
         action(
@@ -614,6 +631,7 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             a.process_date,
             a.process_date,
             &[&a.symbol],
+            None,
         )
     }));
     out.sort_by(|a, b| {
@@ -624,13 +642,15 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
 
 /// One mapped action. `named` is every symbol it names, in any order and
 /// possibly repeated or empty; the result keeps each non-empty one once,
-/// sorted.
+/// sorted. `acquirer` is a merger's acquirer as sent (`None` for every
+/// other kind); an empty one is kept as `None`.
 fn action(
     id: &str,
     kind: CorporateActionKind,
     date: NaiveDate,
     process_date: NaiveDate,
     named: &[&String],
+    acquirer: Option<&str>,
 ) -> CorporateAction {
     let symbols: BTreeSet<&str> = named
         .iter()
@@ -643,6 +663,7 @@ fn action(
         date,
         process_date,
         symbols: symbols.into_iter().map(str::to_string).collect(),
+        acquirer: acquirer.filter(|s| !s.is_empty()).map(str::to_string),
     }
 }
 
@@ -748,6 +769,7 @@ mod tests {
             ]
         );
         assert!(mapped.iter().all(|a| a.symbols == ["XYZ.PR"]));
+        assert!(mapped.iter().all(|a| a.acquirer.is_none()));
     }
 
     #[test]
@@ -759,8 +781,31 @@ mod tests {
             day(2),
             day(2),
             &[&w, &empty, &s, &w],
+            None,
         );
         assert_eq!(a.symbols, ["VACI", "VACI.WS"]);
+        assert_eq!(a.acquirer, None);
+    }
+
+    /// An acquirer is kept as sent, and an empty one reads as none (no
+    /// captured frame has one; the rule is the same as for `named`).
+    #[test]
+    fn an_empty_acquirer_is_none() {
+        let target = "TGT".to_string();
+        let merger = |acquirer| {
+            action(
+                "id",
+                CorporateActionKind::StockMerger,
+                day(2),
+                day(2),
+                &[&target],
+                acquirer,
+            )
+            .acquirer
+        };
+        assert_eq!(merger(Some("BUYR")), Some("BUYR".to_string()));
+        assert_eq!(merger(Some("")), None);
+        assert_eq!(merger(None), None);
     }
 
     /// The types the adapter asks for are the ten kinds, in order, under the
