@@ -79,6 +79,14 @@ configMapGenerator:
       # Neither trades: an idea only pre-fills the operator's ticket.
       - IDEA_SCOUT_ENABLED=false
       - IDEA_WORKER_ENABLED=false
+      # F-44 D (docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md):
+      # which funnel the scout's daily scan runs, movers|swing. `movers` is
+      # today's (the session's biggest movers, v1's composite) and stays the
+      # base and code default. The flip to `swing` is one devbox line in its
+      # own PR (slice 4), after the dry-run record exists; rollback is that
+      # line, or `kubectl -n trading set env deploy/idea-scout
+      # IDEA_SCAN_FUNNEL=movers`. Read only when IDEA_SCOUT_ENABLED is on.
+      - IDEA_SCAN_FUNNEL=movers
       # DECISIONS 22: the strategy brief worker (agent-runner). OFF in base;
       # the devbox overlay arms it (operator decision 2026-10-09) and
       # `scripts/check_overlay_policy.py` fails if any other overlay does. It
