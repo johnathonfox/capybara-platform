@@ -11,7 +11,9 @@ use std::str::FromStr;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use context_sources as cs;
-use context_sources::{DailyBar, NewsItem, ReportTime, TextLimits, Vendor};
+use context_sources::{
+    CorporateAction, CorporateActionKind, DailyBar, NewsItem, ReportTime, TextLimits, Vendor,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::de::DeserializeOwned;
@@ -413,6 +415,233 @@ fn alpaca_corporate_actions_empty_answer() {
     assert_eq!(raw.next_page_token, None);
     assert!(raw.corporate_actions.redemptions.is_empty());
     assert!(raw.corporate_actions.reverse_splits.is_empty());
+    assert!(cs::alpaca::map_corporate_actions(&raw.corporate_actions).is_empty());
+}
+
+// ---- the corporate-actions mapping (F-44 D slice 1) ----
+
+fn corporate_actions(which: &str) -> alpaca_rs_client::data::models::CorporateActions {
+    let raw: alpaca_rs_client::data::models::CorporateActionsResponse =
+        fixture(&format!("alpaca/corporate_actions_{which}_2026-10-23.json"));
+    raw.corporate_actions
+}
+
+/// The sort key the mapping promises.
+fn sorted(actions: &[CorporateAction]) -> bool {
+    let key = |a: &CorporateAction| (a.date, a.kind, a.symbols.clone(), a.id.clone());
+    actions.windows(2).all(|w| key(&w[0]) <= key(&w[1]))
+}
+
+fn symbols(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// CTVA's spin-off names CTVA and VYLR on its ex-date; each 2026-10-19
+/// reverse split names its own symbol on its ex-date. Sorted, the spin-off
+/// (10-01) comes first.
+#[test]
+fn alpaca_corporate_actions_named_map() {
+    let mapped = cs::alpaca::map_corporate_actions(&corporate_actions("named"));
+    assert_eq!(mapped.len(), 7);
+    assert!(sorted(&mapped));
+
+    let spin = &mapped[0];
+    assert_eq!(spin.kind, CorporateActionKind::SpinOff);
+    assert_eq!(
+        (spin.date, spin.process_date),
+        (d(2026, 10, 1), d(2026, 10, 1))
+    );
+    assert_eq!(spin.symbols, symbols(&["CTVA", "VYLR"]));
+    assert_eq!(spin.id, "76d237c3-9b37-4f23-a04f-001b16dd28bb");
+
+    let oct19 = d(2026, 10, 19);
+    let reverse: Vec<(Vec<String>, NaiveDate)> = mapped[1..]
+        .iter()
+        .inspect(|a| assert_eq!(a.kind, CorporateActionKind::ReverseSplit))
+        .map(|a| (a.symbols.clone(), a.date))
+        .collect();
+    assert_eq!(
+        reverse,
+        ["AMTD", "CAPS", "FRGT", "GP", "INNI", "OBAI"].map(|s| (symbols(&[s]), oct19))
+    );
+}
+
+/// Six weeks of the whole market: every action maps once, each dated by its
+/// kind's rule, and no merger names its acquirer unless the acquirer is also
+/// the acquiree.
+#[test]
+fn alpaca_corporate_actions_market_map() {
+    let raw = corporate_actions("market");
+    let mapped = cs::alpaca::map_corporate_actions(&raw);
+    assert_eq!(mapped.len(), 249);
+    assert!(sorted(&mapped));
+    let count = |k: CorporateActionKind| mapped.iter().filter(|a| a.kind == k).count();
+    let counts = CorporateActionKind::ALL.map(count);
+    let sdk = [
+        raw.reverse_splits.len(),
+        raw.forward_splits.len(),
+        raw.unit_splits.len(),
+        raw.stock_dividends.len(),
+        raw.spin_offs.len(),
+        raw.cash_mergers.len(),
+        raw.stock_mergers.len(),
+        raw.stock_and_cash_mergers.len(),
+        raw.redemptions.len(),
+        raw.worthless_removals.len(),
+    ];
+    assert_eq!(counts, sdk);
+    assert!(mapped.iter().all(|a| !a.symbols.is_empty()));
+
+    let by_id = |id: &str| mapped.iter().find(|a| a.id == id).unwrap();
+
+    // A unit split names the unit, the share and the warrant, on its
+    // effective date.
+    let vaci = by_id("5622494d-fb52-4d49-982b-518528d69937");
+    assert_eq!(vaci.kind, CorporateActionKind::UnitSplit);
+    assert_eq!(vaci.symbols, symbols(&["VACI", "VACI.U", "VACI.WS"]));
+    assert_eq!(vaci.date, d(2026, 10, 2));
+
+    // A worthless removal is dated by its processing date, its only one.
+    let achr = by_id("c69a8e93-a4d6-476f-8a9b-43204f5a8299");
+    assert_eq!(
+        (
+            achr.kind,
+            achr.symbols.clone(),
+            achr.date,
+            achr.process_date
+        ),
+        (
+            CorporateActionKind::WorthlessRemoval,
+            symbols(&["ACHR.WS"]),
+            d(2026, 10, 6),
+            d(2026, 10, 6)
+        )
+    );
+
+    // A cash merger without an acquirer names its acquiree only.
+    let wbd = by_id("6f92b531-fcf3-4c29-bb9c-98677a4aae2a");
+    assert_eq!(
+        raw.cash_mergers
+            .iter()
+            .find(|m| m.id == wbd.id)
+            .unwrap()
+            .acquirer_symbol,
+        None
+    );
+    assert_eq!(
+        (wbd.kind, wbd.symbols.clone(), wbd.date),
+        (
+            CorporateActionKind::CashMerger,
+            symbols(&["WBD"]),
+            d(2026, 10, 6)
+        )
+    );
+    // With one (PRYMF acquiring ATKR), still only the acquiree.
+    let atkr = by_id("db83d5b0-e517-400b-8599-bdda4616eede");
+    assert_eq!(atkr.symbols, symbols(&["ATKR"]));
+
+    // HPTO's cash merger is dated by its effective date, 22 days before it
+    // was processed.
+    let hpto = by_id("86682c04-4461-46d8-b0c5-94ae43f90b79");
+    assert_eq!(hpto.symbols, symbols(&["HPTO"]));
+    assert_eq!(
+        (hpto.date, hpto.process_date),
+        (d(2026, 9, 16), d(2026, 10, 8))
+    );
+
+    // Every merger maps to exactly its acquiree, so an acquirer appears only
+    // where it is the acquiree too: nine fund reorganizations in this page
+    // (DCOR into DCOR, DFAC into DFAC, ...).
+    let mergers: Vec<(&str, Option<&str>, &str)> = raw
+        .cash_mergers
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                m.acquirer_symbol.as_deref(),
+                m.acquiree_symbol.as_str(),
+            )
+        })
+        .chain(raw.stock_mergers.iter().map(|m| {
+            (
+                m.id.as_str(),
+                Some(m.acquirer_symbol.as_str()),
+                m.acquiree_symbol.as_str(),
+            )
+        }))
+        .chain(raw.stock_and_cash_mergers.iter().map(|m| {
+            (
+                m.id.as_str(),
+                Some(m.acquirer_symbol.as_str()),
+                m.acquiree_symbol.as_str(),
+            )
+        }))
+        .collect();
+    assert_eq!(mergers.len(), 46 + 19 + 4);
+    let mut same_symbol = Vec::new();
+    for (id, acquirer, acquiree) in mergers {
+        let a = by_id(id);
+        assert_eq!(a.symbols, symbols(&[acquiree]), "{id}");
+        match acquirer {
+            Some(acq) if acq == acquiree => same_symbol.push(acq),
+            Some(acq) => assert!(!a.symbols.iter().any(|s| s == acq), "{id}"),
+            None => {}
+        }
+    }
+    same_symbol.sort();
+    assert_eq!(
+        same_symbol,
+        ["DCOR", "DFAC", "DFAR", "DFAS", "DFAT", "DFSV", "DUHP", "DXUV", "PLMNF"]
+    );
+}
+
+/// Announced actions listed ahead keep their own dates: MSGS's spin-off is
+/// processed the day before its ex-date, SCCO's stock dividend 16 days after.
+#[test]
+fn alpaca_corporate_actions_ahead_map() {
+    let mapped = cs::alpaca::map_corporate_actions(&corporate_actions("ahead"));
+    assert_eq!(mapped.len(), 9 + 17 + 1 + 2 + 5);
+    assert!(sorted(&mapped));
+
+    let msgs = mapped
+        .iter()
+        .find(|a| a.kind == CorporateActionKind::SpinOff)
+        .unwrap();
+    assert_eq!(msgs.symbols, symbols(&["MSGR.WI", "MSGS"]));
+    assert_eq!(
+        (msgs.date, msgs.process_date),
+        (d(2026, 10, 27), d(2026, 10, 26))
+    );
+
+    let scco = mapped
+        .iter()
+        .find(|a| a.symbols == symbols(&["SCCO"]))
+        .unwrap();
+    assert_eq!(scco.kind, CorporateActionKind::StockDividend);
+    assert_eq!(
+        (scco.date, scco.process_date),
+        (d(2026, 11, 3), d(2026, 11, 19))
+    );
+}
+
+/// The output does not depend on the order the vendor sent: every group
+/// reversed maps to the same list.
+#[test]
+fn alpaca_corporate_actions_map_is_order_independent() {
+    let raw = corporate_actions("market");
+    let mut flipped = raw.clone();
+    flipped.reverse_splits.reverse();
+    flipped.forward_splits.reverse();
+    flipped.unit_splits.reverse();
+    flipped.stock_dividends.reverse();
+    flipped.spin_offs.reverse();
+    flipped.cash_mergers.reverse();
+    flipped.stock_mergers.reverse();
+    flipped.stock_and_cash_mergers.reverse();
+    flipped.worthless_removals.reverse();
+    let mapped = cs::alpaca::map_corporate_actions(&raw);
+    assert_eq!(cs::alpaca::map_corporate_actions(&flipped), mapped);
+    assert_eq!(cs::alpaca::map_corporate_actions(&raw), mapped);
 }
 
 /// The multi-symbol daily bars the swing funnel's stage 2 reads. A page

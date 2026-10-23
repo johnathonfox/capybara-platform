@@ -172,6 +172,83 @@ pub struct TickerFacts {
     pub sic_code: Option<String>,
 }
 
+/// The kinds of corporate action that reprice or retire a symbol's shares, so
+/// that its daily bars around one cannot be read as ordinary trading (F-44 D,
+/// the swing funnel's `corporate_action` rule). Cash dividends, name changes
+/// and rights distributions are not among them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorporateActionKind {
+    ReverseSplit,
+    ForwardSplit,
+    UnitSplit,
+    StockDividend,
+    SpinOff,
+    CashMerger,
+    StockMerger,
+    StockAndCashMerger,
+    Redemption,
+    WorthlessRemoval,
+}
+
+impl CorporateActionKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [Self; 10] = [
+        Self::ReverseSplit,
+        Self::ForwardSplit,
+        Self::UnitSplit,
+        Self::StockDividend,
+        Self::SpinOff,
+        Self::CashMerger,
+        Self::StockMerger,
+        Self::StockAndCashMerger,
+        Self::Redemption,
+        Self::WorthlessRemoval,
+    ];
+
+    /// The vendor's name for the type (`reverse_split`), which is also how
+    /// it serializes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReverseSplit => "reverse_split",
+            Self::ForwardSplit => "forward_split",
+            Self::UnitSplit => "unit_split",
+            Self::StockDividend => "stock_dividend",
+            Self::SpinOff => "spin_off",
+            Self::CashMerger => "cash_merger",
+            Self::StockMerger => "stock_merger",
+            Self::StockAndCashMerger => "stock_and_cash_merger",
+            Self::Redemption => "redemption",
+            Self::WorthlessRemoval => "worthless_removal",
+        }
+    }
+}
+
+/// One corporate action, reduced to what decides whether a symbol's bars
+/// can be read across it: which symbols, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CorporateAction {
+    /// The vendor's id for the action.
+    pub id: String,
+    pub kind: CorporateActionKind,
+    /// The action's own date, the one the vendor's model carries for its
+    /// kind (slice 0's captures):
+    /// - the ex-date for forward and reverse splits, spin-offs and stock
+    ///   dividends;
+    /// - the effective date for unit splits and the three mergers;
+    /// - the payable date, else the processing date, for redemptions;
+    /// - the processing date for worthless removals, which carry no other.
+    pub date: NaiveDate,
+    /// When the vendor processed it, which is what its endpoint selects on.
+    /// Slice 0 measured it up to 22 days after `date` and one day before.
+    pub process_date: NaiveDate,
+    /// Every symbol the action names except an acquirer, de-duplicated and
+    /// sorted: an acquirer's own shares carry on. A merger whose acquirer and
+    /// acquiree are the same symbol (a fund reorganization) still names it,
+    /// as the acquiree.
+    pub symbols: Vec<String>,
+}
+
 /// When in the day a company reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

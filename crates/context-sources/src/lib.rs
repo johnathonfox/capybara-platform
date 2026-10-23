@@ -1,8 +1,11 @@
 //! Context sources for trade ideas (PLAN B3, DECISIONS 21).
 //!
 //! idea-scout gathers market, news, fundamentals and macro data about a symbol
-//! before an agent committee ever sees it. This crate is the only place that
-//! talks to the vendors for that, and it hands back vendor-neutral types:
+//! before an agent committee ever sees it. A whole-market screen's reads live
+//! here too: the broker's asset list with its shortability, many symbols'
+//! daily bars in one call, and the market's corporate actions (F-44 D). This
+//! crate is the only place that talks to the vendors for that, and it hands
+//! back vendor-neutral types:
 //!
 //! - every price, size and ratio is a [`Decimal`] (CLAUDE.md principle 4). The
 //!   vendor clients decode numbers from the raw JSON token text, never via
@@ -12,7 +15,11 @@
 //!   stripped of control characters and length-capped here
 //!   ([`TextLimits`]); paraphrasing before a model reads it is agent-runner's
 //!   job (CLAUDE.md legacy lessons);
-//! - daily bars carry their New York session date, not a vendor timestamp.
+//! - daily bars carry their New York session date, not a vendor timestamp,
+//!   and can be read up to a past session (`until`) so a replay sees only
+//!   the bars that session had;
+//! - a corporate action carries the one date its kind is dated by, and
+//!   every symbol it affects except an acquirer.
 //!
 //! Each vendor module splits into a thin async adapter (one vendor-client call
 //! per method, paced through [`common::rate::RateGate`]) and pure `map_*`
@@ -242,6 +249,22 @@ pub trait TickerListSource {
 /// Reference facts for one ticker: size and industry.
 pub trait TickerFactsSource {
     fn ticker_facts(&self, symbol: &str) -> impl Future<Output = SourceResult<TickerFacts>> + Send;
+}
+
+/// Corporate actions across the whole market (F-44 D's `corporate_action`
+/// rule).
+pub trait CorporateActionsSource {
+    /// Every action of the ten [`CorporateActionKind`]s whose PROCESSING
+    /// date falls in `[from, to]`, inclusive, sorted by date, kind, symbols
+    /// and id. The endpoint selects by processing date, not by the action's
+    /// own date ([`CorporateAction::date`]), and processing can trail that
+    /// by up to 22 days and lead it by one (slice 0's captures), so a caller
+    /// after actions dated in a window widens this one around it.
+    fn corporate_actions(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> impl Future<Output = SourceResult<Vec<CorporateAction>>> + Send;
 }
 
 /// Earnings announcements between two New York dates, inclusive.
