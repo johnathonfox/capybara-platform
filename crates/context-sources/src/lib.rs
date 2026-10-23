@@ -19,7 +19,9 @@
 //!   and can be read up to a past session (`until`) so a replay sees only
 //!   the bars that session had;
 //! - a corporate action carries the one date its kind is dated by, and
-//!   every symbol it affects except an acquirer.
+//!   every symbol its vendor model names except an acquirer (a reverse
+//!   split that renames names only its old ticker: the SDK's model lacks
+//!   the new one).
 //!
 //! Each vendor module splits into a thin async adapter (one vendor-client call
 //! per method, paced through [`common::rate::RateGate`]) and pure `map_*`
