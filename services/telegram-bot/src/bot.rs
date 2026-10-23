@@ -208,7 +208,7 @@ pub async fn answer(cmd: &Cmd, deps: &Deps) -> String {
                 c.get("/feeds")
             );
             let p = deps.poller.lock().await;
-            render::status(caps.ok(), op.ok(), feeds.ok(), &p.firing())
+            render::status(caps.ok(), op.ok(), feeds.ok(), &p.firing(), &p.unchecked())
         }
         Cmd::Positions => {
             let (pos, ledger, prot) = tokio::join!(

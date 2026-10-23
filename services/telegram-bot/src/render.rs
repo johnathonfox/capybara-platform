@@ -121,8 +121,11 @@ pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> Str
             format!(
                 "<b>OK  {} can be checked again</b>  {tag}\n{}",
                 esc(source),
+                // A key already firing and inside its reminder interval
+                // sends nothing on recovery, so this line promises no
+                // message; a new fire or a resolve follows on its own.
                 if *firing {
-                    "A condition is firing; see the next message."
+                    "A condition from it is firing; its alert stands, not resolved."
                 } else {
                     "Nothing is firing from it."
                 }
@@ -239,6 +242,7 @@ pub fn status(
     order_path: Option<&Value>,
     feeds: Option<&Value>,
     firing: &[&Entry],
+    unchecked: &[&Entry],
 ) -> String {
     let mut t = String::new();
     match caps {
@@ -299,9 +303,9 @@ pub fn status(
         }
         None => t.push_str("feeds: could not read\n"),
     }
-    if firing.is_empty() {
+    if firing.is_empty() && unchecked.is_empty() {
         t.push_str("\nNothing is firing.");
-    } else {
+    } else if !firing.is_empty() {
         t.push_str(&format!("\n<b>Firing ({})</b>\n", firing.len()));
         for e in firing {
             t.push_str(&format!(
@@ -311,6 +315,7 @@ pub fn status(
             ));
         }
     }
+    unchecked_line(&mut t, unchecked);
     cap(t)
 }
 
@@ -579,5 +584,16 @@ mod tests {
             "{t}"
         );
         assert!(startup("abc", None, &[], &[]).contains("Nothing is firing"));
+    }
+
+    #[test]
+    fn status_never_says_nothing_is_firing_while_a_source_is_unknown() {
+        let e = Entry::unknown_for_test("check:protection", 3);
+        let t = status(None, None, None, &[], &[&e]);
+        assert!(
+            !t.contains("Nothing is firing") && t.contains("Could not check 1: protection"),
+            "{t}"
+        );
+        assert!(status(None, None, None, &[], &[]).contains("Nothing is firing"));
     }
 }

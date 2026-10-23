@@ -31,15 +31,15 @@ changed. Each condition is a key with a severity:
 
 | Key | From | Fires when |
 |---|---|---|
-| `risk:<code>` | `/capabilities` `risk_degraded` | a risk check is degraded (`quote_cache`, `gap_stats`, `gap_stats_stale`, `gap_stats_unconnected`, `quote_feed`); PAGE while submission is armed, WARN disarmed |
-| `reconcile`, `broker_updates`, `reconcile:protection_sweep` | `/system/order-path` | reconcile off while armed, stalled or failing; broker updates unconfirmed or not recording; the protective sweep failing to place a stop (a PAGE) |
+| `risk:<code>` | `/capabilities` `risk_degraded` | a risk check is degraded (`quote_cache`, `gap_stats`, `gap_stats_stale`, `gap_stats_unconnected`); PAGE while submission is armed, WARN disarmed. `quote_feed` is INFO, delivered silently, in either state: risk still has a quote from the account's default feed |
+| `reconcile`, `broker_updates`, `reconcile:protection_sweep` | `/system/order-path` | reconcile off while armed, stalled or failing; broker updates unconfirmed (PAGE), not recording, or arriving only through reconcile while the stream is silent (`reconcile_only`; both WARN); the protective sweep failing to place a stop (a PAGE) |
 | `feed:<name>` | `/feeds` | an armed feed is not running, or exited |
 | `stale:equities`, `stale:crypto` | `/marketdata/feeds` against `/feeds` and `/market/session` | an armed, running feed whose class has stored no frame for longer than the session allows (equities: 180 s in regular hours, 900 s pre/after, never when closed; crypto: 300 s always). The case `feed:` cannot see: a socket that reconnects forever stays `running: true` and stores nothing |
 | `protection:<id>` | `/positions/protection` | a position in the alarm: no resting stop. A row core-api could not judge (`status: unknown`: the broker's orders for it could not be read) is *unknown*, never clear, so it cannot resolve a page. A 404 means trading is disarmed, which is not a failure |
 | `submission:<id>` | `/orders/submissions?status=pending` | a submission pending past its window |
 | `drift:<id>` | `/strategies/drift` | a strategy's running spec differs from its registered one |
 | `budget:ideas`, `budget:briefs` | `/ideas/budget`, `/briefs/budget` | a day's LLM cap reached |
-| `worker:<which>:stopped`, `worker:<which>:provider`, `worker:<which>:stalled` | agent-runner's worker reports | the ideas or briefs worker stopped; its last run failed on the provider (class `provider_status`, `throttled` or `misconfigured`, judged by the report's own timestamps, cleared by the next run that finishes; the class only, never the text); or its loop stopped polling while the task lives |
+| `worker:<which>:stopped`, `worker:<which>:provider`, `worker:<which>:stalled` | agent-runner's worker reports | the ideas or briefs worker stopped; its last run failed on the provider (class `provider_status`, `throttled` or `misconfigured`, judged by the report's own timestamps, cleared by the next run that finishes; a `core_api` step error in between is *unknown*, never a resolve; the class only, never the text); or its loop stopped polling while the task lives. A worker reported disabled clears all three |
 | `service:<name>` | `<name>-probe:8080/readyz` | a pod has answered anything but ready for 120 s (four polls at 30 s); a shorter spell is deliberately silent, to ride out a rolling deploy |
 | `check:<source>` | the poller itself | a source could not be read `TELEGRAM_UNKNOWN_AFTER` (3) times in a row: the bot says so instead of going quiet, and the keys from that source freeze rather than resolve |
 

@@ -313,8 +313,26 @@ pub fn budget(which: &str, v: &Value) -> Observation {
 /// agent-runner itself): stopped, or stalled, or failing on the provider.
 /// Only the error CLASS is ever shown, never provider text.
 pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
+    let keys = [
+        ("stopped", "LLM WORKER STOPPED"),
+        ("provider", "LLM PROVIDER FAILING"),
+        ("stalled", "LLM WORKER NOT POLLING"),
+    ];
+    // A worker that does not exist cannot be stopped, stalled or failing on
+    // its provider: every key steps clear, so an alert raised while it was
+    // enabled resolves on the read that reports it disabled.
     if v["enabled"].as_bool() != Some(true) {
-        return Vec::new();
+        return keys
+            .iter()
+            .map(|(k, title)| {
+                obs(
+                    format!("worker:{which}:{k}"),
+                    title,
+                    Severity::Warn,
+                    Verdict::Clear,
+                )
+            })
+            .collect();
     }
     let state = v["state"].as_str().unwrap_or("");
     let class = v["last_error_class"].as_str().unwrap_or("");
@@ -331,6 +349,10 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
         _ => false,
     };
     let provider_class = matches!(class, "provider_status" | "throttled" | "misconfigured");
+    // `core_api` is written by a STEP that failed to reach core-api (a claim
+    // or a write), not by a run: it overwrites the class without a verdict
+    // on the provider, so it is unknown, never a resolve.
+    let step_error = class == "core_api" && latest_run_failed;
     let mut out = Vec::new();
     out.push(obs(
         format!("worker:{which}:stopped"),
@@ -350,6 +372,8 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
             Verdict::Firing(format!(
                 "{which} worker's last run failed on the provider (class {class}): check the provider account and key"
             ))
+        } else if step_error {
+            Verdict::Unknown(format!("{which} worker's last error is a core-api step error; no verdict on the provider"))
         } else {
             Verdict::Clear
         },
@@ -637,7 +661,21 @@ mod tests {
         assert!(firing(&worker("ideas", &v), "worker:ideas:stalled")
             .unwrap()
             .contains("220"));
-        assert!(worker("ideas", &json!({"enabled": false, "state": "stopped"})).is_empty());
+        let off = worker("ideas", &json!({"enabled": false, "state": "disabled"}));
+        assert!(
+            off.len() == 3 && off.iter().all(|x| x.verdict == Verdict::Clear),
+            "{off:?}"
+        );
+        // A core-api step error after a provider failure: unknown, not clear.
+        let v = json!({"enabled": true, "state": "retrying", "last_error_class": "core_api", "last_error_at_ns": 230, "last_finished_at_ns": 200});
+        assert!(matches!(
+            worker("ideas", &v)
+                .iter()
+                .find(|o| o.key == "worker:ideas:provider")
+                .unwrap()
+                .verdict,
+            Verdict::Unknown(_)
+        ));
         let stopped = worker(
             "briefs",
             &json!({"enabled": true, "state": "stopped", "stop_reason": "prompts_missing"}),
