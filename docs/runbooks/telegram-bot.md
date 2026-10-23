@@ -32,18 +32,19 @@ changed. Each condition is a key with a severity:
 | Key | From | Fires when |
 |---|---|---|
 | `risk:<code>` | `/capabilities` `risk_degraded` | a risk check is degraded (`quote_cache`, `gap_stats`, `gap_stats_stale`, `gap_stats_unconnected`, `quote_feed`); PAGE while submission is armed, WARN disarmed |
-| `reconcile`, `broker_updates`, `protection:sweep` | `/system/order-path` | reconcile off while armed, stalled or failing; broker updates unconfirmed or not recording; the protective sweep failing |
+| `reconcile`, `broker_updates`, `reconcile:protection_sweep` | `/system/order-path` | reconcile off while armed, stalled or failing; broker updates unconfirmed or not recording; the protective sweep failing to place a stop (a PAGE) |
 | `feed:<name>` | `/feeds` | an armed feed is not running, or exited |
 | `stale:equities`, `stale:crypto` | `/marketdata/feeds` against `/feeds` and `/market/session` | an armed, running feed whose class has stored no frame for longer than the session allows (equities: 180 s in regular hours, 900 s pre/after, never when closed; crypto: 300 s always). The case `feed:` cannot see: a socket that reconnects forever stays `running: true` and stores nothing |
-| `protection:<id>` | `/positions/protection` | a position in the alarm: no resting stop (a 404 means trading is disarmed, which is not a failure) |
+| `protection:<id>` | `/positions/protection` | a position in the alarm: no resting stop. A row core-api could not judge (`status: unknown`: the broker's orders for it could not be read) is *unknown*, never clear, so it cannot resolve a page. A 404 means trading is disarmed, which is not a failure |
 | `submission:<id>` | `/orders/submissions?status=pending` | a submission pending past its window |
 | `drift:<id>` | `/strategies/drift` | a strategy's running spec differs from its registered one |
 | `budget:ideas`, `budget:briefs` | `/ideas/budget`, `/briefs/budget` | a day's LLM cap reached |
-| `worker:<which>:stopped`, `worker:<which>:provider` | agent-runner's worker reports | the ideas or briefs worker stopped, or its provider is failing (the error class only; never the text) |
-| `service:<name>` | `<name>-probe:8080/readyz` | a pod answers anything but ready |
+| `worker:<which>:stopped`, `worker:<which>:provider`, `worker:<which>:stalled` | agent-runner's worker reports | the ideas or briefs worker stopped; its last run failed on the provider (class `provider_status`, `throttled` or `misconfigured`, judged by the report's own timestamps, cleared by the next run that finishes; the class only, never the text); or its loop stopped polling while the task lives |
+| `service:<name>` | `<name>-probe:8080/readyz` | a pod has answered anything but ready for 120 s (four polls at 30 s); a shorter spell is deliberately silent, to ride out a rolling deploy |
 | `check:<source>` | the poller itself | a source could not be read `TELEGRAM_UNKNOWN_AFTER` (3) times in a row: the bot says so instead of going quiet, and the keys from that source freeze rather than resolve |
 
-A condition fires once, reminds every `TELEGRAM_REMIND_MINS` (60) while it
+A condition fires once (`service:` keys after their 120 s hold, every
+other key at once), reminds every `TELEGRAM_REMIND_MINS` (60) while it
 holds, and resolves with its duration. PAGE and WARN ring; INFO is delivered
 silently. Once a day at `TELEGRAM_DIGEST_AT_ET` (08:15 New York, every day:
 crypto trades weekends) a silent digest says how long the bot has been up,
@@ -70,6 +71,9 @@ core-api's own; the bot computes nothing.
    (the bot never joins a group), but `/setjoingroups` → Disable is tidy.
 2. **Your user id**: message `@userinfobot` (or any id bot) and note the
    number. One id: principle 9, one operator. The bot refuses a list.
+   Then open your new bot and send it `/start` **now**: Telegram lets a bot
+   message a person only after that person has messaged it, and the pod's
+   first poll cycle sends the start-up line seconds after boot.
 3. **GitHub → Settings → Environments → capybara-paper**: secret
    `TELEGRAM_BOT_TOKEN`; variable (or secret) `TELEGRAM_OPERATOR_USER_ID`.
 4. **Overlay**: `TELEGRAM_ENABLED=true` in
@@ -80,8 +84,10 @@ core-api's own; the bot computes nothing.
    to arm the overlay without both values. The pod validates the token with
    `getMe` at boot; a bad token keeps it health-only and never ready, so the
    rollout wait fails rather than a silent bot.
-6. Send `/start`. Expect the help text; then the start-up line arrives from
-   the poller's first cycle.
+6. Within a minute of the rollout the start-up line arrives (build, mode,
+   what is firing or could not be checked). `/help` returns the command
+   list. If the line never comes, the chat did not exist at boot: send
+   `/start`, then `kubectl -n trading rollout restart deploy/telegram-bot`.
 
 To stop: `TELEGRAM_ENABLED=false` and deploy. The Secret stays; rotating the
 token (BotFather `/revoke`) and re-deploying restarts the pod on the digest
@@ -95,12 +101,20 @@ different conversation.
 
 ## When it misbehaves
 
-- **Pod never ready**: `kubectl -n trading logs deploy/telegram-bot`. "cannot
-  serve: set the named variables" names a missing variable (never a value);
-  "telegram getMe failed" is the token, or the egress policy if Telegram
-  moved outside the pinned subnets (widen the list in
-  `deploy/k8s/base/networkpolicy.yaml`, never to `0.0.0.0/0`; the deploy's
-  egress probe fails first and says so).
+- **Pod never ready** (the rollout wait fails by name):
+  `kubectl -n trading logs deploy/telegram-bot`. "cannot serve: set the
+  named variables" names a missing `TELEGRAM_BOT_TOKEN`,
+  `TELEGRAM_OPERATOR_USER_ID` or `CORE_API_TOKEN`, or a malformed
+  `TELEGRAM_READYZ_TARGETS` entry (never a value); "telegram getMe failed"
+  is the token, or the egress policy if Telegram moved outside the pinned
+  subnets (widen the list in `deploy/k8s/base/networkpolicy.yaml`, never to
+  `0.0.0.0/0`; the deploy's egress probe fails first and says so). Only
+  `TELEGRAM_ENABLED=false` is a ready pod that sends nothing: that host
+  chose not to run it.
+- **No alert after killing a pod**: `service:` keys hold 120 s before firing
+  and never report a shorter spell; test the alert path with a feed or with
+  protection (as the PLAN live check says), or keep the pod down past two
+  minutes.
 - **Pod restarting**: the liveness probe is `/livez`, which answers 503 once
   a running poll loop has missed three cycles (`3 × TELEGRAM_POLL_SECS + 60 s`).
   A dead core-api does not trip it (every read has a timeout and the cycle

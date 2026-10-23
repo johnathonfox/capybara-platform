@@ -32,7 +32,7 @@ why):
 
 ## What is here
 
-Twelve services run in-cluster behind a live SIP equity spine and public
+Thirteen services run in-cluster behind a live SIP equity spine and public
 crypto venue sockets:
 
 | Service | Role |
@@ -48,6 +48,7 @@ crypto venue sockets:
 | `scanner` | Pre-market scanner: ranks the whole US equity universe by gap and volume |
 | `mcp-server` | MCP research and action surface for a human operator over core-api |
 | `bank-sync` | Read-only net worth from bank aggregation |
+| `telegram-bot` | Alerts and read-only commands on the operator's phone; a thin client of core-api, health-only until armed |
 | `web-ui` | Dioxus fullstack (SSR + WASM) — the sole frontend |
 
 Plus tools (`replay`, `synth`, `backtester`, `backfill`, `gap-stats`,

@@ -243,7 +243,22 @@ impl Poller {
     fn step_one(&mut self, obs: Observation, now_ns: i64) -> Vec<Announcement> {
         let policy = self.policy(&obs.key);
         let prev = self.entries.remove(&obs.key);
-        let (entry, effects) = state::step(prev, obs, now_ns, &policy);
+        let (entry, mut effects) = state::step(prev, obs, now_ns, &policy);
+        // A check key's "firing" fact is about the SOURCE's keys, which only
+        // the poller can see; the state machine fills in a placeholder.
+        if let Some(src) = entry.key.strip_prefix("check:") {
+            let firing = self
+                .entries
+                .values()
+                .any(|e| e.is_firing() && source_owns(src, &e.key));
+            for fx in &mut effects {
+                match fx {
+                    state::Effect::CouldNotCheck { firing: f, .. }
+                    | state::Effect::CheckRecovered { firing: f } => *f = firing,
+                    _ => {}
+                }
+            }
+        }
         let out = effects
             .iter()
             .map(|fx| Announcement {
@@ -267,12 +282,47 @@ impl Poller {
         self.entries.values().filter(|e| e.is_firing()).collect()
     }
 
+    /// The sources that could not be read (a failed-read streak), so a
+    /// start-up line after a failed first cycle says "unknown", not "nothing".
+    pub fn unchecked(&self) -> Vec<&Entry> {
+        self.entries
+            .values()
+            .filter(|e| e.key.starts_with("check:") && e.unknown_streak > 0)
+            .collect()
+    }
+
     pub fn poll_interval(&self) -> Duration {
         Duration::from_secs(self.cfg.poll_secs)
     }
 }
 
+/// Whether `key` is one of `source`'s own alerts: every source, for the
+/// check-key messages ("its firing alert stands").
+fn source_owns(source: &str, key: &str) -> bool {
+    match source {
+        "capabilities" => key.starts_with("risk:"),
+        "order-path" => matches!(
+            key,
+            "reconcile:protection_sweep" | "reconcile" | "broker_updates"
+        ),
+        "feeds" => key.starts_with("feed:"),
+        "md-feeds" => key.starts_with("stale:"),
+        "protection" => key.starts_with("protection:"),
+        "submissions" => key.starts_with("submission:"),
+        "drift" => key.starts_with("drift:"),
+        "ideas-budget" => key == "budget:ideas",
+        "briefs-budget" => key == "budget:briefs",
+        "ideas-worker" => key.starts_with("worker:ideas:"),
+        "briefs-worker" => key.starts_with("worker:briefs:"),
+        _ => source
+            .strip_prefix("readyz:")
+            .is_some_and(|name| key == format!("service:{name}")),
+    }
+}
+
 /// The key prefixes a source owns, so a key it stops reporting is cleared.
+/// Only sources whose keys come and go (a position closed, a submission
+/// resolved); a source with a fixed key set steps each key itself.
 fn owned_prefixes(source: &str) -> Vec<&'static str> {
     match source {
         "protection" => vec!["protection:"],
@@ -314,6 +364,7 @@ mod tests {
             remind_mins: 60,
             unknown_after: 3,
             readyz_targets: vec![],
+            readyz_targets_error: None,
         };
         Poller::new(
             cfg.clone(),
@@ -322,6 +373,73 @@ mod tests {
     }
 
     const S: i64 = 1_000_000_000;
+
+    fn ok(source: &str, v: Value) -> Read {
+        Read {
+            source: source.to_string(),
+            fetch: Fetch::Ok(v),
+        }
+    }
+
+    #[test]
+    fn the_sweep_page_survives_the_protection_read_that_follows_it() {
+        let mut p = poller();
+        let failing = json!({"reconcile": {"kind": "protection_failing", "last_protect_failed": 1}, "broker_updates": {"kind": "confirmed"}});
+        let fired = p.apply(ok("order-path", failing.clone()), 100 * S);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(fired[0].text.contains("POSITION UNPROTECTED"));
+        // The protection source, with no rows, and disarmed (404): neither
+        // may clear a key it never owned.
+        let none = p.apply(ok("protection", json!({"positions": []})), 100 * S);
+        assert!(none.is_empty(), "{none:?}");
+        let disarmed = p.apply(
+            Read {
+                source: "protection".to_string(),
+                fetch: Fetch::Status(404, Value::Null),
+            },
+            100 * S,
+        );
+        assert!(disarmed.is_empty(), "{disarmed:?}");
+        assert!(p
+            .firing()
+            .iter()
+            .any(|e| e.key == "reconcile:protection_sweep"));
+        // And the next cycle reminds nothing new: still one firing key.
+        let again = p.apply(ok("order-path", failing), 130 * S);
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn a_check_message_says_the_sources_own_alert_stands() {
+        let mut p = poller();
+        let alarm = json!({"positions": [{"instrument_id": "AAPL.US", "qty": "10", "status": "unprotected", "uncovered_qty": "10", "reason": "protect_failed", "alarm": true}]});
+        assert_eq!(p.apply(ok("protection", alarm), 100 * S).len(), 1);
+        let fail = |p: &mut Poller, t: i64| {
+            p.apply(
+                Read {
+                    source: "protection".to_string(),
+                    fetch: Fetch::Status(502, Value::Null),
+                },
+                t * S,
+            )
+        };
+        assert!(fail(&mut p, 130).is_empty());
+        assert!(fail(&mut p, 160).is_empty());
+        let said = fail(&mut p, 190);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].text.contains("firing alert stands"),
+            "{}",
+            said[0].text
+        );
+        let back = p.apply(ok("protection", json!({"positions": [{"instrument_id": "AAPL.US", "qty": "10", "status": "unprotected", "uncovered_qty": "10", "reason": "protect_failed", "alarm": true}]})), 220 * S);
+        assert!(
+            back.iter()
+                .any(|a| a.text.contains("A condition is firing")),
+            "{back:?}"
+        );
+        assert!(p.unchecked().is_empty());
+    }
 
     #[test]
     fn a_vanished_key_clears_and_a_failed_source_freezes_its_keys() {

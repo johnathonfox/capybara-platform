@@ -53,11 +53,16 @@ impl Gate {
     }
 }
 
-/// The bot was added to, or is a member of, a chat that is not private: it
-/// should leave. A private-chat status change (the operator blocked or
-/// unblocked it) is not a reason to do anything.
+/// The bot was added to a chat that is not private: it should leave. Its
+/// own leave, a kick or a ban arrive as the same update kind with the bot
+/// no longer present, and are not a reason to leave again; a private-chat
+/// status change (the operator blocked or unblocked it) is not either.
 pub fn should_leave(upd: &ChatMemberUpdated) -> bool {
-    !upd.chat.is_private()
+    should_leave_for(upd.chat.is_private(), upd.new_chat_member.is_present())
+}
+
+pub fn should_leave_for(private_chat: bool, present: bool) -> bool {
+    !private_chat && present
 }
 
 #[cfg(test)]
@@ -78,6 +83,17 @@ mod tests {
         );
         assert!(!g.admits(Some(UserId(8)), true, false));
         assert!(!g.admits(None, true, false), "no sender, no entry");
+    }
+
+    #[test]
+    fn the_bot_leaves_a_group_once_and_ignores_its_own_leave_or_a_kick() {
+        assert!(should_leave_for(false, true));
+        assert!(
+            !should_leave_for(false, false),
+            "already gone: nothing to do"
+        );
+        assert!(!should_leave_for(true, true));
+        assert!(!should_leave_for(true, false));
     }
 
     #[test]

@@ -4,9 +4,10 @@ The operator's phone, as a thin client of core-api. Design and alternatives:
 `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`.
 
 **This slice:** alerts (a poller over core-api's read routes and the
-in-cluster `/readyz` probes, with a state machine that fires once, reminds,
-resolves, and says "could not check" rather than staying silent) and seven
-read-only commands. It places no orders and never will run a panic, a
+in-cluster `/readyz` probes, with a state machine that fires once
+(`service:` keys after a 120 s hold that rides out a rolling deploy),
+reminds, resolves, and says "could not check" rather than staying silent)
+and seven read-only commands. It places no orders and never will run a panic, a
 flatten-all or a cancel-all.
 
 | Variable | Required | Meaning |

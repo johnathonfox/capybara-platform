@@ -97,6 +97,19 @@ pub enum Effect {
 }
 
 impl Entry {
+    /// A `check:` entry mid-streak, for render tests.
+    #[cfg(test)]
+    pub fn unknown_for_test(key: &str, streak: u32) -> Self {
+        let mut e = Self::new(&Observation {
+            key: key.to_string(),
+            title: "COULD NOT CHECK".into(),
+            severity: Severity::Warn,
+            verdict: Verdict::Unknown("x".into()),
+        });
+        e.unknown_streak = streak;
+        e
+    }
+
     fn new(obs: &Observation) -> Self {
         Self {
             key: obs.key.clone(),

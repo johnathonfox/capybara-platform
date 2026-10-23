@@ -44,6 +44,10 @@ pub struct TelegramConfig {
     /// `SYSTEM_HEALTH_TARGETS`. Each `url/readyz` is probed directly, because
     /// core-api's `GET /system/health` is human-only.
     pub readyz_targets: Vec<(String, String)>,
+    /// Why `TELEGRAM_READYZ_TARGETS` could not be parsed, when it could not:
+    /// a malformed entry must not silently narrow the readiness watch, so
+    /// it keeps the service health-only (`missing()` names the variable).
+    pub readyz_targets_error: Option<String>,
     /// `TELEGRAM_DIGEST_AT_ET`: `HH:MM` New York time for the daily digest,
     /// the human-visible sign that the bot is alive (every day: crypto trades
     /// weekends). Empty disables it. Default 08:15.
@@ -69,6 +73,7 @@ impl std::fmt::Debug for TelegramConfig {
             .field("remind_mins", &self.remind_mins)
             .field("unknown_after", &self.unknown_after)
             .field("readyz_targets", &self.readyz_targets.len())
+            .field("readyz_targets_error", &self.readyz_targets_error)
             .field("digest_at_et", &self.digest_at_et)
             .finish()
     }
@@ -91,16 +96,43 @@ pub fn parse_id(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok().filter(|id| *id > 0)
 }
 
-/// `"a=http://a:8080,b=http://b:8080"` -> pairs; entries without `=` are
-/// dropped. The same grammar as core-api's `SYSTEM_HEALTH_TARGETS`.
-pub fn parse_targets(raw: &str) -> Vec<(String, String)> {
-    raw.split(',')
-        .filter_map(|e| {
-            let (name, url) = e.trim().split_once('=')?;
-            let (name, url) = (name.trim(), url.trim().trim_end_matches('/'));
-            (!name.is_empty() && !url.is_empty()).then(|| (name.to_string(), url.to_string()))
-        })
-        .collect()
+/// `"a=http://a:8080,b=http://b:8080"` -> pairs, the grammar of core-api's
+/// `SYSTEM_HEALTH_TARGETS`. Strict: a malformed entry is an error naming
+/// it, never a silently narrower watch (a service nobody probes is a
+/// service whose death nobody hears). Empty and trailing commas are fine.
+pub fn parse_targets(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (name, url) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("entry {entry:?} has no '='"))?;
+        let (name, url) = (name.trim(), url.trim().trim_end_matches('/'));
+        let name_ok = !name.is_empty()
+            && name.len() <= 40
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !name_ok {
+            return Err(format!("entry {entry:?}: name must be [a-z0-9-]{{1,40}}"));
+        }
+        let rest = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"));
+        let url_ok = rest.is_some_and(|r| !r.is_empty() && !r.contains(['/', '?', '#', '@']));
+        if !url_ok {
+            return Err(format!(
+                "entry {entry:?}: url must be http(s)://host[:port]"
+            ));
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!("entry {entry:?}: duplicate name"));
+        }
+        out.push((name.to_string(), url.to_string()));
+    }
+    if out.len() > 32 {
+        return Err(format!("{} targets; at most 32", out.len()));
+    }
+    Ok(out)
 }
 
 /// `"08:15"` -> `(8, 15)`; anything else (including empty) is `None`.
@@ -113,6 +145,7 @@ pub fn parse_hhmm(raw: &str) -> Option<(u32, u32)> {
 impl TelegramConfig {
     pub fn from_env() -> Self {
         let operator_user_id = parse_id(&env_or("TELEGRAM_OPERATOR_USER_ID", ""));
+        let readyz_targets = parse_targets(&env_or("TELEGRAM_READYZ_TARGETS", ""));
         Self {
             enabled: env_bool("TELEGRAM_ENABLED", false),
             actions_enabled: env_bool("TELEGRAM_ACTIONS_ENABLED", false),
@@ -128,7 +161,8 @@ impl TelegramConfig {
             poll_secs: env_parse("TELEGRAM_POLL_SECS", 30u64).max(5),
             remind_mins: env_parse("TELEGRAM_REMIND_MINS", 60u64).max(1),
             unknown_after: env_parse("TELEGRAM_UNKNOWN_AFTER", 3u32).max(1),
-            readyz_targets: parse_targets(&env_or("TELEGRAM_READYZ_TARGETS", "")),
+            readyz_targets: readyz_targets.clone().unwrap_or_default(),
+            readyz_targets_error: readyz_targets.err(),
             digest_at_et: parse_hhmm(&env_or("TELEGRAM_DIGEST_AT_ET", "08:15")),
         }
     }
@@ -145,6 +179,9 @@ impl TelegramConfig {
         }
         if self.core_api_token.is_none() {
             m.push("CORE_API_TOKEN");
+        }
+        if self.readyz_targets_error.is_some() {
+            m.push("TELEGRAM_READYZ_TARGETS");
         }
         m
     }
@@ -172,6 +209,7 @@ mod tests {
             remind_mins: 60,
             unknown_after: 3,
             readyz_targets: vec![],
+            readyz_targets_error: None,
             digest_at_et: Some((8, 15)),
         }
     }
@@ -189,6 +227,13 @@ mod tests {
         c.operator_user_id = None;
         c.core_api_token = None;
         assert_eq!(c.missing(), ["TELEGRAM_OPERATOR_USER_ID", "CORE_API_TOKEN"]);
+        let mut c = cfg();
+        c.readyz_targets_error = Some("entry \"x\" has no '='".into());
+        assert_eq!(
+            c.missing(),
+            ["TELEGRAM_READYZ_TARGETS"],
+            "a bad watch list keeps the bot health-only"
+        );
     }
 
     #[test]
@@ -206,12 +251,25 @@ mod tests {
         assert_eq!(parse_id("1,2"), None, "a list is refused, not truncated");
         assert_eq!(parse_id(""), None);
         assert_eq!(
-            parse_targets("a=http://a:8080/, broken ,b=http://b:8080"),
+            parse_targets("a=http://a:8080/, ,b=http://b:8080,").unwrap(),
             vec![
                 ("a".to_string(), "http://a:8080".to_string()),
                 ("b".to_string(), "http://b:8080".to_string())
             ]
         );
+        assert!(parse_targets("").unwrap().is_empty());
+        // Strict: a malformed entry is an error, not a narrower watch.
+        for bad in [
+            "a=http://a:8080,broken",
+            "scanner:http://scanner-probe:8080",
+            "a=http://a:8080,gateway=",
+            "Bad=http://x:8080",
+            "a=ftp://x",
+            "a=http://x:8080/readyz",
+            "a=http://x:8080,a=http://y:8080",
+        ] {
+            assert!(parse_targets(bad).is_err(), "{bad}");
+        }
         assert_eq!(parse_hhmm("08:15"), Some((8, 15)));
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm(""), None, "empty disables the digest");

@@ -26,14 +26,40 @@ pub fn mode_tag(mode: Option<&str>) -> &'static str {
     crate::alerts::mode_tag(mode)
 }
 
-/// Cut to Telegram's limit on a character boundary, marking the cut.
+/// Cut to Telegram's limit on a LINE boundary, marking the cut: every
+/// element the renderers open is closed within its line, so a cut between
+/// lines never splits a tag or an entity (a split one is a 400 from
+/// Telegram, and the operator gets nothing).
 pub fn cap(text: String) -> String {
     if text.chars().count() <= MAX_TEXT {
         return text;
     }
-    let mut out: String = text.chars().take(MAX_TEXT - 2).collect();
+    let room: String = text.chars().take(MAX_TEXT - 2).collect();
+    // A line break in the second half of the room is the cut; a text with no
+    // usable break (one long line) is cut on a character as before.
+    let mut out = match room.rfind('\n').filter(|c| *c >= room.len() / 2) {
+        Some(c) => {
+            let mut o = room[..c].to_string();
+            o.push('\n');
+            o
+        }
+        None => room,
+    };
     out.push('…');
     out
+}
+
+/// At most this many rows in a list reply; the rest is a count. A row is
+/// about 70 characters, so forty stay well inside Telegram's 4096.
+const MAX_ROWS: usize = 40;
+
+fn more(t: &mut String, total: usize) {
+    if total > MAX_ROWS {
+        t.push_str(&format!(
+            "… and {} more; see the blotter.\n",
+            total - MAX_ROWS
+        ));
+    }
 }
 
 fn hms(ns: i64) -> String {
@@ -106,15 +132,30 @@ pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> Str
     cap(text)
 }
 
-pub fn startup(build: &str, mode: Option<&str>, firing: &[&Entry]) -> String {
+/// "Nothing is firing" is only true when nothing is unknown either.
+fn unchecked_line(text: &mut String, unchecked: &[&Entry]) {
+    if !unchecked.is_empty() {
+        let names: Vec<&str> = unchecked
+            .iter()
+            .map(|e| e.key.strip_prefix("check:").unwrap_or(&e.key))
+            .collect();
+        text.push_str(&format!(
+            "\nCould not check {}: {}. This is unknown, not all clear.",
+            unchecked.len(),
+            esc(&names.join(", "))
+        ));
+    }
+}
+
+pub fn startup(build: &str, mode: Option<&str>, firing: &[&Entry], unchecked: &[&Entry]) -> String {
     let mut text = format!(
         "<b>telegram-bot up</b>  {}\nbuild <code>{}</code>, long polling, alerts on.\n",
         mode_tag(mode),
         esc(build)
     );
-    if firing.is_empty() {
+    if firing.is_empty() && unchecked.is_empty() {
         text.push_str("Nothing is firing.");
-    } else {
+    } else if !firing.is_empty() {
         text.push_str(&format!("Firing now ({}):\n", firing.len()));
         for e in firing {
             text.push_str(&format!(
@@ -125,6 +166,7 @@ pub fn startup(build: &str, mode: Option<&str>, firing: &[&Entry]) -> String {
             ));
         }
     }
+    unchecked_line(&mut text, unchecked);
     cap(text)
 }
 
@@ -136,6 +178,7 @@ pub fn digest(
     last_cycle_age_secs: i64,
     sends_failed: u64,
     firing: &[&Entry],
+    unchecked: &[&Entry],
 ) -> String {
     let mut t = format!(
         "<b>daily</b>  {}\nup {}, build <code>{}</code>; last complete check {} s ago; sends failed since the last digest: {}.\n",
@@ -145,9 +188,9 @@ pub fn digest(
         last_cycle_age_secs,
         sends_failed
     );
-    if firing.is_empty() {
+    if firing.is_empty() && unchecked.is_empty() {
         t.push_str("Nothing is firing.");
-    } else {
+    } else if !firing.is_empty() {
         t.push_str(&format!("Firing ({}):\n", firing.len()));
         for e in firing {
             t.push_str(&format!(
@@ -157,6 +200,7 @@ pub fn digest(
             ));
         }
     }
+    unchecked_line(&mut t, unchecked);
     cap(t)
 }
 
@@ -291,7 +335,7 @@ pub fn positions(
     if rows.is_empty() {
         t.push_str("Flat: no positions at the broker.\n");
     }
-    for p in &rows {
+    for p in rows.iter().take(MAX_ROWS) {
         let id = p["instrument_id"].as_str().unwrap_or("?");
         let net = ledger
             .and_then(|l| l.as_array())
@@ -322,6 +366,7 @@ pub fn positions(
             cover
         ));
     }
+    more(&mut t, rows.len());
     cap(t)
 }
 
@@ -334,7 +379,7 @@ pub fn orders(list: &Value, mode: Option<&str>) -> String {
     if rows.is_empty() {
         t.push_str("None.\n");
     }
-    for o in &rows {
+    for o in rows.iter().take(MAX_ROWS) {
         t.push_str(&format!(
             "• <code>{}</code> {} {} {}  {}  filled {} @ {}\n",
             v(&o["instrument_id"]),
@@ -346,6 +391,7 @@ pub fn orders(list: &Value, mode: Option<&str>) -> String {
             v(&o["avg_fill_px"])
         ));
     }
+    more(&mut t, rows.len());
     cap(t)
 }
 
@@ -363,8 +409,9 @@ pub fn account(a: &Value, mode: Option<&str>) -> String {
     ))
 }
 
+/// `GET /ideas` answers `{"ideas": [...]}`, never a bare array.
 pub fn ideas(list: &Value, mode: Option<&str>) -> String {
-    let rows: Vec<&Value> = list
+    let rows: Vec<&Value> = list["ideas"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -494,12 +541,43 @@ mod tests {
 
     #[test]
     fn ideas_say_who_submits() {
-        let i = json!([{"symbol": "NVDA", "effective_status": "analyzed", "direction": "short", "entry_px": "213", "stop_px": "216.5", "target_px": "205", "gate": {"verdict": "Pass", "recomputed": {"risk_reward": "2.28"}}},
-                       {"symbol": "SOXS", "effective_status": "rejected"}]);
+        // core-api's wire shape: an envelope, not a bare array.
+        let i = json!({"ideas": [{"symbol": "NVDA", "effective_status": "analyzed", "direction": "short", "entry_px": "213", "stop_px": "216.5", "target_px": "205", "gate": {"verdict": "Pass", "recomputed": {"risk_reward": "2.28"}}},
+                       {"symbol": "SOXS", "effective_status": "rejected"}]});
         let t = ideas(&i, Some("paper"));
         assert!(
             t.contains("NVDA") && !t.contains("SOXS") && t.contains("only your own submit"),
             "{t}"
         );
+        assert!(ideas(&json!({"ideas": []}), Some("paper")).contains("None right now"));
+    }
+
+    #[test]
+    fn long_lists_are_bounded_by_rows_and_cut_on_a_line_so_markup_stays_whole() {
+        let rows: Vec<Value> = (0..120)
+            .map(|i| json!({"instrument_id": format!("SYM{i}.US"), "side": "buy", "qty": "10", "origin": "BOT", "status": "filled", "filled_qty": "10", "avg_fill_px": "123.45"}))
+            .collect();
+        let t = orders(&Value::Array(rows), Some("paper"));
+        assert!(t.chars().count() <= MAX_TEXT);
+        assert!(t.contains("and 80 more"), "{t}");
+        assert_eq!(t.matches("<code>").count(), t.matches("</code>").count());
+        // The cut itself never splits an element.
+        let long: String = (0..200)
+            .map(|i| format!("• <code>row{i}</code> text\n"))
+            .collect();
+        let c = cap(long);
+        assert!(c.chars().count() <= MAX_TEXT && c.ends_with('…'));
+        assert_eq!(c.matches("<code>").count(), c.matches("</code>").count());
+    }
+
+    #[test]
+    fn the_startup_line_never_says_nothing_is_firing_while_a_source_is_unknown() {
+        let e = Entry::unknown_for_test("check:protection", 3);
+        let t = startup("abc", None, &[], &[&e]);
+        assert!(
+            !t.contains("Nothing is firing") && t.contains("Could not check 1: protection"),
+            "{t}"
+        );
+        assert!(startup("abc", None, &[], &[]).contains("Nothing is firing"));
     }
 }
