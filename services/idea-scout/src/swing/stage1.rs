@@ -558,6 +558,9 @@ mod tests {
         );
     }
 
+    /// Each threshold set away from its default, with a row between the
+    /// two: MOVE's +5.26% is over the configured 1% and under the default
+    /// 12%, so only the configured cap drops it.
     #[test]
     fn the_bar_thresholds_are_the_configs() {
         let mut c = cfg();
@@ -571,9 +574,11 @@ mod tests {
         ];
         let prev = [
             bar("LOW", dec!(59), dec!(1)),
-            bar("MOVE", dec!(60), dec!(1)),
+            bar("MOVE", dec!(66.5), dec!(1)),
             bar("OK", dec!(70), dec!(1)),
         ];
+        let moved = change_pct(dec!(70), dec!(66.5)).unwrap();
+        assert!(c.max_abs_change_pct < moved && moved < cfg().max_abs_change_pct);
         let mut drops = Drops::new();
         let rows = bar_rules(&today, &prev, &HashSet::new(), &c, &mut drops);
         assert_eq!(symbols(&rows), ["OK"]);
@@ -852,6 +857,30 @@ mod tests {
         let kept = facts_rules(rows(), Some(&map), &no_etf, &mut drops);
         assert_eq!(symbols(&kept), ["UP"]);
         assert_eq!(drops.explain("ETF"), [drop_reason::ASSET_CLASS_EXCLUDED]);
+
+        // Rows that reach the rule under test, every rule before it passed:
+        // a large cap's lowercase class is a listed class, kept; a large
+        // CS's padded SIC code is the listed one, a blank check.
+        let map = HashMap::from([
+            ("LOWER".to_string(), facts(Some("large"), Some("cs"), None)),
+            (
+                "PADDED".to_string(),
+                facts(Some("large"), Some("CS"), Some(" 6770 ")),
+            ),
+        ]);
+        let mut drops = Drops::new();
+        let kept = facts_rules(
+            vec![
+                row("LOWER", dec!(100000000)),
+                row("PADDED", dec!(100000000)),
+            ],
+            Some(&map),
+            &cfg(),
+            &mut drops,
+        );
+        assert_eq!(symbols(&kept), ["LOWER"]);
+        assert!(drops.explain("LOWER").is_empty());
+        assert_eq!(drops.explain("PADDED"), [drop_reason::BLANK_CHECK]);
     }
 
     /// The facts did not answer: nothing drops and no facts are recorded.

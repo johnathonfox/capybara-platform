@@ -631,6 +631,47 @@ mod tests {
         assert!(!pinned_after_gap(&takeover_pin(), &c));
     }
 
+    /// The pin's gap and range knobs are read: each set away from its
+    /// default, on a series that pins on one side of it and not the other.
+    #[test]
+    fn the_pin_gap_and_range_are_the_configs() {
+        // The +20% takeover gap pins at the default 15% and at 20%, not at
+        // 25%.
+        let pin = takeover_pin();
+        assert!(pinned_after_gap(&pin, &cfg()));
+        let mut c = cfg();
+        c.pin_gap_pct = dec!(25);
+        assert!(!pinned_after_gap(&pin, &c));
+        c.pin_gap_pct = dec!(20);
+        assert!(pinned_after_gap(&pin, &c));
+        // A +10% gap, then pinned at $55: not at the default, but at 8%.
+        let mut ten = flat(60);
+        ten.push(b(60, dec!(55), dec!(0.4), VOL));
+        let ten = then(ten, |_| dec!(55), dec!(0.4));
+        assert!(!pinned_after_gap(&ten, &cfg()));
+        let mut c = cfg();
+        c.pin_gap_pct = dec!(8);
+        assert!(pinned_after_gap(&ten, &c));
+
+        // The takeover's $0.40-wide sessions near $60 are about 0.67%
+        // wide: narrow at the default 1.5% and at 0.7%, not at 0.6%.
+        let mut c = cfg();
+        c.pin_range_pct = dec!(0.6);
+        assert!(!pinned_after_gap(&pin, &c));
+        c.pin_range_pct = dec!(0.7);
+        assert!(pinned_after_gap(&pin, &c));
+        // The same pin $1.08 wide (about 1.8%): not narrow at the default,
+        // narrow at 1.9% (where the $1-wide sessions at $50, 2%, are not).
+        let mut wide = flat(60);
+        wide.push(b(60, dec!(60), dec!(1.08), VOL));
+        let pin_closes = [dec!(59.9), dec!(60), dec!(60.1)];
+        let wide = then(wide, |i| pin_closes[i % 3], dec!(1.08));
+        assert!(!pinned_after_gap(&wide, &cfg()));
+        let mut c = cfg();
+        c.pin_range_pct = dec!(1.9);
+        assert!(pinned_after_gap(&wide, &c));
+    }
+
     /// A series failing rules 2 to 6 at once drops for each in turn as the
     /// one before is relaxed: the first failure is the reason.
     #[test]
