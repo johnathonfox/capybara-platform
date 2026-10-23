@@ -2054,7 +2054,13 @@ change what idea-scout hands the committee, as its own PR.
         reverse split can rename (VTAK to VJET) and the SDK's model drops
         the new ticker; Alpaca lists no name change for it either, so it
         is a recorded gap until the SDK carries `new_symbol`.
-  - [ ] 2. The swing funnel behind the switch (default `movers`).
+  - [x] 2. The swing funnel behind the switch (default `movers`):
+        `swing_v1` behind `IDEA_SCAN_FUNNEL`, base `movers`; the movers
+        output gains only `rank_facts.funnel`, its snapshot still pinned
+        byte for byte. Same-symbol mergers skipped (operator, 2026-10-23).
+        Reviewed (six lenses, two skeptics each); the review's fixes landed,
+        among them a missing facts hash or an empty asset list now counting
+        as down rather than as an answer.
   - [ ] 3. `idea_scan_dryrun` through a new harness mode; the record
         against pre-registered criteria G0–G4.
   - [ ] 4. Go-live on devbox (one values line); five live sessions
