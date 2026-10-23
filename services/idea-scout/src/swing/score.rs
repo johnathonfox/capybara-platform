@@ -9,7 +9,10 @@
 //!   flush depth instead, `(H20 - close) / ATR` long or `(close - L20) / ATR`
 //!   short, over 6;
 //! - volume: `min(ratio, 3) / 3` for breaks and climaxes, and
-//!   `1 - min(ratio, 1.5) / 1.5` for pullbacks, which want quiet volume;
+//!   `1 - min(ratio, 1.5) / 1.5` for pullbacks, which want quiet volume.
+//!   Breaks and pullbacks read today's ratio; a climax reads its climactic
+//!   bar's own (`evidence["climax_volume_ratio"]`, the bar the setup found
+//!   among the last three), since the heavy bar may be a day or two back;
 //! - relative strength: [`relative_strength_term`];
 //! - liquidity: [`liquidity_tier`].
 //!
@@ -22,7 +25,7 @@ use rust_decimal_macros::dec;
 use contracts::idea::Direction;
 
 use super::names::SetupFamily;
-use super::setups::{Admitted, Structure};
+use super::setups::{Admitted, Structure, CLIMAX_VOLUME_RATIO};
 
 /// How many terms the score averages.
 pub const TERMS: Decimal = dec!(6);
@@ -86,7 +89,8 @@ pub fn relative_strength_term(
 /// `rs_term` is [`relative_strength_term`]'s value (clipped again here),
 /// `dollar_volume` the session's close x volume, and `level_max_dist_pct`
 /// `IDEA_SWING_LEVEL_MAX_DIST_PCT`. A number the trend or volume term needs
-/// that is missing makes that term 0.
+/// that is missing makes that term 0 (for the volume term:
+/// [`volume_ratio`]'s).
 pub fn score(
     admitted: &Admitted,
     s: &Structure,
@@ -99,7 +103,7 @@ pub fn score(
         reward_risk_term(admitted.geometry_rr),
         level_distance_term(admitted.level_dist_pct, level_max_dist_pct),
         trend_term(admitted.setup.direction(), family, s),
-        volume_term(family, s.volume_ratio_20),
+        volume_term(family, volume_ratio(admitted, s)),
         clip(rs_term),
         liquidity_tier(dollar_volume),
     ];
@@ -150,6 +154,17 @@ fn trend_term(direction: Direction, family: SetupFamily, s: &Structure) -> Decim
         .map_or(Decimal::ZERO, |in_atr| clip(in_atr.min(full) / full))
 }
 
+/// The ratio the volume term reads: for a climax, the climactic bar's own
+/// (`evidence["climax_volume_ratio"]`, the bar the setup found among the
+/// last three, today's or one or two sessions back); for a break or a
+/// pullback, today's (`s.volume_ratio_20`).
+fn volume_ratio(admitted: &Admitted, s: &Structure) -> Option<Decimal> {
+    match admitted.setup.name.family() {
+        SetupFamily::ClimaxReversal => admitted.setup.evidence.get(CLIMAX_VOLUME_RATIO).copied(),
+        SetupFamily::BaseBreak | SetupFamily::TrendPullback => s.volume_ratio_20,
+    }
+}
+
 /// The volume term: heavy volume for breaks and climaxes, quiet volume for
 /// pullbacks.
 fn volume_term(family: SetupFamily, ratio: Option<Decimal>) -> Decimal {
@@ -189,6 +204,21 @@ mod tests {
             level_dist_pct,
             stop_atr: dec!(1),
         }
+    }
+
+    /// [`admitted`] with the climactic bar's volume ratio in its evidence,
+    /// as `climax_reversal` and `climax_top` record it.
+    fn climax(
+        name: SetupName,
+        geometry_rr: Decimal,
+        level_dist_pct: Decimal,
+        climax_volume_ratio: Decimal,
+    ) -> Admitted {
+        let mut a = admitted(name, geometry_rr, level_dist_pct);
+        a.setup
+            .evidence
+            .insert(CLIMAX_VOLUME_RATIO, climax_volume_ratio);
+        a
     }
 
     /// Close 100, ATR 2, and the given averages, extremes and volume ratio.
@@ -340,6 +370,49 @@ mod tests {
     }
 
     #[test]
+    fn a_climax_reads_its_climactic_bars_volume_and_the_rest_read_todays() {
+        // Today quiet (0.6), the climactic bar heavy (2.4): a climax's term
+        // is 2.4 / 3, whichever side.
+        let s = structure(dec!(101), dec!(98), dec!(110), dec!(90), dec!(0.6));
+        for name in [SetupName::ClimaxReversal, SetupName::ClimaxTop] {
+            let a = climax(name, dec!(2), dec!(1), dec!(2.4));
+            assert_eq!(volume_ratio(&a, &s), Some(dec!(2.4)), "{name:?}");
+        }
+        // Without the climactic bar's ratio the term has nothing to read: 0,
+        // never today's in its place.
+        let a = admitted(SetupName::ClimaxReversal, dec!(2), dec!(1));
+        assert_eq!(volume_ratio(&a, &s), None);
+        // Breaks and pullbacks read today's, even with that key present.
+        for name in [
+            SetupName::BaseBreak,
+            SetupName::BaseBreakdown,
+            SetupName::TrendPullback,
+            SetupName::RallyToResistance,
+        ] {
+            let a = climax(name, dec!(2), dec!(1), dec!(2.4));
+            assert_eq!(volume_ratio(&a, &s), Some(dec!(0.6)), "{name:?}");
+        }
+
+        // In the score: the same climax differs only by its climactic bar.
+        // 2.4 / 3 = 0.8 against 1.2 / 3 = 0.4 is 0.4 of a term, 0.4 x 100 / 6.
+        let heavy = climax(SetupName::ClimaxReversal, dec!(2), dec!(1), dec!(2.4));
+        let light = climax(SetupName::ClimaxReversal, dec!(2), dec!(1), dec!(1.2));
+        let gap = score(&heavy, &s, dec!(0.5), dec!(300000000), dec!(5))
+            - score(&light, &s, dec!(0.5), dec!(300000000), dec!(5));
+        assert_eq!(gap.round_dp(12), (dec!(40) / dec!(6)).round_dp(12));
+        // Today's ratio does not move a climax's score.
+        let busy = structure(dec!(101), dec!(98), dec!(110), dec!(90), dec!(3));
+        assert_eq!(
+            score(&heavy, &s, dec!(0.5), dec!(300000000), dec!(5)),
+            score(&heavy, &busy, dec!(0.5), dec!(300000000), dec!(5))
+        );
+        let none = admitted(SetupName::ClimaxReversal, dec!(2), dec!(1));
+        let gap = score(&heavy, &s, dec!(0.5), dec!(300000000), dec!(5))
+            - score(&none, &s, dec!(0.5), dec!(300000000), dec!(5));
+        assert_eq!(gap.round_dp(12), (dec!(80) / dec!(6)).round_dp(12));
+    }
+
+    #[test]
     fn a_break_scored_by_hand() {
         // reward to risk 2.25          -> 2.25 / 3          = 0.75
         // level 1% away of 5%          -> 1 - 1 / 5         = 0.8
@@ -360,12 +433,13 @@ mod tests {
         // reward to risk 4             -> min(4, 3) / 3     = 1
         // level 2.5% away of 5%        -> 1 - 2.5 / 5       = 0.5
         // close 100, L20 91, ATR 2     -> 4.5 / 6           = 0.75
-        // volume ratio 1.65            -> 1.65 / 3          = 0.55
+        // climactic bar's ratio 1.65   -> 1.65 / 3          = 0.55
+        //   (today's 0.4 is not read)
         // 10 points behind SPY, short  -> (10 + 10) / 20    = 1
         // $3B traded                   -> tier              = 1
         // sum 4.8 x 100 / 6 = 80
-        let a = admitted(SetupName::ClimaxTop, dec!(4), dec!(2.5));
-        let s = structure(dec!(98), dec!(101), dec!(110), dec!(91), dec!(1.65));
+        let a = climax(SetupName::ClimaxTop, dec!(4), dec!(2.5), dec!(1.65));
+        let s = structure(dec!(98), dec!(101), dec!(110), dec!(91), dec!(0.4));
         let rs = relative_strength_term(Direction::Short, Some(dec!(-8)), Some(dec!(2)));
         assert_eq!(score(&a, &s, rs, dec!(3000000000), dec!(5)), dec!(80));
     }
@@ -436,6 +510,36 @@ mod tests {
                 panic!("{choice:?}");
             };
             assert!(sc > Decimal::ZERO && sc <= dec!(100), "{sc}");
+        }
+    }
+
+    /// The climax fixture's heavy bar is one session back (ratio ≈ 2.33)
+    /// and today's bar is ordinary (≈ 0.87): its volume term reads the
+    /// former.
+    #[test]
+    fn the_climax_fixture_is_scored_on_its_climactic_bar() {
+        let limits = Limits {
+            level_max_dist_pct: dec!(5),
+            min_geometry_rr: dec!(1.5),
+            min_stop_atr: dec!(0.5),
+        };
+        for bars in [fixtures::climax(), fixtures::reflect(&fixtures::climax())] {
+            let s = setups::structure(&bars);
+            let choice = setups::choose(&bars, &s, &SetupName::ALL, Some(true), &limits, |_| {
+                Decimal::ZERO
+            });
+            let setups::Choice::Admitted { best, .. } = choice else {
+                panic!("{choice:?}");
+            };
+            let climactic = best.setup.evidence[CLIMAX_VOLUME_RATIO];
+            let today = s.volume_ratio_20.unwrap();
+            assert_eq!(climactic.round_dp(2), dec!(2.33));
+            assert_eq!(today.round_dp(2), dec!(0.87));
+            assert_eq!(volume_ratio(&best, &s), Some(climactic));
+            assert_eq!(
+                volume_term(SetupFamily::ClimaxReversal, volume_ratio(&best, &s)),
+                climactic / dec!(3)
+            );
         }
     }
 }

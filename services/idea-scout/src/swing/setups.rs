@@ -110,6 +110,10 @@ pub const CLIMAX_RECENT_BARS: usize = 3;
 pub const CLIMAX_MIN_VOLUME_RATIO: Decimal = dec!(1.5);
 /// The invalidation is at least this far from the close, in ATRs.
 pub const CLIMAX_MIN_STOP_ATR: Decimal = dec!(0.5);
+/// The evidence key of the climactic bar's own volume ratio (the bar the
+/// setup found among the last [`CLIMAX_RECENT_BARS`]), which the score's
+/// volume term reads for a climax.
+pub const CLIMAX_VOLUME_RATIO: &str = "climax_volume_ratio";
 
 /// The numbers every setup rule compares, read once from a symbol's bars.
 /// `None` where the bars are too few for that number (or it is undefined,
@@ -623,7 +627,7 @@ fn climax_evidence(
     }
     if let Some((ago, ratio)) = climax {
         evidence.insert("climax_bar_ago", Decimal::from(ago));
-        evidence.insert("climax_volume_ratio", ratio);
+        evidence.insert(CLIMAX_VOLUME_RATIO, ratio);
     }
 }
 
