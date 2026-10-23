@@ -27,11 +27,69 @@ use crate::filters;
 use crate::screener::{self, SignalSet};
 use contracts::idea_ops::drop_reason;
 
-/// Drop counts by reason, recorded with the scan in core-api.
-pub type Drops = BTreeMap<String, i64>;
+/// The scan's drops ledger. Its counts are what the scan posts (core-api
+/// records them as the scan's `dropped`); behind them it keeps which symbol
+/// dropped for which reason, in the order the funnel dropped it, so a run
+/// can be explained symbol by symbol rather than only counted.
+///
+/// A degraded marker (`contracts::idea_ops::degraded`) is counted like a
+/// drop but names no symbol: it is a source the scan failed open on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Drops {
+    counts: BTreeMap<String, i64>,
+    trace: Vec<(String, &'static str)>,
+}
 
-pub fn drop(drops: &mut Drops, reason: &str) {
-    *drops.entry(reason.to_string()).or_default() += 1;
+impl Drops {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `symbol` left the funnel for `reason` (`contracts::idea_ops::drop_reason`).
+    pub fn record_drop(&mut self, symbol: &str, reason: &'static str) {
+        self.bump(reason);
+        self.trace.push((symbol.to_string(), reason));
+    }
+
+    /// The scan carried on without a source (`contracts::idea_ops::degraded`).
+    pub fn record_degraded(&mut self, marker: &'static str) {
+        self.bump(marker);
+    }
+
+    fn bump(&mut self, key: &str) {
+        *self.counts.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// Counts by drop reason and degraded marker. A key is present only
+    /// once counted.
+    pub fn counts(&self) -> &BTreeMap<String, i64> {
+        &self.counts
+    }
+
+    /// One key's count, 0 when never counted.
+    pub fn count(&self, key: &str) -> i64 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+
+    /// Every symbol's drop, in the order recorded.
+    pub fn trace(&self) -> &[(String, &'static str)] {
+        &self.trace
+    }
+
+    /// The reasons `symbol` was dropped for, in the order recorded. Empty
+    /// for a symbol the funnel never dropped (or never saw).
+    pub fn explain(&self, symbol: &str) -> Vec<&'static str> {
+        self.trace
+            .iter()
+            .filter(|(s, _)| s == symbol)
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    /// The counts, for the wire (`CandidatesReq::dropped`).
+    pub fn into_counts(self) -> BTreeMap<String, i64> {
+        self.counts
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,19 +133,19 @@ pub fn shortlist(
     for b in today {
         let sym = b.symbol.as_str();
         if !contracts::registry::is_equity_symbol(sym) {
-            drop(drops, drop_reason::NOT_EQUITY_SYMBOL);
+            drops.record_drop(sym, drop_reason::NOT_EQUITY_SYMBOL);
             continue;
         }
         if held.contains(sym) {
-            drop(drops, drop_reason::HELD);
+            drops.record_drop(sym, drop_reason::HELD);
             continue;
         }
         if let Err(r) = filters::price_floor(b.close, cfg.min_price) {
-            drop(drops, r);
+            drops.record_drop(sym, r);
             continue;
         }
         let Some(chg) = prev_close.get(sym).and_then(|p| change_pct(b.close, *p)) else {
-            drop(drops, drop_reason::NO_PREVIOUS_CLOSE);
+            drops.record_drop(sym, drop_reason::NO_PREVIOUS_CLOSE);
             continue;
         };
         rows.push(Shortlisted {
@@ -110,11 +168,8 @@ pub fn shortlist(
     });
     let movers_kept = rows.iter().filter(|r| r.is_top_mover).count();
     let keep = cfg.shortlist.max(movers_kept);
-    let cut = rows.len().saturating_sub(keep);
-    if cut > 0 {
-        *drops
-            .entry(drop_reason::BELOW_SHORTLIST.into())
-            .or_default() += cut as i64;
+    for cut in rows.iter().skip(keep) {
+        drops.record_drop(&cut.symbol, drop_reason::BELOW_SHORTLIST);
     }
     rows.truncate(keep);
     rows
@@ -143,11 +198,11 @@ pub fn rank(
         .into_iter()
         .filter_map(|row| {
             let Some(b) = bars.get(&row.symbol) else {
-                drop(drops, drop_reason::BARS_UNAVAILABLE);
+                drops.record_drop(&row.symbol, drop_reason::BARS_UNAVAILABLE);
                 return None;
             };
             if let Err(r) = filters::volume_floor(b, cfg.min_avg_volume_20d) {
-                drop(drops, r);
+                drops.record_drop(&row.symbol, r);
                 return None;
             }
             let signals = screener::compute_signals(b);
@@ -178,6 +233,7 @@ mod tests {
     use super::*;
     use chrono::{NaiveDate, NaiveTime, Utc};
     use context_sources::{Mover, Vendor};
+    use contracts::idea_ops::degraded;
 
     pub(crate) fn cfg() -> ScanConfig {
         ScanConfig {
@@ -261,12 +317,26 @@ mod tests {
         let syms: Vec<&str> = s.iter().map(|r| r.symbol.as_str()).collect();
         // DDD first (mover); then BBB (5% × √4e6 = 10000) over AAA (10% × 1000).
         assert_eq!(syms, ["DDD", "BBB", "AAA"]);
-        assert_eq!(drops["price_below_floor"], 1);
-        assert_eq!(drops["held"], 1);
-        assert_eq!(drops["no_previous_close"], 1);
-        assert_eq!(drops["below_shortlist"], 1);
-        assert_eq!(drops["not_equity_symbol"], 1);
+        assert_eq!(drops.count("price_below_floor"), 1);
+        assert_eq!(drops.count("held"), 1);
+        assert_eq!(drops.count("no_previous_close"), 1);
+        assert_eq!(drops.count("below_shortlist"), 1);
+        assert_eq!(drops.count("not_equity_symbol"), 1);
         assert_eq!(s[2].change_pct, dec!(10));
+        // Each drop is the symbol's own, in the order the funnel met it.
+        assert_eq!(
+            drops.trace(),
+            [
+                ("CCC".to_string(), drop_reason::PRICE_BELOW_FLOOR),
+                ("HELD".to_string(), drop_reason::HELD),
+                ("NEW".to_string(), drop_reason::NO_PREVIOUS_CLOSE),
+                ("ABR-PD".to_string(), drop_reason::NOT_EQUITY_SYMBOL),
+                ("EEE".to_string(), drop_reason::BELOW_SHORTLIST),
+            ]
+        );
+        assert_eq!(drops.explain("EEE"), [drop_reason::BELOW_SHORTLIST]);
+        assert!(drops.explain("AAA").is_empty());
+        assert_ledger_adds_up(&drops);
     }
 
     #[test]
@@ -339,8 +409,59 @@ mod tests {
             ["MOV", "BIG"]
         );
         assert_eq!(r[0].rank_score - r[0].composite, dec!(1000));
-        assert_eq!(drops["avg_volume_below_floor"], 1);
-        assert_eq!(drops["bars_unavailable"], 1);
+        assert_eq!(drops.count("avg_volume_below_floor"), 1);
+        assert_eq!(drops.count("bars_unavailable"), 1);
+        assert_eq!(drops.explain("THIN"), [drop_reason::AVG_VOLUME_BELOW_FLOOR]);
+        assert_eq!(drops.explain("GONE"), [drop_reason::BARS_UNAVAILABLE]);
+        assert!(drops.explain("BIG").is_empty());
+        assert_ledger_adds_up(&drops);
+    }
+
+    /// The counts are exactly the degraded markers plus the trace,
+    /// aggregated by reason: nothing is counted that cannot be explained.
+    fn assert_ledger_adds_up(drops: &Drops) {
+        let mut from_trace: BTreeMap<String, i64> = BTreeMap::new();
+        for (_, reason) in drops.trace() {
+            *from_trace.entry(reason.to_string()).or_default() += 1;
+        }
+        for (key, n) in drops.counts() {
+            if degraded::ALL.contains(&key.as_str()) {
+                assert!(!from_trace.contains_key(key), "{key} named a symbol");
+                from_trace.insert(key.clone(), *n);
+            }
+        }
+        assert_eq!(&from_trace, drops.counts());
+    }
+
+    #[test]
+    fn the_ledger_counts_markers_and_traces_symbols() {
+        let mut drops = Drops::new();
+        drops.record_degraded(degraded::MOVERS_UNAVAILABLE);
+        drops.record_drop("AAA", drop_reason::HELD);
+        drops.record_drop("BBB", drop_reason::BELOW_SHORTLIST);
+        drops.record_drop("CCC", drop_reason::BELOW_SHORTLIST);
+        drops.record_degraded(degraded::SNAPSHOTS_UNAVAILABLE);
+        // One scan drops a symbol once; the ledger keeps any repeat in order.
+        drops.record_drop("AAA", drop_reason::NO_RECENT_NEWS);
+        assert_ledger_adds_up(&drops);
+
+        assert_eq!(
+            drops.explain("AAA"),
+            [drop_reason::HELD, drop_reason::NO_RECENT_NEWS]
+        );
+        assert_eq!(drops.explain("CCC"), [drop_reason::BELOW_SHORTLIST]);
+        assert!(drops.explain("ZZZ").is_empty());
+        assert_eq!(drops.count(drop_reason::BELOW_SHORTLIST), 2);
+        assert_eq!(drops.count(drop_reason::SPREAD_TOO_WIDE), 0);
+        assert!(!drops.counts().contains_key(drop_reason::SPREAD_TOO_WIDE));
+
+        let wire = drops.clone().into_counts();
+        assert_eq!(&wire, drops.counts());
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            r#"{"below_shortlist":2,"held":1,"movers_unavailable":1,"no_recent_news":1,"snapshots_unavailable":1}"#
+        );
+        assert_eq!(Drops::new().into_counts(), BTreeMap::new());
     }
 
     #[test]

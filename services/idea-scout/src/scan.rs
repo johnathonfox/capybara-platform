@@ -22,7 +22,7 @@ use crate::config::ScanConfig;
 use crate::context::next_earnings;
 use crate::core_api::{CandidateOut, CandidatesReq};
 use crate::filters;
-use crate::universe::{self, drop, Drops, Ranked};
+use crate::universe::{self, Drops, Ranked};
 use contracts::idea_ops::degraded;
 
 /// How far back to look for a session (weekend + a holiday).
@@ -128,7 +128,7 @@ pub async fn run(
         Ok(m) => Some(m),
         Err(e) => {
             tracing::warn!(error = %e, "movers unavailable; scanning without the mover bonus");
-            drop(&mut drops, degraded::MOVERS_UNAVAILABLE);
+            drops.record_degraded(degraded::MOVERS_UNAVAILABLE);
             None
         }
     };
@@ -157,7 +157,7 @@ pub async fn run(
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, "earnings calendar unavailable; blackout fails open");
-            drop(&mut drops, degraded::EARNINGS_CALENDAR_UNAVAILABLE);
+            drops.record_degraded(degraded::EARNINGS_CALENDAR_UNAVAILABLE);
         })
         .ok();
 
@@ -171,7 +171,7 @@ pub async fn run(
         .collect();
     let snapshots = snaps.snapshots(&window).await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "snapshots unavailable; spread filter fails open");
-        drop(&mut drops, degraded::SNAPSHOTS_UNAVAILABLE);
+        drops.record_degraded(degraded::SNAPSHOTS_UNAVAILABLE);
         Vec::new()
     });
     let quotes: HashMap<&str, _> = snapshots
@@ -187,7 +187,7 @@ pub async fn run(
         let sym = r.row.symbol.as_str();
         let quote = quotes.get(sym).copied().flatten();
         if let Err(reason) = filters::spread(quote, cfg.max_spread_bps) {
-            drop(&mut drops, reason);
+            drops.record_drop(sym, reason);
             continue;
         }
         let next = calendar
@@ -195,7 +195,7 @@ pub async fn run(
             .and_then(|c| next_earnings(c, sym, session))
             .map(|e| e.date);
         if let Err(reason) = filters::earnings_blackout(next, session, cfg.earnings_blackout_days) {
-            drop(&mut drops, reason);
+            drops.record_drop(sym, reason);
             continue;
         }
         let since = now - Duration::days(cfg.news_days_back);
@@ -205,7 +205,7 @@ pub async fn run(
             .map(|n| n.len())
             .ok();
         if let Err(reason) = filters::news_available(count, cfg.news_min_articles) {
-            drop(&mut drops, reason);
+            drops.record_drop(sym, reason);
             continue;
         }
         out.push(CandidateOut {
@@ -221,6 +221,6 @@ pub async fn run(
         universe: i32::try_from(universe_size).unwrap_or(i32::MAX),
         ranked: i32::try_from(ranked_count).unwrap_or(i32::MAX),
         candidates: out,
-        dropped: drops,
+        dropped: drops.into_counts(),
     })
 }
