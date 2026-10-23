@@ -2038,8 +2038,14 @@ change what idea-scout hands the committee, as its own PR.
       stop and reward to risk meet the manager's and the gate's limits.
       Judged by an LLM-free dry run of both funnels over past sessions
       before the paper host uses it. Slices, each its own PR:
-  - [ ] 0. Probes: `ca-types` (corporate actions, every type), one
-        multi-symbol bars body; `ideas-census.sh` onto main.
+  - [x] 0. Probes: `ca-types`, `ca-ahead` (corporate actions, every
+        type, named cases, announced ahead), `bars-many` (multi-symbol
+        bars, three pages); `ideas-census.sh` onto main. Seven frames,
+        each matched to the sha256 its run printed, are golden fixtures
+        in `crates/context-sources` (provenance there). Found: the feed
+        selects by processing date, which lags by up to 22 days; it lists
+        announced splits, spin-offs and removals ahead but never a merger;
+        no redemption in 2026 so far. The spec took all three.
   - [ ] 1. Sources and vocabulary, no behaviour change: bars with
         `until`, the asset list's shortability, the corporate-actions
         source, the drop reasons, the drops ledger, a byte-for-byte
