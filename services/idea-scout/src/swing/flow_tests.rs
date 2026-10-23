@@ -295,6 +295,9 @@ struct Scenario {
     assets: Option<Vec<ListedAsset>>,
     /// `None`: Redis is down.
     facts: Option<HashMap<String, UniverseFacts>>,
+    /// The facts hash is missing (expired or never written): every field
+    /// answers nil, which `RedisFacts` reads as `FactsError::Missing`.
+    facts_missing: bool,
     /// `None`: the whole multi-symbol bars call fails.
     bars: Option<BTreeMap<String, Vec<DailyBar>>>,
     /// `None`: the corporate-actions endpoint is down.
@@ -396,6 +399,7 @@ impl Scenario {
             held: [HELD.to_string()].into(),
             assets: Some(Vec::new()),
             facts: Some(HashMap::new()),
+            facts_missing: false,
             bars: Some(BTreeMap::new()),
             actions: Some(feed()),
             quotes: HashMap::new(),
@@ -617,6 +621,11 @@ impl UniverseFactsSource for Scenario {
         symbols: &[String],
     ) -> Result<HashMap<String, UniverseFacts>, FactsError> {
         self.asked.lock().unwrap().facts.push(symbols.to_vec());
+        if self.facts_missing {
+            return Err(FactsError::Missing {
+                asked: symbols.len(),
+            });
+        }
         let Some(all) = &self.facts else {
             return Err(
                 redis::RedisError::from((redis::ErrorKind::IoError, "connection refused")).into(),
@@ -1214,28 +1223,42 @@ async fn the_asset_list_down_admits_no_short_and_drops_nothing_for_tradability()
     }
 }
 
+/// Redis down, or the hash missing (expired past its TTL, or never
+/// written): either way the facts did not answer, so the marker is
+/// recorded, the facts rules are skipped, and no candidate claims they were
+/// checked.
 #[tokio::test]
 async fn the_facts_down_skip_their_rules_and_record_null() {
-    let mut sc = Scenario::new();
-    sc.facts = None;
-    let (req, drops) = sc.posted().await;
-    assert_eq!(markers(&req), [degraded::UNIVERSE_FACTS_UNAVAILABLE]);
-    for reason in [
-        dr::CAP_TIER_EXCLUDED,
-        dr::ASSET_CLASS_EXCLUDED,
-        dr::BLANK_CHECK,
-    ] {
-        assert_eq!(drops.count(reason), 0, "{reason}");
+    for missing in [false, true] {
+        let mut sc = Scenario::new();
+        if missing {
+            sc.facts_missing = true;
+        } else {
+            sc.facts = None;
+        }
+        let (req, drops) = sc.posted().await;
+        assert_eq!(
+            markers(&req),
+            [degraded::UNIVERSE_FACTS_UNAVAILABLE],
+            "missing={missing}"
+        );
+        for reason in [
+            dr::CAP_TIER_EXCLUDED,
+            dr::ASSET_CLASS_EXCLUDED,
+            dr::BLANK_CHECK,
+        ] {
+            assert_eq!(drops.count(reason), 0, "{reason}");
+        }
+        for s in [MICRO, PREFERRED, SPAC] {
+            assert_eq!(drops.explain(s), [dr::BELOW_SHORTLIST], "{s}");
+        }
+        assert_eq!(sc.asked().facts.len(), 1);
+        for c in &req.candidates {
+            assert!(c.rank_facts["facts"].is_null(), "{}", c.symbol);
+            assert_eq!(c.rank_facts["exclusions_checked"]["universe_facts"], false);
+        }
+        assert_eq!(symbols(&req), POSTED.map(|(s, _)| s));
     }
-    for s in [MICRO, PREFERRED, SPAC] {
-        assert_eq!(drops.explain(s), [dr::BELOW_SHORTLIST], "{s}");
-    }
-    assert_eq!(sc.asked().facts.len(), 1);
-    for c in &req.candidates {
-        assert!(c.rank_facts["facts"].is_null(), "{}", c.symbol);
-        assert_eq!(c.rank_facts["exclusions_checked"]["universe_facts"], false);
-    }
-    assert_eq!(symbols(&req), POSTED.map(|(s, _)| s));
 }
 
 #[tokio::test]
@@ -1409,9 +1432,10 @@ fn scaled_to(bars: Vec<DailyBar>, close: Decimal) -> Vec<DailyBar> {
 /// Stage 1 on the captured market: Massive's grouped bars for 2026-10-01
 /// (12,583 rows), served as the session's, with the session before built
 /// from the same rows closed at their open (the movers flow test's way).
-/// Every symbol is listed, tradable and shortable, and the facts hash is
-/// empty. A symbol that could reach the shortlist gets one of the seven
-/// synthetic series by its place in symbol order, scaled to its close.
+/// Every symbol is listed, tradable and shortable, and the facts read
+/// answers with no symbol's facts. A symbol that could reach the shortlist
+/// gets one of the seven synthetic series by its place in symbol order,
+/// scaled to its close.
 #[tokio::test]
 async fn the_captured_market_screens_to_a_liquid_shortlist() {
     let market = fx::grouped_daily();

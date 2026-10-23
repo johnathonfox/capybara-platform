@@ -5,12 +5,13 @@
 //! `tools/universe-facts` writes one field per symbol, each value a small
 //! JSON object (`tools/universe-facts/src/cache.rs::value`, whose tests pin
 //! that this reader parses what it writes). The hash carries a 5-day TTL, so
-//! if the job stops running the facts read as absent rather than quietly
-//! ageing.
+//! if the job stops running the facts read as unavailable
+//! ([`FactsError::Missing`]) rather than quietly ageing.
 //!
-//! The funnel fails open on the facts: a Redis that cannot be reached is
-//! `degraded::universe_facts_unavailable` and the facts rules are skipped, and
-//! a symbol with no field, or a field without a value, is kept, never
+//! The funnel fails open on the facts: a Redis that cannot be reached, or a
+//! hash that is not there (expired or never written: [`FactsError::Missing`]),
+//! is `degraded::universe_facts_unavailable` and the facts rules are skipped,
+//! and a symbol with no field, or a field without a value, is kept, never
 //! dropped. Massive (the writer's source) and Alpaca spell some class shares
 //! differently, and a six-day-old reference job must not decide candidacy.
 //!
@@ -135,6 +136,31 @@ fn facts_by_symbol(
         .collect()
 }
 
+/// What `HMGET` answered for `symbols` means: the facts by symbol, or
+/// [`FactsError::Missing`] when the request named symbols and not one of
+/// them has a field.
+///
+/// `HMGET` on a key that does not exist answers a nil for every field, the
+/// same as for symbols the hash lacks. The writer covers the whole market
+/// the scan reads, so a whole request of survivors answered nil is the hash
+/// gone (past its 5-day TTL after nightly runs failed, or never written on
+/// a host whose job is suspended), not a market with no facts: read as an
+/// answer, it would keep every row with no marker and claim the exclusions
+/// were checked. A request that finds even one field is an answer, and a
+/// symbol without one is kept as before. Asked for nothing, it answers
+/// nothing.
+fn read_hmget(
+    symbols: &[String],
+    values: Vec<Option<String>>,
+) -> Result<HashMap<String, UniverseFacts>, FactsError> {
+    if !symbols.is_empty() && values.iter().all(Option::is_none) {
+        return Err(FactsError::Missing {
+            asked: symbols.len(),
+        });
+    }
+    Ok(facts_by_symbol(symbols, values))
+}
+
 /// Why the facts could not be read. The swing funnel fails open on any of
 /// them (`degraded::universe_facts_unavailable`).
 #[derive(Debug, thiserror::Error)]
@@ -143,14 +169,18 @@ pub enum FactsError {
     /// `HMGET` that failed or timed out.
     #[error("universe facts unavailable: {0}")]
     Redis(#[from] redis::RedisError),
+    /// The hash answered not one of the symbols asked: it is missing
+    /// (expired or never written), not empty of them (`read_hmget`).
+    #[error("universe facts unavailable: {FACTS_KEY} answered none of the {asked} symbols asked (missing or expired)")]
+    Missing { asked: usize },
 }
 
 /// Where the swing funnel reads the universe facts from; a trait so tests
 /// can stand a fake in for Redis.
 pub trait UniverseFactsSource {
     /// The facts for `symbols`, by symbol. A symbol without readable facts
-    /// is absent; an expired or never-written hash answers an empty map,
-    /// not an error.
+    /// is absent; a hash that answers none of a non-empty request (expired
+    /// or never written) is [`FactsError::Missing`], not an empty map.
     fn universe_facts(
         &self,
         symbols: &[String],
@@ -167,8 +197,8 @@ pub struct RedisFacts {
 }
 
 impl UniverseFactsSource for RedisFacts {
-    /// One `HMGET` of [`FACTS_KEY`]. Asked for no symbols, it answers an
-    /// empty map without connecting.
+    /// One `HMGET` of [`FACTS_KEY`], read by `read_hmget`. Asked for no
+    /// symbols, it answers an empty map without connecting.
     async fn universe_facts(
         &self,
         symbols: &[String],
@@ -188,7 +218,7 @@ impl UniverseFactsSource for RedisFacts {
             .arg(symbols)
             .query_async(&mut conn)
             .await?;
-        Ok(facts_by_symbol(symbols, values))
+        read_hmget(symbols, values)
     }
 }
 
@@ -321,8 +351,36 @@ mod tests {
         assert_eq!(keys, ["BARE", "MNR"]);
         assert_eq!(got["MNR"], parse_fact(MNR).unwrap());
         assert_eq!(got["BARE"], bare(d(2026, 10, 16)));
-        // An expired hash answers every field nil: no facts, not an error.
-        assert!(facts_by_symbol(&symbols, vec![None; 4]).is_empty());
+    }
+
+    /// A request whose every field answers nil is the hash missing, not a
+    /// market without facts; one field found is an answer; no request is no
+    /// answer and no error.
+    #[test]
+    fn a_hash_that_answers_no_symbol_is_missing() {
+        let symbols: Vec<String> = ["MNR", "GONE", "JUNK", "BARE"].map(String::from).to_vec();
+        // Expired or never written: every field nil.
+        let err = read_hmget(&symbols, vec![None; 4]).unwrap_err();
+        assert!(matches!(err, FactsError::Missing { asked: 4 }), "{err:?}");
+        assert!(
+            err.to_string().starts_with("universe facts unavailable"),
+            "{err}"
+        );
+        // One symbol present: the hash is there, and the others are absent.
+        let got = read_hmget(&symbols, vec![None, None, Some(MNR.to_string()), None]).unwrap();
+        assert_eq!(
+            got,
+            HashMap::from([("JUNK".to_string(), parse_fact(MNR).unwrap())])
+        );
+        // A field that will not read is still a field: the hash is there.
+        assert!(
+            read_hmget(&symbols, vec![None, Some("{".into()), None, None])
+                .unwrap()
+                .is_empty()
+        );
+        // Asked for nothing: nothing, not an error (RedisFacts makes no call
+        // at all then, `no_symbols_means_no_connection`).
+        assert!(read_hmget(&[], Vec::new()).unwrap().is_empty());
     }
 
     /// Asked for nothing, the source answers nothing and never connects:

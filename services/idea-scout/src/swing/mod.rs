@@ -107,8 +107,9 @@ struct Answered {
 ///    [`stage1::broker_rule`] (the list down:
 ///    `degraded::asset_list_unavailable`, no tradability drop, and no short
 ///    admitted); ONE universe-facts read for the survivors and
-///    [`stage1::facts_rules`] (down: `degraded::universe_facts_unavailable`,
-///    facts null); [`stage1::shortlist`];
+///    [`stage1::facts_rules`] (Redis down, or the hash missing so that no
+///    survivor has a field: `degraded::universe_facts_unavailable`, facts
+///    null, `exclusions_checked.universe_facts` false); [`stage1::shortlist`];
 /// 3. ONE multi-symbol bars call for the shortlist and the benchmark,
 ///    `cfg.bars_lookback` bars to the session. Its failure is
 ///    [`ScanError::Source`] (the scan retries next tick), never a
