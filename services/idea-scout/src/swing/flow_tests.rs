@@ -1410,6 +1410,67 @@ async fn shuffled_sources_post_the_same_bytes() {
     }
 }
 
+/// The vendor repeating a symbol's grouped rows, on the session and the one
+/// before, in either order: the copy with the most volume is the symbol's
+/// row, the symbol is posted once, and nothing is recorded for the copies.
+/// Only `universe`, the session's grouped rows, counts them.
+#[tokio::test]
+async fn a_repeated_grouped_row_is_one_symbol_in_either_order() {
+    let (want, want_drops) = Scenario::new().posted().await;
+    for copies_first in [false, true] {
+        let mut sc = Scenario::new();
+        let today_row = sc.row(RALLY).clone();
+        let prev_row = sc.prev.iter().find(|b| b.symbol == RALLY).unwrap().clone();
+        // Today: a copy that alone would pass every rule (a second RALLY
+        // row, place and candidate), and one alone under the dollar-volume
+        // floor. Before: half the close (alone, a +100% move).
+        let today_copies = [
+            DailyBar {
+                volume: today_row.volume - dec!(1000000),
+                ..today_row.clone()
+            },
+            DailyBar {
+                volume: dec!(1),
+                ..today_row
+            },
+        ];
+        let prev_copy = DailyBar {
+            close: prev_row.close / dec!(2),
+            volume: dec!(1),
+            ..prev_row
+        };
+        if copies_first {
+            sc.today.splice(0..0, today_copies);
+            sc.prev.insert(0, prev_copy);
+        } else {
+            sc.today.extend(today_copies);
+            sc.prev.push(prev_copy);
+        }
+        let (mut got, drops) = sc.posted().await;
+        assert_eq!(
+            got.universe,
+            want.universe + 2,
+            "copies_first={copies_first}"
+        );
+        assert_eq!(
+            symbols(&got).iter().filter(|s| **s == RALLY).count(),
+            1,
+            "copies_first={copies_first}"
+        );
+        assert!(
+            drops.explain(RALLY).is_empty(),
+            "copies_first={copies_first}"
+        );
+        assert_eq!(drops, want_drops, "copies_first={copies_first}");
+        got.universe = want.universe;
+        assert_eq!(
+            serde_json::to_vec(&got).unwrap(),
+            serde_json::to_vec(&want).unwrap(),
+            "copies_first={copies_first}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn run_posts_the_ledgers_counts() {
     let sc = Scenario::new();
