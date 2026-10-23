@@ -265,6 +265,9 @@ mod tests {
             symbol: symbol.to_string(),
             exchange: exchange.to_string(),
             tradable,
+            name: None,
+            shortable: None,
+            easy_to_borrow: None,
         }
     }
 

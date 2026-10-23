@@ -426,6 +426,9 @@ pub fn map_listed_asset(a: &Asset) -> ListedAsset {
         symbol: a.symbol.clone(),
         exchange: exchange_name(&a.exchange).to_string(),
         tradable: a.tradable,
+        name: a.name.clone(),
+        shortable: a.shortable,
+        easy_to_borrow: a.easy_to_borrow,
     }
 }
 

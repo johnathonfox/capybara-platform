@@ -127,6 +127,16 @@ pub struct ListedAsset {
     /// `BATS`, `AMEX`, `OTC`, or a code newer than the client).
     pub exchange: String,
     pub tradable: bool,
+    /// The security's name as the broker states it (`NVIDIA Corporation
+    /// Common Stock`). Reference data, passed through as sent.
+    pub name: Option<String>,
+    /// Whether the broker will take a short sale in it. Only `Some(true)`
+    /// means shortable: `None` is unknown, and a caller must treat it as not
+    /// shortable. Shortability is per asset and changes over time.
+    pub shortable: Option<bool>,
+    /// Whether the broker rates it easy to borrow. Alpaca deprecated the
+    /// field (sunset 2026-09-22) but still sends it; `None` when it stops.
+    pub easy_to_borrow: Option<bool>,
 }
 
 /// One ticker in a vendor's reference list.
