@@ -160,6 +160,8 @@ hand-rolled wrapper.
   The windows are `[session − IDEA_SWING_CA_LOOKBACK_DAYS=30, session]`
   (`corporate_action`) or `(session, session + IDEA_SWING_CA_LOOKAHEAD_DAYS=20]`
   (`pending_corporate_action`).
+- A merger whose acquirer is its own acquiree (a fund reorganization) does
+  not count (operator, 2026-10-23; open decision 4).
 - Fails open: `degraded::corporate_actions_unavailable`; the bar rules still
   run.
 - The mapping is a pure function, golden-tested on captured frames, never
@@ -448,12 +450,13 @@ the default is `movers`.
    announced split, spin-off, stock dividend or worthless removal goes ex.
    Alpaca lists those ahead (slice 0 saw them up to two months out), but
    never a merger. Wanted, or the 30-day lookback only?
-4. **Mergers whose acquirer is the acquiree.** Slice 1's review of the
-   captured frame found nine stock mergers naming the same symbol on both
-   sides (DCOR, DFAC, DFAR, DFAS, DFAT, DFSV, DUHP, DXUV, PLMNF): fund
-   reorganizations, three of them liquid Dimensional ETFs. The source maps
-   them as they are. Proposed: slice 2's rule skips a merger whose acquirer
-   is its acquiree, so a reorganized fund is not excluded for 30 days.
+4. **Mergers whose acquirer is the acquiree: decided (operator,
+   2026-10-23), skip them.** Slice 1's review of the captured frame found
+   nine stock mergers naming the same symbol on both sides (DCOR, DFAC,
+   DFAR, DFAS, DFAT, DFSV, DUHP, DXUV, PLMNF): fund reorganizations, three of
+   them liquid Dimensional ETFs. The source maps them as they are; slice 2's
+   rule skips a merger whose acquirer is its acquiree, so a reorganized fund
+   is not excluded for 30 days.
 
 The panel's other questions are decided above, each with its reason:
 - dollar volume as the stage-1 key;
