@@ -1507,12 +1507,25 @@ async fn the_gate_limits_are_the_configured_ones() {
     assert_eq!(req.ranked, 0);
 }
 
+/// The asset list failed, or answered with no assets at all (which no real
+/// day does): either way it did not answer, so the marker is recorded, no
+/// symbol drops for tradability, and no short is admitted.
 #[tokio::test]
 async fn the_asset_list_down_admits_no_short_and_drops_nothing_for_tradability() {
-    let mut sc = Scenario::new();
-    sc.assets = None;
+    for empty in [false, true] {
+        let mut sc = Scenario::new();
+        sc.assets = if empty { Some(Vec::new()) } else { None };
+        the_asset_list_did_not_answer(sc, empty).await;
+    }
+}
+
+async fn the_asset_list_did_not_answer(sc: Scenario, empty: bool) {
     let (req, drops) = sc.posted().await;
-    assert_eq!(markers(&req), [degraded::ASSET_LIST_UNAVAILABLE]);
+    assert_eq!(
+        markers(&req),
+        [degraded::ASSET_LIST_UNAVAILABLE],
+        "empty={empty}"
+    );
     assert_eq!(drops.count(dr::NOT_TRADABLE_AT_BROKER), 0);
     // UNLISTED and HALTED now reach the shortlist, and their $25M is cut.
     assert_eq!(drops.explain(UNLISTED), [dr::BELOW_SHORTLIST]);
