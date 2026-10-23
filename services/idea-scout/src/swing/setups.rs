@@ -1605,6 +1605,131 @@ mod tests {
         only_fails(T, &calm, &structure(&calm), "climax_volume");
     }
 
+    // --- every inclusive pattern edge, exactly at it ----------------------
+
+    /// Each inclusive rule fires exactly at its edge and not a step past it,
+    /// long and short. ATRs are set to round numbers where an edge is a
+    /// multiple of one, so the edge is exact.
+    #[test]
+    fn every_inclusive_pattern_edge_fires_exactly_at_it() {
+        use SetupName::{
+            BaseBreak as B, BaseBreakdown as D, ClimaxReversal as C, ClimaxTop as T,
+            RallyToResistance as R, TrendPullback as P,
+        };
+        let step = dec!(0.0001);
+
+        // trend_pullback: the close at SMA50 (95.36); 1 ATR of room to H20.
+        let bars = pullback();
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.close = s.sma50.unwrap();
+        assert!(detect(P, &bars, &s).is_some());
+        s.close -= step;
+        only_fails(P, &bars, &s, "close_at_or_above_sma50");
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(2));
+        s.h20 = Some((s.close + dec!(2), 9));
+        assert!(detect(P, &bars, &s).is_some());
+        s.h20 = Some((s.close + dec!(2) - step, 9));
+        only_fails(P, &bars, &s, "room_to_h20");
+
+        // rally_to_resistance: the close at SMA50 (104.64); 1 ATR of room
+        // to L20.
+        let bars = reflect(&pullback());
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.close = s.sma50.unwrap();
+        assert!(detect(R, &bars, &s).is_some());
+        s.close += step;
+        only_fails(R, &bars, &s, "close_at_or_below_sma50");
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(2));
+        s.l20 = Some((s.close - dec!(2), 9));
+        assert!(detect(R, &bars, &s).is_some());
+        s.l20 = Some((s.close - dec!(2) + step, 9));
+        only_fails(R, &bars, &s, "room_to_l20");
+
+        // base_break: exactly 1 ATR over the base high 103.25; the close at
+        // SMA50.
+        let bars = base();
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(2));
+        s.close = dec!(103.25) + dec!(2);
+        assert!(detect(B, &bars, &s).is_some());
+        s.close += step;
+        only_fails(B, &bars, &s, "break_within_atr");
+        let mut s = s0.clone();
+        s.sma50 = Some(s.close);
+        assert!(detect(B, &bars, &s).is_some());
+        s.sma50 = Some(s.close + step);
+        only_fails(B, &bars, &s, "close_at_or_above_sma50");
+
+        // base_breakdown: exactly 1 ATR under the base low 96.75; the close
+        // at SMA50.
+        let bars = reflect(&base());
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(2));
+        s.close = dec!(96.75) - dec!(2);
+        assert!(detect(D, &bars, &s).is_some());
+        s.close -= step;
+        only_fails(D, &bars, &s, "break_within_atr");
+        let mut s = s0.clone();
+        s.sma50 = Some(s.close);
+        assert!(detect(D, &bars, &s).is_some());
+        s.sma50 = Some(s.close - step);
+        only_fails(D, &bars, &s, "close_at_or_below_sma50");
+
+        // climax_reversal: flushed exactly 3 ATR under H20; the close at
+        // 0.95 x SMA50 (SMA50 96, close 91.2, still a reversal bar: open
+        // 91.0, range 90.9 to 91.3); the close at its bar's midpoint.
+        let bars = climax();
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(1));
+        s.h20 = Some((s.close + dec!(3), 5));
+        assert!(detect(C, &bars, &s).is_some());
+        s.h20 = Some((s.close + dec!(3) - step, 5));
+        only_fails(C, &bars, &s, "flushed");
+        let mut s = s0.clone();
+        s.sma50 = Some(dec!(96));
+        (s.close, s.open, s.high, s.low) = (dec!(91.2), dec!(91), dec!(91.3), dec!(90.9));
+        assert_eq!(CLIMAX_LONG_MIN_TO_SMA50 * dec!(96), s.close);
+        assert!(detect(C, &bars, &s).is_some());
+        s.close -= step;
+        only_fails(C, &bars, &s, "close_near_sma50");
+        let mut s = s0.clone();
+        (s.high, s.low) = (s.close + dec!(1), s.close - dec!(1));
+        assert!(detect(C, &bars, &s).is_some());
+        s.high += step;
+        only_fails(C, &bars, &s, "closes_upper_half");
+
+        // climax_top: spiked exactly 3 ATR over L20; the close at 1.05 x
+        // SMA50 (SMA50 104, close 109.2: open 109.4, range 109.1 to
+        // 109.5); the close at its bar's midpoint.
+        let bars = reflect(&climax());
+        let s0 = structure(&bars);
+        let mut s = s0.clone();
+        s.atr14 = Some(dec!(1));
+        s.l20 = Some((s.close - dec!(3), 5));
+        assert!(detect(T, &bars, &s).is_some());
+        s.l20 = Some((s.close - dec!(3) + step, 5));
+        only_fails(T, &bars, &s, "spiked");
+        let mut s = s0.clone();
+        s.sma50 = Some(dec!(104));
+        (s.close, s.open, s.high, s.low) = (dec!(109.2), dec!(109.4), dec!(109.5), dec!(109.1));
+        assert_eq!(CLIMAX_SHORT_MAX_TO_SMA50 * dec!(104), s.close);
+        assert!(detect(T, &bars, &s).is_some());
+        s.close += step;
+        only_fails(T, &bars, &s, "close_near_sma50");
+        let mut s = s0.clone();
+        (s.high, s.low) = (s.close + dec!(1), s.close - dec!(1));
+        assert!(detect(T, &bars, &s).is_some());
+        s.low -= step;
+        only_fails(T, &bars, &s, "closes_lower_half");
+    }
+
     // --- admit -------------------------------------------------------------
 
     const CLOSE: Decimal = dec!(100);
