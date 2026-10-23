@@ -33,6 +33,7 @@ bearer; the config's `Debug` redacts them, and teloxide strips the token
 from a network error's URL before it is displayed.
 
 `/healthz`, `/readyz`, `/metrics` are served always (`common::server`);
-`/livez` is the bot's own and answers 503 once the poll loop has missed
-three cycles (the Deployment's liveness probe). A bad token keeps the
-service health-only and never ready.
+`/livez` is the bot's own, served on every path, and answers 503 only once
+a running poll loop has missed three cycles (the Deployment's liveness
+probe); health-only, booting and failed-boot pods answer 200. A bad token
+keeps the service health-only and never ready, without restarts.

@@ -102,9 +102,10 @@ different conversation.
   `deploy/k8s/base/networkpolicy.yaml`, never to `0.0.0.0/0`; the deploy's
   egress probe fails first and says so).
 - **Pod restarting**: the liveness probe is `/livez`, which answers 503 once
-  the poll loop has missed three cycles (`3 × TELEGRAM_POLL_SECS + 60 s`). A
-  dead core-api does not trip it (every read has a timeout and the cycle
-  completes); a wedged loop does, and a restart is the right answer.
+  a running poll loop has missed three cycles (`3 × TELEGRAM_POLL_SECS + 60 s`).
+  A dead core-api does not trip it (every read has a timeout and the cycle
+  completes), nor does a health-only or failed-boot pod (alive, not ready);
+  a wedged loop does, and a restart is the right answer.
 - **No alerts, no replies**: `telegram_sends_total{outcome="error"}` and the
   WARN lines say why. A second pod polling the same token (a stuck rollout)
   makes both miss updates: `kubectl -n trading get pods -l app=telegram-bot`.

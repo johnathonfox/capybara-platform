@@ -20,3 +20,6 @@ metrics = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 futures-util = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

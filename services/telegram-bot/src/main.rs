@@ -18,9 +18,17 @@ async fn main() -> anyhow::Result<()> {
     let cfg = TelegramConfig::from_env();
     tracing::info!(?cfg, "telegram-bot posture");
 
+    // `/livez` is the Deployment's liveness probe and must answer on every
+    // path: health-only (alive, nothing to watch), booting, failed boot, and
+    // serving (alive while the poll loop keeps completing cycles).
+    let now = common::time::now_unix_ns();
     if !cfg.enabled {
         tracing::info!("TELEGRAM_ENABLED=false: serving health only");
-        return common::run("telegram-bot").await;
+        return common::server::run_service(
+            "telegram-bot",
+            bot::router(Arc::new(Health::idle(now))),
+        )
+        .await;
     }
     let missing = cfg.missing();
     if !missing.is_empty() {
@@ -28,36 +36,53 @@ async fn main() -> anyhow::Result<()> {
             ?missing,
             "telegram-bot cannot serve: set the named variables (serving health only)"
         );
-        return common::run("telegram-bot").await;
+        return common::server::run_service(
+            "telegram-bot",
+            bot::router(Arc::new(Health::idle(now))),
+        )
+        .await;
     }
 
-    common::server::run_service_deferred("telegram-bot", move || async move {
-        let token = cfg.bot_token.clone().expect("checked by missing()");
-        let bearer = cfg.core_api_token.clone().expect("checked by missing()");
-        let tg = bot::new_bot(&token);
-        // getMe validates the token before anything else happens; a bad token
-        // keeps the service health-only (boot Err), never ready.
-        let me = tg
-            .get_me()
-            .await
-            .map_err(|e| anyhow::anyhow!("telegram getMe failed: {e}"))?;
-        tracing::info!(bot = %me.username(), "telegram token accepted");
-        bot::set_commands(&tg).await;
-
-        let core = CoreApi::new(cfg.core_api_url.clone(), bearer);
-        let health = Arc::new(Health::new(common::time::now_unix_ns(), cfg.poll_secs));
-        let deps = Deps {
-            gate: Gate::new(cfg.operator_user_id),
-            poller: Arc::new(Mutex::new(Poller::new(cfg.clone(), core.clone()))),
-            core,
-            health: health.clone(),
-            cfg: Arc::new(cfg),
-        };
-        let build =
-            std::env::var("BUILD_SHA").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
-        tokio::spawn(bot::run_poller(tg.clone(), deps.clone(), build));
-        tokio::spawn(bot::run_dispatcher(tg, deps));
-        Ok(bot::router(health))
+    let health = Arc::new(Health::new(now, cfg.poll_secs));
+    let livez = bot::router(health.clone());
+    common::server::run_service_deferred_with("telegram-bot", livez, move || async move {
+        let booted = boot(cfg, health.clone()).await;
+        if booted.is_err() {
+            // Health-only from here on: not ready, but alive, so the kubelet
+            // leaves the pod to say why in its log.
+            health.mark_idle();
+        }
+        booted
     })
     .await
+}
+
+/// Validate the token, register the commands, start the poller and the
+/// dispatcher. `Err` keeps the service health-only (boot Err), never ready.
+async fn boot(cfg: TelegramConfig, health: Arc<Health>) -> anyhow::Result<axum::Router> {
+    let token = cfg.bot_token.clone().expect("checked by missing()");
+    let bearer = cfg.core_api_token.clone().expect("checked by missing()");
+    let tg = bot::new_bot(&token);
+    // getMe validates the token before anything else happens.
+    let me = tg
+        .get_me()
+        .await
+        .map_err(|e| anyhow::anyhow!("telegram getMe failed: {e}"))?;
+    tracing::info!(bot = %me.username(), "telegram token accepted");
+    bot::set_commands(&tg).await;
+
+    let core = CoreApi::new(cfg.core_api_url.clone(), bearer);
+    let deps = Deps {
+        gate: Gate::new(cfg.operator_user_id),
+        poller: Arc::new(Mutex::new(Poller::new(cfg.clone(), core.clone()))),
+        core,
+        health,
+        cfg: Arc::new(cfg),
+    };
+    let build =
+        std::env::var("BUILD_SHA").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+    tokio::spawn(bot::run_poller(tg.clone(), deps.clone(), build));
+    tokio::spawn(bot::run_dispatcher(tg, deps));
+    // `/livez` is already mounted by `run_service_deferred_with`.
+    Ok(axum::Router::new())
 }
