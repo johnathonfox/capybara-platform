@@ -612,9 +612,17 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
-          # The largest thing it holds is Massive's grouped-daily response for
-          # the whole market (~12.6k rows, ~1.3MB of JSON on 2026-10-01),
-          # reduced to a ranked shortlist before any per-symbol fetch.
+          # The movers funnel's largest holding is Massive's grouped-daily
+          # response for the whole market (~12.6k rows, ~1.3MB of JSON on
+          # 2026-10-01), reduced to a ranked shortlist before any per-symbol
+          # fetch. The swing funnel (IDEA_SCAN_FUNNEL=swing, F-44 D) holds
+          # more at once: two grouped responses (the session and the one
+          # before), the broker's whole active us_equity asset list (one
+          # call), a shortlist of up to 300 symbols x 80 daily bars plus the
+          # benchmark's (~24k bars, about three 10k-bar pages), and the
+          # window's corporate actions (slice 0: one page of 249 for six
+          # weeks of the whole market). Limits unchanged; the dry run
+          # (slice 3) records peak memory before the paper host flips.
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 256Mi }
