@@ -2029,7 +2029,26 @@ change what idea-scout hands the committee, as its own PR.
       the risk manager. Needs Anthropic credit.
 - [ ] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
-      frenzies (with #235). Separate PR.
+      frenzies (with #235). Design 2026-10-23, from a three-design panel:
+      `docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md`.
+      A second funnel, `swing_v1`, behind `IDEA_SCAN_FUNNEL` (default
+      `movers`): stage 1 keeps liquid shares by dollar volume with the
+      four exclusions; stage 2 admits named setups (trend pullback, base
+      break, climax reversal, each with a short) only when their level,
+      stop and reward to risk meet the manager's and the gate's limits.
+      Judged by an LLM-free dry run of both funnels over past sessions
+      before the paper host uses it. Slices, each its own PR:
+  - [ ] 0. Probes: `ca-types` (corporate actions, every type), one
+        multi-symbol bars body; `ideas-census.sh` onto main.
+  - [ ] 1. Sources and vocabulary, no behaviour change: bars with
+        `until`, the asset list's shortability, the corporate-actions
+        source, the drop reasons, the drops ledger, a byte-for-byte
+        snapshot of today's funnel.
+  - [ ] 2. The swing funnel behind the switch (default `movers`).
+  - [ ] 3. `idea_scan_dryrun` through a new harness mode; the record
+        against pre-registered criteria G0–G4.
+  - [ ] 4. Go-live on devbox (one values line); five live sessions
+        against the live gate; the live record.
 
 ### The operator's phone: Telegram, `telegram-bot` (operator request 2026-10-22: "design a telegram bot interface")
 
