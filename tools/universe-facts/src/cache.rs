@@ -176,6 +176,74 @@ mod tests {
         }
     }
 
+    /// idea-scout's swing funnel reads this hash too (F-44 D): its cap-tier,
+    /// security-type and blank-check rules. Both sides name the key, and it
+    /// parses every fact [`value`] writes, absent ones as absent: a value it
+    /// could not read would quietly switch those rules off for the symbol.
+    #[test]
+    fn idea_scout_reads_what_this_writes() {
+        use idea_scout::facts::{parse_fact, UniverseFacts};
+
+        assert_eq!(FACTS_KEY, idea_scout::facts::FACTS_KEY);
+        let as_of = NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+        let mnr = Fact {
+            symbol: "MNR".into(),
+            exchange: "NYSE".into(),
+            asset_class: Some("UNIT".into()),
+            market_cap_usd: Some(dec!(1809717338.96)),
+            shares_outstanding: Some(166_948_094),
+            cap_tier: Some(CapTier::Small),
+            sic_code: Some("6770".into()),
+            adv20: Some(dec!(512345.50)),
+        };
+        assert_eq!(
+            parse_fact(&value(&mnr, as_of)),
+            Some(UniverseFacts {
+                as_of,
+                exchange: Some("NYSE".into()),
+                asset_class: Some("UNIT".into()),
+                market_cap_usd: Some(dec!(1809717338.96)),
+                shares_outstanding: Some(166_948_094),
+                cap_tier: Some("small".into()),
+                sic_code: Some("6770".into()),
+                adv20: Some(dec!(512345.5)),
+            })
+        );
+
+        let bare = fact("BARE", None);
+        let read = parse_fact(&value(&bare, as_of)).unwrap();
+        assert_eq!(
+            read,
+            UniverseFacts {
+                as_of,
+                exchange: Some("NASDAQ".into()),
+                asset_class: Some("CS".into()),
+                market_cap_usd: None,
+                shares_outstanding: None,
+                cap_tier: None,
+                sic_code: None,
+                adv20: None,
+            }
+        );
+
+        // Every tier reads back under the name idea-scout's
+        // IDEA_SWING_EXCLUDED_CAP_TIERS uses.
+        for tier in [
+            CapTier::Nano,
+            CapTier::Micro,
+            CapTier::Small,
+            CapTier::Mid,
+            CapTier::Large,
+        ] {
+            let f = Fact {
+                cap_tier: Some(tier),
+                ..fact("T", None)
+            };
+            let read = parse_fact(&value(&f, as_of)).unwrap();
+            assert_eq!(read.cap_tier.as_deref(), Some(tier.as_str()));
+        }
+    }
+
     /// The real round trip through Redis: HSET, EXPIRE and RENAME here, the
     /// scanner's HMGET there.
     #[tokio::test]
