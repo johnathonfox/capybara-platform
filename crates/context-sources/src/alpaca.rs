@@ -1,16 +1,21 @@
-//! Alpaca: movers, snapshots, daily bars (one symbol, or many in one call)
-//! and news from the data host; asset facts and the active US equity list
-//! from the trading host (paper unless the overlay says otherwise).
+//! Alpaca: movers, snapshots, daily bars (one symbol, or many in one call),
+//! news and the market's corporate actions from the data host; asset facts
+//! and the active US equity list from the trading host (paper unless the
+//! overlay says otherwise).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use alpaca_rs_client::data::enums::{Adjustment, DataFeed, MarketType, Sort, TimeFrame};
+use alpaca_rs_client::data::enums::{
+    Adjustment, CorporateActionsType, DataFeed, MarketType, Sort, TimeFrame,
+};
 use alpaca_rs_client::data::models as am;
 use alpaca_rs_client::data::requests::{
-    BarsRequest, LatestRequest, MarketMoversRequest, NewsRequest,
+    BarsRequest, CorporateActionsRequest, LatestRequest, MarketMoversRequest, NewsRequest,
 };
-use alpaca_rs_client::data::{NewsClient, ScreenerClient, StockHistoricalDataClient};
+use alpaca_rs_client::data::{
+    CorporateActionsClient, NewsClient, ScreenerClient, StockHistoricalDataClient,
+};
 use alpaca_rs_client::rest::{Credentials, HttpOptions};
 use alpaca_rs_client::trading::enums::{AssetClass, AssetExchange, AssetStatus};
 use alpaca_rs_client::trading::models::Asset;
@@ -23,9 +28,33 @@ use crate::pace::Pacer;
 use crate::text::{clean, clean_opt, TextLimits};
 use crate::types::*;
 use crate::{
-    AssetListSource, AssetSource, DailyBarSource, FailureKind, MoversSource, MultiDailyBarSource,
-    NewsSource, SnapshotSource, SourceError, SourceResult, Vendor,
+    AssetListSource, AssetSource, CorporateActionsSource, DailyBarSource, FailureKind,
+    MoversSource, MultiDailyBarSource, NewsSource, SnapshotSource, SourceError, SourceResult,
+    Vendor,
 };
+
+/// The corporate-action types [`CorporateActionsSource`] asks for, in
+/// [`CorporateActionKind::ALL`]'s order: the ten that reprice or retire a
+/// symbol's shares, as the swing funnel's design names them. Vendor
+/// vocabulary, not a knob. Cash dividends, name changes and rights
+/// distributions are not asked for.
+const CORPORATE_ACTION_TYPES: [CorporateActionsType; 10] = [
+    CorporateActionsType::ReverseSplit,
+    CorporateActionsType::ForwardSplit,
+    CorporateActionsType::UnitSplit,
+    CorporateActionsType::StockDividend,
+    CorporateActionsType::SpinOff,
+    CorporateActionsType::CashMerger,
+    CorporateActionsType::StockMerger,
+    CorporateActionsType::StockAndCashMerger,
+    CorporateActionsType::Redemption,
+    CorporateActionsType::WorthlessRemoval,
+];
+
+/// Corporate actions per page: the size slice 0 captured with, and the SDK's
+/// own default for this endpoint. Six weeks of the whole market's ten types
+/// was one page of 249.
+const CORPORATE_ACTIONS_PAGE: u32 = 1000;
 
 /// Everything the Alpaca adapter needs; idea-scout fills it from env.
 #[derive(Debug, Clone)]
@@ -52,6 +81,7 @@ pub struct Alpaca {
     screener: ScreenerClient,
     stocks: StockHistoricalDataClient,
     news: NewsClient,
+    corporate_actions: CorporateActionsClient,
     trading: TradingClient,
     feed: DataFeed,
     pacer: Pacer,
@@ -79,6 +109,9 @@ impl Alpaca {
                 .and_then(|c| c.with_http_options(http.clone()))
                 .map_err(build)?,
             news: NewsClient::with_base_url(creds(), data)
+                .and_then(|c| c.with_http_options(http.clone()))
+                .map_err(build)?,
+            corporate_actions: CorporateActionsClient::with_base_url(creds(), data)
                 .and_then(|c| c.with_http_options(http.clone()))
                 .map_err(build)?,
             trading: TradingClient::with_base_url(
@@ -277,6 +310,34 @@ impl AssetListSource for Alpaca {
     }
 }
 
+impl CorporateActionsSource for Alpaca {
+    /// `GET /v1/corporate-actions` for the whole market, in one pacer slot.
+    /// The SDK follows every `next_page_token` and has no page cap of its
+    /// own, so nothing here can stop at a page count; the processing-date
+    /// window is what bounds the call, as `daily_bars`' start does (six weeks
+    /// was one page of 249 in slice 0's capture).
+    async fn corporate_actions(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> SourceResult<Vec<CorporateAction>> {
+        self.pacer.slot().await;
+        let req = CorporateActionsRequest {
+            types: Some(CORPORATE_ACTION_TYPES.to_vec()),
+            start: Some(from),
+            end: Some(to),
+            limit: Some(CORPORATE_ACTIONS_PAGE),
+            ..Default::default()
+        };
+        let raw = self
+            .corporate_actions
+            .corporate_actions(&req)
+            .await
+            .map_err(vendor_err)?;
+        Ok(map_corporate_actions(&raw.corporate_actions))
+    }
+}
+
 /// Calendar days that comfortably hold `limit` sessions (weekends, holidays).
 pub(crate) fn bars_window(limit: u32) -> chrono::Duration {
     chrono::Duration::days(i64::from(limit) * 3 / 2 + 15)
@@ -432,6 +493,154 @@ pub fn map_listed_asset(a: &Asset) -> ListedAsset {
     }
 }
 
+/// The whole answer of the corporate-actions endpoint, one
+/// [`CorporateAction`] per action of the ten kinds, sorted by date, kind,
+/// symbols and id so the output does not depend on the vendor's order.
+///
+/// Each kind is dated as [`CorporateAction::date`] says, and names its
+/// symbols from the fields its model has: `symbol`, `source_symbol`,
+/// `new_symbol`, `old_symbol`, `alternate_symbol` and `acquiree_symbol`,
+/// never `acquirer_symbol`.
+pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction> {
+    use CorporateActionKind as K;
+    // Destructured in full, so an SDK that adds a group fails to compile
+    // here rather than having it dropped unread.
+    let am::CorporateActions {
+        reverse_splits,
+        forward_splits,
+        unit_splits,
+        stock_dividends,
+        spin_offs,
+        cash_mergers,
+        stock_mergers,
+        stock_and_cash_mergers,
+        redemptions,
+        worthless_removals,
+        // Not among the ten the swing funnel's design names, so ignored
+        // here, and never asked for by the adapter (always empty from it).
+        cash_dividends: _,
+        name_changes: _,
+        rights_distributions: _,
+    } = raw;
+    let mut out = Vec::new();
+    // The wire's reverse split can carry a `new_symbol` that the SDK's model
+    // drops. All 23 in slice 0's market page were OTC renames to a `D`
+    // suffix (`ABEPF` to `ABEPD`), outside a listed-exchange universe.
+    out.extend(reverse_splits.iter().map(|a| {
+        action(
+            &a.id,
+            K::ReverseSplit,
+            a.ex_date,
+            a.process_date,
+            &[&a.symbol],
+        )
+    }));
+    out.extend(forward_splits.iter().map(|a| {
+        action(
+            &a.id,
+            K::ForwardSplit,
+            a.ex_date,
+            a.process_date,
+            &[&a.symbol],
+        )
+    }));
+    out.extend(unit_splits.iter().map(|a| {
+        let named = [&a.old_symbol, &a.new_symbol, &a.alternate_symbol];
+        action(
+            &a.id,
+            K::UnitSplit,
+            a.effective_date,
+            a.process_date,
+            &named,
+        )
+    }));
+    out.extend(stock_dividends.iter().map(|a| {
+        action(
+            &a.id,
+            K::StockDividend,
+            a.ex_date,
+            a.process_date,
+            &[&a.symbol],
+        )
+    }));
+    out.extend(spin_offs.iter().map(|a| {
+        let named = [&a.source_symbol, &a.new_symbol];
+        action(&a.id, K::SpinOff, a.ex_date, a.process_date, &named)
+    }));
+    // A merger names its acquiree only: the acquirer's shares carry on.
+    out.extend(cash_mergers.iter().map(|a| {
+        let named = [&a.acquiree_symbol];
+        action(
+            &a.id,
+            K::CashMerger,
+            a.effective_date,
+            a.process_date,
+            &named,
+        )
+    }));
+    out.extend(stock_mergers.iter().map(|a| {
+        let named = [&a.acquiree_symbol];
+        action(
+            &a.id,
+            K::StockMerger,
+            a.effective_date,
+            a.process_date,
+            &named,
+        )
+    }));
+    out.extend(stock_and_cash_mergers.iter().map(|a| {
+        let named = [&a.acquiree_symbol];
+        action(
+            &a.id,
+            K::StockAndCashMerger,
+            a.effective_date,
+            a.process_date,
+            &named,
+        )
+    }));
+    out.extend(redemptions.iter().map(|a| {
+        let date = a.payable_date.unwrap_or(a.process_date);
+        action(&a.id, K::Redemption, date, a.process_date, &[&a.symbol])
+    }));
+    out.extend(worthless_removals.iter().map(|a| {
+        action(
+            &a.id,
+            K::WorthlessRemoval,
+            a.process_date,
+            a.process_date,
+            &[&a.symbol],
+        )
+    }));
+    out.sort_by(|a, b| {
+        (a.date, a.kind, &a.symbols, &a.id).cmp(&(b.date, b.kind, &b.symbols, &b.id))
+    });
+    out
+}
+
+/// One mapped action. `named` is every symbol it names, in any order and
+/// possibly repeated or empty; the result keeps each non-empty one once,
+/// sorted.
+fn action(
+    id: &str,
+    kind: CorporateActionKind,
+    date: NaiveDate,
+    process_date: NaiveDate,
+    named: &[&String],
+) -> CorporateAction {
+    let symbols: BTreeSet<&str> = named
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    CorporateAction {
+        id: id.to_string(),
+        kind,
+        date,
+        process_date,
+        symbols: symbols.into_iter().map(str::to_string).collect(),
+    }
+}
+
 /// The venue as Alpaca spells it on the wire.
 fn exchange_name(e: &AssetExchange) -> &str {
     match e {
@@ -502,6 +711,63 @@ mod tests {
         let out = map_bars_many(&raw, 80, day(22));
         assert_eq!(out.keys().map(String::as_str).collect::<Vec<_>>(), ["GOOD"]);
         assert_eq!(out["GOOD"].len(), 2);
+    }
+
+    /// No redemption was processed in 2026 up to slice 0's capture, so there
+    /// is no wire frame for one. These are SDK models built in code to cover
+    /// the date rule: the payable date, else the processing date.
+    #[test]
+    fn a_redemption_is_dated_by_its_payable_date_else_its_processing_date() {
+        let redemption = |id: &str, payable_date| am::Redemption {
+            id: id.into(),
+            symbol: "XYZ.PR".into(),
+            cusip: "000000000".into(),
+            rate: dec!(25),
+            process_date: day(20),
+            payable_date,
+        };
+        let raw = am::CorporateActions {
+            redemptions: vec![redemption("b", Some(day(15))), redemption("a", None)],
+            ..Default::default()
+        };
+        let mapped = map_corporate_actions(&raw);
+        let rows: Vec<_> = mapped
+            .iter()
+            .map(|a| (a.id.as_str(), a.kind, a.date, a.process_date))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("b", CorporateActionKind::Redemption, day(15), day(20)),
+                ("a", CorporateActionKind::Redemption, day(20), day(20)),
+            ]
+        );
+        assert!(mapped.iter().all(|a| a.symbols == ["XYZ.PR"]));
+    }
+
+    #[test]
+    fn an_action_names_each_non_empty_symbol_once_in_order() {
+        let (s, empty, w) = ("VACI".to_string(), String::new(), "VACI.WS".to_string());
+        let a = action(
+            "id",
+            CorporateActionKind::UnitSplit,
+            day(2),
+            day(2),
+            &[&w, &empty, &s, &w],
+        );
+        assert_eq!(a.symbols, ["VACI", "VACI.WS"]);
+    }
+
+    /// The types the adapter asks for are the ten kinds, in order, under the
+    /// vendor's own names, and each kind serializes as that name.
+    #[test]
+    fn the_requested_types_are_the_ten_kinds() {
+        let asked = CORPORATE_ACTION_TYPES.map(|t| t.as_str());
+        let kinds = CorporateActionKind::ALL.map(CorporateActionKind::as_str);
+        assert_eq!(asked, kinds);
+        for k in CorporateActionKind::ALL {
+            assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
+        }
     }
 
     #[test]
