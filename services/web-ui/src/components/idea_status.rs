@@ -368,6 +368,26 @@ pub fn drop_label(key: &str) -> String {
         drop_reason::MALFORMED_DIRECTION => "malformed direction".into(),
         drop_reason::COOLDOWN => "in cooldown".into(),
         drop_reason::ALREADY_OPEN => "already has an open idea".into(),
+        // The swing funnel's (F-44 D).
+        drop_reason::MOVE_TOO_EXTENDED => "moved too far in a day".into(),
+        drop_reason::DOLLAR_VOLUME_BELOW_FLOOR => "dollar volume below the floor".into(),
+        drop_reason::NOT_TRADABLE_AT_BROKER => "not tradable at the broker".into(),
+        drop_reason::CAP_TIER_EXCLUDED => "excluded cap tier".into(),
+        drop_reason::ASSET_CLASS_EXCLUDED => "excluded security type".into(),
+        drop_reason::BLANK_CHECK => "blank-check company".into(),
+        drop_reason::TOO_VOLATILE => "too volatile".into(),
+        drop_reason::MOVE_TOO_EXTENDED_ATR => "moved too many ATRs in a day".into(),
+        drop_reason::RUN_TOO_EXTENDED => "20-day run too large".into(),
+        drop_reason::VOLUME_FRENZY => "volume frenzy".into(),
+        drop_reason::PINNED_AFTER_GAP => "pinned after a gap".into(),
+        drop_reason::CORPORATE_ACTION => "recent corporate action".into(),
+        drop_reason::PENDING_CORPORATE_ACTION => "corporate action pending".into(),
+        drop_reason::LEVEL_TOO_FAR => "setup level too far".into(),
+        drop_reason::GEOMETRY_RR_BELOW_FLOOR => "reward to risk below the floor".into(),
+        drop_reason::STOP_TOO_TIGHT => "stop too tight".into(),
+        drop_reason::SHORT_NOT_SHORTABLE => "short setup, not shortable".into(),
+        drop_reason::NO_SETUP => "no setup".into(),
+        drop_reason::SETUP_QUOTA_FULL => "setup quota full".into(),
         other => other.replace('_', " "),
     }
 }
@@ -382,6 +402,20 @@ pub fn degraded_label(key: &str) -> String {
             "Earnings calendar unavailable: the earnings blackout was not applied".into()
         }
         degraded::SNAPSHOTS_UNAVAILABLE => "Snapshots unavailable: spreads were not checked".into(),
+        degraded::ASSET_LIST_UNAVAILABLE => {
+            "Broker asset list unavailable: tradability was not checked and no shorts were admitted"
+                .into()
+        }
+        degraded::UNIVERSE_FACTS_UNAVAILABLE => {
+            "Universe facts unavailable: the cap-tier, security-type and blank-check rules were not applied"
+                .into()
+        }
+        degraded::CORPORATE_ACTIONS_UNAVAILABLE => {
+            "Corporate actions unavailable: splits, mergers and spin-offs were not checked".into()
+        }
+        degraded::BENCHMARK_UNAVAILABLE => {
+            "Benchmark bars unavailable: relative strength was scored neutral".into()
+        }
         other => format!("{} (degraded)", other.replace('_', " ")),
     }
 }
@@ -760,6 +794,33 @@ mod tests {
         assert_eq!(markers, vec!["earnings_calendar_unavailable".to_string()]);
         assert!(degraded_label(&markers[0]).contains("blackout was not applied"));
         assert_eq!(split_dropped(&json!(null)), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_swing_funnels_markers_are_markers_and_each_says_what_it_skipped() {
+        let v = json!({"no_setup": 30, "corporate_action": 2,
+                       "asset_list_unavailable": 1, "benchmark_unavailable": 1});
+        let (drops, markers) = split_dropped(&v);
+        assert_eq!(
+            drops,
+            vec![
+                ("no_setup".to_string(), 30),
+                ("corporate_action".to_string(), 2)
+            ]
+        );
+        assert_eq!(
+            markers,
+            vec![
+                "asset_list_unavailable".to_string(),
+                "benchmark_unavailable".to_string()
+            ]
+        );
+        assert_eq!(drop_label(&drops[1].0), "recent corporate action");
+        // Every marker has its own sentence, never the generic fallback.
+        for m in degraded::ALL {
+            let l = degraded_label(m);
+            assert!(!l.ends_with("(degraded)") && l.contains(": "), "{m}: {l}");
+        }
     }
 
     #[test]
