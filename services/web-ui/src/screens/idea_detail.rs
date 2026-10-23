@@ -1071,4 +1071,30 @@ mod tests {
         assert!(html.contains("not a forecast"));
         assert!(html.contains("RSI(14)") && html.contains("3.2%"));
     }
+
+    #[test]
+    fn a_swing_ranking_names_its_funnel_and_setup_under_the_same_caveat() {
+        let html = render(
+            rank_host,
+            RankHost {
+                facts: Some(json!({
+                    "funnel": "swing_v1", "legacy_composite": "0.42", "price": "48.2",
+                    "setup": {"name": "base_breakdown", "direction": "short", "level": "47.9"}
+                })),
+            },
+        );
+        assert!(html.contains("not a forecast"), "{html}");
+        assert!(
+            html.contains("Funnel") && html.contains("swing_v1"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Setup") && html.contains("Base breakdown · short"),
+            "{html}"
+        );
+        assert!(html.contains("Legacy composite"), "{html}");
+        let funnel = html.find("swing_v1").unwrap();
+        assert!(funnel < html.find("Base breakdown").unwrap());
+        assert!(html.find("Base breakdown").unwrap() < html.find("Legacy composite").unwrap());
+    }
 }

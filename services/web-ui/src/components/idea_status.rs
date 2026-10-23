@@ -203,6 +203,19 @@ pub fn schedule_line(r: &ScoutReport) -> Option<String> {
     ))
 }
 
+/// The funnel version the scout's scans run (`schedule.funnel`, one of
+/// `contracts::idea_ops::funnel`), as sent, for the scanner row's facts. Kept
+/// while stopped or stalled (it says which funnel the scans that did run
+/// used); `None` for a disabled scout, which runs none, and from a scout that
+/// predates the field.
+pub fn funnel_fact(r: &ScoutReport) -> Option<String> {
+    if r.state == scout_state::DISABLED {
+        return None;
+    }
+    let f = r.schedule.as_ref()?.funnel.as_deref()?;
+    Some(format!("funnel {f}"))
+}
+
 /// What today's scan did, from the scout's own record.
 pub fn today_line(r: &ScoutReport) -> (Tone, String) {
     let Some(t) = &r.today else {
@@ -518,6 +531,7 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
         Some(Ok(r)) => {
             let (tone, label) = scout_chip(&r);
             let schedule = schedule_line(&r);
+            let funnel = funnel_fact(&r);
             let disabled = r.state == scout_state::DISABLED;
             let stopped = r.state == scout_state::STOPPED;
             let tick_error = tick_error_line(&r);
@@ -536,6 +550,9 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
                         span { class: "text-xs text-slate-600", "{s}" }
                     } else if stopped {
                         span { class: "text-xs text-slate-600", "No scan runs until idea-scout restarts." }
+                    }
+                    if let Some(f) = funnel {
+                        span { class: "text-xs text-slate-500", "{f}" }
                     }
                 }
                 if let Some(line) = tick_error {
@@ -556,7 +573,7 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
 mod tests {
     use super::*;
     use contracts::idea_ops::{
-        kind, CurrentRun, ModelsByTier, ScanAttempt, ScanDay, ScanFailure, ScanSchedule,
+        funnel, kind, CurrentRun, ModelsByTier, ScanAttempt, ScanDay, ScanFailure, ScanSchedule,
     };
     use serde_json::json;
 
@@ -690,6 +707,30 @@ mod tests {
             None,
             "no schedule is never a guessed one"
         );
+    }
+
+    #[test]
+    fn the_funnel_is_a_fact_only_when_the_scout_names_one() {
+        let mut swing = scout();
+        swing.schedule.as_mut().unwrap().funnel = Some(funnel::SWING_V1.into());
+        assert_eq!(funnel_fact(&swing).as_deref(), Some("funnel swing_v1"));
+        // The schedule's own line is the same with or without it.
+        assert_eq!(schedule_line(&swing), schedule_line(&scout()));
+        // A scout that predates the field names none: no fact, never a guess.
+        assert_eq!(funnel_fact(&scout()), None);
+        // Stopped or stalled, the schedule line goes but the funnel the scans
+        // ran stays.
+        let mut stopped = swing.clone();
+        stopped.state = scout_state::STOPPED.into();
+        assert_eq!(schedule_line(&stopped), None);
+        assert_eq!(funnel_fact(&stopped).as_deref(), Some("funnel swing_v1"));
+        let mut stalled = swing.clone();
+        stalled.stalled = true;
+        assert_eq!(funnel_fact(&stalled).as_deref(), Some("funnel swing_v1"));
+        // A disabled scout runs no scan, whatever it sends.
+        let mut off = swing;
+        off.state = scout_state::DISABLED.into();
+        assert_eq!(funnel_fact(&off), None);
     }
 
     #[test]
@@ -864,5 +905,30 @@ mod tests {
         );
         assert!(html.contains("IDEA_SCOUT_ENABLED is off"), "{html}");
         assert!(!html.contains("Daily scan"), "{html}");
+    }
+
+    #[test]
+    fn the_scanner_row_names_its_funnel_beside_the_schedule() {
+        let strip = |scout: ScoutReport| {
+            crate::testing::render(
+                PipelineStrip,
+                PipelineStripProps {
+                    worker: Some(Ok(worker("idle"))),
+                    scout: Some(Ok(scout)),
+                },
+            )
+        };
+        let mut movers = scout();
+        movers.schedule.as_mut().unwrap().funnel = Some(funnel::MOVERS_V1.into());
+        let html = strip(movers);
+        assert!(
+            html.contains("Daily scan · weekdays 08:30 ET") && html.contains("funnel movers_v1"),
+            "{html}"
+        );
+        let html = strip(scout());
+        assert!(
+            html.contains("Daily scan") && !html.contains("funnel "),
+            "{html}"
+        );
     }
 }
