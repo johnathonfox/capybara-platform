@@ -250,6 +250,8 @@ mod tests {
             news_days_back: 7,
             news_min_articles: 1,
             mover_bonus: dec!(1000),
+            funnel: crate::config::Funnel::Movers,
+            swing: crate::config::SwingConfig::defaults(),
         }
     }
 

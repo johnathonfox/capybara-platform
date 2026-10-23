@@ -44,6 +44,8 @@ fn scan_cfg() -> ScanConfig {
         news_days_back: 7,
         news_min_articles: 1,
         mover_bonus: dec!(1000),
+        funnel: idea_scout::config::Funnel::Movers,
+        swing: idea_scout::config::SwingConfig::defaults(),
     }
 }
 
