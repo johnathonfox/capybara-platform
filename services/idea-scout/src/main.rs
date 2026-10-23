@@ -339,6 +339,11 @@ async fn main() -> anyhow::Result<()> {
                     window,
                     top_n: u32::try_from(cfg.scan.top_n).unwrap_or(u32::MAX),
                     max_attempts: MAX_SCAN_ATTEMPTS,
+                    // F-44 D slice 2: today's only funnel. The wiring step
+                    // switches this to `cfg.scan.funnel.version()` once
+                    // `IDEA_SCAN_FUNNEL` is parsed, so the board names the
+                    // funnel the scan actually runs.
+                    funnel: contracts::idea_ops::funnel::MOVERS_V1,
                 },
                 poll.as_secs(),
                 stale_after,

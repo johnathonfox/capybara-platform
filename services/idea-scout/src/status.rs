@@ -34,6 +34,10 @@ pub struct Schedule {
     pub window: &'static str,
     pub top_n: u32,
     pub max_attempts: u32,
+    /// The funnel version the scan runs, one of `contracts::idea_ops::funnel`
+    /// (F-44 D): the board's `schedule.funnel`, the same name its candidates
+    /// carry as `rank_facts.funnel`.
+    pub funnel: &'static str,
 }
 
 /// One New York date's scan state, as the scout's tick left it.
@@ -267,7 +271,7 @@ impl ScoutBoard {
                     weekdays_only: true,
                     top_n: Some(s.top_n),
                     max_attempts: Some(s.max_attempts),
-                    funnel: None,
+                    funnel: Some(s.funnel.into()),
                     next_at_ns: next.map(ns),
                     due,
                 });
@@ -337,7 +341,7 @@ async fn report(State(board): State<Arc<ScoutBoard>>) -> Json<ScoutReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::idea_ops::scan_window;
+    use contracts::idea_ops::{funnel, scan_window};
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -429,6 +433,7 @@ mod tests {
                 window: scan_window::PREVIOUS_SESSION,
                 top_n: 5,
                 max_attempts: 3,
+                funnel: funnel::MOVERS_V1,
             },
             30,
             660,
@@ -459,6 +464,7 @@ mod tests {
             (s.at_et.as_str(), s.window.as_str(), s.due),
             ("08:30", "previous_session", true)
         );
+        assert_eq!(s.funnel.as_deref(), Some(funnel::MOVERS_V1));
         assert_eq!(r.today.unwrap().attempts, 1);
         assert_eq!(r.last_attempt.unwrap().outcome, scan_outcome::FAILED);
         assert!(!r.stalled);
@@ -491,5 +497,39 @@ mod tests {
         assert_eq!(r.state, scout_state::STOPPED);
         assert_eq!(r.exit.as_deref(), Some(exit::RETURNED));
         assert!(!r.stalled);
+    }
+
+    #[test]
+    fn the_board_names_the_funnel_it_booted_with_even_once_stopped() {
+        let b = ScoutBoard::running(
+            ns(at("2026-10-09T10:00:00Z")),
+            Schedule {
+                run_at_et: hm(8, 30),
+                window: scan_window::PREVIOUS_SESSION,
+                top_n: 5,
+                max_attempts: 3,
+                funnel: funnel::SWING_V1,
+            },
+            30,
+            660,
+        );
+        let now = at("2026-10-09T13:00:00Z");
+        let r = b.snapshot(now);
+        assert_eq!(
+            r.schedule.as_ref().unwrap().funnel.as_deref(),
+            Some(funnel::SWING_V1)
+        );
+        // On the wire as the board's `schedule.funnel`, the version's name.
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["schedule"]["funnel"], "swing_v1");
+
+        // A stopped scout still says which funnel its scans ran.
+        drop(ExitGuard::new(b.clone()));
+        let stopped = b.snapshot(now);
+        assert_eq!(stopped.state, scout_state::STOPPED);
+        assert_eq!(
+            stopped.schedule.unwrap().funnel.as_deref(),
+            Some(funnel::SWING_V1)
+        );
     }
 }
