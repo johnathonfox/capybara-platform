@@ -279,10 +279,29 @@ pub fn gate_disagreement(runner_gate: &Option<Value>, core_gate: &Option<Value>)
 
 /// The scanner's ranking facts as label/value rows, in a fixed order. Signals
 /// the scanner didn't compute are left out.
+///
+/// The funnel that picked it (`funnel`, as sent: `movers_v1`, `swing_v1`;
+/// absent before F-44 D) and a swing pick's setup (`setup.name` in words and
+/// its side, "Trend pullback · long") come first: they say why it was picked.
+/// A swing pick carries v1's composite as `legacy_composite` ("Legacy
+/// composite", right after a movers pick's "Composite score").
 pub fn rank_rows(facts: &Option<Value>) -> Vec<(String, String)> {
     let Some(f) = facts.as_ref().and_then(Value::as_object) else {
         return Vec::new();
     };
+    let setup = f.get("setup").and_then(Value::as_object).and_then(|s| {
+        let name = s.get("name")?.as_str().filter(|n| !n.is_empty())?;
+        Some(Value::String(
+            match s
+                .get("direction")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+            {
+                Some(side) => format!("{} · {side}", label(name)),
+                None => label(name),
+            },
+        ))
+    });
     let mut rows = Vec::new();
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
@@ -295,7 +314,10 @@ pub fn rank_rows(facts: &Option<Value>) -> Vec<(String, String)> {
             rows.push((label.to_string(), format!("{s}{suffix}")));
         }
     };
+    push("Funnel", f.get("funnel"), "");
+    push("Setup", setup.as_ref(), "");
     push("Composite score", f.get("composite"), "");
+    push("Legacy composite", f.get("legacy_composite"), "");
     push("Last price", f.get("price"), "");
     push("Day change", f.get("change_pct"), "%");
     push("Volume", f.get("volume"), "");
@@ -509,6 +531,145 @@ mod tests {
         assert_eq!(rows[2].1, "3.2%");
         assert_eq!(rows[3].1, "yes");
         assert!(rank_rows(&None).is_empty());
+    }
+
+    /// A movers pick's `rank_facts` in the scout's own key set and value
+    /// types (idea-scout `scan.rs`), before F-44 D added `funnel`. Values are
+    /// made up; nothing here is a vendor frame.
+    fn movers_facts() -> Value {
+        json!({
+            "change_pct": "-4.120335", "composite": "61.25", "is_top_mover": true,
+            "next_earnings": "2026-10-29",
+            "note": "funnel ranking only; v1's backtest found no predictive power",
+            "price": "48.2", "recent_news": 2,
+            "signals": {
+                "atr_14_pct": "2.9", "bollinger_position": "-0.4", "gap_pct": "0.6",
+                "insufficient_history": false, "macd_signal": "0.31",
+                "range_position_20": "0.55", "rsi_14": "47.5", "sma_cross": 0,
+                "stochastic_k": "41.2", "volume_breakout": false, "volume_ratio_20": "1.1"
+            },
+            "spread_bps": "3.1", "volume": "4100000"
+        })
+    }
+
+    /// A swing pick's `rank_facts` in the shape the swing funnel sends
+    /// (F-44 D slice 2 plan, item 14). Built here: no swing scan has run.
+    fn swing_facts() -> Value {
+        json!({
+            "funnel": "swing_v1",
+            "price": "48.2", "change_pct": "-1.35", "volume": "4100000",
+            "dollar_volume": "197620000", "run_20d_pct": "6.1",
+            "setup": {
+                "name": "trend_pullback", "direction": "long",
+                "level": "47.9", "level_kind": "sma20", "entry_zone": ["47.9", "48.2"],
+                "invalidation": "46.1", "target_ref": "52.4", "geometry_rr": "2",
+                "score": "71.4", "evidence": {"sma20": "47.9", "sma50": "45.2", "rsi_14": "48.3"}
+            },
+            "setups_matched": ["trend_pullback", "base_break"],
+            "structure": {
+                "sma20": "47.9", "sma50": "45.2", "sma50_slope_10": "0.8", "atr14": "1.4",
+                "atr_pct": "2.9", "h20": "52.4", "l20": "44.9", "ret20": "6.1",
+                "ret60": "12.4", "rs20_vs_spy": "3.2"
+            },
+            "facts": {
+                "asset_class": "CS", "cap_tier": "mid", "market_cap_usd": "8200000000",
+                "sic_code": "3674", "adv20": "3900000", "as_of": "2026-10-22"
+            },
+            "shortable": true, "easy_to_borrow": true, "corporate_actions": [],
+            "exclusions_checked": {"asset_list": true, "universe_facts": true, "corporate_actions": true},
+            "legacy_composite": "0.42",
+            "spread_bps": "3.1", "spread_applied": false, "quote_at": "2026-10-23T12:29:58Z",
+            "next_earnings": null, "recent_news": 2,
+            "note": "a deterministic sort key, not a forecast; every level is a reference the gate recomputes"
+        })
+    }
+
+    #[test]
+    fn a_swing_pick_leads_with_its_funnel_and_setup() {
+        let rows = rank_rows(&Some(swing_facts()));
+        let labels: Vec<&str> = rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Funnel",
+                "Setup",
+                "Legacy composite",
+                "Last price",
+                "Day change",
+                "Volume",
+                "Spread",
+                "Recent news items"
+            ]
+        );
+        assert_eq!(rows[0].1, "swing_v1");
+        assert_eq!(rows[1].1, "Trend pullback · long");
+        assert_eq!(rows[2].1, "0.42");
+        assert_eq!(rows[4].1, "-1.35%");
+
+        // A short mirror reads as its own name and side.
+        let mut short = swing_facts();
+        short["setup"]["name"] = json!("rally_to_resistance");
+        short["setup"]["direction"] = json!("short");
+        assert_eq!(
+            rank_rows(&Some(short))[1],
+            (
+                "Setup".to_string(),
+                "Rally to resistance · short".to_string()
+            )
+        );
+        // No side: the name alone. No name (or not a string): no Setup row.
+        let mut no_side = swing_facts();
+        no_side["setup"]
+            .as_object_mut()
+            .unwrap()
+            .remove("direction");
+        assert_eq!(rank_rows(&Some(no_side))[1].1, "Trend pullback");
+        for bad in [Value::Null, json!(""), json!(3), json!({"x": 1})] {
+            let mut no_name = swing_facts();
+            no_name["setup"]["name"] = bad;
+            let rows = rank_rows(&Some(no_name));
+            assert!(!rows.iter().any(|(l, _)| l == "Setup"), "{rows:?}");
+            assert_eq!(rows[0].0, "Funnel");
+        }
+        let mut no_setup = swing_facts();
+        no_setup["setup"] = Value::Null;
+        assert_eq!(rank_rows(&Some(no_setup))[1].0, "Legacy composite");
+    }
+
+    #[test]
+    fn a_movers_pick_gains_only_its_funnel_row() {
+        let before = rank_rows(&Some(movers_facts()));
+        let mut tagged = movers_facts();
+        tagged["funnel"] = json!("movers_v1");
+        let after = rank_rows(&Some(tagged));
+        assert_eq!(after[0], ("Funnel".to_string(), "movers_v1".to_string()));
+        assert_eq!(after[1..], before[..], "every older row, in its order");
+        let labels: Vec<&str> = after.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Funnel",
+                "Composite score",
+                "Last price",
+                "Day change",
+                "Volume",
+                "Top mover",
+                "Spread",
+                "Recent news items",
+                "Next earnings",
+                "RSI(14)",
+                "MACD signal",
+                "Volume vs 20-day average",
+                "Gap",
+                "Position in 20-day range",
+                "ATR(14)",
+                "Bollinger position",
+                "SMA cross",
+                "Stochastic %K",
+                "Volume breakout",
+                "Too little history"
+            ]
+        );
     }
 
     /// The page fails whole if one field mistypes, so the detail response is
