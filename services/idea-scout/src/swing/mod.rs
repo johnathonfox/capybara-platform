@@ -335,6 +335,12 @@ pub async fn run_with_ledger(
         // At the 08:30 scan the quote is a premarket one: a marketability
         // check is skipped while the market is closed (LESSONS), and the
         // dollar-volume floor stands for liquidity.
+        //
+        // `is_us_regular_hours` knows no half-days: on an early-close
+        // session (13:00 ET, about 2-3 days a year) a quote stamped 13:00 to
+        // 16:00 ET counts as regular hours, so its after-hours spread is
+        // held to the cap. Stricter, never looser: it can drop a name the
+        // rule would have skipped, never admit one it would have dropped.
         let spread_applied = quote.is_some_and(|q| stamped_in_regular_hours(q.at));
         if spread_applied {
             if let Err(reason) = filters::spread(quote, cfg.max_spread_bps) {
