@@ -1,5 +1,6 @@
-//! Golden tests: real vendor responses captured on 2026-10-01, and Massive's
-//! reference endpoints on 2026-10-17 (see `fixtures/PROVENANCE.md`), decoded with each vendor client's own model
+//! Golden tests: real vendor responses captured on 2026-10-01, Massive's
+//! reference endpoints on 2026-10-17, and Alpaca's corporate actions and
+//! multi-symbol bars on 2026-10-23 (see `fixtures/PROVENANCE.md`), decoded with each vendor client's own model
 //! types, then mapped. This proves both halves against wire truth: the
 //! client's models decode the real body (exactly, no f64), and our mapping
 //! reads the right fields. Fixtures are never edited; the expected values below
@@ -199,6 +200,196 @@ fn alpaca_listed_assets_decode_every_kind_in_the_census() {
     assert_eq!(find("CDIOW"), ("CDIOW".into(), "NASDAQ".into(), true));
     assert_eq!(find("NE.WSA"), ("NE.WSA".into(), "NYSE".into(), true));
     assert_eq!(find("BRK.B"), ("BRK.B".into(), "NYSE".into(), true));
+}
+
+// ---- Alpaca, F-44 D slice 0: the swing funnel's two new reads (2026-10-23) ----
+
+/// The named corporate actions hold the cases the swing funnel must catch:
+/// CTVA's spin-off and the 2026-10-19 reverse splits. The five takeover
+/// targets the candidate manager refused (SLN, PTC, OPCH, PCRX, BMBL) have
+/// no merger yet: the feed lists a merger only once it is processed.
+#[test]
+fn alpaca_corporate_actions_named() {
+    let raw: alpaca_rs_client::data::models::CorporateActionsResponse =
+        fixture("alpaca/corporate_actions_named_2026-10-23.json");
+    assert_eq!(raw.next_page_token, None);
+    let ca = &raw.corporate_actions;
+
+    let mut reverse: Vec<(&str, NaiveDate)> = ca
+        .reverse_splits
+        .iter()
+        .map(|r| (r.symbol.as_str(), r.ex_date))
+        .collect();
+    reverse.sort();
+    let oct19 = d(2026, 10, 19);
+    assert_eq!(
+        reverse,
+        ["AMTD", "CAPS", "FRGT", "GP", "INNI", "OBAI"].map(|s| (s, oct19))
+    );
+
+    assert_eq!(ca.spin_offs.len(), 1);
+    let spin = &ca.spin_offs[0];
+    assert_eq!(
+        (spin.source_symbol.as_str(), spin.new_symbol.as_str()),
+        ("CTVA", "VYLR")
+    );
+    assert_eq!(spin.ex_date, d(2026, 10, 1));
+
+    assert!(ca.cash_mergers.is_empty());
+    assert!(ca.stock_mergers.is_empty());
+    assert!(ca.stock_and_cash_mergers.is_empty());
+    assert!(ca.forward_splits.is_empty() && ca.unit_splits.is_empty());
+    assert!(ca.stock_dividends.is_empty() && ca.redemptions.is_empty());
+    assert!(ca.worthless_removals.is_empty());
+}
+
+/// Six weeks of the whole market's excluded types decode on one page of
+/// 1000, and each type carries the date the swing funnel reads for it.
+#[test]
+fn alpaca_corporate_actions_market() {
+    let raw: alpaca_rs_client::data::models::CorporateActionsResponse =
+        fixture("alpaca/corporate_actions_market_2026-10-23.json");
+    assert_eq!(raw.next_page_token, None);
+    let ca = &raw.corporate_actions;
+    let counts = [
+        ca.reverse_splits.len(),
+        ca.forward_splits.len(),
+        ca.unit_splits.len(),
+        ca.stock_dividends.len(),
+        ca.spin_offs.len(),
+        ca.cash_mergers.len(),
+        ca.stock_mergers.len(),
+        ca.stock_and_cash_mergers.len(),
+        ca.redemptions.len(),
+        ca.worthless_removals.len(),
+    ];
+    assert_eq!(counts, [109, 17, 2, 5, 10, 46, 19, 4, 0, 37]);
+
+    // A unit split names three symbols: the unit, the share and the warrant.
+    let vaci = ca
+        .unit_splits
+        .iter()
+        .find(|u| u.new_symbol == "VACI")
+        .unwrap();
+    assert_eq!(
+        (vaci.old_symbol.as_str(), vaci.alternate_symbol.as_str()),
+        ("VACI.U", "VACI.WS")
+    );
+    assert_eq!(vaci.effective_date, d(2026, 10, 2));
+
+    // A worthless removal carries only its processing date.
+    let achr = ca
+        .worthless_removals
+        .iter()
+        .find(|w| w.symbol == "ACHR.WS")
+        .unwrap();
+    assert_eq!(achr.process_date, d(2026, 10, 6));
+
+    // A cash merger can come without an acquirer.
+    assert!(ca.cash_mergers.iter().any(|m| m.acquirer_symbol.is_none()));
+}
+
+/// Alpaca lists an announced split, spin-off, stock dividend or worthless
+/// removal before it is processed, up to two months ahead. It lists no
+/// merger ahead, so `pending_corporate_action` can never catch a takeover.
+#[test]
+fn alpaca_corporate_actions_listed_ahead() {
+    let raw: alpaca_rs_client::data::models::CorporateActionsResponse =
+        fixture("alpaca/corporate_actions_ahead_2026-10-23.json");
+    assert_eq!(raw.next_page_token, None);
+    let ca = &raw.corporate_actions;
+    let counts = [
+        ca.forward_splits.len(),
+        ca.reverse_splits.len(),
+        ca.spin_offs.len(),
+        ca.stock_dividends.len(),
+        ca.worthless_removals.len(),
+    ];
+    assert_eq!(counts, [9, 17, 1, 2, 5]);
+    assert!(ca.cash_mergers.is_empty());
+    assert!(ca.stock_mergers.is_empty());
+    assert!(ca.stock_and_cash_mergers.is_empty());
+    assert!(ca.unit_splits.is_empty() && ca.redemptions.is_empty());
+
+    let msgs = &ca.spin_offs[0];
+    assert_eq!(
+        (msgs.source_symbol.as_str(), msgs.new_symbol.as_str()),
+        ("MSGS", "MSGR.WI")
+    );
+    assert_eq!(
+        (msgs.process_date, msgs.ex_date),
+        (d(2026, 10, 26), d(2026, 10, 27))
+    );
+
+    // A stock dividend can be processed weeks after its ex-date.
+    let scco = ca
+        .stock_dividends
+        .iter()
+        .find(|s| s.symbol == "SCCO")
+        .unwrap();
+    assert_eq!(
+        (scco.ex_date, scco.process_date),
+        (d(2026, 11, 3), d(2026, 11, 19))
+    );
+}
+
+/// No redemption was processed in 2026 up to the capture. A type with no
+/// rows is left out of `corporate_actions` entirely, and an empty object
+/// decodes to empty lists.
+#[test]
+fn alpaca_corporate_actions_empty_answer() {
+    let raw: alpaca_rs_client::data::models::CorporateActionsResponse =
+        fixture("alpaca/corporate_actions_redemptions_2026-10-23.json");
+    assert_eq!(raw.next_page_token, None);
+    assert!(raw.corporate_actions.redemptions.is_empty());
+    assert!(raw.corporate_actions.reverse_splits.is_empty());
+}
+
+/// The multi-symbol daily bars the swing funnel's stage 2 reads. A page
+/// holds `limit` bars across symbols, in symbol order, so one symbol's bars
+/// can span two pages and the client must join them by symbol. With
+/// `adjustment=split`, CTVA's spin-off is not adjusted: the bars show it as a
+/// one-day fall from 77.65 to 12.57.
+#[test]
+fn alpaca_multi_symbol_daily_bars_page_across_symbols() {
+    let pages: Vec<alpaca_rs_client::data::models::BarsResponse> = (1..=3)
+        .map(|p| fixture(&format!("alpaca/bars_1d_multi_p{p}_2026-10-23.json")))
+        .collect();
+    let tokens: Vec<Option<&str>> = pages.iter().map(|p| p.next_page_token.as_deref()).collect();
+    assert_eq!(
+        tokens,
+        [
+            Some("TlZEQXxEfDE3ODI3MDU2MDAwMDAwMDAwMDA="),
+            Some("U1BZfER8MTc4MzkxNTIwMDAwMDAwMDAwMA=="),
+            None
+        ]
+    );
+    let per_page = |p: usize, s: &str| pages[p].bars.get(s).map_or(0, Vec::len);
+    assert_eq!((per_page(0, "CTVA"), per_page(0, "NVDA")), (91, 9));
+    assert_eq!((per_page(1, "NVDA"), per_page(1, "SPY")), (82, 18));
+    assert_eq!(per_page(2, "SPY"), 73);
+
+    let mut joined: HashMap<String, Vec<DailyBar>> = HashMap::new();
+    for page in &pages {
+        for (symbol, bars) in &page.bars {
+            let mapped = bars.iter().map(|b| cs::alpaca::map_bar(symbol, b).unwrap());
+            joined.entry(symbol.clone()).or_default().extend(mapped);
+        }
+    }
+    for symbol in ["CTVA", "NVDA", "SPY"] {
+        let bars = &joined[symbol];
+        assert_eq!(bars.len(), 91, "{symbol}");
+        assert_eq!(bars[0].session, d(2026, 6, 15), "{symbol}");
+        assert_eq!(bars[90].session, d(2026, 10, 22), "{symbol}");
+        assert!(
+            bars.windows(2).all(|w| w[0].session < w[1].session),
+            "{symbol} is oldest first with no repeats"
+        );
+    }
+    let ctva = &joined["CTVA"];
+    let at = |day: NaiveDate| ctva.iter().find(|b| b.session == day).unwrap().close;
+    assert_eq!(at(d(2026, 9, 30)), dec!(77.65));
+    assert_eq!(at(d(2026, 10, 1)), dec!(12.57));
 }
 
 // ---------------- Massive ----------------

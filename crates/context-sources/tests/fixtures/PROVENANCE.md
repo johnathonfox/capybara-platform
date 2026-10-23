@@ -34,6 +34,59 @@ Observations worth knowing:
   SOXL as `shortable: false` as of 2026-08-02. Shortability is per asset and
   changes; this capture is the newer evidence.
 
+### Corporate actions and multi-symbol bars (F-44 D slice 0), captured 2026-10-23
+
+Captured on the paper host for the scout's swing funnel
+(`docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md`) by
+paper-run `ca-types` and `bars-many`
+([run 39967002454](https://github.com/johnathonfox/capybara-platform/actions/runs/39967002454))
+and `ca-ahead`
+([run 39967241145](https://github.com/johnathonfox/capybara-platform/actions/runs/39967241145)).
+Each run printed every body gzip+base64 with the sha256 and byte count of the
+response bytes. Each file below was decoded from that log and matched both
+before it was committed. Data host `https://data.alpaca.markets`, same
+headers. Paths from `alpaca-rs-client` 0.4.2 (`CorporateActionsClient`,
+`StockHistoricalDataClient`). `TYPES` is the swing funnel's ten:
+`reverse_split,forward_split,unit_split,stock_dividend,spin_off,cash_merger,stock_merger,stock_and_cash_merger,redemption,worthless_removal`.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|---|
+| `alpaca/corporate_actions_named_2026-10-23.json` | 14:07:54Z | `GET /v1/corporate-actions?symbols=CTVA,AMTD,CAPS,FRGT,GP,INNI,OBAI,SLN,PTC,OPCH,PCRX,BMBL&types=TYPES&start=2026-09-01&end=2026-10-23&limit=1000` | 200 | 1850 | `0154f2c6…ae09f08a1` |
+| `alpaca/corporate_actions_market_2026-10-23.json` | 14:07:54Z | `GET /v1/corporate-actions?types=TYPES&start=2026-09-15&end=2026-10-23&limit=1000` | 200 | 56006 | `b6859932…3e3c95aa7` |
+| `alpaca/corporate_actions_ahead_2026-10-23.json` | 14:09:36Z | `GET /v1/corporate-actions?types=TYPES&start=2026-10-24&end=2026-12-31&limit=1000` | 200 | 7456 | `43d38b40…080d02c42` |
+| `alpaca/corporate_actions_redemptions_2026-10-23.json` | 14:09:36Z | `GET /v1/corporate-actions?types=redemption&start=2026-01-01&end=2026-10-23&limit=1000` | 200 | 47 | `fea17f17…b078d3b08` |
+| `alpaca/bars_1d_multi_p1_2026-10-23.json` | 14:08:00Z | `GET /v2/stocks/bars?symbols=NVDA,SPY,CTVA&timeframe=1Day&start=2026-06-15T00:00:00Z&end=2026-10-23T03:59:00Z&limit=100&adjustment=split&feed=sip&sort=asc` | 200 | 10778 | `be9e9cd2…ef0cc95c9` |
+| `alpaca/bars_1d_multi_p2_2026-10-23.json` | 14:08:00Z | the same, `&page_token=TlZEQXxEfDE3ODI3MDU2MDAwMDAwMDAwMDA=` | 200 | 11492 | `c5211a46…deaaefbfa` |
+| `alpaca/bars_1d_multi_p3_2026-10-23.json` | 14:08:00Z | the same, `&page_token=U1BZfER8MTc4MzkxNTIwMDAwMDAwMDAwMA==` | 200 | 8280 | `a6826ac0…de8ac8a3b` |
+
+What they show, for the corporate-actions mapping (slice 1):
+- **The endpoint selects by processing date.** Every row's `process_date`
+  falls inside the query's `start..end`, while two rows' ex-dates fall before
+  it. Processing can lag the action's own date by up to 22 days (the HPTO cash
+  merger; a spin-off and a stock dividend by 21) and lead it by one day.
+- **Announced actions are listed ahead, except mergers.** Splits, a
+  spin-off, stock dividends and worthless removals appear up to two months
+  before they are processed. No merger of any kind appears ahead, and the
+  five takeover targets in the named query (SLN, PTC, OPCH, PCRX, BMBL) have
+  none at all.
+- **The named cases are there.** CTVA's spin-off of VYLR has ex-date
+  2026-10-01, and AMTD, CAPS, FRGT, GP, INNI and OBAI have reverse splits with
+  ex-date 2026-10-19.
+- **No redemption was processed in 2026 up to the capture.** A type with no
+  rows is left out of `corporate_actions`, so an empty answer is `{}`.
+- **Six weeks of the whole market is one page** (249 actions, 56 KB).
+- **A reverse split can carry `new_symbol`, which the SDK's model drops.**
+  All 23 in the market page are OTC renames to a `D` suffix (`ABEPF` to
+  `ABEPD`), outside a listed-exchange universe.
+- **A unit split names three symbols** (`VACI.U` into `VACI` and `VACI.WS`),
+  and a cash merger can come without an acquirer.
+
+And for the multi-symbol bars (stage 2):
+- **A page holds `limit` bars across symbols, in symbol order.** NVDA's 91
+  sessions span pages 1 and 2, so the client joins pages by symbol.
+- **`adjustment=split` does not adjust a spin-off.** CTVA closes at 77.65 on
+  09-30 and 12.57 on 10-01.
+
 ## Massive
 
 Auth: `Authorization: Bearer` header, host `https://api.massive.com`. Paths

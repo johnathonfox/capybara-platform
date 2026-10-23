@@ -126,7 +126,8 @@ drops as `bars_unavailable`.
 `pinned_after_gap` is the only rule that catches an announced, not-yet-effective
 cash takeover (SLN, PTC, OPCH, PCRX, BMBL: half the candidate manager's
 `no_trade`s in the replay): the corporate-actions feed lists a merger only
-when it is processed.
+when it is processed. Slice 0's captures confirm it: no merger of any kind is
+listed ahead, and none of the five has one.
 
 **Corporate actions.** One query per scan, on the SDK's typed
 `CorporateActionsClient` (data host, `/v1/corporate-actions`). It is not a
@@ -134,21 +135,35 @@ hand-rolled wrapper.
 - Types: reverse_split, forward_split, unit_split, stock_dividend, spin_off,
   cash_merger, stock_merger, stock_and_cash_merger, redemption,
   worthless_removal.
-- The endpoint selects by processing date, so the query window is the
-  action-date window widened by 7 days each side; limit 1000; at most 10
-  pages.
-- The affected symbols are `symbol`, `source_symbol`, `new_symbol` and
-  `acquiree_symbol`, never the acquirer.
-- An action counts when its own date (`ex_date` for splits, spin-offs and
-  stock dividends; `effective_date` for mergers, redemptions and
-  removals) falls in `[session − IDEA_SWING_CA_LOOKBACK_DAYS=30, session]`
+- The endpoint selects by processing date, and processing can lag the
+  action's own date by up to 22 days and lead it by one (slice 0's captures).
+  So the query window is the action-date window widened by 7 days before it
+  and 30 days after it; limit 1000; at most 10 pages. Six weeks of the whole
+  market was one page of 249 actions.
+- The affected symbols are every symbol the action names except an
+  acquirer: `symbol`, `source_symbol`, `new_symbol`, `old_symbol`,
+  `alternate_symbol` and `acquiree_symbol`. The SDK's reverse-split model
+  drops the wire's `new_symbol`; every one captured was an OTC rename to a
+  `D` suffix, outside the listed universe.
+- An action counts when its own date falls in the windows below. The date
+  is the one the SDK's model carries for that type:
+  - `ex_date` for forward and reverse splits, spin-offs and stock dividends;
+  - `effective_date` for unit splits and the three mergers;
+  - `payable_date`, else `process_date`, for redemptions;
+  - `process_date` for worthless removals (it has no other date).
+
+  The windows are `[session − IDEA_SWING_CA_LOOKBACK_DAYS=30, session]`
   (`corporate_action`) or `(session, session + IDEA_SWING_CA_LOOKAHEAD_DAYS=20]`
   (`pending_corporate_action`).
 - Fails open: `degraded::corporate_actions_unavailable`; the bar rules still
   run.
-- The mapping is a pure function, golden-tested on a captured frame, never
-  a hand-written one (slice 0 captures it; it must hold CTVA's spin-off and
-  the 2026-10-19 reverse splits).
+- The mapping is a pure function, golden-tested on captured frames, never
+  hand-written ones. Slice 0 captured them in
+  `crates/context-sources/tests/fixtures/alpaca/corporate_actions_*_2026-10-23.json`
+  (provenance in that folder's `PROVENANCE.md`). They hold CTVA's spin-off,
+  the 2026-10-19 reverse splits and a page of announced actions. No
+  redemption was processed in 2026 up to the capture, so that type has no
+  frame; its rule is the date choice above.
 
 **Setups.** Pure functions in `setups.rs` over oldest-first bars. Each
 returns `Option<Setup { name, direction, level, level_kind, entry_zone,
@@ -422,7 +437,9 @@ the default is `movers`.
    line either way, decided in the go-live PR.
 2. **ETFs in the pool?** In by default; one values line removes them.
 3. **Corporate-action lookahead** (20 days) excludes a name before an
-   announced split or spin-off goes ex. Wanted, or the 30-day lookback only?
+   announced split, spin-off, stock dividend or worthless removal goes ex.
+   Alpaca lists those ahead (slice 0 saw them up to two months out), but
+   never a merger. Wanted, or the 30-day lookback only?
 
 The panel's other questions are decided above, each with its reason:
 - dollar volume as the stage-1 key;
