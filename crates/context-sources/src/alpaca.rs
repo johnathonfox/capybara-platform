@@ -1,7 +1,8 @@
-//! Alpaca: movers, snapshots, daily bars and news from the data host; asset
-//! facts and the active US equity list from the trading host (paper unless
-//! the overlay says otherwise).
+//! Alpaca: movers, snapshots, daily bars (one symbol, or many in one call)
+//! and news from the data host; asset facts and the active US equity list
+//! from the trading host (paper unless the overlay says otherwise).
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use alpaca_rs_client::data::enums::{Adjustment, DataFeed, MarketType, Sort, TimeFrame};
@@ -15,15 +16,15 @@ use alpaca_rs_client::trading::enums::{AssetClass, AssetExchange, AssetStatus};
 use alpaca_rs_client::trading::models::Asset;
 use alpaca_rs_client::trading::requests::GetAssetsRequest;
 use alpaca_rs_client::trading::TradingClient;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 
 use crate::pace::Pacer;
 use crate::text::{clean, clean_opt, TextLimits};
 use crate::types::*;
 use crate::{
-    AssetListSource, AssetSource, DailyBarSource, FailureKind, MoversSource, NewsSource,
-    SnapshotSource, SourceError, SourceResult, Vendor,
+    AssetListSource, AssetSource, DailyBarSource, FailureKind, MoversSource, MultiDailyBarSource,
+    NewsSource, SnapshotSource, SourceError, SourceResult, Vendor,
 };
 
 /// Everything the Alpaca adapter needs; idea-scout fills it from env.
@@ -139,11 +140,42 @@ impl SnapshotSource for Alpaca {
 
 impl DailyBarSource for Alpaca {
     async fn daily_bars(&self, symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
+        self.symbol_daily_bars(symbol, limit, None).await
+    }
+
+    /// The same request as [`daily_bars`](DailyBarSource::daily_bars), ended
+    /// at `until`'s last New York second and starting the same window before
+    /// that.
+    async fn daily_bars_until(
+        &self,
+        symbol: &str,
+        limit: u32,
+        until: NaiveDate,
+    ) -> SourceResult<Vec<DailyBar>> {
+        self.symbol_daily_bars(symbol, limit, Some(until)).await
+    }
+}
+
+impl Alpaca {
+    /// One symbol's daily bars, the request both [`DailyBarSource`] methods
+    /// send. Without `until` it has no `end` and starts `bars_window(limit)`
+    /// before now, read after the pacer's wait: field for field the request
+    /// `daily_bars` sent before `daily_bars_until` existed. With `until` it
+    /// ends at [`ny_end_of_day`]`(until)` and starts the same window before
+    /// that, so a past session reads the bars it had.
+    async fn symbol_daily_bars(
+        &self,
+        symbol: &str,
+        limit: u32,
+        until: Option<NaiveDate>,
+    ) -> SourceResult<Vec<DailyBar>> {
         self.pacer.slot().await;
+        let end = until.map(ny_end_of_day);
         let mut req = BarsRequest::new([symbol], TimeFrame::DAY);
         // A bounded window: the SDK follows every page, so the start date is
         // what keeps one call from pulling years of bars.
-        req.start = Some(Utc::now() - bars_window(limit));
+        req.start = Some(end.unwrap_or_else(Utc::now) - bars_window(limit));
+        req.end = end;
         req.limit = Some(limit);
         // Split-adjusted, like Massive's `adjusted=true`: a split must not read as a
         // huge true range, and dividends must not shift history.
@@ -160,7 +192,45 @@ impl DailyBarSource for Alpaca {
             .iter()
             .map(|b| map_bar(symbol, b))
             .collect::<SourceResult<Vec<_>>>()?;
+        if let Some(until) = until {
+            bars.retain(|b| b.session <= until);
+        }
         Ok(newest_ascending(&mut bars, limit))
+    }
+}
+
+impl MultiDailyBarSource for Alpaca {
+    /// One pacer slot for the whole call. `GET /v2/stocks/bars` pages across
+    /// symbols and the SDK follows every page, so 300 symbols' ~95 sessions
+    /// are about three pages of its default 10,000 bars; the window from
+    /// `start` to `end` is what bounds them.
+    ///
+    /// `limit` is deliberately NOT sent. On this endpoint it caps a page
+    /// across all symbols, not bars per symbol (slice 0's capture with
+    /// `limit=100` cut one page across CTVA and NVDA), so a per-symbol
+    /// `limit` of 80 over 300 symbols would mean hundreds of pages. The
+    /// newest `limit` per symbol is cut here instead.
+    async fn daily_bars_many(
+        &self,
+        symbols: &[String],
+        limit: u32,
+        until: NaiveDate,
+    ) -> SourceResult<BTreeMap<String, Vec<DailyBar>>> {
+        if symbols.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.pacer.slot().await;
+        let end = ny_end_of_day(until);
+        let mut req = BarsRequest::new(symbols, TimeFrame::DAY);
+        req.start = Some(end - bars_window(limit));
+        req.end = Some(end);
+        // Split-adjusted, as `daily_bars`. A spin-off is not adjusted by it
+        // (CTVA in slice 0's capture); that is the corporate-actions rule's job.
+        req.adjustment = Some(Adjustment::Split);
+        req.feed = Some(self.feed);
+        req.sort = Some(Sort::Asc);
+        let raw = self.stocks.bars(&req).await.map_err(vendor_err)?;
+        Ok(map_bars_many(&raw.bars, limit, until))
     }
 }
 
@@ -251,6 +321,35 @@ pub fn map_bar(symbol: &str, b: &am::Bar) -> SourceResult<DailyBar> {
     };
     crate::types::check_bar(Vendor::Alpaca, &bar)?;
     Ok(bar)
+}
+
+/// Multi-symbol daily bars, as the SDK merges them (each symbol's bars from
+/// every page, in page order): per symbol, mapped, kept at or before
+/// `until`, and cut to the newest `limit`, oldest first.
+///
+/// A symbol with any malformed bar is left out whole, and so is one with no
+/// bars at or before `until`; the caller sees it as absent. Failing the call
+/// instead would let one bad print cost every other symbol its bars, and
+/// skipping just the bad bar would leave a hole that shifts every indicator
+/// computed over the window. (This crate does not log; a caller that wants
+/// the count compares the symbols asked for with the keys returned.)
+pub fn map_bars_many(
+    raw: &HashMap<String, Vec<am::Bar>>,
+    limit: u32,
+    until: NaiveDate,
+) -> BTreeMap<String, Vec<DailyBar>> {
+    raw.iter()
+        .filter_map(|(symbol, bars)| {
+            let mut mapped = bars
+                .iter()
+                .map(|b| map_bar(symbol, b))
+                .collect::<SourceResult<Vec<_>>>()
+                .ok()?;
+            mapped.retain(|b| b.session <= until);
+            let kept = newest_ascending(&mut mapped, limit);
+            (!kept.is_empty()).then(|| (symbol.clone(), kept))
+        })
+        .collect()
 }
 
 /// Snapshots keyed by symbol, returned in symbol order so output is stable.
@@ -355,5 +454,68 @@ pub fn map_asset(a: &Asset) -> AssetInfo {
         shortable: a.shortable,
         easy_to_borrow: a.easy_to_borrow,
         fractionable: a.fractionable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 10, d).unwrap()
+    }
+
+    /// An SDK bar built in code to exercise the pure mapping; not a wire
+    /// frame. Stamped at New York midnight (04:00Z in October), as Alpaca
+    /// stamps daily bars.
+    fn sdk_bar(d: u32, close: Decimal) -> am::Bar {
+        am::Bar {
+            timestamp: Utc.with_ymd_and_hms(2026, 10, d, 4, 0, 0).unwrap(),
+            open: close,
+            high: close + dec!(1),
+            low: close - dec!(1),
+            close,
+            volume: dec!(1000),
+            trade_count: Some(10),
+            vwap: None,
+        }
+    }
+
+    #[test]
+    fn map_bars_many_leaves_out_a_symbol_with_a_malformed_bar() {
+        let mut bad = sdk_bar(21, dec!(10));
+        // A high below the close: `check_bar` refuses it.
+        bad.high = dec!(9);
+        let raw = HashMap::from([
+            (
+                "GOOD".to_string(),
+                vec![sdk_bar(20, dec!(10)), sdk_bar(21, dec!(11))],
+            ),
+            ("BAD".to_string(), vec![sdk_bar(20, dec!(10)), bad]),
+            ("NONE".to_string(), Vec::new()),
+        ]);
+        let out = map_bars_many(&raw, 80, day(22));
+        assert_eq!(out.keys().map(String::as_str).collect::<Vec<_>>(), ["GOOD"]);
+        assert_eq!(out["GOOD"].len(), 2);
+    }
+
+    #[test]
+    fn map_bars_many_keeps_the_newest_limit_at_or_before_until() {
+        // Sent newest first, as a descending page would: the output is
+        // oldest first regardless.
+        let raw = HashMap::from([(
+            "X".to_string(),
+            (19..=23).rev().map(|d| sdk_bar(d, dec!(10))).collect(),
+        )]);
+        let sessions = |until, limit| {
+            map_bars_many(&raw, limit, until)
+                .get("X")
+                .map(|bars| bars.iter().map(|b| b.session).collect::<Vec<_>>())
+        };
+        assert_eq!(sessions(day(22), 2), Some(vec![day(21), day(22)]));
+        assert_eq!(sessions(day(20), 80), Some(vec![day(19), day(20)]));
+        assert_eq!(sessions(day(18), 80), None);
     }
 }

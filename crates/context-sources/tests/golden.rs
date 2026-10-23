@@ -392,6 +392,73 @@ fn alpaca_multi_symbol_daily_bars_page_across_symbols() {
     assert_eq!(at(d(2026, 10, 1)), dec!(12.57));
 }
 
+/// `daily_bars_many`'s mapping on the three captured pages, merged as the SDK
+/// merges them (each symbol's bars extended in page order). The capture's
+/// window opens 2026-06-15, so every symbol holds 91 sessions through
+/// 2026-10-22.
+#[test]
+fn alpaca_multi_symbol_daily_bars_map_per_symbol_up_to_until() {
+    let mut merged: HashMap<String, Vec<alpaca_rs_client::data::models::Bar>> = HashMap::new();
+    for p in 1..=3 {
+        let page: alpaca_rs_client::data::models::BarsResponse =
+            fixture(&format!("alpaca/bars_1d_multi_p{p}_2026-10-23.json"));
+        for (symbol, bars) in page.bars {
+            merged.entry(symbol).or_default().extend(bars);
+        }
+    }
+
+    // The session the capture ended on: the newest 80 of 91, for each symbol.
+    let live = cs::alpaca::map_bars_many(&merged, 80, d(2026, 10, 22));
+    assert_eq!(
+        live.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["CTVA", "NVDA", "SPY"]
+    );
+    for (symbol, bars) in &live {
+        assert_eq!(bars.len(), 80, "{symbol}");
+        assert_eq!(bars[0].session, d(2026, 7, 1), "{symbol}");
+        assert_eq!(bars[79].session, d(2026, 10, 22), "{symbol}");
+        assert!(bars.iter().all(|b| &b.symbol == symbol), "{symbol}");
+        assert!(
+            bars.windows(2).all(|w| w[0].session < w[1].session),
+            "{symbol} is oldest first with no repeats"
+        );
+    }
+    let newest = |s: &str| live[s].last().unwrap().close;
+    assert_eq!(
+        (newest("CTVA"), newest("NVDA"), newest("SPY")),
+        (dec!(12.86), dec!(212.21), dec!(763.96))
+    );
+
+    // A past session: nothing after it, and only the 76 sessions the window
+    // holds up to it (fewer than the 80 asked for). CTVA's spin-off day.
+    let spin_off_day = cs::alpaca::map_bars_many(&merged, 80, d(2026, 10, 1));
+    let ctva = &spin_off_day["CTVA"];
+    assert_eq!(ctva.len(), 76);
+    let last = ctva.last().unwrap();
+    assert_eq!((last.session, last.close), (d(2026, 10, 1), dec!(12.57)));
+
+    // The session before it: 75 bars, ending on the pre-spin-off close.
+    let before = cs::alpaca::map_bars_many(&merged, 80, d(2026, 9, 30));
+    let ctva = &before["CTVA"];
+    assert_eq!(ctva.len(), 75);
+    let last = ctva.last().unwrap();
+    assert_eq!((last.session, last.close), (d(2026, 9, 30), dec!(77.65)));
+
+    // Before the window opens: every symbol is absent, not empty.
+    assert!(cs::alpaca::map_bars_many(&merged, 80, d(2026, 6, 12)).is_empty());
+}
+
+/// The bound a bars request's `end` gets for `until`: 23:59:59 New York,
+/// which on 2026-10-22 (EDT) is the next day at 03:59:59Z. Slice 0's capture
+/// sent 03:59:00Z for the same session.
+#[test]
+fn bars_end_bound_for_the_captured_session() {
+    assert_eq!(
+        cs::ny_end_of_day(d(2026, 10, 22)),
+        Utc.with_ymd_and_hms(2026, 10, 23, 3, 59, 59).unwrap()
+    );
+}
+
 // ---------------- Massive ----------------
 
 #[test]

@@ -1,7 +1,7 @@
 //! Vendor-neutral facts. Money, sizes and ratios are `Decimal` and serialize
 //! as decimal strings, like every other payload in the platform.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -212,6 +212,23 @@ pub fn ny_date(at: DateTime<Utc>) -> NaiveDate {
     at.with_timezone(&chrono_tz::America::New_York).date_naive()
 }
 
+/// The last second of the New York calendar day `day`, as a UTC instant:
+/// 03:59:59Z the next morning in summer, 04:59:59Z in winter. As a bars
+/// request's `end` it keeps `day`'s bar (stamped at `day`'s New York
+/// midnight) and every earlier one, and nothing after.
+pub fn ny_end_of_day(day: NaiveDate) -> DateTime<Utc> {
+    let last = day.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("valid time"));
+    chrono_tz::America::New_York
+        .from_local_datetime(&last)
+        // New York's clocks change at 02:00, so 23:59:59 always exists exactly
+        // once. Resolving rather than unwrapping keeps this total; the
+        // fallback (the same wall time read as UTC, hours earlier) still ends
+        // after `day`'s bar.
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|| last.and_utc())
+}
+
 /// Refuse a bar whose prices are not positive or whose high/low do not bound
 /// it. Vendors do send such rows (bad prints, halts); passing one on would put
 /// a nonsense ATR in front of the gate.
@@ -250,6 +267,32 @@ mod tests {
         // 23:59 New York on the 1st is already the 2nd in UTC.
         let late = Utc.with_ymd_and_hms(2026, 10, 2, 3, 59, 0).unwrap();
         assert_eq!(ny_date(late), NaiveDate::from_ymd_opt(2026, 10, 1).unwrap());
+    }
+
+    /// 23:59:59 New York is 04:59:59Z under EST and 03:59:59Z under EDT. In
+    /// 2026 the clocks go forward on 03-08 and back on 11-01.
+    #[test]
+    fn ny_end_of_day_follows_the_clock_changes() {
+        let at = |m, d, h| Utc.with_ymd_and_hms(2026, m, d, h, 59, 59).unwrap();
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        // Spring: a Friday under EST; the change day and the Monday under EDT.
+        assert_eq!(ny_end_of_day(day(3, 6)), at(3, 7, 4));
+        assert_eq!(ny_end_of_day(day(3, 8)), at(3, 9, 3));
+        assert_eq!(ny_end_of_day(day(3, 9)), at(3, 10, 3));
+        // Autumn: a Friday under EDT; the change day and the Monday under EST.
+        assert_eq!(ny_end_of_day(day(10, 30)), at(10, 31, 3));
+        assert_eq!(ny_end_of_day(day(11, 1)), at(11, 2, 4));
+        assert_eq!(ny_end_of_day(day(11, 2)), at(11, 3, 4));
+        // The day's own New York date is inside the bound; one second later
+        // is the next day.
+        for d in [day(3, 6), day(3, 8), day(10, 22), day(10, 30), day(11, 1)] {
+            let end = ny_end_of_day(d);
+            assert_eq!(ny_date(end), d);
+            assert_eq!(
+                ny_date(end + chrono::Duration::seconds(1)),
+                d.succ_opt().unwrap()
+            );
+        }
     }
 
     fn bar(o: Decimal, h: Decimal, l: Decimal, c: Decimal) -> DailyBar {
