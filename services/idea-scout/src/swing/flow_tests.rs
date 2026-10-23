@@ -33,16 +33,16 @@ use serde_json::Value;
 
 use context_sources::fixtures as fx;
 use context_sources::{
-    AssetListSource, CorporateAction, CorporateActionsSource, DailyBar, EarningsEvent,
-    EarningsSource, FailureKind, GroupedDailySource, ListedAsset, MultiDailyBarSource, NewsItem,
-    NewsSource, QuoteFacts, ReportTime, Snapshot, SnapshotSource, SourceError, SourceResult,
-    Vendor,
+    AssetListSource, CorporateAction, CorporateActionKind, CorporateActionsSource, DailyBar,
+    EarningsEvent, EarningsSource, FailureKind, GroupedDailySource, ListedAsset,
+    MultiDailyBarSource, NewsItem, NewsSource, QuoteFacts, ReportTime, Snapshot, SnapshotSource,
+    SourceError, SourceResult, Vendor,
 };
 use contracts::idea_ops::{degraded, drop_reason as dr, funnel};
 
 use super::names::{SetupFamily, SetupName};
 use super::setups::{self, fixtures as sx, Choice, Limits};
-use super::{run, run_with_ledger, score};
+use super::{indicators, run, run_with_ledger, score};
 use crate::config::{Funnel, ScanConfig, SwingConfig, SwingHint};
 use crate::core_api::CandidatesReq;
 use crate::facts::{FactsError, UniverseFacts, UniverseFactsSource};
@@ -275,6 +275,21 @@ fn pinned() -> Vec<DailyBar> {
         .collect()
 }
 
+/// A benchmark that moved: 375 to bar 19, a ramp to 400 at bar 59, then to
+/// 412 at bar 79. Its 20-session return is +3% exactly and its 60-session
+/// one about +9.87%, so a return over the wrong window, or of the wrong
+/// sign, shows.
+fn benchmark_ramp() -> Vec<DailyBar> {
+    let closes: Vec<Decimal> = (0..sx::BARS)
+        .map(|i| match i {
+            0..=19 => dec!(375),
+            20..=59 => dec!(375) + dec!(0.625) * Decimal::from(i - 19),
+            _ => dec!(400) + dec!(0.6) * Decimal::from(i - 59),
+        })
+        .collect();
+    sx::series(&closes, dec!(1), dec!(1))
+}
+
 // --- The scenario ----------------------------------------------------------
 
 fn upstream_down(vendor: Vendor) -> SourceError {
@@ -307,6 +322,8 @@ struct Scenario {
     /// fails; `Some(0)`, the endpoint is down.
     snapshots_fail_from: Option<usize>,
     earnings: Vec<EarningsEvent>,
+    /// The earnings calendar is down.
+    earnings_down: bool,
     quiet: HashSet<String>,
     cfg: ScanConfig,
     asked: Mutex<Asked>,
@@ -411,6 +428,7 @@ impl Scenario {
                 earnings_on(REPORTS, d(2026, 10, 22)),
                 earnings_on(REORGANIZED, d(2026, 10, 30)),
             ],
+            earnings_down: false,
             quiet: [QUIET.to_string()].into(),
             cfg: scan_cfg(),
             asked: Mutex::new(Asked::default()),
@@ -711,6 +729,9 @@ impl SnapshotSource for Scenario {
 impl EarningsSource for Scenario {
     async fn earnings(&self, from: NaiveDate, to: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
         self.asked.lock().unwrap().earnings.push((from, to));
+        if self.earnings_down {
+            return Err(upstream_down(Vendor::Finnhub));
+        }
         Ok(self.earnings.clone())
     }
 }
@@ -1187,6 +1208,215 @@ async fn a_pick_past_the_first_snapshots_window_is_spread_checked() {
         sc.asked().snapshots,
         [vec![BREAKS, DROPS, SPIKE], vec![FLUSH, RALLY, WIDE]]
     );
+}
+
+/// One posted candidate's rank facts are its own numbers, each derived here
+/// from its fixture by hand: DFAC, a pullback (`sx::pullback`) on 16M
+/// shares. And a corporate action in the window the funnel asked for that
+/// the rule does not count is recorded under its symbol, in the entry's
+/// shape.
+#[tokio::test]
+async fn the_rank_facts_are_the_candidates_own_numbers() {
+    let mut sc = Scenario::new();
+    // BREAKS: a split 35 days before the session (the rule looks back 30)
+    // and a spin-off 25 days after it (the rule looks ahead 20), both
+    // processed inside the query window.
+    let action = |id: &str, kind, date, process_date| CorporateAction {
+        id: id.into(),
+        kind,
+        date,
+        process_date,
+        symbols: vec![BREAKS.into()],
+        acquirer: None,
+    };
+    sc.actions.as_mut().unwrap().extend([
+        action(
+            "test-spin",
+            CorporateActionKind::SpinOff,
+            d(2026, 11, 15),
+            d(2026, 11, 14),
+        ),
+        action(
+            "test-split",
+            CorporateActionKind::ForwardSplit,
+            d(2026, 9, 16),
+            d(2026, 9, 17),
+        ),
+    ]);
+    let (req, _) = sc.posted().await;
+
+    let bars = sc.bars_of(REORGANIZED);
+    let n = bars.len();
+    let last = |k: usize| &bars[n - k..];
+    let mean = |w: &[DailyBar]| w.iter().map(|b| b.close).sum::<Decimal>() / Decimal::from(w.len());
+    // Wilder's ATR(14), written out: the mean of the first 14 true ranges,
+    // then (atr x 13 + tr) / 14.
+    let tr: Vec<Decimal> = bars
+        .windows(2)
+        .map(|w| {
+            let (h, l, pc) = (w[1].high, w[1].low, w[0].close);
+            (h - l).max((h - pc).abs()).max((l - pc).abs())
+        })
+        .collect();
+    let mut atr = tr[..14].iter().copied().sum::<Decimal>() / dec!(14);
+    for t in &tr[14..] {
+        atr = (atr * dec!(13) + t) / dec!(14);
+    }
+    let close = bars[n - 1].close;
+    let prev_close = bars[n - 2].close;
+    let sma20 = mean(last(20));
+    let sma50 = mean(last(50));
+    let h20 = last(20).iter().map(|b| b.high).max().unwrap();
+    let l20 = last(20).iter().map(|b| b.low).min().unwrap();
+    // The fixture's documented numbers.
+    assert_eq!(
+        (close, sma20, sma50, h20, l20),
+        (dec!(96.4), dec!(96.725), dec!(95.36), dec!(106), dec!(94.9))
+    );
+    assert_eq!(atr.round_dp(4), dec!(2.4243));
+
+    let f = &candidate(&req, REORGANIZED).rank_facts;
+    assert_eq!(dec_at(f, &["price"]), close);
+    assert_eq!(dec_at(f, &["volume"]), dec!(16000000));
+    assert_eq!(dec_at(f, &["dollar_volume"]), close * dec!(16000000));
+    assert_eq!(dec_at(f, &["dollar_volume"]), dec!(1542400000));
+    assert_eq!(
+        dec_at(f, &["change_pct"]),
+        r6((close / prev_close - Decimal::ONE) * dec!(100))
+    );
+    let structure = |k: &str| dec_at(f, &["structure", k]);
+    assert_eq!(structure("sma20"), sma20);
+    assert_eq!(structure("sma50"), sma50);
+    assert_eq!(structure("h20"), h20);
+    assert_eq!(structure("l20"), l20);
+    assert_eq!(structure("atr14"), r6(atr));
+    assert_eq!(structure("atr_pct"), r6(atr / close * dec!(100)));
+
+    // BREAKS: neither action is counted, so it is posted, and both are
+    // recorded, by date, each as `{kind, date, process_date, symbols}`.
+    let breaks = &candidate(&req, BREAKS).rank_facts;
+    assert_eq!(
+        breaks["corporate_actions"],
+        serde_json::json!([
+            {
+                "kind": "forward_split",
+                "date": "2026-09-16",
+                "process_date": "2026-09-17",
+                "symbols": [BREAKS],
+            },
+            {
+                "kind": "spin_off",
+                "date": "2026-11-15",
+                "process_date": "2026-11-14",
+                "symbols": [BREAKS],
+            },
+        ])
+    );
+}
+
+/// A benchmark that moved: relative strength is the symbol's 20-session
+/// return less the benchmark's 20-session return (+3%, not its 60-session
+/// +9.87%), and the posted score is the one recomputed with it.
+#[tokio::test]
+async fn relative_strength_is_against_the_benchmarks_20_session_return() {
+    let mut sc = Scenario::new();
+    let ramp = labeled(BENCHMARK, benchmark_ramp());
+    let bench20 = dec!(3);
+    assert_eq!(
+        indicators::ret_pct(&ramp, setups::RET_SHORT_BARS),
+        Some(bench20)
+    );
+    let bench60 = indicators::ret_pct(&ramp, setups::RET_LONG_BARS).unwrap();
+    assert!(dec!(9.86) < bench60 && bench60 < dec!(9.87), "{bench60}");
+    sc.bars.as_mut().unwrap().insert(BENCHMARK.into(), ramp);
+    let (req, _) = sc.posted().await;
+    assert!(markers(&req).is_empty(), "{:?}", req.dropped);
+    assert_eq!(req.candidates.len(), POSTED.len());
+    for c in &req.candidates {
+        let f = &c.rank_facts;
+        let own = setups::structure(sc.bars_of(&c.symbol)).ret20.unwrap();
+        assert_eq!(dec_at(f, &["structure", "ret20"]), r6(own), "{}", c.symbol);
+        assert_eq!(
+            dec_at(f, &["structure", "rs20_vs_spy"]),
+            r6(own - bench20),
+            "{}",
+            c.symbol
+        );
+        assert_eq!(
+            c.rank_score,
+            expected_score(&sc, &c.symbol, Some(bench20)),
+            "{}",
+            c.symbol
+        );
+        // The benchmark's return moved this score.
+        assert_ne!(
+            c.rank_score,
+            expected_score(&sc, &c.symbol, Some(Decimal::ZERO)),
+            "{}",
+            c.symbol
+        );
+    }
+}
+
+/// The snapshots and the earnings calendar each fail open: its marker
+/// counted once, candidates still posted, and the check it feeds skipped
+/// and recorded as null.
+#[tokio::test]
+async fn the_snapshots_and_the_calendar_down_fail_open_with_their_markers() {
+    // Snapshots down: no quote, so no spread is checked; WIDE's 200 bps go
+    // unseen and it is the pullback family's second.
+    let mut sc = Scenario::new();
+    sc.snapshots_fail_from = Some(0);
+    let (req, drops) = sc.posted().await;
+    assert_eq!(markers(&req), [degraded::SNAPSHOTS_UNAVAILABLE]);
+    assert_eq!(req.dropped[degraded::SNAPSHOTS_UNAVAILABLE], 1);
+    assert_eq!(drops.count(dr::SPREAD_TOO_WIDE), 0);
+    assert_eq!(symbols(&req), [BREAKS, DROPS, SPIKE, FLUSH, RALLY, WIDE]);
+    for c in &req.candidates {
+        let f = &c.rank_facts;
+        assert_eq!(f["spread_applied"], false, "{}", c.symbol);
+        assert!(f["spread_bps"].is_null(), "{}", c.symbol);
+        assert!(f["quote_at"].is_null(), "{}", c.symbol);
+    }
+    // One call, which failed; the calendar still answered.
+    assert_eq!(sc.asked().snapshots.len(), 1);
+    assert_eq!(drops.explain(REPORTS), [dr::SETUP_QUOTA_FULL]);
+
+    // The calendar down: no blackout; REPORTS, reporting tomorrow, is the
+    // pullback family's second, and no candidate has a next earnings date.
+    let mut sc = Scenario::new();
+    sc.earnings_down = true;
+    let (req, drops) = sc.posted().await;
+    assert_eq!(markers(&req), [degraded::EARNINGS_CALENDAR_UNAVAILABLE]);
+    assert_eq!(req.dropped[degraded::EARNINGS_CALENDAR_UNAVAILABLE], 1);
+    assert_eq!(drops.count(dr::EARNINGS_BLACKOUT), 0);
+    assert_eq!(symbols(&req), [BREAKS, DROPS, SPIKE, FLUSH, RALLY, REPORTS]);
+    for c in &req.candidates {
+        assert!(c.rank_facts["next_earnings"].is_null(), "{}", c.symbol);
+    }
+    // The spread still applied.
+    assert_eq!(drops.explain(WIDE), [dr::SPREAD_TOO_WIDE]);
+    assert_eq!(sc.asked().earnings.len(), 1);
+
+    // Both down: each marker once.
+    let mut sc = Scenario::new();
+    sc.snapshots_fail_from = Some(0);
+    sc.earnings_down = true;
+    let (req, _) = sc.posted().await;
+    assert_eq!(
+        markers(&req),
+        [
+            degraded::EARNINGS_CALENDAR_UNAVAILABLE,
+            degraded::SNAPSHOTS_UNAVAILABLE
+        ]
+    );
+    assert!(!req.candidates.is_empty());
+    for c in &req.candidates {
+        let f = &c.rank_facts;
+        assert_eq!(f["spread_applied"], false, "{}", c.symbol);
+        assert!(f["spread_bps"].is_null() && f["quote_at"].is_null());
+        assert!(f["next_earnings"].is_null(), "{}", c.symbol);
+    }
 }
 
 #[tokio::test]
