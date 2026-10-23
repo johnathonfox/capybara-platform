@@ -19,10 +19,11 @@ use context_sources::finnhub::Finnhub;
 use context_sources::fred::Fred;
 use context_sources::massive::Massive;
 use contracts::idea_ops::{scan_note, scan_outcome, scan_window, ScanAttempt};
-use idea_scout::config::ScoutConfig;
+use idea_scout::config::{Funnel, ScoutConfig};
 use idea_scout::core_api::CoreApi;
+use idea_scout::facts::RedisFacts;
 use idea_scout::status::{self, DayState, ScoutBoard};
-use idea_scout::{context, scan};
+use idea_scout::{context, scan, swing};
 
 fn describe_metrics() {
     metrics::describe_counter!(
@@ -51,6 +52,10 @@ struct Scout {
     massive: Massive,
     finnhub: Finnhub,
     fred: Fred,
+    /// The universe facts hash (`REDIS_URL`), read only by the swing
+    /// funnel: it connects per read, so the movers funnel never touches
+    /// Redis.
+    facts: RedisFacts,
     /// Today's scan attempts and whether one succeeded. Bounded so a vendor
     /// outage costs a few retries, not a scan every tick all evening. A
     /// restart repeats at most one scan; core-api dedupes open ideas.
@@ -213,20 +218,46 @@ impl Scout {
             tracing::warn!(error = %e, "held-symbol prefilter unavailable");
             Default::default()
         });
-        let req = match scan::run(
-            as_of,
-            now,
-            &held,
-            &self.massive,
-            &self.alpaca,
-            &self.alpaca,
-            &self.alpaca,
-            &self.finnhub,
-            &self.alpaca,
-            &self.cfg.scan,
-        )
-        .await
-        {
+        // `IDEA_SCAN_FUNNEL`: movers exactly as before, or the swing funnel
+        // (F-44 D). Both take Massive's grouped bars and Finnhub's calendar;
+        // swing takes the asset list, the multi-symbol bars, the corporate
+        // actions, the snapshots and the news from Alpaca, and the facts
+        // from Redis.
+        let result = match self.cfg.scan.funnel {
+            Funnel::Movers => {
+                scan::run(
+                    as_of,
+                    now,
+                    &held,
+                    &self.massive,
+                    &self.alpaca,
+                    &self.alpaca,
+                    &self.alpaca,
+                    &self.finnhub,
+                    &self.alpaca,
+                    &self.cfg.scan,
+                )
+                .await
+            }
+            Funnel::Swing => {
+                swing::run(
+                    as_of,
+                    now,
+                    &held,
+                    &self.massive,
+                    &self.alpaca,
+                    &self.facts,
+                    &self.alpaca,
+                    &self.alpaca,
+                    &self.alpaca,
+                    &self.finnhub,
+                    &self.alpaca,
+                    &self.cfg.scan,
+                )
+                .await
+            }
+        };
+        let req = match result {
             Ok(r) => r,
             Err(scan::ScanError::NoSession(d)) => {
                 tracing::info!(date = %d, "no session to scan");
@@ -339,11 +370,10 @@ async fn main() -> anyhow::Result<()> {
                     window,
                     top_n: u32::try_from(cfg.scan.top_n).unwrap_or(u32::MAX),
                     max_attempts: MAX_SCAN_ATTEMPTS,
-                    // F-44 D slice 2: today's only funnel. The wiring step
-                    // switches this to `cfg.scan.funnel.version()` once
-                    // `IDEA_SCAN_FUNNEL` is parsed, so the board names the
-                    // funnel the scan actually runs.
-                    funnel: contracts::idea_ops::funnel::MOVERS_V1,
+                    // The funnel the scan runs (`IDEA_SCAN_FUNNEL`), the
+                    // same version its candidates carry as
+                    // `rank_facts.funnel`.
+                    funnel: cfg.scan.funnel.version(),
                 },
                 poll.as_secs(),
                 stale_after,
@@ -358,6 +388,9 @@ async fn main() -> anyhow::Result<()> {
                 massive: Massive::new(&cfg.massive)?,
                 finnhub: Finnhub::new(&cfg.finnhub),
                 fred: Fred::new(&cfg.fred)?,
+                facts: RedisFacts {
+                    url: cfg.scan.swing.redis_url.clone(),
+                },
                 scan_day: None,
                 scanned_session: None,
                 day_note: None,
@@ -367,6 +400,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(
                 scan_at_et = %scout.cfg.scan.run_at_et,
                 top_n = scout.cfg.scan.top_n,
+                funnel = scout.cfg.scan.funnel.version(),
                 ?poll,
                 "idea-scout armed"
             );
