@@ -2,7 +2,8 @@
 # After the rollout: does the F-16 egress policy hold? (BACKLOG F-16)
 #
 # deploy/k8s/base/networkpolicy.yaml holds bot runners (and mcp-server,
-# web-ui, gateway, strategy-controller) to an in-cluster allow-list. A policy
+# web-ui, gateway, strategy-controller, telegram-bot) to an in-cluster allow-list
+# (telegram-bot's adds Telegram's two published subnets on 443). A policy
 # the CNI does not enforce is silently a no-op, so this proves it: one
 # short-lived curl pod carrying the bot-runner label
 # (app.kubernetes.io/managed-by=strategy-controller) must

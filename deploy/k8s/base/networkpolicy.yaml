@@ -8,7 +8,9 @@
 # stop it from REACHING one: an egress to any host outside this list is
 # dropped, whatever the binary does. The vendors are reached over HTTPS (TCP
 # 443) to public addresses. None of these services may open TCP to the
-# internet, and none of them needs to.
+# internet, and none of them needs to -- with one pinned exception,
+# telegram-bot, which reaches Telegram's own two subnets on 443 and no
+# other public address (its policy, last in this file, says why).
 #
 # Egress only (`policyTypes: [Egress]`): inbound traffic is untouched (Traefik
 # to web-ui and gateway, core-api to the `*-probe` Services, kubelet probes).
@@ -187,3 +189,36 @@ spec:
       ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
     - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
       ports: [{ protocol: UDP, port: 123 }]
+---
+# telegram-bot: core-api's routes, agent-runner's worker reports and every
+# service's /readyz through the `*-probe` Services (any pod in this
+# namespace, port 8080 alone), and Telegram's Bot API. That last rule is the
+# ONE outbound TCP this file allows to a public address. It is pinned to the
+# two subnets Telegram publishes for the Bot API (core.telegram.org/bots/webhooks:
+# 149.154.160.0/20 and 91.108.4.0/22), which no broker or vendor shares, so the
+# invariant above holds in substance: this pod still cannot reach Alpaca or a
+# data vendor. Should Telegram move api.telegram.org outside them, the
+# service's boot-time getMe fails, the pod never turns ready and the deploy's
+# rollout wait fails loudly: widen the list here, never to 0.0.0.0/0.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: telegram-bot-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: telegram-bot
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: {} }]
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0 } }]
+      ports: [{ protocol: UDP, port: 123 }]
+    - to:
+        - { ipBlock: { cidr: 149.154.160.0/20 } }
+        - { ipBlock: { cidr: 91.108.4.0/22 } }
+      ports: [{ protocol: TCP, port: 443 }]

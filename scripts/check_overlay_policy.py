@@ -68,6 +68,11 @@ MUST_EQUAL = {
     # DECISIONS 23: bots may open followed equities on the paper host only;
     # never livebox, the future real-money host, by a values-file edit.
     "BOT_FOLLOWED_EQUITIES": ("false", {"devbox"}),
+    # DECISIONS 25: the operator's phone (telegram-bot) runs on the paper
+    # host only until a decision says otherwise, and no overlay may take an
+    # action from it until slice 2 ships (then devbox alone, by decision).
+    "TELEGRAM_ENABLED": ("false", {"devbox"}),
+    "TELEGRAM_ACTIONS_ENABLED": ("false", set()),
     # DECISIONS 20: an operator may open a stock outside instruments.yaml on
     # the paper host only (operator decision 2026-10-19).
     "SUBMIT_DYNAMIC_EQUITIES": ("false", {"devbox"}),

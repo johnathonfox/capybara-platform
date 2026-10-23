@@ -21,6 +21,7 @@ services = [
     'feed-handlers', 'consolidator', 'core-api',
     'gateway', 'bot-runtime', 'agent-runner', 'mcp-server',
     'strategy-controller', 'scanner', 'idea-scout', 'bank-sync',
+    'telegram-bot',
 ]
 
 # The consolidator image also carries the batch tools its CronJobs run

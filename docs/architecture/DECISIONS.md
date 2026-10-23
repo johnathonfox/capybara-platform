@@ -197,3 +197,29 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       ("have the trading analyst suggest a bracket"). The rule-based
       suggestion shipped first; this is the analyst, on a click, capped.
       (2026-10-19)
+
+25. **The operator's phone is a thin client of core-api.** `telegram-bot`
+    talks to Telegram by long polling and to core-api over the routes the web
+    UI and the MCP server already use; it holds no broker client, no database
+    and no order logic. It admits one Telegram user id, in a private chat,
+    and leaves any group it is added to. Its first slice is alerts (core-api's
+    read routes and every service's `/readyz`, through a state machine that
+    fires once, reminds, resolves, and says "could not check" rather than
+    staying silent) and read-only commands. An action from the phone (a
+    close, a cancel, an order) is a later slice behind
+    `TELEGRAM_ACTIONS_ENABLED`, and when it comes it is sent with the
+    operator's own token, never the shared service token, so core-api judges
+    it as the operator's (a gap breach warned, not refused; extended hours
+    allowed) and records it as theirs.
+    - What stands: principles 1, 2 and 9. Every order still enters at
+      `POST /orders`; the bot adds a client, not a path. Principle 7: armed
+      on the paper host only, by `check_overlay_policy.py`, and its one
+      public egress is pinned to Telegram's published subnets.
+    - What it refuses: a bus consumer on the phone (the Gemini sketch). The
+      facts worth an alert are core-api's judgements (reconcile stalled,
+      protection alarm, risk degraded), not raw order events, and a second
+      reader of the order-event topic would re-derive them, differently.
+    - Rationale: the operator asked for a Telegram interface (2026-10-22),
+      with a Gemini brainstorm to measure the design against. Design and
+      the alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`.
+      (2026-10-23)

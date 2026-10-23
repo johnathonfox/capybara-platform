@@ -26,8 +26,8 @@ There are **no NetworkPolicy resources in `deploy/` at all**, and never have
 been. What actually holds the invariant is the dependency graph —
 `alpaca-rs-client` is reachable only from `crates/marketdata`,
 `services/core-api` and `services/feed-handlers`, so `bot-runtime`,
-`agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot call a
-broker at all — plus CLAUDE.md's "Do not" rule. That is a **build-time**
+`agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` and `telegram-bot`
+cannot call a broker at all — plus CLAUDE.md's "Do not" rule. That is a **build-time**
 guarantee, not a runtime network one: it is checked by what a crate can link,
 and nothing at the network layer would stop the traffic. **Since 2026-10-03**
 `scripts/check_vendor_isolation.py` fails CI if one of those crates gains a
@@ -35,7 +35,8 @@ vendor client (writing it found agent-runner already linking
 `alpaca-rs-client` through `backtester` → `marketdata`, now feature-gated).
 **Since 2026-10-14** the runtime half exists too (`F-16`):
 `deploy/k8s/base/networkpolicy.yaml` holds bot runners, `mcp-server`, `web-ui`,
-`gateway` and `strategy-controller` to an in-cluster egress allow-list, and
+`gateway`, `strategy-controller` and `telegram-bot` (which alone may also reach
+Telegram's two published subnets on 443) to an in-cluster egress allow-list, and
 every devbox deploy proves that a bot-runner pod reaches core-api but not
 Alpaca (`deploy/runners/check-egress-policy.sh`). `agent-runner` is not
 covered: it must reach LLM providers over HTTPS, which an IP-level policy
@@ -194,7 +195,7 @@ AWS us-east-1, because Alpaca lives there (~1–2ms broker RTT) and so does
 most US market infrastructure; a regional outage likely takes Alpaca down
 too, so resilience is broker-side brackets + IaC redeployability +
 cross-region backups rather than active-active. Current footprint: ONE EC2
-m7g.xlarge running k3s with everything on it — Caddy edge (TLS), the twelve
+m7g.xlarge running k3s with everything on it — Caddy edge (TLS), the thirteen
 services, single-node Redpanda, Postgres+TimescaleDB (one instance serves
 relational + ticks), Redis — public IP (no NAT charges), 300GB gp3,
 continuous WAL archive + nightly snapshots to S3, per-container resource

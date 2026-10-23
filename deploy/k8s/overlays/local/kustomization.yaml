@@ -16,6 +16,7 @@ images:
   - { name: capybara/scanner, newTag: dev }
   - { name: capybara/idea-scout, newTag: dev }
   - { name: capybara/bank-sync, newTag: dev }
+  - { name: capybara/telegram-bot, newTag: dev }
 configMapGenerator:
   - name: trading-config
     behavior: merge

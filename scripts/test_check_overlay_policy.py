@@ -184,5 +184,36 @@ class MustEqualRule(unittest.TestCase):
         self.assertIn("prod", failures[0])
 
 
+class TelegramRule(unittest.TestCase):
+    """DECISIONS 25: the operator's phone is armed on the paper host only, and
+    no overlay takes an action from it until slice 2 ships."""
+
+    @staticmethod
+    def configs():
+        base = {k: want for k, (want, _) in MUST_EQUAL.items()}
+        return {o: dict(base) for o in ["local", "ci", "devbox", "livebox", "prod"]}
+
+    def test_the_bot_is_devbox_only(self):
+        self.assertEqual(MUST_EQUAL["TELEGRAM_ENABLED"], ("false", {"devbox"}))
+        configs = self.configs()
+        configs["devbox"]["TELEGRAM_ENABLED"] = "true"
+        self.assertEqual(must_equal_failures(configs), [])
+        configs["livebox"]["TELEGRAM_ENABLED"] = "true"
+        failures = must_equal_failures(configs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("TELEGRAM_ENABLED"), failures)
+        self.assertIn("livebox", failures[0])
+
+    def test_arming_actions_even_on_devbox_is_refused(self):
+        self.assertEqual(MUST_EQUAL["TELEGRAM_ACTIONS_ENABLED"], ("false", set()))
+        configs = self.configs()
+        configs["devbox"]["TELEGRAM_ENABLED"] = "true"
+        configs["devbox"]["TELEGRAM_ACTIONS_ENABLED"] = "true"
+        failures = must_equal_failures(configs)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("TELEGRAM_ACTIONS_ENABLED"), failures)
+        self.assertIn("devbox", failures[0])
+
+
 if __name__ == "__main__":
     unittest.main()

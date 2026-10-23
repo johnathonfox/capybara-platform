@@ -17,8 +17,10 @@ them that is evidence rather than a summary.
 
 **Current state (2026-10-01): phases 0–4 have all shipped** and run on paper —
 see `PLAN.md`'s "Post-Phase-4 delivered" for what exists and what is next.
-Twelve services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
-2026-10-04 for read-only net worth, see `docs/runbooks/net-worth.md`; trade ideas
+Thirteen services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
+2026-10-04 for read-only net worth, see `docs/runbooks/net-worth.md`;
+`telegram-bot` 2026-10-23, alerts and read-only commands on the operator's
+phone, health-only until armed, see `docs/runbooks/telegram-bot.md`; trade ideas
 run automatically on the paper host only, see `docs/runbooks/trade-ideas.md`), the equity spine reads SIP, and
 the LLM strategy factory is armed for authoring. Since 2026-10-09 an admin can
 ask the agents for a strategy on `/factory` (strategy briefs, DECISIONS 22;

@@ -1,0 +1,19 @@
+[package]
+name = "telegram-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { workspace = true }
+contracts = { workspace = true }
+teloxide = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+metrics = { workspace = true }

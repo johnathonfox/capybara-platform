@@ -150,7 +150,7 @@ spec:
             # bot-runtime is not listed: it runs one pod per active strategy.
             # An overlay that scales a listed workload to 0 must patch this.
             - name: SYSTEM_HEALTH_TARGETS
-              value: "feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080"
+              value: "feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080,telegram-bot=http://telegram-bot-probe:8080"
             - name: SYSTEM_PROBE_TIMEOUT_MS
               value: "2000"
           livenessProbe:
@@ -685,6 +685,70 @@ spec:
   selector: { app: bank-sync }
   ports:
     - { name: http, port: 8080, targetPort: http }
+---
+# The operator's phone (docs/superpowers/specs/2026-10-22-telegram-bot-design.md,
+# docs/runbooks/telegram-bot.md): alerts and read-only commands over Telegram,
+# as a thin client of core-api. It links no broker or vendor client
+# (`scripts/check_vendor_isolation.py`) and reaches nothing but this
+# namespace's pods on 8080 and Telegram's own subnets (`telegram-bot-egress`).
+# Its token lives in its OWN Secret, `telegram-secrets`, mounted by this pod
+# alone; the bearer it presents to core-api is the shared BOT_SERVICE_TOKEN,
+# by secretKeyRef. Off unless the overlay sets TELEGRAM_ENABLED=true;
+# disabled, or missing a credential, it serves health only. One replica,
+# replaced rather than rolled: Telegram allows one getUpdates consumer per
+# token, and two pollers make both miss updates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telegram-bot
+  labels: { app: telegram-bot }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: telegram-bot }
+  template:
+    metadata:
+      labels: { app: telegram-bot }
+    spec:
+      containers:
+        - name: telegram-bot
+          image: capybara/telegram-bot:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: telegram-secrets, optional: true }
+          env:
+            - { name: CORE_API_URL, value: "http://core-api:8080" }
+            - name: BOT_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: BOT_SERVICE_TOKEN, optional: true }
+            # Each service's own /readyz through the headless `*-probe`
+            # Services (a not-ready pod still answers there): the pods
+            # core-api's GET /system/health probes, plus core-api itself.
+            - name: TELEGRAM_READYZ_TARGETS
+              value: "core-api=http://core-api-probe:8080,feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080"
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telegram-bot
+  labels: { app: telegram-bot }
+spec:
+  selector: { app: telegram-bot }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
 # Gap #46: headless Services core-api's GET /system/health probes /readyz
 # through. Headless and publishing not-ready addresses on purpose: the point
 # is to read a pod's own answer when it is NOT ready, which a normal Service
@@ -808,5 +872,31 @@ spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector: { app: bank-sync }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telegram-bot-probe
+  labels: { app: telegram-bot, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: telegram-bot }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+# core-api's own, for telegram-bot's readiness watch (core-api never probes
+# itself through SYSTEM_HEALTH_TARGETS, so this one is new with telegram-bot).
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-api-probe
+  labels: { app: core-api, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: core-api }
   ports:
     - { name: http, port: 8080, targetPort: http }

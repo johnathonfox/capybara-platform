@@ -4,7 +4,7 @@
 Principle 2 (one order path) and the "Do not call vendor APIs from bots,
 agents, or web" rule are held up by the DEPENDENCY GRAPH, not the network: no
 NetworkPolicy exists in deploy/. `bot-runtime`, `agent-runner`, `web-ui`,
-`mcp-server`, `strategy-controller` and `gateway` cannot place an order or call
+`mcp-server`, `strategy-controller`, `gateway` and `telegram-bot` cannot place an order or call
 a vendor because they do not link a client that can. One added dependency would
 silently remove that property, and nothing failed when it did. This is the test
 that fails.
@@ -53,6 +53,9 @@ NO_VENDOR = (
     "mcp-server",
     "strategy-controller",
     "gateway",
+    # The operator's phone (DECISIONS 25): it reads core-api and talks to
+    # Telegram, and must never be able to reach the broker on its own.
+    "telegram-bot",
 )
 
 # The `llm` crate may be linked by agent-runner alone (CLAUDE.md "Do not").
