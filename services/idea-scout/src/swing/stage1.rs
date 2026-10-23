@@ -752,7 +752,9 @@ mod tests {
         let kept = facts_rules(rows.clone(), None, &cfg(), &mut drops);
         assert_eq!(kept, rows);
         assert!(drops.counts().is_empty());
-        // An empty answer (an expired hash) keeps everyone too.
+        // An answer holding none of these rows keeps everyone too. (A hash
+        // holding none of a whole request is missing, and its read is an
+        // error, `facts::read_hmget`: then this step is given `None`.)
         let kept = facts_rules(rows.clone(), Some(&HashMap::new()), &cfg(), &mut drops);
         assert_eq!(kept, rows);
         assert!(drops.counts().is_empty());
