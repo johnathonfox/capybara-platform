@@ -215,7 +215,7 @@ message says:
 | Position unprotected | `GET /positions/protection` (submission arm only) and `GET /system/order-path` `reconcile.kind` | any `positions[].alarm == true`, or kind `protection_failing` |
 | Risk checks degraded | `GET /capabilities` `risk_degraded[]` | non-empty; `gap_stats*` and `quote_cache` are severe, `quote_feed` is informational |
 | Data feed down | `GET /feeds` rows, `GET /marketdata/feeds`, `GET /market/session` | an armed feed with `running: false`; or the newest trade older than 3 min in regular hours (15 min extended), 60 s for quotes |
-| Broker stream down | `GET /feeds` row `alpaca_trade_updates`; order-path `broker_updates.kind` | the row armed and not running; or kind `unconfirmed` / `not_recording` |
+| Broker stream down | `GET /feeds` row `alpaca_trade_updates`; order-path `broker_updates.kind` | the row armed and not running; or kind `unconfirmed` / `not_recording` / `reconcile_only` / `not_recording` |
 | Reconcile unhealthy | order-path `reconcile.kind` | `stalled`, `fetch_failing`, `recovery_failing`; `disabled` while submission is armed |
 | Submission unconfirmed | `GET /orders/submissions?status=pending` | a row with `settled: true` ("may or may not have reached the broker") |
 | Service not ready | each `*-probe` Service's `/readyz`; agent-runner `/factory/health` | non-200 or unreachable |

@@ -204,17 +204,13 @@ impl Poller {
                 );
             }
         };
-        let mut out = self.step_one(
-            Observation {
-                key: format!("check:{source}"),
-                title: "COULD NOT CHECK".into(),
-                severity: Severity::Warn,
-                verdict: Verdict::Clear,
-            },
-            now_ns,
-        );
         // Keys this source owned last time but did not report now have
         // cleared (a position closed, a submission resolved): step them clear.
+        // This cycle's truth is stepped BEFORE the check key, so a recovery
+        // line can say what is true now (state.rs emits CheckRecovered after
+        // the transition for the same reason); the check line is then put
+        // first in the output so it still reads first.
+        let mut out = Vec::new();
         let prefixes = owned_prefixes(source);
         let reported: Vec<String> = observations.iter().map(|o| o.key.clone()).collect();
         let vanished: Vec<Entry> = self
@@ -237,7 +233,17 @@ impl Poller {
         for o in observations {
             out.extend(self.step_one(o, now_ns));
         }
-        out
+        let mut head = self.step_one(
+            Observation {
+                key: format!("check:{source}"),
+                title: "COULD NOT CHECK".into(),
+                severity: Severity::Warn,
+                verdict: Verdict::Clear,
+            },
+            now_ns,
+        );
+        head.extend(out);
+        head
     }
 
     fn step_one(&mut self, obs: Observation, now_ns: i64) -> Vec<Announcement> {
@@ -282,12 +288,14 @@ impl Poller {
         self.entries.values().filter(|e| e.is_firing()).collect()
     }
 
-    /// The sources that could not be read (a failed-read streak), so a
-    /// start-up line after a failed first cycle says "unknown", not "nothing".
+    /// What could not be checked: a source whose read keeps failing (its
+    /// `check:` key mid-streak) or a row core-api itself could not judge (a
+    /// `protection:<id>` with `status: unknown`), so no summary says
+    /// "Nothing is firing" while something is unknown.
     pub fn unchecked(&self) -> Vec<&Entry> {
         self.entries
             .values()
-            .filter(|e| e.key.starts_with("check:") && e.unknown_streak > 0)
+            .filter(|e| e.unknown_streak > 0)
             .collect()
     }
 
@@ -413,7 +421,7 @@ mod tests {
     fn a_check_message_says_the_sources_own_alert_stands() {
         let mut p = poller();
         let alarm = json!({"positions": [{"instrument_id": "AAPL.US", "qty": "10", "status": "unprotected", "uncovered_qty": "10", "reason": "protect_failed", "alarm": true}]});
-        assert_eq!(p.apply(ok("protection", alarm), 100 * S).len(), 1);
+        assert_eq!(p.apply(ok("protection", alarm.clone()), 100 * S).len(), 1);
         let fail = |p: &mut Poller, t: i64| {
             p.apply(
                 Read {
@@ -432,13 +440,77 @@ mod tests {
             "{}",
             said[0].text
         );
-        let back = p.apply(ok("protection", json!({"positions": [{"instrument_id": "AAPL.US", "qty": "10", "status": "unprotected", "uncovered_qty": "10", "reason": "protect_failed", "alarm": true}]})), 220 * S);
+        // Recovered, the alarm still there and inside its reminder interval:
+        // one line, true on its own, promising no message that never comes.
+        let back = p.apply(ok("protection", alarm), 220 * S);
+        assert_eq!(back.len(), 1, "{back:?}");
         assert!(
-            back.iter()
-                .any(|a| a.text.contains("A condition is firing")),
-            "{back:?}"
+            back[0].text.contains("can be checked again") && back[0].text.contains("alert stands"),
+            "{}",
+            back[0].text
         );
+        assert!(!back[0].text.contains("next message"));
         assert!(p.unchecked().is_empty());
+        // Recovering INTO a new alarm says so, then the page follows.
+        let mut q = poller();
+        assert!(q
+            .apply(ok("protection", json!({"positions": []})), 0)
+            .is_empty());
+        for t in [30, 60, 90] {
+            let _ = fail(&mut q, t);
+        }
+        let into = q.apply(ok("protection", json!({"positions": [{"instrument_id": "SPY.US", "qty": "3", "status": "unprotected", "uncovered_qty": "3", "reason": "protect_failed", "alarm": true}]})), 120 * S);
+        let texts: Vec<&str> = into.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[0].contains("can be checked again") && texts[0].contains("alert stands"),
+            "{texts:?}"
+        );
+        assert!(texts[1].contains("POSITION UNPROTECTED"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_row_core_api_could_not_judge_counts_as_unchecked_not_firing() {
+        let mut p = poller();
+        let unknown = json!({"positions": [{"instrument_id": "SPY.US", "qty": "3", "status": "unknown", "alarm": false, "reason": "the broker's orders for it could not be read"}]});
+        let _ = p.apply(ok("protection", unknown), 100 * S);
+        assert!(p.firing().is_empty());
+        assert!(p.unchecked().iter().any(|e| e.key == "protection:SPY.US"));
+        let line = crate::render::startup("b", None, &p.firing(), &p.unchecked());
+        assert!(
+            !line.contains("Nothing is firing") && line.contains("protection:SPY.US"),
+            "{line}"
+        );
+        let judged = json!({"positions": [{"instrument_id": "SPY.US", "qty": "3", "status": "protected", "alarm": false}]});
+        let _ = p.apply(ok("protection", judged), 130 * S);
+        assert!(p.unchecked().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_worker_resolves_what_it_raised() {
+        let mut p = poller();
+        let failing = json!({"enabled": true, "state": "idle", "last_error_class": "provider_status", "last_error_at_ns": 200, "last_finished_at_ns": 200});
+        let fired = p.apply(ok("ideas-worker", failing), 100 * S);
+        assert!(
+            fired
+                .iter()
+                .any(|a| a.text.contains("LLM PROVIDER FAILING")),
+            "{fired:?}"
+        );
+        // A core-api blip overwrites the class without a run: unknown, not clear.
+        let blip = json!({"enabled": true, "state": "retrying", "last_error_class": "core_api", "last_error_at_ns": 230, "last_finished_at_ns": 200});
+        assert!(p.apply(ok("ideas-worker", blip), 130 * S).is_empty());
+        assert!(
+            p.firing().iter().any(|e| e.key == "worker:ideas:provider"),
+            "frozen, not resolved"
+        );
+        let off = json!({"enabled": false, "state": "disabled"});
+        let resolved = p.apply(ok("ideas-worker", off), 160 * S);
+        assert!(
+            resolved.iter().any(|a| a.text.contains("RESOLVED")),
+            "{resolved:?}"
+        );
+        assert!(p.firing().is_empty());
     }
 
     #[test]
@@ -490,13 +562,13 @@ mod tests {
             200 * S,
         );
         let texts: Vec<&str> = a.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("protection can be checked again")),
-            "{texts:?}"
+            texts[0].contains("protection can be checked again")
+                && texts[0].contains("Nothing is firing from it"),
+            "the recovery line describes this read, not the last one: {texts:?}"
         );
-        assert!(texts.iter().any(|t| t.contains("RESOLVED")), "{texts:?}");
+        assert!(texts[1].contains("RESOLVED"), "{texts:?}");
         assert!(p.firing().is_empty());
     }
 
