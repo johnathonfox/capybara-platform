@@ -101,6 +101,15 @@ configMapGenerator:
       # step writes them, plus a sealing key and bearer it generates once).
       - BANK_SYNC_ENABLED=false
       - PLAID_ENV=sandbox
+      # The operator's phone (DECISIONS 25; docs/runbooks/telegram-bot.md):
+      # telegram-bot's alerts and read-only commands. OFF in base; the devbox
+      # overlay may arm it once the deploy holds a bot token, and
+      # `scripts/check_overlay_policy.py` fails if any other overlay does.
+      # TELEGRAM_ACTIONS_ENABLED is slice 2 (orders from the phone, with the
+      # operator's own token): read and shown, acted on by nothing, and the
+      # policy check holds it false in EVERY overlay until that slice ships.
+      - TELEGRAM_ENABLED=false
+      - TELEGRAM_ACTIONS_ENABLED=false
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the

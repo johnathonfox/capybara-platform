@@ -640,6 +640,54 @@ jobs:
           if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
           echo "banking credentials in place"
 
+      # The operator's phone (docs/superpowers/specs/2026-10-22-telegram-bot-design.md).
+      # The bot token lives in its OWN Secret, `telegram-secrets`, which only
+      # telegram-bot mounts: the token is a channel to the operator's phone,
+      # and no other pod -- agent-runner above all -- should be able to send
+      # on it. The allowed Telegram user id rides beside it (not a secret, but
+      # the operator's identity, so not in the repo either). Values go in via
+      # stdin, never on a command line or in a log.
+      - name: Telegram credentials
+        id: telegram
+        if: steps.guard.outputs.deploy == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ALLOWED_USER_IDS: ${{ vars.TELEGRAM_ALLOWED_USER_IDS || secrets.TELEGRAM_ALLOWED_USER_IDS }}
+        run: |
+          set -eu
+          kubectl -n trading get secret telegram-secrets >/dev/null 2>&1 \
+            || kubectl -n trading create secret generic telegram-secrets >/dev/null
+          stored() { kubectl -n trading get secret telegram-secrets -o "jsonpath={.data.$1}"; }
+          digest() { kubectl -n trading get secret telegram-secrets -o jsonpath='{.data}' | sha256sum | cut -d' ' -f1; }
+          before="$(digest)"
+          put() {
+            python3 -c 'import json,sys; print(json.dumps({"stringData": {sys.argv[1]: sys.stdin.read().rstrip("\n")}}))' "$1" <<<"$2" \
+              | kubectl -n trading patch secret telegram-secrets --type merge --patch-file /dev/stdin >/dev/null
+          }
+          if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
+            put TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
+            echo "TELEGRAM_BOT_TOKEN: written from the capybara-paper environment"
+          fi
+          if [ -n "${TELEGRAM_ALLOWED_USER_IDS:-}" ]; then
+            case "$TELEGRAM_ALLOWED_USER_IDS" in
+              *[!0-9,]*) echo "::error::TELEGRAM_ALLOWED_USER_IDS must be comma-separated numeric Telegram user ids"; exit 1 ;;
+            esac
+            put TELEGRAM_ALLOWED_USER_IDS "$TELEGRAM_ALLOWED_USER_IDS"
+            echo "TELEGRAM_ALLOWED_USER_IDS: written from the capybara-paper environment"
+          fi
+          if grep -q 'TELEGRAM_ENABLED: "true"' <<<"$(kubectl kustomize deploy/k8s/overlays/devbox)"; then
+            missing=""
+            for k in TELEGRAM_BOT_TOKEN TELEGRAM_ALLOWED_USER_IDS; do [ -n "$(stored "$k")" ] || missing="$missing $k"; done
+            if [ -n "$missing" ]; then
+              echo "::error::the devbox overlay arms telegram-bot but telegram-secrets lacks:$missing"
+              echo "::error::add them under GitHub -> Settings -> Environments -> capybara-paper, or set TELEGRAM_ENABLED=false in the overlay."
+              exit 1
+            fi
+          fi
+          # Pods read envFrom only at start: a replaced token needs a restart.
+          if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+          echo "telegram credentials in place"
+
       # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
       # risk check, the protective sweep and the ticket read; ALPACA_DATA_FEED
       # picks the equity trade stream. Before the overlay is applied the
@@ -703,7 +751,7 @@ jobs:
           set -eu
           for d in postgres redis redpanda consolidator core-api gateway web-ui \
                    strategy-controller mcp-server feed-handlers agent-runner scanner \
-                   idea-scout bank-sync; do
+                   idea-scout bank-sync telegram-bot; do
             echo "--- $d"
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
@@ -788,6 +836,13 @@ jobs:
           set -eu
           kubectl -n trading rollout restart deploy/bank-sync
           kubectl -n trading rollout status deploy/bank-sync --timeout=300s
+
+      - name: Restart telegram-bot if its credentials changed
+        if: steps.guard.outputs.deploy == 'true' && steps.telegram.outputs.changed == 'true'
+        run: |
+          set -eu
+          kubectl -n trading rollout restart deploy/telegram-bot
+          kubectl -n trading rollout status deploy/telegram-bot --timeout=300s
 
       # bot-runtime is an IMAGE ANCHOR at replicas:0, not a bot -- the
       # strategy-controller reads its `image` field when minting per-strategy
@@ -920,7 +975,7 @@ jobs:
         # service whose image nothing anywhere builds.
         service: [feed-handlers, consolidator, core-api, gateway, bot-runtime,
                   agent-runner, mcp-server, strategy-controller, scanner,
-                  idea-scout, bank-sync]
+                  idea-scout, bank-sync, telegram-bot]
         include:
           # web-ui does not fit the shared SERVICE= arg: it needs its own
           # dx/wasm/npm Dockerfile. It used to be omitted entirely, which meant
@@ -1004,7 +1059,7 @@ jobs:
       REGISTRY: ghcr.io/${{ github.repository_owner }}
       SERVICES: >-
         feed-handlers consolidator core-api gateway bot-runtime agent-runner
-        mcp-server strategy-controller scanner idea-scout bank-sync
+        mcp-server strategy-controller scanner idea-scout bank-sync telegram-bot
     steps:
       - uses: actions/checkout@v4
       - name: Container builder is available
@@ -1027,7 +1082,7 @@ jobs:
           DOCKER_BUILDKIT=1 nice -n 15 docker build -q -f deploy/build/Dockerfile.web-ui \
             -t "$REGISTRY/capybara-web-ui:$GITHUB_SHA" . >/dev/null
           echo "built web-ui ($(( $(date +%s) - start ))s)"
-      - name: Push all twelve
+      - name: Push all thirteen
         run: |
           set -eu
           pids=()

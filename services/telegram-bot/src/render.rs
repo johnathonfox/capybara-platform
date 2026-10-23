@@ -1,0 +1,463 @@
+//! Messages. HTML parse mode, every dynamic string escaped (MarkdownV2
+//! escaping is a known trouble spot in teloxide). Every figure is the decimal
+//! string core-api sent: nothing here parses money to a float or rounds it.
+//! No core-api error text is ever rendered, only fixed codes.
+
+use serde_json::Value;
+
+use crate::alerts::state::{Effect, Entry};
+
+/// Telegram's limit on a message's text.
+pub const MAX_TEXT: usize = 4096;
+
+pub fn esc(s: &str) -> String {
+    teloxide::utils::html::escape(s)
+}
+
+fn v(x: &Value) -> String {
+    match x {
+        Value::String(s) => esc(s),
+        Value::Null => "—".into(),
+        other => esc(&other.to_string()),
+    }
+}
+
+pub fn mode_tag(mode: Option<&str>) -> &'static str {
+    crate::alerts::mode_tag(mode)
+}
+
+/// Cut to Telegram's limit on a character boundary, marking the cut.
+pub fn cap(text: String) -> String {
+    if text.chars().count() <= MAX_TEXT {
+        return text;
+    }
+    let mut out: String = text.chars().take(MAX_TEXT - 2).collect();
+    out.push('…');
+    out
+}
+
+fn hms(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let (h, m) = ((secs / 3600) % 24, (secs / 60) % 60);
+    format!("{h:02}:{m:02} UTC")
+}
+
+fn duration(from_ns: i64, to_ns: i64) -> String {
+    let secs = ((to_ns - from_ns) / 1_000_000_000).max(0);
+    if secs < 90 {
+        format!("{secs} s")
+    } else if secs < 5400 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{} h {:02} min", secs / 3600, (secs / 60) % 60)
+    }
+}
+
+/// One alert effect as a message.
+pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> String {
+    let tag = mode_tag(mode);
+    let sev = entry.severity.label();
+    let title = esc(&entry.title);
+    let text = match fx {
+        Effect::Fire { since_ns, detail } => format!(
+            "<b>{sev}  {title}</b>  {tag}\n{}\nSince {}  <code>{}</code>",
+            esc(detail),
+            hms(*since_ns),
+            esc(&entry.key)
+        ),
+        Effect::Remind { since_ns, detail } => format!(
+            "<b>{sev}  STILL {title}</b>  {tag}\n{}\nFor {}  <code>{}</code>",
+            esc(detail),
+            duration(*since_ns, now_ns),
+            esc(&entry.key)
+        ),
+        Effect::Resolve { since_ns } => format!(
+            "<b>RESOLVED  {title}</b>  {tag}\nAfter {}  <code>{}</code>",
+            duration(*since_ns, now_ns),
+            esc(&entry.key)
+        ),
+        Effect::CouldNotCheck { reason, firing } => {
+            let source = entry.key.strip_prefix("check:").unwrap_or(&entry.key);
+            let standing = if *firing {
+                "Its firing alert stands; it is not resolved."
+            } else {
+                "This is unknown, not all clear."
+            };
+            format!(
+                "<b>UNKNOWN  could not check {}</b>  {tag}\n{} for {} reads in a row. {standing}",
+                esc(source),
+                esc(reason),
+                entry.unknown_streak
+            )
+        }
+        Effect::CheckRecovered { firing } => {
+            let source = entry.key.strip_prefix("check:").unwrap_or(&entry.key);
+            format!(
+                "<b>OK  {} can be checked again</b>  {tag}\n{}",
+                esc(source),
+                if *firing {
+                    "A condition is firing; see the next message."
+                } else {
+                    "Nothing is firing from it."
+                }
+            )
+        }
+    };
+    cap(text)
+}
+
+pub fn startup(build: &str, mode: Option<&str>, firing: &[&Entry]) -> String {
+    let mut text = format!(
+        "<b>telegram-bot up</b>  {}\nbuild <code>{}</code>, long polling, alerts on.\n",
+        mode_tag(mode),
+        esc(build)
+    );
+    if firing.is_empty() {
+        text.push_str("Nothing is firing.");
+    } else {
+        text.push_str(&format!("Firing now ({}):\n", firing.len()));
+        for e in firing {
+            text.push_str(&format!(
+                "• {} <code>{}</code>: {}\n",
+                e.severity.label(),
+                esc(&e.key),
+                esc(e.detail().unwrap_or(""))
+            ));
+        }
+    }
+    cap(text)
+}
+
+pub fn help(actions_enabled: bool) -> String {
+    let mut t = String::from(
+        "<b>Commands</b>\n\
+         /status — mode, arming, risk checks, order path, what is firing\n\
+         /positions — broker positions, ledger and stop coverage (account-wide)\n\
+         /orders [n] — the newest n orders (default 10)\n\
+         /account — equity, cash, buying power\n\
+         /ideas — ideas ready to act on\n\
+         /budget — today's LLM spend against the caps\n\
+         /help — this list\n\n",
+    );
+    if actions_enabled {
+        t.push_str("Actions are armed on this host; their commands arrive in the next slice.\n");
+    } else {
+        t.push_str("This bot places no orders. It never will run a panic, a flatten-all, a cancel-all, or activate a strategy: those stay on the admin screens.\n");
+    }
+    cap(t)
+}
+
+/// `/status`: capabilities, order path, feeds, and the firing keys.
+pub fn status(
+    caps: Option<&Value>,
+    order_path: Option<&Value>,
+    feeds: Option<&Value>,
+    firing: &[&Entry],
+) -> String {
+    let mut t = String::new();
+    match caps {
+        Some(c) => {
+            let mode = c["mode"].as_str();
+            t.push_str(&format!(
+                "<b>Status</b>  {}\nsubmit {}, reconcile {}\n",
+                mode_tag(mode),
+                on_off(c["submit_enabled"].as_bool()),
+                on_off(c["reconcile_enabled"].as_bool())
+            ));
+            let degraded: Vec<String> = c["risk_degraded"]
+                .as_array()
+                .map(|a| a.iter().map(v).collect())
+                .unwrap_or_default();
+            t.push_str(&if degraded.is_empty() {
+                "risk checks: healthy\n".to_string()
+            } else {
+                format!("risk checks DEGRADED: {}\n", degraded.join(", "))
+            });
+        }
+        None => t.push_str("<b>Status</b>  [mode unknown]\ncapabilities: could not read\n"),
+    }
+    match order_path {
+        Some(o) => t.push_str(&format!(
+            "reconcile: {} (last pass {} s ago); broker updates: {}\n",
+            v(&o["reconcile"]["kind"]),
+            v(&o["reconcile"]["last_pass_age_secs"]),
+            v(&o["broker_updates"]["kind"])
+        )),
+        None => t.push_str("order path: could not read\n"),
+    }
+    match feeds.and_then(|f| f["feeds"].as_array()) {
+        Some(rows) => {
+            let armed: Vec<String> = rows
+                .iter()
+                .filter(|f| f["armed"].as_bool() == Some(true))
+                .map(|f| {
+                    format!(
+                        "{}{}",
+                        v(&f["name"]),
+                        if f["running"].as_bool() == Some(true) {
+                            ""
+                        } else {
+                            " (DOWN)"
+                        }
+                    )
+                })
+                .collect();
+            t.push_str(&format!(
+                "feeds armed: {}\n",
+                if armed.is_empty() {
+                    "none".into()
+                } else {
+                    armed.join(", ")
+                }
+            ));
+        }
+        None => t.push_str("feeds: could not read\n"),
+    }
+    if firing.is_empty() {
+        t.push_str("\nNothing is firing.");
+    } else {
+        t.push_str(&format!("\n<b>Firing ({})</b>\n", firing.len()));
+        for e in firing {
+            t.push_str(&format!(
+                "• {} <code>{}</code>\n",
+                e.severity.label(),
+                esc(&e.key)
+            ));
+        }
+    }
+    cap(t)
+}
+
+fn on_off(b: Option<bool>) -> &'static str {
+    match b {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown",
+    }
+}
+
+/// `/positions`: broker truth, with the ledger net and stop coverage beside
+/// it. Account-wide, and says so (principle 9).
+pub fn positions(
+    positions: &Value,
+    ledger: Option<&Value>,
+    protection: Option<&Value>,
+    mode: Option<&str>,
+) -> String {
+    let rows = positions.as_array().cloned().unwrap_or_default();
+    let mut t = format!("<b>Positions</b>  {}  account-wide\n", mode_tag(mode));
+    if rows.is_empty() {
+        t.push_str("Flat: no positions at the broker.\n");
+    }
+    for p in &rows {
+        let id = p["instrument_id"].as_str().unwrap_or("?");
+        let net = ledger
+            .and_then(|l| l.as_array())
+            .and_then(|a| a.iter().find(|r| r["instrument_id"] == id))
+            .map(|r| v(&r["net_qty"]))
+            .unwrap_or_else(|| "—".into());
+        let cover = protection
+            .and_then(|pr| pr["positions"].as_array())
+            .and_then(|a| a.iter().find(|r| r["instrument_id"] == id))
+            .map(|r| {
+                let st = v(&r["status"]);
+                if r["alarm"].as_bool() == Some(true) {
+                    format!("{st} ⚠")
+                } else {
+                    st
+                }
+            })
+            .unwrap_or_else(|| "—".into());
+        t.push_str(&format!(
+            "• <code>{}</code> {} {} @ {}  mv {}  upl {}\n  ledger {}, stops: {}\n",
+            esc(id),
+            v(&p["side"]),
+            v(&p["qty"]),
+            v(&p["avg_price"]),
+            v(&p["market_value"]),
+            v(&p["unrealized_pl"]),
+            net,
+            cover
+        ));
+    }
+    cap(t)
+}
+
+pub fn orders(list: &Value, mode: Option<&str>) -> String {
+    let rows = list.as_array().cloned().unwrap_or_default();
+    let mut t = format!(
+        "<b>Orders</b>  {}  account-wide, newest first\n",
+        mode_tag(mode)
+    );
+    if rows.is_empty() {
+        t.push_str("None.\n");
+    }
+    for o in &rows {
+        t.push_str(&format!(
+            "• <code>{}</code> {} {} {}  {}  filled {} @ {}\n",
+            v(&o["instrument_id"]),
+            v(&o["side"]),
+            v(&o["qty"]),
+            v(&o["origin"]),
+            v(&o["status"]),
+            v(&o["filled_qty"]),
+            v(&o["avg_fill_px"])
+        ));
+    }
+    cap(t)
+}
+
+pub fn account(a: &Value, mode: Option<&str>) -> String {
+    cap(format!(
+        "<b>Account</b>  {}  account-wide\nequity {} (last {})\ncash {}  buying power {}\nstatus {}{}{}",
+        mode_tag(mode),
+        v(&a["equity"]),
+        v(&a["last_equity"]),
+        v(&a["cash"]),
+        v(&a["buying_power"]),
+        v(&a["status"]),
+        if a["pattern_day_trader"].as_bool() == Some(true) { ", PDT flagged" } else { "" },
+        if a["trading_blocked"].as_bool() == Some(true) { ", TRADING BLOCKED" } else { "" },
+    ))
+}
+
+pub fn ideas(list: &Value, mode: Option<&str>) -> String {
+    let rows: Vec<&Value> = list
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|i| matches!(i["effective_status"].as_str(), Some("analyzed" | "loaded")))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut t = format!("<b>Ideas ready</b>  {}\n", mode_tag(mode));
+    if rows.is_empty() {
+        t.push_str("None right now.\n");
+    }
+    for i in rows.iter().take(15) {
+        let rr = i["gate"]["recomputed"]["risk_reward"]
+            .as_str()
+            .unwrap_or("—");
+        t.push_str(&format!(
+            "• <code>{}</code> {} entry {} stop {} target {}  R:R {}  gate {}\n",
+            v(&i["symbol"]),
+            v(&i["direction"]),
+            v(&i["entry_px"]),
+            v(&i["stop_px"]),
+            v(&i["target_px"]),
+            esc(rr),
+            v(&i["gate"]["verdict"])
+        ));
+    }
+    t.push_str("Levels are the committee's proposal; only your own submit sends an order.");
+    cap(t)
+}
+
+pub fn budget(ideas: Option<&Value>, briefs: Option<&Value>) -> String {
+    let line = |name: &str, b: Option<&Value>| match b {
+        Some(b) => format!(
+            "{name}: ${} of ${} spent, ${} left\n",
+            v(&b["spent_usd"]),
+            v(&b["cap_usd"]),
+            v(&b["remaining_usd"])
+        ),
+        None => format!("{name}: could not read\n"),
+    };
+    cap(format!(
+        "<b>LLM budget today</b>\n{}{}",
+        line("ideas", ideas),
+        line("briefs", briefs)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::state::{Phase, Severity};
+    use serde_json::json;
+
+    fn entry() -> Entry {
+        Entry {
+            key: "protection:AAPL.US".into(),
+            title: "POSITION UNPROTECTED".into(),
+            severity: Severity::Page,
+            phase: Phase::Firing {
+                since_ns: 0,
+                last_notified_ns: 0,
+                detail: "<b>x</b> & y".into(),
+            },
+            unknown_streak: 0,
+            unknown_announced: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_text_is_escaped_and_the_mode_is_on_every_alert() {
+        let t = alert(
+            &entry(),
+            &Effect::Fire {
+                since_ns: 0,
+                detail: "<b>x</b> & y".into(),
+            },
+            Some("paper"),
+            10_000_000_000,
+        );
+        assert!(t.contains("&lt;b&gt;x&lt;/b&gt; &amp; y"), "{t}");
+        assert!(!t.contains("<b>x</b>"));
+        assert!(t.contains("[paper]") && t.contains("PAGE") && t.contains("POSITION UNPROTECTED"));
+        let r = alert(
+            &entry(),
+            &Effect::Resolve { since_ns: 0 },
+            Some("live"),
+            7_200_000_000_000,
+        );
+        assert!(
+            r.contains("RESOLVED") && r.contains("[live]") && r.contains("2 h 00 min"),
+            "{r}"
+        );
+        let u = alert(
+            &entry(),
+            &Effect::CouldNotCheck {
+                reason: "HTTP 503".into(),
+                firing: true,
+            },
+            None,
+            0,
+        );
+        assert!(
+            u.contains("[mode unknown]") && u.contains("not resolved"),
+            "{u}"
+        );
+    }
+
+    #[test]
+    fn long_text_is_cut_at_the_telegram_limit() {
+        let t = cap("x".repeat(5000));
+        assert_eq!(t.chars().count(), MAX_TEXT - 1);
+        assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn positions_are_labelled_account_wide_and_carry_the_ledger_and_cover() {
+        let p = json!([{"instrument_id": "AAPL.US", "qty": "10", "side": "long", "avg_price": "180.10", "market_value": "1810", "unrealized_pl": "9"}]);
+        let l = json!([{"instrument_id": "AAPL.US", "net_qty": "10"}]);
+        let pr = json!({"positions": [{"instrument_id": "AAPL.US", "status": "unprotected", "alarm": true}]});
+        let t = positions(&p, Some(&l), Some(&pr), Some("paper"));
+        assert!(
+            t.contains("account-wide") && t.contains("ledger 10") && t.contains("unprotected ⚠"),
+            "{t}"
+        );
+        assert!(positions(&json!([]), None, None, None).contains("Flat"));
+    }
+
+    #[test]
+    fn ideas_say_who_submits() {
+        let i = json!([{"symbol": "NVDA", "effective_status": "analyzed", "direction": "short", "entry_px": "213", "stop_px": "216.5", "target_px": "205", "gate": {"verdict": "Pass", "recomputed": {"risk_reward": "2.28"}}},
+                       {"symbol": "SOXS", "effective_status": "rejected"}]);
+        let t = ideas(&i, Some("paper"));
+        assert!(
+            t.contains("NVDA") && !t.contains("SOXS") && t.contains("only your own submit"),
+            "{t}"
+        );
+    }
+}

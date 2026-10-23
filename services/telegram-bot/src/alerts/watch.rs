@@ -1,0 +1,530 @@
+//! Evaluators: core-api JSON in, observations out. Pure functions over
+//! `serde_json::Value`, one per source, so each is tested against the shapes
+//! the routes serve. Every vocabulary here is core-api's own closed one
+//! (`order_path.rs` kinds, `capabilities.rs` codes, `FeedsReport`,
+//! `SubmissionView`, `drift`); the web-ui's severity choices are mirrored.
+//!
+//! A source that could not be read produces no observations here; the
+//! poller steps that source's `check:<name>` key as Unknown instead, and
+//! leaves the source's other keys untouched (frozen, never resolved).
+
+use serde_json::Value;
+
+use super::state::{Observation, Severity, Verdict};
+
+fn s(v: &Value) -> String {
+    match v {
+        Value::String(x) => x.clone(),
+        Value::Null => "—".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn obs(key: impl Into<String>, title: &str, severity: Severity, verdict: Verdict) -> Observation {
+    Observation {
+        key: key.into(),
+        title: title.to_string(),
+        severity,
+        verdict,
+    }
+}
+
+/// `GET /capabilities`: the mode (paper|live) and the degraded risk codes.
+pub fn mode(v: &Value) -> Option<String> {
+    v["mode"].as_str().map(str::to_string)
+}
+
+pub fn submit_enabled(v: &Value) -> bool {
+    v["submit_enabled"].as_bool().unwrap_or(false)
+}
+
+/// One key per known code so each degrades and clears on its own. The
+/// web-ui's reading: `gap_stats*` and `quote_cache` are severe (the gate
+/// fails open or needs a restart); `quote_feed` is informational.
+pub const RISK_CODES: [&str; 5] = [
+    "quote_cache",
+    "gap_stats",
+    "gap_stats_stale",
+    "gap_stats_unconnected",
+    "quote_feed",
+];
+
+pub fn capabilities(v: &Value) -> Vec<Observation> {
+    let degraded: Vec<&str> = v["risk_degraded"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let armed = submit_enabled(v);
+    RISK_CODES
+        .iter()
+        .map(|code| {
+            let severity = match *code {
+                "quote_feed" => Severity::Info,
+                _ if armed => Severity::Page,
+                _ => Severity::Warn,
+            };
+            let verdict = if degraded.contains(code) {
+                Verdict::Firing(match *code {
+                    "quote_cache" => "quote cache unreachable: the freshness gate fails open; core-api needs a restart".into(),
+                    "gap_stats" => "no overnight-gap statistics: the gap gate allows entries unchecked".into(),
+                    "gap_stats_stale" => "overnight-gap statistics are stale".into(),
+                    "gap_stats_unconnected" => "gap statistics unreadable (database): core-api needs a restart".into(),
+                    _ => "the quote feed is degraded".into(),
+                })
+            } else {
+                Verdict::Clear
+            };
+            obs(format!("risk:{code}"), "RISK CHECKS DEGRADED", severity, verdict)
+        })
+        .collect()
+}
+
+/// `GET /system/order-path`: the reconcile loop and the broker-update
+/// evidence, each a closed vocabulary.
+pub fn order_path(v: &Value, armed: bool) -> Vec<Observation> {
+    let mut out = Vec::new();
+    let r = &v["reconcile"];
+    let kind = r["kind"].as_str().unwrap_or("");
+    let age = r["last_pass_age_secs"].as_i64();
+    let since = age
+        .map(|a| format!(" (last pass {a} s ago)"))
+        .unwrap_or_default();
+    out.push(obs(
+        "protection:sweep",
+        "POSITION UNPROTECTED",
+        Severity::Page,
+        if kind == "protection_failing" {
+            Verdict::Firing(format!(
+                "the protective sweep could not place a stop: failed {}, uncovered {}{since}",
+                s(&r["last_protect_failed"]),
+                s(&r["last_uncovered_instruments"])
+            ))
+        } else {
+            Verdict::Clear
+        },
+    ));
+    let (sev, detail) = match kind {
+        "stalled" => (
+            Severity::Page,
+            Some(format!(
+                "no reconcile pass{since}; nothing places stops or resolves pending orders"
+            )),
+        ),
+        "fetch_failing" => (
+            Severity::Warn,
+            Some("the broker fetch is failing; the ledger is not being reconciled".into()),
+        ),
+        "recovery_failing" => (
+            Severity::Warn,
+            Some("reconcile cannot recover pending orders".into()),
+        ),
+        "disabled" if armed => (
+            Severity::Page,
+            Some("reconcile is off while submission is armed".into()),
+        ),
+        _ => (Severity::Warn, None),
+    };
+    out.push(obs(
+        "reconcile",
+        "RECONCILE UNHEALTHY",
+        sev,
+        detail.map(Verdict::Firing).unwrap_or(Verdict::Clear),
+    ));
+    let b = &v["broker_updates"];
+    let bk = b["kind"].as_str().unwrap_or("");
+    let (sev, detail) = match bk {
+        "unconfirmed" => (
+            Severity::Page,
+            Some(format!(
+                "an order was submitted {} s ago and no broker update has arrived",
+                s(&b["last_submitted_age_secs"])
+            )),
+        ),
+        "not_recording" => (
+            Severity::Warn,
+            Some("no broker update has ever been recorded".into()),
+        ),
+        "reconcile_only" => (
+            Severity::Warn,
+            Some("order events arrive only through reconcile; the broker stream is silent".into()),
+        ),
+        _ => (Severity::Warn, None),
+    };
+    out.push(obs(
+        "broker_updates",
+        "BROKER STREAM SILENT",
+        sev,
+        detail.map(Verdict::Firing).unwrap_or(Verdict::Clear),
+    ));
+    out
+}
+
+/// `GET /feeds`: an armed feed whose task has ended. `armed: false` is never
+/// an alert (the host chose not to run it).
+pub fn feeds(v: &Value) -> Vec<Observation> {
+    v["feeds"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|f| f["armed"].as_bool() == Some(true))
+                .map(|f| {
+                    let name = s(&f["name"]);
+                    let running = f["running"].as_bool().unwrap_or(false);
+                    let broker = name == "alpaca_trade_updates";
+                    obs(
+                        format!("feed:{name}"),
+                        if broker {
+                            "BROKER STREAM DOWN"
+                        } else {
+                            "DATA FEED DOWN"
+                        },
+                        Severity::Page,
+                        if running {
+                            Verdict::Clear
+                        } else {
+                            Verdict::Firing(format!("{name} task exited: {}", s(&f["exit"])))
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /positions/protection`: core-api's own alarm, set only when a
+/// platform order asked for a stop that is not held at the broker.
+pub fn protection(v: &Value) -> Vec<Observation> {
+    v["positions"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|p| {
+                    let id = s(&p["instrument_id"]);
+                    obs(
+                        format!("protection:{id}"),
+                        "POSITION UNPROTECTED",
+                        Severity::Page,
+                        if p["alarm"].as_bool() == Some(true) {
+                            Verdict::Firing(format!(
+                                "{id} {} ({}), uncovered {}: {}",
+                                s(&p["qty"]),
+                                s(&p["status"]),
+                                s(&p["uncovered_qty"]),
+                                s(&p["reason"])
+                            ))
+                        } else {
+                            Verdict::Clear
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /orders/submissions?status=pending`: a submission past its settle
+/// window with no OMS row is an order whose fate is unknown.
+pub fn submissions(v: &Value) -> Vec<Observation> {
+    v["submissions"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| r["status"] == "pending")
+                .map(|r| {
+                    let id = s(&r["client_order_id"]);
+                    let settled = r["settled"].as_bool() == Some(true) && r["oms_status"].is_null();
+                    obs(
+                        format!("submission:{id}"),
+                        "ORDER FATE UNKNOWN",
+                        Severity::Warn,
+                        if settled {
+                            Verdict::Firing(format!(
+                                "{} {} {} submitted and never confirmed; it may or may not have reached the broker",
+                                s(&r["instrument_id"]),
+                                s(&r["side"]),
+                                s(&r["qty"])
+                            ))
+                        } else {
+                            Verdict::Clear
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /strategies/drift`: an active strategy not confirmed running.
+pub fn drift(v: &Value) -> Vec<Observation> {
+    v["drifted"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|d| {
+                    let id = s(&d["strategy_id"]);
+                    obs(
+                        format!("drift:{id}"),
+                        "STRATEGY NOT RUNNING",
+                        Severity::Warn,
+                        Verdict::Firing(format!(
+                            "{id}: {} (active v{}, reported {})",
+                            s(&d["kind"]),
+                            s(&d["active_version"]),
+                            s(&d["reported_version"])
+                        )),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /ideas/budget` and `GET /briefs/budget`: the day's cap reached.
+pub fn budget(which: &str, v: &Value) -> Observation {
+    let remaining = v["remaining_usd"]
+        .as_str()
+        .and_then(|x| x.parse::<f64>().ok());
+    let spent = s(&v["spent_usd"]);
+    let cap = s(&v["cap_usd"]);
+    obs(
+        format!("budget:{which}"),
+        "DAILY LLM CAP REACHED",
+        Severity::Info,
+        match remaining {
+            Some(r) if r <= 0.0 => Verdict::Firing(format!(
+                "{which}: ${spent} of ${cap} spent today; resumes at midnight ET"
+            )),
+            _ => Verdict::Clear,
+        },
+    )
+}
+
+/// agent-runner's own worker report (`/ideas/worker`, `/briefs/worker` on
+/// agent-runner itself): stopped, or stalled, or failing on the provider.
+/// Only the error CLASS is ever shown, never provider text.
+pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
+    if v["enabled"].as_bool() != Some(true) {
+        return Vec::new();
+    }
+    let state = v["state"].as_str().unwrap_or("");
+    let class = v["last_error_class"].as_str().unwrap_or("");
+    let mut out = Vec::new();
+    out.push(obs(
+        format!("worker:{which}:stopped"),
+        "LLM WORKER STOPPED",
+        Severity::Warn,
+        if state == "stopped" {
+            Verdict::Firing(format!("{which} worker stopped: {}", s(&v["stop_reason"])))
+        } else {
+            Verdict::Clear
+        },
+    ));
+    out.push(obs(
+        format!("worker:{which}:provider"),
+        "LLM PROVIDER FAILING",
+        Severity::Warn,
+        if state == "retrying" && class == "provider_status" {
+            Verdict::Firing(format!(
+                "{which} worker retrying on a provider error (class {class}): check the provider account and key"
+            ))
+        } else {
+            Verdict::Clear
+        },
+    ));
+    out
+}
+
+/// A `/readyz` probe: the body's `status`, or no answer.
+pub fn readyz(name: &str, fetch: &crate::core::Fetch) -> Observation {
+    use crate::core::Fetch;
+    let severity = if name == "core-api" {
+        Severity::Page
+    } else {
+        Severity::Warn
+    };
+    let verdict = match fetch {
+        Fetch::Ok(v) => match v["status"].as_str() {
+            Some("ready") => Verdict::Clear,
+            Some(other) => Verdict::Firing(format!("{name}: {other}")),
+            None => Verdict::Firing(format!("{name}: unrecognised readiness answer")),
+        },
+        Fetch::Status(code, v) => Verdict::Firing(format!(
+            "{name}: HTTP {code} {}",
+            v["status"].as_str().unwrap_or("")
+        )),
+        Fetch::Unreachable(why) => Verdict::Firing(format!("{name}: {why}")),
+    };
+    obs(
+        format!("service:{name}"),
+        "SERVICE NOT READY",
+        severity,
+        verdict,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn firing(o: &[Observation], key: &str) -> Option<String> {
+        o.iter()
+            .find(|x| x.key == key)
+            .and_then(|x| match &x.verdict {
+                Verdict::Firing(d) => Some(d.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn risk_codes_degrade_one_key_each_and_are_pages_only_when_armed() {
+        let v = json!({"submit_enabled": true, "mode": "paper", "risk_degraded": ["gap_stats_stale", "quote_feed"]});
+        let o = capabilities(&v);
+        assert_eq!(o.len(), 5);
+        assert!(firing(&o, "risk:gap_stats_stale").is_some());
+        assert!(firing(&o, "risk:quote_feed").is_some());
+        assert!(firing(&o, "risk:gap_stats").is_none());
+        assert_eq!(
+            o.iter()
+                .find(|x| x.key == "risk:gap_stats_stale")
+                .unwrap()
+                .severity,
+            Severity::Page
+        );
+        assert_eq!(
+            o.iter()
+                .find(|x| x.key == "risk:quote_feed")
+                .unwrap()
+                .severity,
+            Severity::Info
+        );
+        let disarmed =
+            capabilities(&json!({"submit_enabled": false, "risk_degraded": ["gap_stats"]}));
+        assert_eq!(
+            disarmed
+                .iter()
+                .find(|x| x.key == "risk:gap_stats")
+                .unwrap()
+                .severity,
+            Severity::Warn
+        );
+        assert_eq!(mode(&v).as_deref(), Some("paper"));
+    }
+
+    #[test]
+    fn the_order_path_kinds_map_to_their_alerts() {
+        let v = json!({
+            "reconcile": {"enabled": true, "kind": "protection_failing", "last_protect_failed": 1, "last_uncovered_instruments": 0, "last_pass_age_secs": 38},
+            "broker_updates": {"kind": "unconfirmed", "last_submitted_age_secs": 130}
+        });
+        let o = order_path(&v, true);
+        assert!(firing(&o, "protection:sweep").unwrap().contains("failed 1"));
+        assert!(firing(&o, "reconcile").is_none());
+        assert!(firing(&o, "broker_updates").unwrap().contains("130 s"));
+        let stalled = order_path(
+            &json!({"reconcile": {"kind": "stalled", "last_pass_age_secs": 412}, "broker_updates": {"kind": "confirmed"}}),
+            true,
+        );
+        assert!(firing(&stalled, "reconcile").unwrap().contains("412"));
+        assert!(firing(&stalled, "broker_updates").is_none());
+        // Reconcile off is only an alert while submission is armed.
+        let off =
+            json!({"reconcile": {"kind": "disabled"}, "broker_updates": {"kind": "no_orders"}});
+        assert!(firing(&order_path(&off, true), "reconcile").is_some());
+        assert!(firing(&order_path(&off, false), "reconcile").is_none());
+    }
+
+    #[test]
+    fn a_dead_armed_feed_fires_and_a_disarmed_one_is_not_a_row() {
+        let v = json!({"feeds": [
+            {"name": "alpaca_equities", "armed": true, "running": true},
+            {"name": "alpaca_trade_updates", "armed": true, "running": false, "exit": "failed"},
+            {"name": "coinbase", "armed": false, "running": false}
+        ]});
+        let o = feeds(&v);
+        assert_eq!(o.len(), 2);
+        assert!(firing(&o, "feed:alpaca_equities").is_none());
+        assert_eq!(
+            firing(&o, "feed:alpaca_trade_updates").as_deref(),
+            Some("alpaca_trade_updates task exited: failed")
+        );
+        assert_eq!(o[1].title, "BROKER STREAM DOWN");
+    }
+
+    #[test]
+    fn protection_alarms_submissions_drift_and_budget_read_their_rows() {
+        let p = protection(&json!({"positions": [
+            {"instrument_id": "BTC-USD.X", "qty": "0.04", "status": "unprotected", "uncovered_qty": "0.04", "reason": "protect_failed", "alarm": true},
+            {"instrument_id": "AAPL.US", "qty": "10", "status": "protected", "alarm": false}
+        ]}));
+        assert!(firing(&p, "protection:BTC-USD.X")
+            .unwrap()
+            .contains("protect_failed"));
+        assert!(firing(&p, "protection:AAPL.US").is_none());
+
+        let sub = submissions(&json!({"submissions": [
+            {"client_order_id": "capy-1", "status": "pending", "settled": true, "oms_status": null, "instrument_id": "SPY.US", "side": "buy", "qty": "5"},
+            {"client_order_id": "capy-2", "status": "pending", "settled": false, "oms_status": null},
+            {"client_order_id": "capy-3", "status": "pending", "settled": true, "oms_status": "filled"}
+        ]}));
+        assert!(firing(&sub, "submission:capy-1")
+            .unwrap()
+            .contains("SPY.US buy 5"));
+        assert!(
+            firing(&sub, "submission:capy-2").is_none(),
+            "not settled yet"
+        );
+        assert!(
+            firing(&sub, "submission:capy-3").is_none(),
+            "the ledger has it"
+        );
+
+        let d = drift(
+            &json!({"drifted": [{"strategy_id": "soxl-swing", "active_version": 2, "reported_version": null, "kind": "stale"}]}),
+        );
+        assert!(firing(&d, "drift:soxl-swing").unwrap().contains("stale"));
+        assert!(drift(&json!({"drifted": []})).is_empty());
+
+        let b = budget(
+            "ideas",
+            &json!({"spent_usd": "10.00", "cap_usd": "10.00", "remaining_usd": "0"}),
+        );
+        assert!(matches!(b.verdict, Verdict::Firing(_)));
+        let b = budget(
+            "ideas",
+            &json!({"spent_usd": "1.00", "cap_usd": "10.00", "remaining_usd": "9.00"}),
+        );
+        assert_eq!(b.verdict, Verdict::Clear);
+    }
+
+    #[test]
+    fn worker_reports_show_only_the_error_class() {
+        let v = json!({"enabled": true, "state": "retrying", "last_error_class": "provider_status", "last_error": "Your credit balance is too low"});
+        let o = worker("ideas", &v);
+        let d = firing(&o, "worker:ideas:provider").unwrap();
+        assert!(d.contains("provider_status") && !d.contains("credit"));
+        assert!(worker("ideas", &json!({"enabled": false, "state": "stopped"})).is_empty());
+        let stopped = worker(
+            "briefs",
+            &json!({"enabled": true, "state": "stopped", "stop_reason": "prompts_missing"}),
+        );
+        assert!(firing(&stopped, "worker:briefs:stopped")
+            .unwrap()
+            .contains("prompts_missing"));
+    }
+
+    #[test]
+    fn readiness_is_clear_only_on_ready() {
+        use crate::core::Fetch;
+        assert_eq!(
+            readyz("gateway", &Fetch::Ok(json!({"status": "ready"}))).verdict,
+            Verdict::Clear
+        );
+        assert!(
+            matches!(readyz("gateway", &Fetch::Status(503, json!({"status": "waiting_for_dependency"}))).verdict, Verdict::Firing(d) if d.contains("waiting_for_dependency"))
+        );
+        let core = readyz("core-api", &Fetch::Unreachable("connection refused".into()));
+        assert_eq!(core.severity, Severity::Page);
+        assert!(matches!(core.verdict, Verdict::Firing(d) if d.contains("connection refused")));
+    }
+}

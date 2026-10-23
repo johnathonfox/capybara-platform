@@ -48,6 +48,13 @@ class Violations(unittest.TestCase):
         trees["agent-runner"].add("plaid-client-rs")
         self.assertEqual(len(violations(trees)), 2)  # vendor rule and Plaid rule
 
+    def test_telegram_bot_is_held_to_the_rule(self):
+        self.assertIn("telegram-bot", NO_VENDOR)
+        trees = clean()
+        trees["telegram-bot"].add("alpaca-rs-client")
+        self.assertEqual(violations(trees),
+                         ["telegram-bot links alpaca-rs-client (must never reach a broker or vendor)"])
+
     def test_a_renamed_forbidden_crate_is_reported_not_skipped(self):
         trees = clean()
         del trees["mcp-server"]

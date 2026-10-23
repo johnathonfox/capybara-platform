@@ -130,6 +130,13 @@ configMapGenerator:
       # database. It never moves money. PLAID_ENV comes from the capybara-paper
       # GitHub environment beside the keys (base default: sandbox).
       - BANK_SYNC_ENABLED=true
+      # THE OPERATOR'S PHONE (DECISIONS 25, docs/runbooks/telegram-bot.md):
+      # alerts and read-only commands over Telegram. Health-only until this
+      # is true AND the capybara-paper environment holds TELEGRAM_BOT_TOKEN
+      # (BotFather) and TELEGRAM_ALLOWED_USER_IDS (the operator's numeric
+      # id); the deploy's "Telegram credentials" step refuses to arm it
+      # without both. Actions stay off: slice 2.
+      - TELEGRAM_ENABLED=false
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

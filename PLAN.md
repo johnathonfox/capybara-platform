@@ -2031,6 +2031,43 @@ change what idea-scout hands the committee, as its own PR.
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Separate PR.
 
+### The operator's phone: Telegram, `telegram-bot` (operator request 2026-10-22: "design a telegram bot interface")
+
+Design and alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`
+(DECISIONS 25). A thin client of core-api on the operator's phone: alerts
+first, then read-only commands, then, in a later slice and with the
+operator's own token, actions. Nothing the bot does is a new order path.
+
+- [x] Slice 1 scaffold (2026-10-23): `services/telegram-bot` on teloxide 0.17
+      (rustls, long polling, one replica, `Recreate`). An alert poller over
+      `/capabilities`, `/system/order-path`, `/feeds`, `/positions/protection`,
+      pending submissions, `/strategies/drift`, both budgets, both worker
+      reports and every service's `/readyz`, through a state machine that
+      fires once, reminds, resolves and says "could not check". Commands
+      `/status /positions /orders /account /ideas /budget /help`, every figure
+      core-api's own. Gate: the operator's user id in a private chat; the bot
+      leaves any group. Health-only unless `TELEGRAM_ENABLED` and every
+      credential is set. 28 unit tests; clippy clean.
+- [x] Deployment: `telegram-secrets` (token and allowed id, this pod alone),
+      `BOT_SERVICE_TOKEN` by secretKeyRef, `telegram-bot-egress` (namespace
+      pods on 8080, DNS, NTP, Telegram's two published subnets on 443 and
+      nothing else), `core-api-probe`, the CI "Telegram credentials" step,
+      `check_overlay_policy.py` (devbox-only; actions false everywhere),
+      `check_vendor_isolation.py` (no broker client, ever).
+- [ ] Arm it on the paper host: a BotFather token and the operator's numeric
+      user id into the `capybara-paper` environment, `TELEGRAM_ENABLED=true`
+      in the devbox overlay (`docs/runbooks/telegram-bot.md`). Then the live
+      check: the start-up line, one alert fired and resolved (disarm
+      protection or stop a feed), each command answered, a stranger's
+      message dropped, a group left. Record it under `docs/verification/`.
+- [ ] Slice 2: the operator's own token (`operator_tokens`, `POST /auth/tokens`,
+      a third `require_auth` branch, additive `submitted_via`), then `/close`
+      and `/cancel` with inline confirmation, then the ticket flow. Each its
+      own PR; `TELEGRAM_ACTIONS_ENABLED` stays false in the policy check
+      until the first ships.
+- [ ] Open decisions (spec, "Open decisions for the operator"): quiet hours
+      and a daily digest; whether a flatten-all ever comes from the phone.
+
 ### Day-trading scanner, `F-39`, epic #224 (operator request 2026-10-17: "start work on the tickets for the scanner")
 
 Eleven issues in dependency order (#225–#235); one small PR each. The epic's
@@ -2493,7 +2530,11 @@ rows are kept, not deleted, so the drift stays visible.
 - ~~MCP server~~ — **SHIPPED**: `services/mcp-server`. See the delivered
   section above.
 - PDF statements — account/trade statements from OMS/positions data (+ a PDF lib).
-- Telegram delivery — push fills/alerts off the bus (needs a bot token).
+- ~~Telegram delivery~~ — **STARTED 2026-10-23**: `services/telegram-bot`,
+  alerts from core-api's read routes and read-only commands (not off the
+  bus: the alert facts are core-api's judgements, which a second reader of
+  the order-event topic would only re-derive). See "The operator's phone"
+  above and `docs/runbooks/telegram-bot.md`.
 
 **Need a decision or external access:**
 - ~~Net-worth UI~~ — **SHIPPED 2026-10-04** (read-only): `services/bank-sync` on
