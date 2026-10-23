@@ -132,8 +132,10 @@ pub const MAX_SWING_SHORTLIST: usize = 500;
 /// property of `swing_v1`'s definitions, not a knob.
 pub const SWING_MIN_BARS_LOOKBACK: u32 = 61;
 
-/// The cap tiers universe-facts writes (`tools/universe-facts`, #226).
-const CAP_TIERS: [&str; 5] = ["nano", "micro", "small", "mid", "large"];
+/// The cap tiers `IDEA_SWING_EXCLUDED_CAP_TIERS` accepts: the names
+/// universe-facts writes (`tools/universe-facts`, #226), whose tests pin
+/// that what it writes is this list.
+pub const CAP_TIERS: [&str; 5] = ["nano", "micro", "small", "mid", "large"];
 
 /// The swing funnel's knobs (`swing_v1`, F-44 D). Each is an operating
 /// threshold from the design's tables, read from `IDEA_SWING_*` with the
@@ -686,9 +688,11 @@ mod tests {
         assert_eq!(resolve(&[]).unwrap(), SwingConfig::defaults());
     }
 
+    /// Every knob set away from its default, each to a value no other knob
+    /// is given, so two keys read the wrong way round cannot pass.
     #[test]
     fn every_knob_is_read_from_its_own_key() {
-        let c = resolve(&[
+        let values = [
             ("IDEA_SWING_MIN_PRICE", "7.5"),
             ("IDEA_SWING_MAX_ABS_CHANGE_PCT", " 9 "),
             ("IDEA_SWING_MIN_DOLLAR_VOLUME", "10000000"),
@@ -701,21 +705,28 @@ mod tests {
             ("IDEA_SWING_MAX_ATR_PCT", "8"),
             ("IDEA_SWING_MAX_MOVE_ATR", "2.5"),
             ("IDEA_SWING_MAX_RUN_20D_PCT", "40"),
-            ("IDEA_SWING_MAX_VOLUME_RATIO_20", "4"),
+            ("IDEA_SWING_MAX_VOLUME_RATIO_20", "4.5"),
             ("IDEA_SWING_PIN_GAP_PCT", "12"),
             ("IDEA_SWING_PIN_MIN_SESSIONS", "4"),
             ("IDEA_SWING_PIN_RANGE_PCT", "1.25"),
             ("IDEA_SWING_CA_LOOKBACK_DAYS", "45"),
             ("IDEA_SWING_CA_LOOKAHEAD_DAYS", "0"),
-            ("IDEA_SWING_LEVEL_MAX_DIST_PCT", "4"),
+            ("IDEA_SWING_LEVEL_MAX_DIST_PCT", "3.5"),
             ("IDEA_SWING_MIN_GEOMETRY_RR", "2"),
             ("IDEA_SWING_MIN_STOP_ATR", "0.75"),
             ("IDEA_SWING_SETUPS", "climax_top, base_break,trend_pullback"),
             ("IDEA_SWING_MAX_PER_SETUP", "3"),
             ("IDEA_SWING_HINT", " Structural "),
             ("REDIS_URL", "redis://cache:6380"),
-        ])
-        .unwrap();
+        ];
+        let mut distinct: Vec<String> = values
+            .iter()
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), values.len(), "a value two knobs share");
+        let c = resolve(&values).unwrap();
         assert_eq!(
             c,
             SwingConfig {
@@ -731,13 +742,13 @@ mod tests {
                 max_atr_pct: dec!(8),
                 max_move_atr: dec!(2.5),
                 max_run_20d_pct: dec!(40),
-                max_volume_ratio_20: dec!(4),
+                max_volume_ratio_20: dec!(4.5),
                 pin_gap_pct: dec!(12),
                 pin_min_sessions: 4,
                 pin_range_pct: dec!(1.25),
                 ca_lookback_days: 45,
                 ca_lookahead_days: 0,
-                level_max_dist_pct: dec!(4),
+                level_max_dist_pct: dec!(3.5),
                 min_geometry_rr: dec!(2),
                 min_stop_atr: dec!(0.75),
                 setups: vec![
