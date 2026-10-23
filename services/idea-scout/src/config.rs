@@ -119,9 +119,12 @@ pub enum SwingHint {
     Off,
 }
 
-/// The highest `IDEA_SWING_SHORTLIST`: stage 2's one multi-symbol bars
-/// request then stays within about four of the SDK's 10,000-bar pages
-/// (500 symbols x ~95 sessions). A technical bound, not a business knob.
+/// The highest `IDEA_SWING_SHORTLIST`: a technical bound on stage 2's one
+/// multi-symbol bars request, not a business knob. The request sends no
+/// limit, so each symbol answers its whole window, `bars_window(80)` = 135
+/// calendar days, about 95 sessions, before the trim to the newest 80. At
+/// this cap that is 501 symbols (the benchmark too) x ~95 = ~47.6k bars:
+/// five of the SDK's 10,000-bar pages.
 pub const MAX_SWING_SHORTLIST: usize = 500;
 
 /// The fewest daily bars (`IDEA_BARS_LOOKBACK`) the swing funnel can read:

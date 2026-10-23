@@ -618,10 +618,12 @@ spec:
           # fetch. The swing funnel (IDEA_SCAN_FUNNEL=swing, F-44 D) holds
           # more at once: two grouped responses (the session and the one
           # before), the broker's whole active us_equity asset list (one
-          # call), a shortlist of up to 300 symbols x 80 daily bars plus the
-          # benchmark's (~24k bars, about three 10k-bar pages), and the
-          # window's corporate actions (slice 0: one page of 249 for six
-          # weeks of the whole market). Limits unchanged; the dry run
+          # call), the daily bars of a shortlist of up to 300 symbols plus
+          # the benchmark (each symbol's whole bars_window(80) = 135
+          # calendar days, about 95 bars, held before the trim to 80: about
+          # 28.6k bars over three 10k-bar pages; five pages at the 500 cap),
+          # and the window's corporate actions (slice 0: one page of 249 for
+          # six weeks of the whole market). Limits unchanged; the dry run
           # (slice 3) records peak memory before the paper host flips.
           resources:
             requests: { cpu: 10m, memory: 32Mi }
