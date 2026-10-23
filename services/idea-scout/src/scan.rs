@@ -37,8 +37,9 @@ pub enum ScanError {
     Source(#[from] context_sources::SourceError),
 }
 
-/// Round for display in rank facts; never used for arithmetic.
-fn r6(d: Decimal) -> Decimal {
+/// Round for display in rank facts; never used for arithmetic. Shared with
+/// the swing funnel (`swing::run`).
+pub(crate) fn r6(d: Decimal) -> Decimal {
     d.round_dp(6).normalize()
 }
 
@@ -77,7 +78,9 @@ fn rank_facts(
 }
 
 /// The latest session at or before `as_of`, with its whole-market bars.
-async fn latest_session(
+/// Shared with the swing funnel (`swing::run`), so both walk to the same
+/// session.
+pub(crate) async fn latest_session(
     grouped: &impl GroupedDailySource,
     as_of: NaiveDate,
 ) -> Result<(NaiveDate, Vec<DailyBar>), ScanError> {
@@ -92,7 +95,7 @@ async fn latest_session(
 }
 
 /// The previous session's whole-market bars: the nearest earlier date with data.
-async fn previous_session(
+pub(crate) async fn previous_session(
     grouped: &impl GroupedDailySource,
     session: NaiveDate,
 ) -> Result<Vec<DailyBar>, ScanError> {
