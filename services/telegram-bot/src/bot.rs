@@ -3,7 +3,7 @@
 //! and the liveness the Deployment probes. Long polling, one consumer per
 //! token.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,13 +38,17 @@ const NS: i64 = 1_000_000_000;
 /// poller's last completed cycle, failed sends, and the start time. The
 /// cycle always completes (every read has a timeout), so a stale
 /// `last_cycle_ns` means a wedged loop, which a restart does fix; a dead
-/// core-api does not move it.
+/// core-api does not move it. `idle` means there is no poll loop to watch
+/// (disabled, a credential missing, or the boot failed): the pod is
+/// health-only on purpose, and `/livez` must say alive, or the kubelet
+/// turns "health only" into a restart loop.
 pub struct Health {
     pub started_ns: i64,
     pub last_cycle_ns: AtomicI64,
     pub sends_failed: AtomicU64,
     /// `3 * poll_secs + 60 s`: three missed cycles before `/livez` says so.
     pub stall_after_ns: i64,
+    idle: AtomicBool,
 }
 
 impl Health {
@@ -54,11 +58,24 @@ impl Health {
             last_cycle_ns: AtomicI64::new(now_ns),
             sends_failed: AtomicU64::new(0),
             stall_after_ns: (3 * poll_secs as i64 + 60) * NS,
+            idle: AtomicBool::new(false),
         }
     }
 
+    /// No poll loop will run: `/livez` is always alive.
+    pub fn idle(now_ns: i64) -> Self {
+        let h = Self::new(now_ns, 30);
+        h.mark_idle();
+        h
+    }
+
+    pub fn mark_idle(&self) {
+        self.idle.store(true, Ordering::Relaxed);
+    }
+
     pub fn stalled(&self, now_ns: i64) -> bool {
-        now_ns - self.last_cycle_ns.load(Ordering::Relaxed) > self.stall_after_ns
+        !self.idle.load(Ordering::Relaxed)
+            && now_ns - self.last_cycle_ns.load(Ordering::Relaxed) > self.stall_after_ns
     }
 }
 
@@ -332,8 +349,10 @@ pub async fn set_commands(bot: &Tg) {
     }
 }
 
-/// `GET /livez`: 503 once the poll loop has missed three cycles. The
-/// Deployment's liveness probe reads this, not `/healthz` (a fixed 200).
+/// `GET /livez`: 503 once the poll loop has missed three cycles; always 200
+/// while the service is health-only (no loop to miss). The Deployment's
+/// liveness probe reads this, not `/healthz` (a fixed 200), and it is served
+/// in every boot state (`run_service_deferred_with`).
 async fn livez(State(h): State<Arc<Health>>) -> (StatusCode, String) {
     let now = common::time::now_unix_ns();
     if h.stalled(now) {
@@ -387,11 +406,37 @@ mod tests {
     }
 
     #[test]
-    fn liveness_reads_the_last_completed_cycle() {
+    fn liveness_reads_the_last_completed_cycle_unless_idle() {
         let h = Health::new(1_000 * NS, 30);
         assert!(!h.stalled(1_000 * NS + 100 * NS));
         assert!(h.stalled(1_000 * NS + 151 * NS), "3 * 30 + 60 = 150 s");
         h.last_cycle_ns.store(1_200 * NS, Ordering::Relaxed);
         assert!(!h.stalled(1_300 * NS));
+        // A failed boot, or no loop at all: alive forever.
+        h.mark_idle();
+        assert!(!h.stalled(1_000_000 * NS));
+        assert!(!Health::idle(0).stalled(i64::MAX / 2));
+    }
+
+    #[tokio::test]
+    async fn livez_is_served_and_answers_503_only_for_a_stalled_loop() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let now = common::time::now_unix_ns();
+        let fresh = Arc::new(Health::new(now, 30));
+        let stalled = Arc::new(Health::new(now - 1_000 * NS, 30));
+        let idle = Arc::new(Health::idle(now - 1_000 * NS));
+        for (h, want) in [
+            (fresh, StatusCode::OK),
+            (stalled, StatusCode::SERVICE_UNAVAILABLE),
+            (idle, StatusCode::OK),
+        ] {
+            let res = router(h)
+                .oneshot(Request::get("/livez").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), want);
+        }
     }
 }

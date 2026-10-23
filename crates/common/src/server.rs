@@ -178,9 +178,30 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<Router>> + Send + 'static,
 {
+    run_service_deferred_with(service, Router::new(), boot).await
+}
+
+/// [`run_service_deferred`], with `always` served from the first request in
+/// every boot state: while booting, after the routes mount, and after a
+/// failed boot. For routes that must exist whatever `boot` does, such as a
+/// liveness answer a kubelet probes (the gated `/readyz` says *not ready*
+/// while booting or failed; a probe that gets 404 instead restarts the pod,
+/// which turns "health only" into a crash loop). `boot`'s own routes still
+/// mount only on success.
+pub async fn run_service_deferred_with<F, Fut>(
+    service: &'static str,
+    always: Router,
+    boot: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<Router>> + Send + 'static,
+{
     crate::telemetry::init();
     let gate = BootGate::booting(service);
-    let app = health_router_gated(service, Arc::clone(&gate))?.merge(gate.fallback());
+    let app = health_router_gated(service, Arc::clone(&gate))?
+        .merge(always)
+        .merge(gate.fallback());
 
     let addr = crate::config::bind_addr();
     let listener = tokio::net::TcpListener::bind(addr).await?;
