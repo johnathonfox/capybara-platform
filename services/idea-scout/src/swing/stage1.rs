@@ -22,10 +22,11 @@
 //! `degraded::universe_facts_unavailable`).
 //!
 //! Every step's output is independent of its input's order: [`bar_rules`]
-//! walks the market in symbol order and [`shortlist`] sorts, so the same
-//! market gives the same shortlist and the same drops ledger.
+//! keeps one row per symbol by a fixed key and walks the market in symbol
+//! order, and [`shortlist`] sorts, so the same market gives the same
+//! shortlist and the same drops ledger.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_decimal::Decimal;
 
@@ -76,6 +77,12 @@ pub struct Stage1Row {
 /// order the market is walked in, so the drops are recorded in that order
 /// whatever order the vendor sent.
 ///
+/// Before any rule, each of `today` and `prev` is reduced to one row per
+/// symbol ([`one_per_symbol`]): a vendor's repeated row neither makes the
+/// change depend on which copy came last nor gives a symbol two rows (two
+/// shortlist places, two candidates). Nothing is recorded for the copy
+/// left out.
+///
 /// In order, the first failure is the drop reason:
 /// - `not_equity_symbol`: not Alpaca's equity grammar (a preferred, a
 ///   warrant written with a dash, ...);
@@ -94,15 +101,14 @@ pub fn bar_rules(
     cfg: &SwingConfig,
     drops: &mut Drops,
 ) -> Vec<Stage1Row> {
-    let prev_close: HashMap<&str, Decimal> =
-        prev.iter().map(|b| (b.symbol.as_str(), b.close)).collect();
-    let mut market: Vec<&DailyBar> = today.iter().collect();
-    // Symbol order; the rest of the key only makes a vendor's repeated row
-    // land the same way whatever order it came in.
-    market.sort_by(|a, b| (&a.symbol, a.close, a.volume).cmp(&(&b.symbol, b.close, b.volume)));
+    let prev_close: HashMap<&str, Decimal> = one_per_symbol(prev)
+        .into_iter()
+        .map(|(sym, b)| (sym, b.close))
+        .collect();
 
     let mut rows = Vec::new();
-    for b in market {
+    // A BTreeMap's values come in symbol order.
+    for b in one_per_symbol(today).into_values() {
         let sym = b.symbol.as_str();
         if !contracts::registry::is_equity_symbol(sym) {
             drops.record_drop(sym, drop_reason::NOT_EQUITY_SYMBOL);
@@ -144,6 +150,26 @@ pub fn bar_rules(
         });
     }
     rows
+}
+
+/// One row per symbol, keyed by symbol. Of a symbol's repeated rows the
+/// one kept has the highest volume, then the highest close. Stage 1 reads
+/// only a row's close and volume, so the key is total over what it reads:
+/// the copy kept, and every verdict on it, is the same whatever order the
+/// copies came in.
+fn one_per_symbol(bars: &[DailyBar]) -> BTreeMap<&str, &DailyBar> {
+    let mut by_symbol: BTreeMap<&str, &DailyBar> = BTreeMap::new();
+    for b in bars {
+        by_symbol
+            .entry(b.symbol.as_str())
+            .and_modify(|kept| {
+                if (b.volume, b.close) > (kept.volume, kept.close) {
+                    *kept = b;
+                }
+            })
+            .or_insert(b);
+    }
+    by_symbol
 }
 
 /// The order of preference between two list entries for one symbol (the
@@ -553,6 +579,90 @@ mod tests {
         assert_eq!(symbols(&rows), ["OK"]);
         assert_eq!(drops.explain("LOW"), [drop_reason::PRICE_BELOW_FLOOR]);
         assert_eq!(drops.explain("MOVE"), [drop_reason::MOVE_TOO_EXTENDED]);
+    }
+
+    /// A symbol the vendor repeats, in `today` or in `prev`, gets one row
+    /// in any order: the copy with the most volume, then the highest close.
+    /// Nothing is recorded for a copy left out, even one that alone would
+    /// have dropped.
+    #[test]
+    fn a_repeated_row_is_one_row_whatever_order_the_copies_came_in() {
+        // DUP today: the most volume wins (51 x 400k = $20.4M would also
+        // pass, and so would change the row); the thin copy alone would drop
+        // as dollar_volume_below_floor.
+        let dup_today = [
+            bar("DUP", dec!(50.5), dec!(1000000)),
+            bar("DUP", dec!(51), dec!(400000)),
+            bar("DUP", dec!(50.5), dec!(10)),
+        ];
+        // DUP before: 50 on the most volume (+1%, kept), not 44 (+14.8%,
+        // move_too_extended).
+        let dup_prev = [
+            bar("DUP", dec!(50), dec!(5000000)),
+            bar("DUP", dec!(44), dec!(1000000)),
+        ];
+        // TIE today: equal volumes, so the higher close.
+        let tie_today = [
+            bar("TIE", dec!(50), dec!(1000000)),
+            bar("TIE", dec!(52), dec!(1000000)),
+        ];
+        // TIE before: equal volumes, so the higher close (+4%, not +6.1%
+        // against 49).
+        let tie_prev = [bar("TIE", dec!(49), dec!(1)), bar("TIE", dec!(50), dec!(1))];
+        let orders = |xs: &[DailyBar]| -> Vec<Vec<DailyBar>> {
+            let mut reversed = xs.to_vec();
+            reversed.reverse();
+            vec![xs.to_vec(), reversed]
+        };
+        let run = |today: Vec<DailyBar>, prev: Vec<DailyBar>| {
+            let mut drops = Drops::new();
+            let rows = bar_rules(&today, &prev, &HashSet::new(), &cfg(), &mut drops);
+            (rows, drops)
+        };
+
+        let mut runs = 0;
+        for dt in orders(&dup_today) {
+            for dp in orders(&dup_prev) {
+                for tt in orders(&tie_today) {
+                    for tp in orders(&tie_prev) {
+                        // TIE's copies around DUP's, so neither symbol's
+                        // copies are adjacent.
+                        let today: Vec<DailyBar> = tt
+                            .iter()
+                            .take(1)
+                            .chain(&dt)
+                            .chain(tt.iter().skip(1))
+                            .cloned()
+                            .collect();
+                        let prev: Vec<DailyBar> = tp
+                            .iter()
+                            .take(1)
+                            .chain(&dp)
+                            .chain(tp.iter().skip(1))
+                            .cloned()
+                            .collect();
+                        let (rows, drops) = run(today, prev);
+                        assert_eq!(symbols(&rows), ["DUP", "TIE"]);
+                        let dup = &rows[0];
+                        assert_eq!(
+                            (dup.close, dup.prev_close, dup.volume),
+                            (dec!(50.5), dec!(50), dec!(1000000))
+                        );
+                        assert_eq!(dup.change_pct, change_pct(dec!(50.5), dec!(50)).unwrap());
+                        assert_eq!(dup.dollar_volume, dec!(50500000));
+                        let tie = &rows[1];
+                        assert_eq!(
+                            (tie.close, tie.prev_close, tie.volume),
+                            (dec!(52), dec!(50), dec!(1000000))
+                        );
+                        assert!(drops.trace().is_empty(), "{:?}", drops.trace());
+                        assert!(drops.counts().is_empty());
+                        runs += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(runs, 16);
     }
 
     #[test]
