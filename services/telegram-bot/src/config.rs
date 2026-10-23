@@ -16,20 +16,23 @@ pub struct TelegramConfig {
     /// `TELEGRAM_BOT_TOKEN` (the `telegram-secrets` Secret). `None` => health
     /// only.
     pub bot_token: Option<String>,
-    /// `TELEGRAM_ALLOWED_USER_IDS`: comma-separated Telegram user ids. The
-    /// platform has one operator (principle 9), so one id is the expected
-    /// value; an empty list means health only.
-    pub allowed_user_ids: Vec<i64>,
-    /// `TELEGRAM_ALERT_CHAT_ID`: where alerts go. Defaults to the first
-    /// allowed user id, which is that user's private chat.
+    /// `TELEGRAM_OPERATOR_USER_ID`: the one Telegram user the bot answers.
+    /// One, not a list: the platform has one operator (principle 9), and a
+    /// second is a design change, not a config append. Unset => health only.
+    pub operator_user_id: Option<i64>,
+    /// `TELEGRAM_ALERT_CHAT_ID`: where alerts go. Defaults to the operator's
+    /// user id, which is their private chat with the bot.
     pub alert_chat_id: Option<i64>,
     pub core_api_url: String,
     /// agent-runner's own report routes, read directly: core-api's proxies of
     /// them are human-only.
     pub agent_runner_url: String,
-    /// `BOT_SERVICE_TOKEN`: the bearer sent to core-api in this slice. `None`
-    /// => health only.
-    pub bot_service_token: Option<String>,
+    /// `CORE_API_TOKEN`: the bearer sent to core-api. In this slice the
+    /// Deployment fills it from `trading-secrets/BOT_SERVICE_TOKEN`; the slot
+    /// has its own name so that slice 2's operator token (DECISIONS 25) is a
+    /// Secret change, never a code change, and so the shared service secret
+    /// is never confused with the bot's own credential. `None` => health only.
+    pub core_api_token: Option<String>,
     /// `TELEGRAM_POLL_SECS`: the alert poller's cadence (30, the web-ui's).
     pub poll_secs: u64,
     /// `TELEGRAM_REMIND_MINS`: a reminder while a condition keeps firing.
@@ -41,6 +44,10 @@ pub struct TelegramConfig {
     /// `SYSTEM_HEALTH_TARGETS`. Each `url/readyz` is probed directly, because
     /// core-api's `GET /system/health` is human-only.
     pub readyz_targets: Vec<(String, String)>,
+    /// `TELEGRAM_DIGEST_AT_ET`: `HH:MM` New York time for the daily digest,
+    /// the human-visible sign that the bot is alive (every day: crypto trades
+    /// weekends). Empty disables it. Default 08:15.
+    pub digest_at_et: Option<(u32, u32)>,
 }
 
 /// Redacting `Debug`: whether each secret is present, never its value.
@@ -50,18 +57,19 @@ impl std::fmt::Debug for TelegramConfig {
             .field("enabled", &self.enabled)
             .field("actions_enabled", &self.actions_enabled)
             .field("bot_token", &self.bot_token.as_ref().map(|_| "<redacted>"))
-            .field("allowed_user_ids", &self.allowed_user_ids.len())
+            .field("operator_user_id", &self.operator_user_id.is_some())
             .field("alert_chat_id", &self.alert_chat_id.is_some())
             .field("core_api_url", &self.core_api_url)
             .field("agent_runner_url", &self.agent_runner_url)
             .field(
-                "bot_service_token",
-                &self.bot_service_token.as_ref().map(|_| "<redacted>"),
+                "core_api_token",
+                &self.core_api_token.as_ref().map(|_| "<redacted>"),
             )
             .field("poll_secs", &self.poll_secs)
             .field("remind_mins", &self.remind_mins)
             .field("unknown_after", &self.unknown_after)
             .field("readyz_targets", &self.readyz_targets.len())
+            .field("digest_at_et", &self.digest_at_et)
             .finish()
     }
 }
@@ -77,12 +85,10 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.trim().is_empty())
 }
 
-/// `"1, 2,x,3"` -> `[1, 2, 3]`: an unparseable entry is dropped, not
-/// defaulted, so a typo cannot admit user id 0.
-pub fn parse_ids(raw: &str) -> Vec<i64> {
-    raw.split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .collect()
+/// A Telegram user id: a positive integer, or nothing. A typo never admits
+/// user id 0, and a list is refused rather than taking its first entry.
+pub fn parse_id(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|id| *id > 0)
 }
 
 /// `"a=http://a:8080,b=http://b:8080"` -> pairs; entries without `=` are
@@ -97,9 +103,16 @@ pub fn parse_targets(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `"08:15"` -> `(8, 15)`; anything else (including empty) is `None`.
+pub fn parse_hhmm(raw: &str) -> Option<(u32, u32)> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
 impl TelegramConfig {
     pub fn from_env() -> Self {
-        let allowed_user_ids = parse_ids(&env_or("TELEGRAM_ALLOWED_USER_IDS", ""));
+        let operator_user_id = parse_id(&env_or("TELEGRAM_OPERATOR_USER_ID", ""));
         Self {
             enabled: env_bool("TELEGRAM_ENABLED", false),
             actions_enabled: env_bool("TELEGRAM_ACTIONS_ENABLED", false),
@@ -107,15 +120,16 @@ impl TelegramConfig {
             alert_chat_id: std::env::var("TELEGRAM_ALERT_CHAT_ID")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .or_else(|| allowed_user_ids.first().copied()),
-            allowed_user_ids,
+                .or(operator_user_id),
+            operator_user_id,
             core_api_url: env_or("CORE_API_URL", "http://localhost:8080"),
             agent_runner_url: env_or("AGENT_RUNNER_URL", "http://agent-runner:8080"),
-            bot_service_token: non_empty(std::env::var("BOT_SERVICE_TOKEN").ok()),
+            core_api_token: non_empty(std::env::var("CORE_API_TOKEN").ok()),
             poll_secs: env_parse("TELEGRAM_POLL_SECS", 30u64).max(5),
             remind_mins: env_parse("TELEGRAM_REMIND_MINS", 60u64).max(1),
             unknown_after: env_parse("TELEGRAM_UNKNOWN_AFTER", 3u32).max(1),
             readyz_targets: parse_targets(&env_or("TELEGRAM_READYZ_TARGETS", "")),
+            digest_at_et: parse_hhmm(&env_or("TELEGRAM_DIGEST_AT_ET", "08:15")),
         }
     }
 
@@ -126,11 +140,11 @@ impl TelegramConfig {
         if self.bot_token.is_none() {
             m.push("TELEGRAM_BOT_TOKEN");
         }
-        if self.allowed_user_ids.is_empty() {
-            m.push("TELEGRAM_ALLOWED_USER_IDS");
+        if self.operator_user_id.is_none() {
+            m.push("TELEGRAM_OPERATOR_USER_ID");
         }
-        if self.bot_service_token.is_none() {
-            m.push("BOT_SERVICE_TOKEN");
+        if self.core_api_token.is_none() {
+            m.push("CORE_API_TOKEN");
         }
         m
     }
@@ -149,15 +163,16 @@ mod tests {
             enabled: true,
             actions_enabled: false,
             bot_token: Some("t".into()),
-            allowed_user_ids: vec![42],
+            operator_user_id: Some(42),
             alert_chat_id: Some(42),
             core_api_url: "http://x".into(),
             agent_runner_url: "http://y".into(),
-            bot_service_token: Some("b".into()),
+            core_api_token: Some("b".into()),
             poll_secs: 30,
             remind_mins: 60,
             unknown_after: 3,
             readyz_targets: vec![],
+            digest_at_et: Some((8, 15)),
         }
     }
 
@@ -171,12 +186,9 @@ mod tests {
         c.bot_token = None;
         assert_eq!(c.missing(), ["TELEGRAM_BOT_TOKEN"]);
         let mut c = cfg();
-        c.allowed_user_ids.clear();
-        c.bot_service_token = None;
-        assert_eq!(
-            c.missing(),
-            ["TELEGRAM_ALLOWED_USER_IDS", "BOT_SERVICE_TOKEN"]
-        );
+        c.operator_user_id = None;
+        c.core_api_token = None;
+        assert_eq!(c.missing(), ["TELEGRAM_OPERATOR_USER_ID", "CORE_API_TOKEN"]);
     }
 
     #[test]
@@ -187,9 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn ids_and_targets_parse_leniently_but_never_invent_a_value() {
-        assert_eq!(parse_ids(" 1, 2,x,3 ,"), vec![1, 2, 3]);
-        assert!(parse_ids("").is_empty());
+    fn one_operator_id_and_targets_parse_but_never_invent_a_value() {
+        assert_eq!(parse_id(" 42 "), Some(42));
+        assert_eq!(parse_id("0"), None, "0 is not a Telegram user id");
+        assert_eq!(parse_id("-5"), None);
+        assert_eq!(parse_id("1,2"), None, "a list is refused, not truncated");
+        assert_eq!(parse_id(""), None);
         assert_eq!(
             parse_targets("a=http://a:8080/, broken ,b=http://b:8080"),
             vec![
@@ -197,5 +212,8 @@ mod tests {
                 ("b".to_string(), "http://b:8080".to_string())
             ]
         );
+        assert_eq!(parse_hhmm("08:15"), Some((8, 15)));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm(""), None, "empty disables the digest");
     }
 }

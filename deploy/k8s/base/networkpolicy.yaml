@@ -199,7 +199,10 @@ spec:
 # invariant above holds in substance: this pod still cannot reach Alpaca or a
 # data vendor. Should Telegram move api.telegram.org outside them, the
 # service's boot-time getMe fails, the pod never turns ready and the deploy's
-# rollout wait fails loudly: widen the list here, never to 0.0.0.0/0.
+# rollout wait fails loudly: widen the list here, never to 0.0.0.0/0. The
+# deploy's egress proof (deploy/runners/check-egress-policy.sh) runs a pod
+# with this policy's label after every rollout: core-api 200, Telegram
+# reachable, Alpaca and a public host 000.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -207,7 +210,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app: telegram-bot
+      capybara.io/egress: telegram-bot
   policyTypes: [Egress]
   egress:
     - to: [{ podSelector: {} }]

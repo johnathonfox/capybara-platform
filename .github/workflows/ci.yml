@@ -644,15 +644,16 @@ jobs:
       # The bot token lives in its OWN Secret, `telegram-secrets`, which only
       # telegram-bot mounts: the token is a channel to the operator's phone,
       # and no other pod -- agent-runner above all -- should be able to send
-      # on it. The allowed Telegram user id rides beside it (not a secret, but
-      # the operator's identity, so not in the repo either). Values go in via
-      # stdin, never on a command line or in a log.
+      # on it. The operator's Telegram user id rides beside it (not a secret,
+      # but the operator's identity, so not in the repo either); ONE id, not a
+      # list: principle 9. Values go in via stdin, never on a command line or
+      # in a log.
       - name: Telegram credentials
         id: telegram
         if: steps.guard.outputs.deploy == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALLOWED_USER_IDS: ${{ vars.TELEGRAM_ALLOWED_USER_IDS || secrets.TELEGRAM_ALLOWED_USER_IDS }}
+          TELEGRAM_OPERATOR_USER_ID: ${{ vars.TELEGRAM_OPERATOR_USER_ID || secrets.TELEGRAM_OPERATOR_USER_ID }}
         run: |
           set -eu
           kubectl -n trading get secret telegram-secrets >/dev/null 2>&1 \
@@ -668,16 +669,16 @@ jobs:
             put TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
             echo "TELEGRAM_BOT_TOKEN: written from the capybara-paper environment"
           fi
-          if [ -n "${TELEGRAM_ALLOWED_USER_IDS:-}" ]; then
-            case "$TELEGRAM_ALLOWED_USER_IDS" in
-              *[!0-9,]*) echo "::error::TELEGRAM_ALLOWED_USER_IDS must be comma-separated numeric Telegram user ids"; exit 1 ;;
+          if [ -n "${TELEGRAM_OPERATOR_USER_ID:-}" ]; then
+            case "$TELEGRAM_OPERATOR_USER_ID" in
+              *[!0-9]*|0*) echo "::error::TELEGRAM_OPERATOR_USER_ID must be one numeric Telegram user id"; exit 1 ;;
             esac
-            put TELEGRAM_ALLOWED_USER_IDS "$TELEGRAM_ALLOWED_USER_IDS"
-            echo "TELEGRAM_ALLOWED_USER_IDS: written from the capybara-paper environment"
+            put TELEGRAM_OPERATOR_USER_ID "$TELEGRAM_OPERATOR_USER_ID"
+            echo "TELEGRAM_OPERATOR_USER_ID: written from the capybara-paper environment"
           fi
           if grep -q 'TELEGRAM_ENABLED: "true"' <<<"$(kubectl kustomize deploy/k8s/overlays/devbox)"; then
             missing=""
-            for k in TELEGRAM_BOT_TOKEN TELEGRAM_ALLOWED_USER_IDS; do [ -n "$(stored "$k")" ] || missing="$missing $k"; done
+            for k in TELEGRAM_BOT_TOKEN TELEGRAM_OPERATOR_USER_ID; do [ -n "$(stored "$k")" ] || missing="$missing $k"; done
             if [ -n "$missing" ]; then
               echo "::error::the devbox overlay arms telegram-bot but telegram-secrets lacks:$missing"
               echo "::error::add them under GitHub -> Settings -> Environments -> capybara-paper, or set TELEGRAM_ENABLED=false in the overlay."

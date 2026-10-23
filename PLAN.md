@@ -2047,7 +2047,19 @@ operator's own token, actions. Nothing the bot does is a new order path.
       `/status /positions /orders /account /ideas /budget /help`, every figure
       core-api's own. Gate: the operator's user id in a private chat; the bot
       leaves any group. Health-only unless `TELEGRAM_ENABLED` and every
-      credential is set. 28 unit tests; clippy clean.
+      credential is set. 34 unit tests; clippy clean.
+- [x] Design panel (2026-10-23, five independent designs judged on three
+      lenses; spec section "Design panel"): the cheap, uncontested grafts
+      are in. One operator id (`TELEGRAM_OPERATOR_USER_ID`, a list refused);
+      the bearer slot named `CORE_API_TOKEN`; `allowed_updates` pinned and
+      forwards dropped; `stale:equities`/`stale:crypto` from
+      `/marketdata/feeds` against `/feeds` and `/market/session` (the
+      reconnecting-socket case `feed:` cannot see); a 409 on `getUpdates`
+      paged as a leaked-token signal; `/livez` as the liveness probe; a
+      daily digest as the dead-man line; readyz probes joined, their names
+      interned (a per-cycle `Box::leak` is gone); the egress proof runs a
+      second pod under the bot's policy label. Contested points are the
+      spec's open decisions.
 - [x] Deployment: `telegram-secrets` (token and allowed id, this pod alone),
       `BOT_SERVICE_TOKEN` by secretKeyRef, `telegram-bot-egress` (namespace
       pods on 8080, DNS, NTP, Telegram's two published subnets on 443 and

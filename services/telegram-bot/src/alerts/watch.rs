@@ -334,6 +334,84 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
     out
 }
 
+/// How old the newest frame of a class may be before the class is stale,
+/// given the US session phase; `None` means never (the market is closed, or
+/// the phase is unknown and a false page is worse than a late one). Crypto
+/// trades around the clock; a quiet minute on a small pair is normal, five
+/// is not.
+pub fn stale_after_secs(class: &str, phase: Option<&str>) -> Option<i64> {
+    match (class, phase) {
+        ("crypto", _) => Some(300),
+        ("equities", Some("regular")) => Some(180),
+        ("equities", Some("pre_market" | "after_hours")) => Some(900),
+        _ => None,
+    }
+}
+
+/// `GET /marketdata/feeds` (frames stored, per stream and instrument)
+/// against `GET /feeds` (which feeds are armed and running) and the session
+/// phase: an armed, running market-data feed whose class has no frame newer
+/// than the session allows. A socket that reconnects forever stays
+/// `running: true` and stores nothing, so `feed:<name>` never fires for it;
+/// this is the read that sees it. Keys `stale:equities`, `stale:crypto`.
+pub fn staleness(feeds: &Value, md: &Value, phase: Option<&str>, now_ns: i64) -> Vec<Observation> {
+    let running = |kinds: &[&str]| {
+        feeds["feeds"].as_array().is_some_and(|rows| {
+            rows.iter().any(|f| {
+                f["armed"].as_bool() == Some(true)
+                    && f["running"].as_bool() == Some(true)
+                    && kinds.contains(&f["kind"].as_str().unwrap_or(""))
+            })
+        })
+    };
+    let as_of = md["as_of_ns"].as_i64().unwrap_or(now_ns);
+    let newest = |suffix: &str| -> Option<i64> {
+        md["rows"]
+            .as_array()?
+            .iter()
+            .filter(|r| {
+                r["instrument_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with(suffix))
+            })
+            .filter_map(|r| {
+                r["last_recv_ns"]
+                    .as_i64()
+                    .or_else(|| r["last_event_ns"].as_i64())
+            })
+            .max()
+    };
+    let classes = [
+        ("equities", &["equity_trades"][..], ".US"),
+        ("crypto", &["crypto_trades", "crypto_quotes"][..], ".X"),
+    ];
+    classes
+        .iter()
+        .filter(|(_, kinds, _)| running(kinds))
+        .filter_map(|(class, _, suffix)| {
+            let limit = stale_after_secs(class, phase)?;
+            let age = newest(suffix).map(|t| (as_of - t) / 1_000_000_000);
+            let verdict = match age {
+                Some(a) if a <= limit => Verdict::Clear,
+                Some(a) => Verdict::Firing(format!(
+                    "no {class} frame for {a} s (limit {limit} s, session {})",
+                    phase.unwrap_or("unknown")
+                )),
+                None => Verdict::Firing(format!(
+                    "no {class} frame in the report's window (limit {limit} s, session {})",
+                    phase.unwrap_or("unknown")
+                )),
+            };
+            Some(obs(
+                format!("stale:{class}"),
+                "DATA FEED SILENT",
+                Severity::Page,
+                verdict,
+            ))
+        })
+        .collect()
+}
+
 /// A `/readyz` probe: the body's `status`, or no answer.
 pub fn readyz(name: &str, fetch: &crate::core::Fetch) -> Observation {
     use crate::core::Fetch;
@@ -526,5 +604,111 @@ mod tests {
         let core = readyz("core-api", &Fetch::Unreachable("connection refused".into()));
         assert_eq!(core.severity, Severity::Page);
         assert!(matches!(core.verdict, Verdict::Firing(d) if d.contains("connection refused")));
+    }
+}
+
+#[cfg(test)]
+mod staleness_tests {
+    use super::*;
+    use serde_json::json;
+
+    const S: i64 = 1_000_000_000;
+
+    fn feeds(equities: bool, crypto: bool) -> Value {
+        json!({"feeds": [
+            {"name": "alpaca_equities", "kind": "equity_trades", "armed": equities, "running": equities},
+            {"name": "coinbase", "kind": "crypto_trades", "armed": crypto, "running": crypto},
+            {"name": "alpaca_trade_updates", "kind": "broker_order_updates", "armed": true, "running": true},
+        ]})
+    }
+
+    fn md(now: i64, eq_age: Option<i64>, cr_age: Option<i64>) -> Value {
+        let mut rows = Vec::new();
+        if let Some(a) = eq_age {
+            rows.push(json!({"stream": "trades", "instrument_id": "AAPL.US", "last_recv_ns": now - a * S}));
+        }
+        if let Some(a) = cr_age {
+            rows.push(json!({"stream": "crypto_mid", "instrument_id": "BTC-USD.X", "last_event_ns": now - a * S}));
+        }
+        json!({"as_of_ns": now, "rows": rows})
+    }
+
+    fn firing(o: &[Observation], key: &str) -> Option<String> {
+        o.iter()
+            .find(|x| x.key == key)
+            .and_then(|x| match &x.verdict {
+                Verdict::Firing(d) => Some(d.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn a_silent_running_feed_fires_by_session_and_class() {
+        let now = 10_000 * S;
+        let o = staleness(
+            &feeds(true, true),
+            &md(now, Some(400), Some(30)),
+            Some("regular"),
+            now,
+        );
+        assert!(firing(&o, "stale:equities").unwrap().contains("400 s"));
+        assert_eq!(firing(&o, "stale:crypto"), None);
+        // Extended hours are quieter: 400 s is fine, 1000 s is not.
+        let o = staleness(
+            &feeds(true, true),
+            &md(now, Some(400), Some(30)),
+            Some("after_hours"),
+            now,
+        );
+        assert_eq!(firing(&o, "stale:equities"), None);
+        let o = staleness(
+            &feeds(true, true),
+            &md(now, Some(1000), Some(30)),
+            Some("pre_market"),
+            now,
+        );
+        assert!(firing(&o, "stale:equities").is_some());
+    }
+
+    #[test]
+    fn a_closed_or_unknown_session_never_pages_equities_but_crypto_is_always_judged() {
+        let now = 10_000 * S;
+        for phase in [Some("closed"), None] {
+            let o = staleness(&feeds(true, true), &md(now, None, Some(900)), phase, now);
+            assert!(o.iter().all(|x| x.key != "stale:equities"), "{phase:?}");
+            assert!(firing(&o, "stale:crypto").unwrap().contains("900 s"));
+        }
+    }
+
+    #[test]
+    fn a_class_with_no_rows_at_all_is_stale_and_a_disarmed_class_is_not_a_row() {
+        let now = 10_000 * S;
+        let o = staleness(
+            &feeds(true, false),
+            &md(now, None, None),
+            Some("regular"),
+            now,
+        );
+        assert!(firing(&o, "stale:equities").unwrap().contains("window"));
+        assert!(
+            o.iter().all(|x| x.key != "stale:crypto"),
+            "crypto is not armed here"
+        );
+        let o = staleness(
+            &feeds(false, false),
+            &md(now, None, None),
+            Some("regular"),
+            now,
+        );
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn the_limits_are_the_documented_ones() {
+        assert_eq!(stale_after_secs("equities", Some("regular")), Some(180));
+        assert_eq!(stale_after_secs("equities", Some("after_hours")), Some(900));
+        assert_eq!(stale_after_secs("equities", Some("closed")), None);
+        assert_eq!(stale_after_secs("crypto", Some("closed")), Some(300));
+        assert_eq!(stale_after_secs("crypto", None), Some(300));
     }
 }

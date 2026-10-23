@@ -1,7 +1,9 @@
 # Telegram interface: design
 
-**Status:** design 2026-10-22; the service is scaffolded alongside this
-document (slice 1 below). Nothing in it can place an order yet.
+**Status:** design 2026-10-22; slice 1 scaffolded 2026-10-23 (PR #293) and
+revised the same day with the cheap grafts from a five-design panel (section
+"Design panel" below; the contested points are the open decisions at the
+end). Nothing in it can place an order yet. DECISIONS 25 records the shape.
 **Prompted by:** operator request 2026-10-22, "pull in teloxide and design a
 telegram bot interface", with a Gemini-written sketch as a guide and an open
 invitation to propose other architectures; and the go-live list in
@@ -23,9 +25,10 @@ turns it on for the paper host.
    is its own state, never silence.
 2. **Read-only commands**: `/status`, `/positions`, `/orders`, `/account`,
    `/ideas`, `/budget`, `/help`.
-3. **Operator actions with a confirm tap**, later and behind their own flag:
-   `/buy`, `/sell`, `/close`, `/cancel`, `/analyze`. These go through the
-   one order path exactly as the web ticket does, and are not done until
+3. **Operator actions with a confirm tap**, later and behind their own flag,
+   reduce-only first (`/close`, `/cancel`), entries (`/buy`, `/sell`) only if
+   the operator says so and then with a bracket mandatory. These go through
+   the one order path exactly as the web ticket does, and are not done until
    run against the live Alpaca paper account.
 
 ## The constraints that decide the shape
@@ -105,14 +108,19 @@ long-poll consumer per token, and a second replica fights it
 Modules:
 
 - `config`: env, `Debug` redacted. `TELEGRAM_ENABLED` (false), `TELEGRAM_BOT_TOKEN`
-  (Secret), `TELEGRAM_ALLOWED_USER_IDS` (comma-separated i64; exactly one
-  is the expected value), `TELEGRAM_ALERTS_ENABLED` (true when the service is
-  enabled), `TELEGRAM_ACTIONS_ENABLED` (false; slice 2), `TELEGRAM_POLL_SECS`
-  (30), `TELEGRAM_REMIND_MINS` (60), `CORE_API_URL`, `BOT_SERVICE_TOKEN`
-  (slice 1), `TELEGRAM_OPERATOR_TOKEN` (slice 2).
+  (Secret), `TELEGRAM_OPERATOR_USER_ID` (one i64; a list is refused),
+  `TELEGRAM_ALERT_CHAT_ID` (defaults to the operator's private chat),
+  `TELEGRAM_ACTIONS_ENABLED` (false; slice 2), `TELEGRAM_POLL_SECS` (30),
+  `TELEGRAM_REMIND_MINS` (60), `TELEGRAM_UNKNOWN_AFTER` (3),
+  `TELEGRAM_READYZ_TARGETS`, `TELEGRAM_DIGEST_AT_ET` (08:15), `CORE_API_URL`,
+  `AGENT_RUNNER_URL`, and `CORE_API_TOKEN`: the bearer slot, filled from
+  `trading-secrets/BOT_SERVICE_TOKEN` in slice 1 and from the operator token
+  in slice 2 by a Secret change alone.
 - `gate`: the pure predicate every update passes before anything parses:
-  a private chat **and** `from.id` in the allowlist. Callback queries are
-  gated on `from.id` alone (a callback carries no chat kind of its own).
+  a private chat, `from.id` equal to the operator's id, **and** not a
+  forward. Callback queries are gated on `from.id` alone (a callback carries
+  no chat kind of its own). Only `message`, `callback_query` and
+  `my_chat_member` updates are fetched.
   Anything else is dropped, counted, and never answered. On a
   `my_chat_member` update that shows the bot added to a group, it leaves.
 - `commands`: `BotCommands` derive; parsing is the only thing that reads
@@ -320,57 +328,98 @@ figure refuses the close; the body carries the arm-time `client_order_id`.
   wait, `deploy-devbox.sh`'s array, the Tiltfile and the local overlay all
   enumerate services by hand; each gains `telegram-bot`.
 - **Manifests:** a Deployment (1 replica, `Recreate`, 10m/32Mi requests,
-  500m/128Mi limits), a ClusterIP Service and a headless `telegram-bot-probe`
-  Service, and an entry in core-api's `SYSTEM_HEALTH_TARGETS` so
-  `/system/health` shows it.
+  500m/128Mi limits, `automountServiceAccountToken: false`, liveness on the
+  bot's own `/livez`, which answers 503 once the poll loop has missed three
+  cycles, because `common`'s `/healthz` is a fixed 200), a ClusterIP Service,
+  a headless `telegram-bot-probe` Service, a new `core-api-probe` so the bot
+  can watch core-api's own readiness, and an entry in core-api's
+  `SYSTEM_HEALTH_TARGETS` so `/system/health` shows it.
 - **Secrets:** a dedicated `telegram-secrets` Secret mounted only by this
-  pod, on the `banking-secrets` precedent: `TELEGRAM_BOT_TOKEN` now,
-  `TELEGRAM_OPERATOR_TOKEN` in slice 2. The bot token must not reach every
-  pod through `trading-secrets`. The devbox deploy gains a "Telegram
-  credentials" step that writes the key from the GitHub environment, digests
+  pod, on the `banking-secrets` precedent: `TELEGRAM_BOT_TOKEN` and
+  `TELEGRAM_OPERATOR_USER_ID` now, `CORE_API_TOKEN` in slice 2. The bot token
+  must not reach every pod through `trading-secrets`. The bearer the bot
+  presents to core-api has its own env slot, `CORE_API_TOKEN`, filled in this
+  slice from `trading-secrets/BOT_SERVICE_TOKEN` by `secretKeyRef`, so slice
+  2's operator token is a Secret change and the shared service secret is never
+  confused with the bot's own credential. The devbox deploy gains a "Telegram
+  credentials" step that writes the keys from the GitHub environment, digests
   before and after, and restarts the one Deployment when it changed; when
-  the overlay arms `TELEGRAM_ENABLED`, a missing token fails the deploy by
+  the overlay arms `TELEGRAM_ENABLED`, a missing key fails the deploy by
   name.
 - **Flags and CI policy:** `TELEGRAM_ENABLED=false` and
   `TELEGRAM_ACTIONS_ENABLED=false` in `base`; `check_overlay_policy.py`
   holds `TELEGRAM_ENABLED` false everywhere but `devbox`, and
   `TELEGRAM_ACTIONS_ENABLED` false everywhere until slice 2's paper run is
-  recorded. `TELEGRAM_ALLOWED_USER_IDS` is an overlay literal (a Telegram
-  user id identifies, it does not authenticate).
-- **NetworkPolicy (F-16):** egress-only allow-list: core-api and
-  agent-runner on 8080, the namespace's `*-probe` pods on 8080, CoreDNS,
-  NTP, and TCP 443 to `0.0.0.0/0` for `api.telegram.org`. A hostname cannot
-  be expressed in a NetworkPolicy and Telegram's address ranges are not
-  something this repo wants to maintain; the broad 443 rule is the honest
-  shape, and the service links no vendor client to use it with.
+  recorded. `TELEGRAM_OPERATOR_USER_ID` is one id, never a list (principle 9:
+  a second operator is a design change, not a config append); it rides in
+  the Secret because it is the operator's identity, not because it
+  authenticates anything.
+- **NetworkPolicy (F-16):** egress-only allow-list, selected by the pod
+  label `capybara.io/egress: telegram-bot` (not `app`, so the deploy's probe
+  pod can carry it without landing in a Service's endpoints): this
+  namespace's pods on 8080 (core-api, agent-runner, every `*-probe`),
+  CoreDNS, NTP, and TCP 443 **pinned to Telegram's two published Bot API
+  subnets**, `149.154.160.0/20` and `91.108.4.0/22`. The first draft of this
+  document proposed 443 to `0.0.0.0/0` as "the honest shape"; the pin is
+  better because it keeps the file's invariant (no pod under a policy reaches
+  a broker) true in substance rather than resting on `NO_VENDOR` alone, and
+  its failure mode is loud: a renumbering fails the boot-time `getMe`, the
+  pod never turns ready, the rollout wait fails, and
+  `check-egress-policy.sh` now runs a second probe pod under this label
+  (core-api 200, Telegram reachable, Alpaca and a public host 000) after
+  every deploy.
 - **livebox:** stays `TELEGRAM_ENABLED=false` today. Alerts are the part of
-  this design the live host most needs; arming them there is a values
-  change once the paper host has run them for a while, and actions stay
-  off on livebox regardless.
+  this design the live host most needs; arming them there is a line in the
+  livebox arming checklist once the paper host has run them for a while,
+  with **its own BotFather bot and chat**: one token can be long-polled by
+  one host, so a shared bot would silently page only one of them. Actions
+  stay off on livebox regardless.
 
 ### Slices
 
-1. **Scaffold, alerts and reads** (this PR, `TELEGRAM_ENABLED=false`
-   everywhere): the crate, health-only boot when unarmed or without a token,
-   the gate, the seven read commands, the alert poller and state machine,
-   the registration above, unit tests on every pure part (gate, command
-   parsing, symbol resolution, alert transitions, rendering, response
-   classification). Paper host: arm on devbox with a token, see the "up"
-   message, `/status`, and one induced alert (a disarmed feed or a paused
-   worker) fire and resolve. Nothing mutates account state.
-2. **Operator token and actions**: the core-api principal, the Secret key,
-   `/buy /sell /close /cancel /analyze`, the confirm module. Paper
-   verification on crypto (same-session fills): a bracket buy, a duplicate
-   tap, a close with a moved ledger refused, a close that fills, account
-   left flat; recorded under `docs/verification/`.
-3. **Later, each a small PR:** fills off the bus (`oms.order_events.v1`
-   consumer) instead of the 30 s diff; "Ask the analyst" from the review
-   card (core-api's `check.ok` shown, never auto-applied); a webhook
-   transport if the host ever gets TLS; the metric-only conditions once
-   core-api exposes them as JSON; a morning brief (the legacy system had
-   one; it would be new scope here).
+1. **Scaffold, alerts and reads** (PR #293, `TELEGRAM_ENABLED=false`
+   everywhere): the crate, health-only boot when unarmed or without a
+   credential, the gate (one id, private chat, not a forward), the seven
+   read commands, the alert poller and state machine with the staleness
+   read, the 409 alarm, `/livez`, the daily digest, the registration above,
+   unit tests on every pure part (34). Paper host, once the operator has a
+   token: arm on devbox, see the start-up line, `/status`, one induced alert
+   (disarm protection, or stop a feed) fire and resolve, a stranger's
+   message dropped, a group left; record it under `docs/verification/`.
+   Nothing mutates account state.
+2. **Operator token, then reduce-only actions**, each its own PR: (a) the
+   core-api principal (`operator_tokens`, `POST/GET/DELETE /auth/tokens`
+   behind `require_admin` + CSRF from a cookie session only, the third
+   `require_auth` branch, scope `read|act`, a TTL with a 7-day expiry
+   self-alert, additive `order_submissions.submitted_via`), proven on the
+   paper host by placing and closing a small BTC-USD.X order with the token
+   by curl, revoking it, seeing 401, and leaving the account flat; the
+   `require_auth` change is an order-path change and gets that run; (b) the
+   bot's `CORE_API_TOKEN` moved to the operator token, with the bot refusing
+   to arm actions unless `GET /auth/me` answers with the expected role, and
+   a 401 at any time disarming them; (c) `/close` and `/cancel` with the
+   confirm card, an action row in Postgres (the key minted at arm, the body
+   frozen, one `UPDATE ... WHERE status='armed'` as the double-tap guard,
+   boot-time resolution through `GET /orders/submissions?ids=`), and alert
+   state persisted beside it. Paper verification on crypto (same-session
+   fills): a close that fills, a duplicate tap, a close with a moved ledger
+   refused, account left flat; recorded under `docs/verification/`.
+3. **Later, each a small PR, each an operator decision first:** entries
+   (`/buy`, `/sell`) with a bracket mandatory, under their own flag;
+   account-wide sweeps (`/flatten`, `/cancelall`) with a typed word, if the
+   phone is to be the remote kill switch; fill receipts from `GET /orders`
+   deltas (or the existing `oms.order_events.v1`, no contract change);
+   quiet hours and an hourly message budget; "Ask the analyst" from the
+   review card (core-api's `check.ok` shown, never auto-applied); a webhook
+   transport if the host ever gets TLS; `FeedStatus.last_frame_at_ns` and
+   the other metric-only conditions promoted to JSON at their source.
 
 ## Alternatives considered
+
+Six shapes were weighed when this document was drafted (A–F below); on
+2026-10-23 five independent designs were then written from different angles
+and judged on three lenses (the section after this one), which confirmed A
+as the frame and changed several details of it.
 
 **A. A thin client of core-api (chosen).** Described above. Smallest new
 surface, every rule of the repo holds by construction, one core-api change
@@ -414,20 +463,111 @@ inbound surface whose only protection is URL secrecy plus a secret header
 operator nothing at one message a second. Long polling now; revisit with
 TLS.
 
+## Design panel (2026-10-23)
+
+Five designs were written independently from one brief and the same fact
+files, each from a different angle, then scored by three judges, each
+reading all five against the repo (principles and decision log; the
+operator's experience; failure modes). Scores out of 10:
+
+| Angle | What it was | Principles | Operator | Failure |
+|---|---|---|---|---|
+| **alerts** | a pull-based sentinel outside core-api, alerts first, commands and orders later on the same client | **9** | **8.5** | 7.5 |
+| **thin** | the mcp-server mould, reduce-only actions, an admin-bound operator token stored as a session row | 8 | 7.5 | **8** |
+| **gemini** | the Gemini actor pipeline re-plumbed onto core-api, with a shared `crates/order-client` | 7.5 | 7 | 6.5 |
+| **security** | a scoped `operator` role token from day one, TOTP on every exposure-changing action | 6.5 | 5.5 | 7 |
+| **bus** | fills and health off a new `ops.alerts.v1` topic, with a polling floor | 5 | 4.5 | 5.5 |
+
+The committed scaffold is the **alerts** design's first phase almost
+verbatim, so the panel's output was grafts onto it, not a fresh service.
+What every judge agreed on:
+
+- **Principal:** two steps. Slice 1 on the shared service token (every read
+  the sentinel needs has no role layer; the three human-only reports have
+  in-cluster equivalents the scaffold already uses), so the go-live alerts
+  item waits on no core-api change. Slice 2 on a dedicated `operator_tokens`
+  table (never the `sessions` table: that edits the cookie lookup on the
+  operator's own login path) with a third `require_auth` branch, scope
+  `read|act`, a TTL and `submitted_via`. Never the service token for anything
+  that mutates: core-api gives the service role bot semantics that are wrong
+  for a human's hand (an unpriceable extended close is *sent* as a queued
+  market order where the operator's is refused; a gap breach is refused
+  instead of warned; the audit row reads `bot-runtime`).
+- **Alert source:** poll core-api's closed-vocabulary read routes plus direct
+  in-cluster `/readyz`; never scrape `/metrics` (not a contract here); never
+  mint `ops.alerts.v1` (a push model cannot tell silence from health, and its
+  producer sites land inside the protective-stop fail path, the OMS consume
+  loop and the reconcile pass, each an order-path change owed a live-paper
+  proof). Where a signal is metric-only, promote it to an additive JSON field
+  at its source (`FeedStatus.last_frame_at_ns` first).
+- **Transport:** long polling, for the reasons under F; keep the pinned
+  Telegram subnets and prove them on every deploy.
+- **Three scaffold defects**, all fixed in PR #293's second commit: a
+  `Box::leak` per readiness target per cycle (~0.7 MB/day against a 128Mi
+  limit); the readiness probes run one after another with a 10 s timeout
+  each, so a dead host could stretch a cycle past 100 s; and
+  `/marketdata/feeds` was not read, so a socket that reconnects forever
+  (`running: true`, no frames) could never page.
+
+Grafts taken from the panel into the scaffold the same day: one operator
+id, a list refused (principle 9); the bearer slot `CORE_API_TOKEN`;
+`allowed_updates` pinned to `message`, `callback_query`, `my_chat_member`
+and forwards dropped; `stale:equities` / `stale:crypto` from
+`/marketdata/feeds` against `/feeds` and `/market/session` (equities 180 s
+in regular hours, 900 s extended, never when closed; crypto 300 s); a 409
+on `getUpdates` paged as a leaked-token or second-replica signal; `/livez`
+as the liveness probe; a daily digest (every day; crypto trades weekends)
+as the human-visible dead-man line; `automountServiceAccountToken: false`;
+the egress proof's second probe pod; the help text no longer promising
+what a later slice may decide. Checked and not needed: a token-scrub
+logging layer, because teloxide-core 0.13 already strips the token from a
+network error's URL (`errors.rs` `hide_token`) before `Display`.
+
+Grafts deliberately **not** taken yet, because they are the operator's
+call or belong with slice 2: persisted alert state, an outbox with
+`retry_after` and boot coalescing, an hourly message budget, quiet hours,
+reduce-only actions, the second factor, `crates/order-client` extracted
+from the web ticket (the right move before the first mutating command).
+
 ## Open decisions for the operator
 
-1. **Scope of slice 2.** Reads and alerts need no decision. Orders from a
-   phone are a new way to lose money quickly; the design makes them one
-   tap after a review card. Say whether `/buy`/`/sell` should exist at all,
-   or only `/close` and `/cancel` (reducing exposure only).
-2. **The operator token.** It is the one core-api change. The alternative,
-   acting as the service principal, is rejected above for safety; say if
-   you disagree.
-3. **Reminder cadence** (60 min while firing) and whether quiet hours
-   apply. The default is no quiet hours: the conditions are the ones that
-   lose money overnight.
-4. **Fills on the phone**: every fill, or only manual and bot *exits*? The
-   default announces every status change on the account's orders.
+Where the five designs disagreed, with the recommendation the judges
+converged on. Nothing here blocks slice 1.
+
+1. **What the phone may do at all.** Reduce-only (`/close`, `/cancel`) and
+   nothing that opens exposure; or entries too, with a bracket mandatory;
+   and whether account-wide sweeps (`/flatten`, `/cancelall`, `/panic`)
+   exist from a phone. *Recommendation:* reduce-only first; sweeps later
+   with a typed word rather than a tap, because the web UI is plain http on
+   a LAN and the phone is the only remote kill switch; entries only if asked.
+2. **The operator token's role.** Bound to the admin's `users` row (every
+   guard admits it unchanged; `/panic` reachable from the phone) or a new
+   least-privilege `operator` role string (passes `is_human`, fails
+   `require_admin`, so admin routes are unreachable from the one pod with
+   internet egress). *Recommendation:* the `operator` role with `scope`,
+   and a separate admin-labelled token only if decision 1 wants sweeps.
+3. **Bot-side persistence.** Process memory (the scaffold: a redeploy
+   restates what is firing in one line and resets reminder clocks) or two
+   Postgres tables in the trading database (every judge; the devbox
+   redeploys on each push to main). *Recommendation:* add the tables with
+   slice 2's action rows, which need Postgres anyway; until then the
+   start-up line is the bounded cost.
+4. **Second factor.** None (a tap), a typed word for sweeps only, or a
+   core-api-verified TOTP code on exposure-opening requests (seed never in
+   the pod). *Recommendation:* tap for `/close`, typed word for sweeps,
+   TOTP as an opt-in token policy on the live host.
+5. **Fill receipts on the phone.** `GET /orders` deltas every 30 s, a
+   consumer of the existing `oms.order_events.v1`, or none; and whether
+   bot-origin fills announce by default. *Recommendation:* deltas, manual
+   and external always, bot fills opt-in.
+6. **Quiet hours and the message budget.** None, or WARN/INFO delivered
+   silently 22:00–07:00 ET with PAGE always loud, plus one "N suppressed"
+   line per hour in a storm. *Recommendation:* the latter, in slice 2.
+7. **livebox.** Arm alerts there before the host is armed (to prove the
+   channel) with its own bot identity, or only as a line in the arming
+   checklist. *Recommendation:* the checklist line, alerts only.
+8. **Reminder cadence** while a PAGE keeps firing: 15, 30 or 60 minutes
+   (today 60). *Recommendation:* 30 for PAGE, 60 for WARN.
 
 ## Crate stack (verified 2026-10-22)
 
@@ -435,7 +575,8 @@ TLS.
 teloxide = { version = "0.17", default-features = false,
              features = ["rustls", "macros", "throttle"] }
 # plus the workspace's tokio, axum, reqwest (rustls), serde, serde_json,
-# rust_decimal, tracing, thiserror, anyhow, uuid, common, contracts
+# rust_decimal, chrono, chrono-tz, futures-util, tracing, thiserror,
+# anyhow, common, contracts
 ```
 
 A scratch build with these features beside the workspace's pins resolved

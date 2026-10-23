@@ -1,17 +1,25 @@
-//! The Telegram side: the dispatcher (gate → command → core-api → reply) and
-//! the sender the alert poller uses. Long polling, one consumer per token.
+//! The Telegram side: the dispatcher (gate → command → core-api → reply),
+//! the sender the alert poller uses, the poll loop with its daily digest,
+//! and the liveness the Deployment probes. Long polling, one consumer per
+//! token.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+use chrono::{NaiveDate, NaiveTime, TimeZone};
 use teloxide::adaptors::throttle::Limits;
 use teloxide::adaptors::Throttle;
 use teloxide::dispatching::UpdateFilterExt;
-use teloxide::error_handlers::LoggingErrorHandler;
+use teloxide::error_handlers::ErrorHandler;
 use teloxide::prelude::*;
-use teloxide::types::{ChatMemberUpdated, ParseMode};
+use teloxide::types::{AllowedUpdate, ChatMemberUpdated, ParseMode};
 use teloxide::update_listeners::Polling;
 use teloxide::utils::command::BotCommands;
+use teloxide::{ApiError, RequestError};
 use tokio::sync::Mutex;
 
 use crate::alerts::state::Severity;
@@ -19,17 +27,48 @@ use crate::alerts::Poller;
 use crate::commands::{orders_limit, Cmd};
 use crate::config::TelegramConfig;
 use crate::core::CoreApi;
-use crate::gate::Allowlist;
+use crate::gate::Gate;
 use crate::render;
 
 pub type Tg = Throttle<Bot>;
+
+const NS: i64 = 1_000_000_000;
+
+/// What the Deployment's liveness probe and the daily digest read: the
+/// poller's last completed cycle, failed sends, and the start time. The
+/// cycle always completes (every read has a timeout), so a stale
+/// `last_cycle_ns` means a wedged loop, which a restart does fix; a dead
+/// core-api does not move it.
+pub struct Health {
+    pub started_ns: i64,
+    pub last_cycle_ns: AtomicI64,
+    pub sends_failed: AtomicU64,
+    /// `3 * poll_secs + 60 s`: three missed cycles before `/livez` says so.
+    pub stall_after_ns: i64,
+}
+
+impl Health {
+    pub fn new(now_ns: i64, poll_secs: u64) -> Self {
+        Self {
+            started_ns: now_ns,
+            last_cycle_ns: AtomicI64::new(now_ns),
+            sends_failed: AtomicU64::new(0),
+            stall_after_ns: (3 * poll_secs as i64 + 60) * NS,
+        }
+    }
+
+    pub fn stalled(&self, now_ns: i64) -> bool {
+        now_ns - self.last_cycle_ns.load(Ordering::Relaxed) > self.stall_after_ns
+    }
+}
 
 #[derive(Clone)]
 pub struct Deps {
     pub cfg: Arc<TelegramConfig>,
     pub core: CoreApi,
-    pub allow: Allowlist,
+    pub gate: Gate,
     pub poller: Arc<Mutex<Poller>>,
+    pub health: Arc<Health>,
 }
 
 pub fn new_bot(token: &str) -> Tg {
@@ -37,7 +76,7 @@ pub fn new_bot(token: &str) -> Tg {
 }
 
 /// Send one HTML message to the alert chat. INFO is delivered silently.
-pub async fn send(bot: &Tg, chat: ChatId, text: &str, severity: Option<Severity>) {
+pub async fn send(bot: &Tg, chat: ChatId, text: &str, severity: Option<Severity>, health: &Health) {
     let silent = matches!(severity, Some(Severity::Info));
     match bot
         .send_message(chat, text)
@@ -48,31 +87,75 @@ pub async fn send(bot: &Tg, chat: ChatId, text: &str, severity: Option<Severity>
         Ok(_) => metrics::counter!("telegram_sends_total", "outcome" => "ok").increment(1),
         Err(e) => {
             metrics::counter!("telegram_sends_total", "outcome" => "error").increment(1);
+            health.sends_failed.fetch_add(1, Ordering::Relaxed);
+            // teloxide-core strips the token from a network error's URL
+            // (errors.rs `hide_token`), so the Display is safe to log.
             tracing::warn!(error = %e, "telegram send failed");
         }
     }
 }
 
+/// The New York date and time of an instant.
+fn new_york(now_ns: i64) -> (NaiveDate, NaiveTime) {
+    let t = chrono_tz::America::New_York.timestamp_nanos(now_ns);
+    (t.date_naive(), t.time())
+}
+
+/// Whether the digest for `today` is due and not yet sent. Pure, for tests.
+pub fn digest_due(
+    at: Option<(u32, u32)>,
+    now_ns: i64,
+    last_sent: Option<NaiveDate>,
+) -> Option<NaiveDate> {
+    let (h, m) = at?;
+    let (date, time) = new_york(now_ns);
+    let due = time >= NaiveTime::from_hms_opt(h, m, 0)?;
+    (due && last_sent != Some(date)).then_some(date)
+}
+
 /// The poller loop: one cycle, announce, sleep. The first cycle ends with
-/// the start-up line listing what is firing.
+/// the start-up line listing what is firing; once a day, after the digest
+/// hour, a silent line proves the bot is alive.
 pub async fn run_poller(bot: Tg, deps: Deps, build: String) {
     let chat = ChatId(deps.cfg.alert_chat_id.expect("checked at boot"));
     let mut first = true;
+    // A redeploy after the digest hour does not re-send today's digest; the
+    // start-up line already says the bot is up.
+    let mut last_digest = digest_due(deps.cfg.digest_at_et, common::time::now_unix_ns(), None);
     loop {
         let now_ns = common::time::now_unix_ns();
-        let (announcements, interval, startup) = {
+        let (announcements, interval, startup, digest) = {
             let mut p = deps.poller.lock().await;
             let a = p.cycle(now_ns).await;
+            deps.health
+                .last_cycle_ns
+                .store(common::time::now_unix_ns(), Ordering::Relaxed);
             let startup = first.then(|| render::startup(&build, p.mode.as_deref(), &p.firing()));
-            (a, p.poll_interval(), startup)
+            let digest = digest_due(deps.cfg.digest_at_et, now_ns, last_digest).map(|date| {
+                let failed = deps.health.sends_failed.swap(0, Ordering::Relaxed);
+                let text = render::digest(
+                    p.mode.as_deref(),
+                    &build,
+                    (now_ns - deps.health.started_ns) / NS,
+                    0,
+                    failed,
+                    &p.firing(),
+                );
+                (date, text)
+            });
+            (a, p.poll_interval(), startup, digest)
         };
         if let Some(text) = startup {
-            send(&bot, chat, &text, None).await;
+            send(&bot, chat, &text, None, &deps.health).await;
             first = false;
         } else {
             for a in announcements {
-                send(&bot, chat, &a.text, Some(a.severity)).await;
+                send(&bot, chat, &a.text, Some(a.severity), &deps.health).await;
             }
+        }
+        if let Some((date, text)) = digest {
+            send(&bot, chat, &text, Some(Severity::Info), &deps.health).await;
+            last_digest = Some(date);
         }
         tokio::time::sleep(interval).await;
     }
@@ -170,20 +253,61 @@ pub fn handler() -> teloxide::dispatching::UpdateHandler<teloxide::RequestError>
     dptree::entry()
         .branch(
             Update::filter_message()
-                .filter(|allow: Allowlist, msg: Message| allow.message(&msg))
+                .filter(|gate: Gate, msg: Message| gate.message(&msg))
                 .filter_command::<Cmd>()
                 .endpoint(on_command),
         )
         .branch(Update::filter_my_chat_member().endpoint(on_member))
 }
 
+/// Errors from the update listener. A 409 on getUpdates means another
+/// consumer holds this token: two pods, or a leaked token being used to read
+/// the operator's commands. That is a PAGE (once per ten minutes, since the
+/// listener retries), not a line in a log nobody tails.
+fn listener_errors(bot: Tg, chat: ChatId, deps: Deps) -> Arc<impl ErrorHandler<RequestError>> {
+    let last_paged = Arc::new(AtomicI64::new(0));
+    Arc::new(move |e: RequestError| {
+        let (bot, deps, last_paged) = (bot.clone(), deps.clone(), last_paged.clone());
+        async move {
+            if matches!(e, RequestError::Api(ApiError::TerminatedByOtherGetUpdates)) {
+                metrics::counter!("telegram_poll_conflicts_total").increment(1);
+                tracing::error!("another consumer is polling this bot token (409 conflict)");
+                let now = common::time::now_unix_ns();
+                if now - last_paged.load(Ordering::Relaxed) > 10 * 60 * NS {
+                    last_paged.store(now, Ordering::Relaxed);
+                    let mode = deps.poller.lock().await.mode.clone();
+                    send(
+                        &bot,
+                        chat,
+                        &render::conflict(mode.as_deref()),
+                        Some(Severity::Page),
+                        &deps.health,
+                    )
+                    .await;
+                }
+            } else {
+                tracing::warn!(error = %e, "telegram update listener error");
+            }
+        }
+    })
+}
+
 pub async fn run_dispatcher(bot: Tg, deps: Deps) {
+    let chat = ChatId(deps.cfg.alert_chat_id.expect("checked at boot"));
+    // Only the update kinds the handler tree reads are fetched: an edited
+    // message, a channel post or a business message never reaches the gate.
     let listener = Polling::builder(bot.clone())
         .timeout(Duration::from_secs(10))
+        .allowed_updates(vec![
+            AllowedUpdate::Message,
+            AllowedUpdate::CallbackQuery,
+            AllowedUpdate::MyChatMember,
+        ])
         .drop_pending_updates()
         .build();
+    let errors = listener_errors(bot.clone(), chat, deps.clone());
     let mut dispatcher = Dispatcher::builder(bot, handler())
-        .dependencies(dptree::deps![deps.allow.clone(), deps])
+        .dependencies(dptree::deps![deps.gate.clone(), deps])
         .default_handler(dropped)
         .build();
     let token = dispatcher.shutdown_token();
@@ -198,17 +322,76 @@ pub async fn run_dispatcher(bot: Tg, deps: Deps) {
             f.await;
         }
     });
-    dispatcher
-        .dispatch_with_listener(
-            listener,
-            LoggingErrorHandler::with_custom_text("telegram update listener error"),
-        )
-        .await;
+    dispatcher.dispatch_with_listener(listener, errors).await;
 }
 
 /// Register the command list with Telegram so the client offers it.
 pub async fn set_commands(bot: &Tg) {
     if let Err(e) = bot.set_my_commands(Cmd::bot_commands()).await {
         tracing::warn!(error = %e, "set_my_commands failed");
+    }
+}
+
+/// `GET /livez`: 503 once the poll loop has missed three cycles. The
+/// Deployment's liveness probe reads this, not `/healthz` (a fixed 200).
+async fn livez(State(h): State<Arc<Health>>) -> (StatusCode, String) {
+    let now = common::time::now_unix_ns();
+    if h.stalled(now) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "poll loop stalled: last cycle {} s ago",
+                (now - h.last_cycle_ns.load(Ordering::Relaxed)) / NS
+            ),
+        )
+    } else {
+        (StatusCode::OK, "ok".to_string())
+    }
+}
+
+pub fn router(health: Arc<Health>) -> axum::Router {
+    axum::Router::new()
+        .route("/livez", get(livez))
+        .with_state(health)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_digest_is_due_once_a_day_after_its_hour_in_new_york() {
+        // 2026-10-23 12:00:00 UTC = 08:00 ET (EDT): before 08:15, not due.
+        let noon_utc = chrono::NaiveDate::from_ymd_opt(2026, 10, 23)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert_eq!(digest_due(Some((8, 15)), noon_utc, None), None);
+        let later = noon_utc + 20 * 60 * NS; // 08:20 ET
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 23).unwrap();
+        assert_eq!(digest_due(Some((8, 15)), later, None), Some(today));
+        assert_eq!(
+            digest_due(Some((8, 15)), later, Some(today)),
+            None,
+            "sent already"
+        );
+        let yesterday = chrono::NaiveDate::from_ymd_opt(2026, 10, 22).unwrap();
+        assert_eq!(
+            digest_due(Some((8, 15)), later, Some(yesterday)),
+            Some(today)
+        );
+        assert_eq!(digest_due(None, later, None), None, "disabled");
+    }
+
+    #[test]
+    fn liveness_reads_the_last_completed_cycle() {
+        let h = Health::new(1_000 * NS, 30);
+        assert!(!h.stalled(1_000 * NS + 100 * NS));
+        assert!(h.stalled(1_000 * NS + 151 * NS), "3 * 30 + 60 = 150 s");
+        h.last_cycle_ns.store(1_200 * NS, Ordering::Relaxed);
+        assert!(!h.stalled(1_300 * NS));
     }
 }

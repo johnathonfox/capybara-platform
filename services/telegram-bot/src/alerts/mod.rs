@@ -10,6 +10,8 @@ pub mod watch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use crate::config::TelegramConfig;
 use crate::core::{CoreApi, Fetch};
 use state::{Entry, Observation, Policy, Severity, Verdict};
@@ -17,7 +19,7 @@ use state::{Entry, Observation, Policy, Severity, Verdict};
 /// A source is one read; its failure freezes its keys and steps `check:<name>`.
 #[derive(Debug)]
 struct Read {
-    source: &'static str,
+    source: String,
     fetch: Fetch,
 }
 
@@ -28,6 +30,16 @@ pub struct Poller {
     /// `paper` or `live`, from the last good `/capabilities` read.
     pub mode: Option<String>,
     pub armed: bool,
+    /// The US session phase from the last good `/market/session` read
+    /// (`pre_market` | `regular` | `after_hours` | `closed`): staleness is
+    /// judged against it.
+    pub session_phase: Option<String>,
+    /// The last good `/feeds` report: which feeds are armed and running,
+    /// for the staleness read that follows it.
+    last_feeds: Option<Value>,
+    /// `(source key, url)` per readiness target, built once: the source
+    /// name is part of every `check:` key and must not be allocated per cycle.
+    readyz: Vec<(String, String)>,
 }
 
 /// One rendered announcement, ready to send.
@@ -39,12 +51,20 @@ pub struct Announcement {
 
 impl Poller {
     pub fn new(cfg: TelegramConfig, core: CoreApi) -> Self {
+        let readyz = cfg
+            .readyz_targets
+            .iter()
+            .map(|(name, url)| (format!("readyz:{name}"), format!("{url}/readyz")))
+            .collect();
         Self {
             cfg,
             core,
             entries: BTreeMap::new(),
             mode: None,
             armed: false,
+            session_phase: None,
+            last_feeds: None,
+            readyz,
         }
     }
 
@@ -77,10 +97,12 @@ impl Poller {
         let mut reads = Vec::new();
         let ideas_worker = format!("{}/ideas/worker", self.cfg.agent_runner_url);
         let briefs_worker = format!("{}/briefs/worker", self.cfg.agent_runner_url);
-        let (caps, op, feeds, prot, subs, drift, ib, bb, iw, bw) = tokio::join!(
+        let (caps, session, op, feeds, md, prot, subs, drift, ib, bb, iw, bw) = tokio::join!(
             c.get("/capabilities"),
+            c.get("/market/session"),
             c.get("/system/order-path"),
             c.get("/feeds"),
+            c.get("/marketdata/feeds"),
             c.get("/positions/protection"),
             c.get("/orders/submissions?status=pending&limit=50"),
             c.get("/strategies/drift"),
@@ -89,10 +111,14 @@ impl Poller {
             c.get_plain(&ideas_worker),
             c.get_plain(&briefs_worker),
         );
+        // Order matters below: `session` and `feeds` are applied before
+        // `md-feeds`, which judges staleness against both.
         for (source, fetch) in [
             ("capabilities", caps),
+            ("session", session),
             ("order-path", op),
             ("feeds", feeds),
+            ("md-feeds", md),
             ("protection", prot),
             ("submissions", subs),
             ("drift", drift),
@@ -101,12 +127,20 @@ impl Poller {
             ("ideas-worker", iw),
             ("briefs-worker", bw),
         ] {
-            reads.push(Read { source, fetch });
-        }
-        for (name, url) in &self.cfg.readyz_targets {
-            let fetch = c.get_plain(&format!("{url}/readyz")).await;
             reads.push(Read {
-                source: Box::leak(format!("readyz:{name}").into_boxed_str()),
+                source: source.to_string(),
+                fetch,
+            });
+        }
+        // The readiness probes run together too: a dead host answers after
+        // its connect timeout, and eleven of them in a row would stretch one
+        // cycle past the poll interval.
+        let probes =
+            futures_util::future::join_all(self.readyz.iter().map(|(_, url)| c.get_plain(url)))
+                .await;
+        for ((source, _), fetch) in self.readyz.iter().zip(probes) {
+            reads.push(Read {
+                source: source.clone(),
                 fetch,
             });
         }
@@ -114,7 +148,12 @@ impl Poller {
     }
 
     fn apply(&mut self, read: Read, now_ns: i64) -> Vec<Announcement> {
-        let source = read.source;
+        let Read { source, fetch } = read;
+        let source = source.as_str();
+        let read = Read {
+            source: source.to_string(),
+            fetch,
+        };
         // A 404 from a route that is unmounted while the arm is off is not a
         // failed read: the condition does not exist on this host.
         let disarmed_404 =
@@ -126,8 +165,19 @@ impl Poller {
                 self.armed = watch::submit_enabled(v);
                 watch::capabilities(v)
             }
+            (Fetch::Ok(v), "session") => {
+                self.session_phase = v["phase"].as_str().map(str::to_string);
+                Vec::new()
+            }
             (Fetch::Ok(v), "order-path") => watch::order_path(v, self.armed),
-            (Fetch::Ok(v), "feeds") => watch::feeds(v),
+            (Fetch::Ok(v), "feeds") => {
+                self.last_feeds = Some(v.clone());
+                watch::feeds(v)
+            }
+            (Fetch::Ok(v), "md-feeds") => match &self.last_feeds {
+                Some(feeds) => watch::staleness(feeds, v, self.session_phase.as_deref(), now_ns),
+                None => Vec::new(),
+            },
             (Fetch::Ok(v), "protection") => watch::protection(v),
             (Fetch::Ok(v), "submissions") => watch::submissions(v),
             (Fetch::Ok(v), "drift") => watch::drift(v),
@@ -136,7 +186,7 @@ impl Poller {
             (Fetch::Ok(v), "ideas-worker") => watch::worker("ideas", v),
             (Fetch::Ok(v), "briefs-worker") => watch::worker("briefs", v),
             (fetch, s) if s.starts_with("readyz:") => {
-                vec![watch::readyz(&s["readyz:".len()..], fetch)]
+                vec![watch::readyz(s.strip_prefix("readyz:").unwrap_or(s), fetch)]
             }
             (Fetch::Ok(_), _) => Vec::new(),
             (failed, _) => {
@@ -229,6 +279,7 @@ fn owned_prefixes(source: &str) -> Vec<&'static str> {
         "submissions" => vec!["submission:"],
         "drift" => vec!["drift:"],
         "feeds" => vec!["feed:"],
+        "md-feeds" => vec!["stale:"],
         _ => Vec::new(),
     }
 }
@@ -253,11 +304,12 @@ mod tests {
             enabled: true,
             actions_enabled: false,
             bot_token: Some("t".into()),
-            allowed_user_ids: vec![1],
+            operator_user_id: Some(1),
             alert_chat_id: Some(1),
             core_api_url: "http://core".into(),
             agent_runner_url: "http://ar".into(),
-            bot_service_token: Some("b".into()),
+            core_api_token: Some("b".into()),
+            digest_at_et: None,
             poll_secs: 30,
             remind_mins: 60,
             unknown_after: 3,
@@ -277,7 +329,7 @@ mod tests {
         let body = json!({"positions": [{"instrument_id": "AAPL.US", "qty": "10", "status": "unprotected", "uncovered_qty": "10", "reason": "protect_failed", "alarm": true}]});
         let a = p.apply(
             Read {
-                source: "protection",
+                source: "protection".to_string(),
                 fetch: Fetch::Ok(body),
             },
             0,
@@ -290,7 +342,7 @@ mod tests {
         for n in 1..=3 {
             let a = p.apply(
                 Read {
-                    source: "protection",
+                    source: "protection".to_string(),
                     fetch: Fetch::Status(502, Value::Null),
                 },
                 n * 30 * S,
@@ -314,7 +366,7 @@ mod tests {
         // The read recovers with the position gone: recovered, then resolved.
         let a = p.apply(
             Read {
-                source: "protection",
+                source: "protection".to_string(),
                 fetch: Fetch::Ok(json!({"positions": []})),
             },
             200 * S,
@@ -336,7 +388,7 @@ mod tests {
         for n in 0..5 {
             let a = p.apply(
                 Read {
-                    source: "protection",
+                    source: "protection".to_string(),
                     fetch: Fetch::Status(404, Value::Null),
                 },
                 n * 30 * S,
@@ -350,7 +402,7 @@ mod tests {
     fn capabilities_set_the_mode_the_messages_carry() {
         let mut p = poller();
         let a = p.apply(
-            Read { source: "capabilities", fetch: Fetch::Ok(json!({"mode": "paper", "submit_enabled": true, "risk_degraded": ["gap_stats"]})) },
+            Read { source: "capabilities".to_string(), fetch: Fetch::Ok(json!({"mode": "paper", "submit_enabled": true, "risk_degraded": ["gap_stats"]})) },
             0,
         );
         assert_eq!(p.mode.as_deref(), Some("paper"));

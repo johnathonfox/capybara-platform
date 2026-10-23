@@ -215,10 +215,19 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       `POST /orders`; the bot adds a client, not a path. Principle 7: armed
       on the paper host only, by `check_overlay_policy.py`, and its one
       public egress is pinned to Telegram's published subnets.
-    - What it refuses: a bus consumer on the phone (the Gemini sketch). The
-      facts worth an alert are core-api's judgements (reconcile stalled,
-      protection alarm, risk degraded), not raw order events, and a second
-      reader of the order-event topic would re-derive them, differently.
+    - What it refuses: bus-derived alerts (the Gemini sketch). The facts
+      worth an alert are core-api's judgements (reconcile stalled,
+      protection alarm, risk degraded), not raw order events; a push model
+      cannot tell silence from health, and a second reader of the
+      order-event topic would re-derive them, differently. Fill receipts
+      from the existing `oms.order_events.v1`, if the operator ever wants
+      them on the phone, are a separate, later slice with no contract
+      change; they add nothing to the alerts.
+    - What it clarifies: CLAUDE.md's "call vendor APIs from bots, agents,
+      or web" names market and broker vendors. Telegram is a notification
+      channel reached by `telegram-bot` alone, over an egress pinned to
+      Telegram's published subnets; it is not a vendor, and `telegram-bot`
+      is held to the no-vendor rule like `mcp-server`.
     - Rationale: the operator asked for a Telegram interface (2026-10-22),
       with a Gemini brainstorm to measure the design against. Design and
       the alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`.
