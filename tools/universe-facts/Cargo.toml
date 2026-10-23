@@ -26,5 +26,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Its tests pin that idea-scout's swing funnel parses what this writes
+# (F-44 D), as they do for the scanner.
+idea-scout = { path = "../../services/idea-scout" }
 proptest = { workspace = true }
 rust_decimal_macros = { workspace = true }

@@ -37,6 +37,9 @@ sha2 = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 axum = { workspace = true }
+# The swing funnel's universe facts (`facts.rs`): one HMGET of the hash
+# universe-facts publishes (#226), read-only.
+redis = { workspace = true }
 
 [dev-dependencies]
 context-sources = { path = "../../crates/context-sources", features = ["fixtures"] }
