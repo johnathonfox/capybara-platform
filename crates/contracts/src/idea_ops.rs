@@ -192,6 +192,16 @@ pub mod drop_reason {
     pub const SETUP_QUOTA_FULL: &str = "setup_quota_full";
 }
 
+/// The scout's funnels by version (F-44 D): what `rank_facts.funnel` and the
+/// scout board name. A change to a funnel's algorithm is a new version,
+/// judged by a dry run before a values flip.
+pub mod funnel {
+    /// Today's funnel: the session's biggest movers, ranked by v1's composite.
+    pub const MOVERS_V1: &str = "movers_v1";
+    /// Named swing setups on liquid shares (`IDEA_SCAN_FUNNEL=swing`).
+    pub const SWING_V1: &str = "swing_v1";
+}
+
 /// Keys of a scan's `dropped` map that are NOT drops: a source the scan
 /// failed open on (it carried on without it). Each counts once per scan.
 /// Every one is in `ALL`, which is how a reader (the status page) tells a
