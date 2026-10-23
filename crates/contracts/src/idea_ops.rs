@@ -430,6 +430,11 @@ pub struct ScanSchedule {
     pub top_n: Option<u32>,
     #[serde(default)]
     pub max_attempts: Option<u32>,
+    /// The funnel version the scout runs, one of [`funnel`] (F-44 D), fixed
+    /// at boot like the rest of the schedule: the same name the scan's
+    /// candidates carry as `rank_facts.funnel`. `None` from an older scout.
+    #[serde(default)]
+    pub funnel: Option<String>,
     /// The next weekday slot not yet done. Holidays are found only when the
     /// scan runs (it posts `no_session`).
     #[serde(default)]
@@ -599,6 +604,7 @@ mod tests {
                 weekdays_only: true,
                 top_n: Some(5),
                 max_attempts: Some(3),
+                funnel: Some(funnel::SWING_V1.into()),
                 next_at_ns: Some(99),
                 due: false,
             }),
@@ -633,6 +639,50 @@ mod tests {
         };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<ScoutReport>(&json).unwrap(), r);
+    }
+
+    /// `ScanSchedule.funnel` is additive (F-44 D): a schedule from a scout
+    /// built before it reads as `None`, and a reader built before it (the
+    /// pre-funnel shape, mirrored below) still decodes a schedule that has it.
+    #[test]
+    fn a_schedule_without_a_funnel_reads_none_and_an_older_reader_ignores_one() {
+        let older_scout = r#"{"at_et":"08:30","window":"previous_session",
+            "weekdays_only":true,"top_n":5,"max_attempts":3,"next_at_ns":99,"due":false}"#;
+        let s: ScanSchedule = serde_json::from_str(older_scout).unwrap();
+        assert_eq!(s.funnel, None);
+        assert_eq!(
+            (s.top_n, s.max_attempts, s.next_at_ns),
+            (Some(5), Some(3), Some(99))
+        );
+
+        let newer = ScanSchedule {
+            funnel: Some(funnel::MOVERS_V1.into()),
+            ..s
+        };
+        let json = serde_json::to_string(&newer).unwrap();
+        assert!(json.contains(r#""funnel":"movers_v1""#), "{json}");
+        assert_eq!(serde_json::from_str::<ScanSchedule>(&json).unwrap(), newer);
+
+        /// `ScanSchedule` as it was before `funnel`.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct PreFunnel {
+            at_et: String,
+            window: String,
+            #[serde(default)]
+            top_n: Option<u32>,
+            #[serde(default)]
+            due: bool,
+        }
+        let old_reader: PreFunnel = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            old_reader,
+            PreFunnel {
+                at_et: "08:30".into(),
+                window: scan_window::PREVIOUS_SESSION.into(),
+                top_n: Some(5),
+                due: false,
+            }
+        );
     }
 
     /// `(NAME, value)` of every `pub const NAME: &str` in `pub mod <module>`,

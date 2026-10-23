@@ -656,6 +656,7 @@ mod tests {
                 weekdays_only: true,
                 top_n: Some(5),
                 max_attempts: Some(3),
+                funnel: None,
                 next_at_ns: Some(NOW - 30 * 60 * S),
                 due: false,
             }),

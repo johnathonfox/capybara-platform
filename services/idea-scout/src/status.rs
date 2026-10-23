@@ -267,6 +267,7 @@ impl ScoutBoard {
                     weekdays_only: true,
                     top_n: Some(s.top_n),
                     max_attempts: Some(s.max_attempts),
+                    funnel: None,
                     next_at_ns: next.map(ns),
                     due,
                 });
