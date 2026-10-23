@@ -16,6 +16,9 @@ pub mod setups;
 pub mod stage1;
 pub mod stage2;
 
+#[cfg(test)]
+mod flow_tests;
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
