@@ -23,7 +23,7 @@ use crate::context::next_earnings;
 use crate::core_api::{CandidateOut, CandidatesReq};
 use crate::filters;
 use crate::universe::{self, Drops, Ranked};
-use contracts::idea_ops::degraded;
+use contracts::idea_ops::{degraded, funnel};
 
 /// How far back to look for a session (weekend + a holiday).
 const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
@@ -52,6 +52,10 @@ fn rank_facts(
     let s = &r.signals;
     let o = |v: Option<Decimal>| v.map(r6);
     json!({
+        // Which funnel ranked it (F-44 D), so a day's ideas stay
+        // attributable after a flip to `swing`. The only key this funnel
+        // gained; its snapshot test checks exactly that.
+        "funnel": funnel::MOVERS_V1,
         "price": r.row.price,
         "change_pct": r6(r.row.change_pct),
         "volume": r.row.volume,
