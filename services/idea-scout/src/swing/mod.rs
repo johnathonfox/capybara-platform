@@ -131,6 +131,12 @@ struct Answered {
 ///    the movers funnel), then per symbol the family quota
 ///    (`setup_quota_full`, no vendor call), the spread (applied only to a
 ///    quote stamped inside regular hours), the earnings blackout and news.
+///    The quota and the walk's drops can carry it past that window: a
+///    symbol in no snapshots call so far asks for the next window, up to
+///    `top_n x 3` picks from it on whose family is not yet full, and its
+///    quotes join the rest. A failed snapshots call records
+///    `degraded::snapshots_unavailable` once and no further call is made;
+///    a symbol with no quote is not spread-checked.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_ledger(
     as_of: NaiveDate,
@@ -288,34 +294,44 @@ pub async fn run_with_ledger(
             drops.record_degraded(degraded::EARNINGS_CALENDAR_UNAVAILABLE);
         })
         .ok();
-    let window: Vec<String> = picks
+    let window_len = cfg.top_n.saturating_mul(3);
+    let mut quotes = WalkQuotes::default();
+    let first: Vec<String> = picks
         .iter()
-        .take(cfg.top_n.saturating_mul(3))
+        .take(window_len)
         .map(|p| p.row.symbol.clone())
         .collect();
-    let snapshots = snaps.snapshots(&window).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "snapshots unavailable; spread filter fails open");
-        drops.record_degraded(degraded::SNAPSHOTS_UNAVAILABLE);
-        Vec::new()
-    });
-    let quotes: HashMap<&str, Option<&QuoteFacts>> = snapshots
-        .iter()
-        .map(|s| (s.symbol.as_str(), s.quote.as_ref()))
-        .collect();
+    quotes.ask(snaps, first, &mut drops).await;
 
     let mut taken: HashMap<SetupFamily, usize> = HashMap::new();
+    let full = |taken: &HashMap<SetupFamily, usize>, family: SetupFamily| {
+        taken.get(&family).copied().unwrap_or(0) >= swing.max_per_setup
+    };
     let mut out = Vec::new();
-    for p in &picks {
+    for (i, p) in picks.iter().enumerate() {
         if out.len() >= cfg.top_n {
             break;
         }
         let sym = p.row.symbol.as_str();
         let family = p.best.setup.name.family();
-        if taken.get(&family).copied().unwrap_or(0) >= swing.max_per_setup {
+        if full(&taken, family) {
             drops.record_drop(sym, drop_reason::SETUP_QUOTA_FULL);
             continue;
         }
-        let quote = quotes.get(sym).copied().flatten();
+        // Past every window asked so far (the quota dropped the picks
+        // between): ask for the next, skipping the families already full,
+        // whose picks the quota drops with no vendor call.
+        if !quotes.failed && !quotes.asked.contains(sym) {
+            let next: Vec<String> = picks[i..]
+                .iter()
+                .filter(|q| !full(&taken, q.best.setup.name.family()))
+                .filter(|q| !quotes.asked.contains(&q.row.symbol))
+                .take(window_len)
+                .map(|q| q.row.symbol.clone())
+                .collect();
+            quotes.ask(snaps, next, &mut drops).await;
+        }
+        let quote = quotes.quotes.get(sym);
         // At the 08:30 scan the quote is a premarket one: a marketability
         // check is skipped while the market is closed (LESSONS), and the
         // dollar-volume floor stands for liquidity.
@@ -371,6 +387,43 @@ pub async fn run_with_ledger(
         dropped: drops.counts().clone(),
     };
     Ok((req, drops))
+}
+
+/// The walk's quotes, from snapshots calls of one window of picks each.
+#[derive(Default)]
+struct WalkQuotes {
+    /// Every symbol a call was made for, answered or not.
+    asked: HashSet<String>,
+    /// The quotes answered, by symbol.
+    quotes: HashMap<String, QuoteFacts>,
+    /// A call failed: the marker is recorded and no further call is made.
+    failed: bool,
+}
+
+impl WalkQuotes {
+    /// One snapshots call for `window`, its quotes merged into the rest.
+    /// After a failed call, none: the spread fails open for the rest of
+    /// the walk, and the marker counts once.
+    async fn ask(&mut self, snaps: &impl SnapshotSource, window: Vec<String>, drops: &mut Drops) {
+        if self.failed {
+            return;
+        }
+        match snaps.snapshots(&window).await {
+            Ok(list) => {
+                for s in list {
+                    if let Some(q) = s.quote {
+                        self.quotes.insert(s.symbol, q);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "snapshots unavailable; spread filter fails open");
+                drops.record_degraded(degraded::SNAPSHOTS_UNAVAILABLE);
+                self.failed = true;
+            }
+        }
+        self.asked.extend(window);
+    }
 }
 
 /// Whether a quote stamped `at` is a regular-hours one (09:30 to 16:00 New

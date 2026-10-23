@@ -303,6 +303,9 @@ struct Scenario {
     /// `None`: the corporate-actions endpoint is down.
     actions: Option<Vec<CorporateAction>>,
     quotes: HashMap<String, QuoteFacts>,
+    /// `Some(n)`: every snapshots call from the `n`th (counted from 0)
+    /// fails; `Some(0)`, the endpoint is down.
+    snapshots_fail_from: Option<usize>,
     earnings: Vec<EarningsEvent>,
     quiet: HashSet<String>,
     cfg: ScanConfig,
@@ -403,6 +406,7 @@ impl Scenario {
             bars: Some(BTreeMap::new()),
             actions: Some(feed()),
             quotes: HashMap::new(),
+            snapshots_fail_from: None,
             earnings: vec![
                 earnings_on(REPORTS, d(2026, 10, 22)),
                 earnings_on(REORGANIZED, d(2026, 10, 30)),
@@ -683,7 +687,14 @@ impl CorporateActionsSource for Scenario {
 
 impl SnapshotSource for Scenario {
     async fn snapshots(&self, symbols: &[String]) -> SourceResult<Vec<Snapshot>> {
-        self.asked.lock().unwrap().snapshots.push(symbols.to_vec());
+        let calls = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.snapshots.push(symbols.to_vec());
+            asked.snapshots.len()
+        };
+        if self.snapshots_fail_from.is_some_and(|n| calls > n) {
+            return Err(upstream_down(Vendor::Alpaca));
+        }
         Ok(symbols
             .iter()
             .map(|s| Snapshot {
@@ -1109,6 +1120,73 @@ async fn the_family_quota_holds_and_the_spread_applies_only_in_regular_hours() {
     let (req, drops) = roomy.posted().await;
     assert!(symbols(&req).contains(&QUOTA));
     assert_eq!(drops.count(dr::SETUP_QUOTA_FULL), 0);
+}
+
+/// The family quota and the walk's own drops can carry the walk past the
+/// first snapshots window, the first `top_n x 3` picks. The first pick past
+/// it asks for the next window, so a wide regular-hours spread there drops
+/// as it would inside the first.
+#[tokio::test]
+async fn a_pick_past_the_first_snapshots_window_is_spread_checked() {
+    let past_the_window = || {
+        let mut sc = Scenario::new();
+        // A window of 6, BREAKS to WIDE. BREAKS is taken and fills its
+        // family, so DROPS drops for the quota; the climaxes and RALLY have
+        // no news; WIDE's spread is too wide.
+        sc.cfg.top_n = 2;
+        sc.cfg.swing.max_per_setup = 1;
+        sc.quiet.extend([SPIKE, FLUSH, RALLY].map(String::from));
+        // DFAC, past the window: 200 bps quoted in regular hours.
+        sc.quotes
+            .insert(REORGANIZED.into(), quote(dec!(99), dec!(101), in_hours()));
+        sc
+    };
+
+    let sc = past_the_window();
+    let (req, drops) = sc.posted().await;
+    assert_eq!(drops.explain(REORGANIZED), [dr::SPREAD_TOO_WIDE]);
+    assert_eq!(drops.explain(WIDE), [dr::SPREAD_TOO_WIDE]);
+    assert_eq!(drops.explain(DROPS), [dr::SETUP_QUOTA_FULL]);
+    assert_eq!(symbols(&req), [BREAKS, QUOTA]);
+    assert!(markers(&req).is_empty(), "{:?}", req.dropped);
+    // The next window starts at REPORTS, the first pick past the first, and
+    // holds the picks from it on whose family is not full: the pullbacks.
+    assert_eq!(
+        sc.asked().snapshots,
+        [
+            vec![BREAKS, DROPS, SPIKE, FLUSH, RALLY, WIDE],
+            vec![REPORTS, QUIET, REORGANIZED, QUOTA]
+        ]
+    );
+    // QUOTA, also past the first window, was spread-checked too.
+    let quota = &candidate(&req, QUOTA).rank_facts;
+    assert_eq!(quota["spread_applied"], true);
+    assert_eq!(quota["spread_bps"], "2");
+    assert_eq!(quota["quote_at"], serde_json::json!(in_hours()));
+
+    // A later window's call failing fails open, and stops the calls: with a
+    // window of 3 and only DFAC with news, the walk passes the first window
+    // (BREAKS to SPIKE, quoted), asks for FLUSH to WIDE (fails), and asks
+    // nothing more from REPORTS on. The marker counts once; DFAC, which no
+    // call answered, posts with its 200 bps unseen.
+    let mut sc = past_the_window();
+    sc.cfg.top_n = 1;
+    sc.cfg.swing.max_per_setup = 2;
+    sc.quiet
+        .extend([BREAKS, DROPS, SPIKE, FLUSH, RALLY, WIDE].map(String::from));
+    sc.snapshots_fail_from = Some(1);
+    let (req, drops) = sc.posted().await;
+    assert_eq!(markers(&req), [degraded::SNAPSHOTS_UNAVAILABLE]);
+    assert_eq!(symbols(&req), [REORGANIZED]);
+    assert_eq!(drops.explain(WIDE), [dr::NO_RECENT_NEWS]);
+    assert_eq!(drops.explain(REPORTS), [dr::EARNINGS_BLACKOUT]);
+    let dfac = &candidate(&req, REORGANIZED).rank_facts;
+    assert_eq!(dfac["spread_applied"], false);
+    assert!(dfac["spread_bps"].is_null() && dfac["quote_at"].is_null());
+    assert_eq!(
+        sc.asked().snapshots,
+        [vec![BREAKS, DROPS, SPIKE], vec![FLUSH, RALLY, WIDE]]
+    );
 }
 
 #[tokio::test]
