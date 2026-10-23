@@ -134,18 +134,90 @@ pub mod drop_reason {
     pub const HELD_UNKNOWN: &str = "held_unknown";
     pub const COOLDOWN: &str = "cooldown";
     pub const ALREADY_OPEN: &str = "already_open";
+
+    // The scout's swing funnel (`swing_v1`, F-44 D), behind
+    // `IDEA_SCAN_FUNNEL=swing`. The movers funnel never emits these.
+    //
+    // Stage 1, on whole-market bars, the asset list and the universe facts.
+    // The first failing rule is the reason.
+    /// |one-day change| above `IDEA_SWING_MAX_ABS_CHANGE_PCT`.
+    pub const MOVE_TOO_EXTENDED: &str = "move_too_extended";
+    /// Session close × volume below `IDEA_SWING_MIN_DOLLAR_VOLUME`.
+    pub const DOLLAR_VOLUME_BELOW_FLOOR: &str = "dollar_volume_below_floor";
+    /// Absent from the broker's active asset list, or listed not tradable.
+    /// Only when the list answered.
+    pub const NOT_TRADABLE_AT_BROKER: &str = "not_tradable_at_broker";
+    /// The universe facts put it in a tier of `IDEA_SWING_EXCLUDED_CAP_TIERS`.
+    pub const CAP_TIER_EXCLUDED: &str = "cap_tier_excluded";
+    /// The universe facts' security type is not in `IDEA_SWING_ASSET_CLASSES`.
+    pub const ASSET_CLASS_EXCLUDED: &str = "asset_class_excluded";
+    /// A blank-check company (SIC in `IDEA_SWING_EXCLUDE_SIC`).
+    pub const BLANK_CHECK: &str = "blank_check";
+    // Stage 2, on each shortlisted symbol's daily bars and the corporate
+    // actions, after `insufficient_history` and `avg_volume_below_floor`.
+    /// ATR(14) as a percent of price above `IDEA_SWING_MAX_ATR_PCT`.
+    pub const TOO_VOLATILE: &str = "too_volatile";
+    /// The one-day move is more than `IDEA_SWING_MAX_MOVE_ATR` ATRs.
+    pub const MOVE_TOO_EXTENDED_ATR: &str = "move_too_extended_atr";
+    /// The 20-session return above `IDEA_SWING_MAX_RUN_20D_PCT`.
+    pub const RUN_TOO_EXTENDED: &str = "run_too_extended";
+    /// Volume ratio to the 20-session mean above `IDEA_SWING_MAX_VOLUME_RATIO_20`.
+    pub const VOLUME_FRENZY: &str = "volume_frenzy";
+    /// A large gap, then sessions pinned in a narrow range: the shape of an
+    /// announced cash takeover, which the corporate-actions feed lists only
+    /// once processed.
+    pub const PINNED_AFTER_GAP: &str = "pinned_after_gap";
+    /// A split, spin-off, stock dividend, merger, redemption or worthless
+    /// removal dated within the lookback, up to the session.
+    pub const CORPORATE_ACTION: &str = "corporate_action";
+    /// One of those dated after the session, within the lookahead.
+    pub const PENDING_CORPORATE_ACTION: &str = "pending_corporate_action";
+    // Stage 2, the setups: each must meet the manager's and the gate's own
+    // limits, and a symbol left with none drops.
+    /// The setup's level is further from the close than
+    /// `IDEA_SWING_LEVEL_MAX_DIST_PCT`.
+    pub const LEVEL_TOO_FAR: &str = "level_too_far";
+    /// Reward to risk from the setup's own geometry below
+    /// `IDEA_SWING_MIN_GEOMETRY_RR` (the gate's floor).
+    pub const GEOMETRY_RR_BELOW_FLOOR: &str = "geometry_rr_below_floor";
+    /// The invalidation sits under 0.5 ATR from the close (the gate's
+    /// noise stop).
+    pub const STOP_TOO_TIGHT: &str = "stop_too_tight";
+    /// Only a short setup fired, and the asset list does not say shortable.
+    pub const SHORT_NOT_SHORTABLE: &str = "short_not_shortable";
+    /// Left with no setup, and not for want of shortability.
+    pub const NO_SETUP: &str = "no_setup";
+    // The walk to top N.
+    /// `IDEA_SWING_MAX_PER_SETUP` candidates of its setup already taken.
+    pub const SETUP_QUOTA_FULL: &str = "setup_quota_full";
 }
 
 /// Keys of a scan's `dropped` map that are NOT drops: a source the scan
 /// failed open on (it carried on without it). Each counts once per scan.
+/// Every one is in `ALL`, which is how a reader (the status page) tells a
+/// marker from a drop.
 pub mod degraded {
     pub const MOVERS_UNAVAILABLE: &str = "movers_unavailable";
     pub const EARNINGS_CALENDAR_UNAVAILABLE: &str = "earnings_calendar_unavailable";
     pub const SNAPSHOTS_UNAVAILABLE: &str = "snapshots_unavailable";
+    // The swing funnel's (F-44 D).
+    /// The broker's asset list: no tradability check, and no short admitted.
+    pub const ASSET_LIST_UNAVAILABLE: &str = "asset_list_unavailable";
+    /// The universe facts (`facts:universe`): the cap-tier, security-type
+    /// and blank-check rules are skipped and the facts recorded as null.
+    pub const UNIVERSE_FACTS_UNAVAILABLE: &str = "universe_facts_unavailable";
+    /// The corporate actions: the bar rules still run.
+    pub const CORPORATE_ACTIONS_UNAVAILABLE: &str = "corporate_actions_unavailable";
+    /// The benchmark's bars: relative strength scores a neutral 0.5.
+    pub const BENCHMARK_UNAVAILABLE: &str = "benchmark_unavailable";
     pub const ALL: &[&str] = &[
         MOVERS_UNAVAILABLE,
         EARNINGS_CALENDAR_UNAVAILABLE,
         SNAPSHOTS_UNAVAILABLE,
+        ASSET_LIST_UNAVAILABLE,
+        UNIVERSE_FACTS_UNAVAILABLE,
+        CORPORATE_ACTIONS_UNAVAILABLE,
+        BENCHMARK_UNAVAILABLE,
     ];
 }
 
@@ -551,6 +623,69 @@ mod tests {
         };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<ScoutReport>(&json).unwrap(), r);
+    }
+
+    /// `(NAME, value)` of every `pub const NAME: &str` in `pub mod <module>`,
+    /// read from this file's own source. Rust cannot list a module's
+    /// constants, and a hand-kept list would miss the constant someone adds
+    /// without updating it, which is the case these tests are for.
+    fn str_consts_of(module: &str) -> Vec<(String, String)> {
+        let src = include_str!("idea_ops.rs");
+        let head = format!("\npub mod {module} {{\n");
+        let start = src.find(&head).expect("module in source") + head.len();
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("module end")];
+        body.lines()
+            .filter_map(|l| l.trim().strip_prefix("pub const "))
+            .filter(|l| !l.starts_with("ALL:"))
+            .map(|l| {
+                // One line each, so a constant cannot slip past the parse.
+                let (name, rest) = l.split_once(": &str = \"").expect(l);
+                let value = rest.strip_suffix("\";").expect(l);
+                (name.to_string(), value.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scan_drop_reasons_and_markers_are_distinct_and_every_marker_is_in_all() {
+        let drops = str_consts_of("drop_reason");
+        let markers = str_consts_of("degraded");
+        // The parse found the real constants, first and last of each.
+        for (pair, list) in [
+            (
+                ("NOT_EQUITY_SYMBOL", drop_reason::NOT_EQUITY_SYMBOL),
+                &drops,
+            ),
+            (("SETUP_QUOTA_FULL", drop_reason::SETUP_QUOTA_FULL), &drops),
+            (
+                ("MOVERS_UNAVAILABLE", degraded::MOVERS_UNAVAILABLE),
+                &markers,
+            ),
+            (
+                ("BENCHMARK_UNAVAILABLE", degraded::BENCHMARK_UNAVAILABLE),
+                &markers,
+            ),
+        ] {
+            let pair = (pair.0.to_string(), pair.1.to_string());
+            assert!(list.contains(&pair), "{pair:?} not parsed");
+        }
+
+        // One key space (a scan's `dropped` map): every string distinct, and
+        // each constant named for its value.
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in drops.iter().chain(&markers) {
+            assert!(seen.insert(value.as_str()), "{value} is used twice");
+            assert_eq!(*name, value.to_ascii_uppercase(), "{name} = {value:?}");
+        }
+
+        // `degraded::ALL` is exactly the markers: one left out would read as
+        // a drop on the status page.
+        let mut all: Vec<&str> = degraded::ALL.to_vec();
+        let mut consts: Vec<&str> = markers.iter().map(|(_, v)| v.as_str()).collect();
+        all.sort_unstable();
+        consts.sort_unstable();
+        assert_eq!(all, consts);
     }
 
     #[test]
