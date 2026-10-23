@@ -172,6 +172,29 @@ fn alpaca_listed_assets() {
     };
     assert_eq!(row(&nvda), ("NVDA".into(), "NASDAQ".into(), true));
     assert_eq!(row(&soxl), ("SOXL".into(), "ARCA".into(), true));
+
+    // The swing funnel admits a short only on `shortable == Some(true)`, read
+    // off the list's object rather than a per-symbol asset read.
+    let borrow = |a| {
+        let l = cs::alpaca::map_listed_asset(a);
+        (l.name, l.shortable, l.easy_to_borrow)
+    };
+    assert_eq!(
+        borrow(&nvda),
+        (
+            Some("NVIDIA Corporation Common Stock".into()),
+            Some(true),
+            Some(true)
+        )
+    );
+    assert_eq!(
+        borrow(&soxl),
+        (
+            Some("Direxion Daily Semiconductor Bull 3X ETF".into()),
+            Some(true),
+            Some(true)
+        )
+    );
 }
 
 /// #226 decodes Alpaca's whole active list (~13k objects) with the client's
@@ -186,20 +209,67 @@ fn alpaca_listed_assets_decode_every_kind_in_the_census() {
         "/../../services/scanner/tests/fixtures/alpaca/assets_census_2026-10-17.ndjson"
     );
     let text = std::fs::read_to_string(path).expect("census fixture");
-    let rows: Vec<(String, String, bool)> = text
+    let assets: Vec<cs::ListedAsset> = text
         .lines()
         .map(|l| {
             let a: alpaca_rs_client::trading::models::Asset =
                 serde_json::from_str(l).unwrap_or_else(|e| panic!("decode {l}: {e}"));
-            let l = cs::alpaca::map_listed_asset(&a);
-            (l.symbol, l.exchange, l.tradable)
+            cs::alpaca::map_listed_asset(&a)
         })
         .collect();
-    assert_eq!(rows.len(), 18);
-    let find = |s: &str| rows.iter().find(|r| r.0 == s).cloned().unwrap();
-    assert_eq!(find("CDIOW"), ("CDIOW".into(), "NASDAQ".into(), true));
-    assert_eq!(find("NE.WSA"), ("NE.WSA".into(), "NYSE".into(), true));
-    assert_eq!(find("BRK.B"), ("BRK.B".into(), "NYSE".into(), true));
+    assert_eq!(assets.len(), 18);
+    let find = |s: &str| assets.iter().find(|a| a.symbol == s).cloned().unwrap();
+    let row = |s: &str| {
+        let a = find(s);
+        (a.symbol, a.exchange, a.tradable)
+    };
+    assert_eq!(row("CDIOW"), ("CDIOW".into(), "NASDAQ".into(), true));
+    assert_eq!(row("NE.WSA"), ("NE.WSA".into(), "NYSE".into(), true));
+    assert_eq!(row("BRK.B"), ("BRK.B".into(), "NYSE".into(), true));
+
+    // Every object in the census states both borrow facts and a name.
+    assert!(assets
+        .iter()
+        .all(|a| a.name.is_some() && a.shortable.is_some() && a.easy_to_borrow.is_some()));
+    let borrow = |s: &str| {
+        let a = find(s);
+        (a.name.unwrap(), a.shortable, a.easy_to_borrow)
+    };
+    assert_eq!(
+        borrow("BRK.B"),
+        ("BERKSHIRE HATHAWAY Class B".into(), Some(true), Some(true))
+    );
+    assert_eq!(
+        borrow("CDIOW"),
+        (
+            "Cardio Diagnostics Holdings Inc Warrant".into(),
+            Some(false),
+            Some(false)
+        )
+    );
+    // A listed partnership the broker will not lend, beside one it will.
+    assert_eq!(
+        borrow("ET"),
+        (
+            "Energy Transfer LP Common Units".into(),
+            Some(false),
+            Some(false)
+        )
+    );
+    assert_eq!(
+        borrow("MNR"),
+        (
+            "Mach Natural Resources LP Common Units representing Limited Partner Interests".into(),
+            Some(true),
+            Some(true)
+        )
+    );
+    let shortable: Vec<&str> = assets
+        .iter()
+        .filter(|a| a.shortable == Some(true))
+        .map(|a| a.symbol.as_str())
+        .collect();
+    assert_eq!(shortable, ["AAPL", "BRK.B", "MNR", "UNG", "AMX"]);
 }
 
 // ---- Alpaca, F-44 D slice 0: the swing funnel's two new reads (2026-10-23) ----
