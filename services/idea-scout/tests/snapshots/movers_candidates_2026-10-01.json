@@ -1,0 +1,157 @@
+{
+  "scan_date": "2026-10-01",
+  "universe": 12583,
+  "ranked": 11,
+  "candidates": [
+    {
+      "symbol": "WCT",
+      "rank_score": "1093.397078",
+      "rank_facts": {
+        "change_pct": "-79.634146",
+        "composite": "93.397078",
+        "is_top_mover": true,
+        "next_earnings": "2026-10-15",
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+        "price": "1.67",
+        "recent_news": 1,
+        "signals": {
+          "atr_14_pct": "2.520186",
+          "bollinger_position": "0.621653",
+          "gap_pct": "0.698397",
+          "insufficient_history": false,
+          "macd_signal": "0.600888",
+          "range_position_20": "0.849013",
+          "rsi_14": "60.07895",
+          "sma_cross": 0,
+          "stochastic_k": "90.321252",
+          "volume_breakout": false,
+          "volume_ratio_20": "0.876293"
+        },
+        "spread_bps": "1.29598",
+        "volume": "6981965.75916"
+      }
+    },
+    {
+      "symbol": "XRPN",
+      "rank_score": "1062.808733",
+      "rank_facts": {
+        "change_pct": "49.045802",
+        "composite": "62.808733",
+        "is_top_mover": true,
+        "next_earnings": null,
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+        "price": "23.43",
+        "recent_news": 1,
+        "signals": {
+          "atr_14_pct": "2.520186",
+          "bollinger_position": "0.621653",
+          "gap_pct": "0.698397",
+          "insufficient_history": false,
+          "macd_signal": "0.600888",
+          "range_position_20": "0.849013",
+          "rsi_14": "60.07895",
+          "sma_cross": 0,
+          "stochastic_k": "90.321252",
+          "volume_breakout": false,
+          "volume_ratio_20": "0.876293"
+        },
+        "spread_bps": "1.29598",
+        "volume": "2417285.048077"
+      }
+    },
+    {
+      "symbol": "XRPNU",
+      "rank_score": "1040.78694",
+      "rank_facts": {
+        "change_pct": "27.024009",
+        "composite": "40.78694",
+        "is_top_mover": true,
+        "next_earnings": null,
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+        "price": "22.75",
+        "recent_news": 1,
+        "signals": {
+          "atr_14_pct": "2.520186",
+          "bollinger_position": "0.621653",
+          "gap_pct": "0.698397",
+          "insufficient_history": false,
+          "macd_signal": "0.600888",
+          "range_position_20": "0.849013",
+          "rsi_14": "60.07895",
+          "sma_cross": 0,
+          "stochastic_k": "90.321252",
+          "volume_breakout": false,
+          "volume_ratio_20": "0.876293"
+        },
+        "spread_bps": "1.29598",
+        "volume": "9013"
+      }
+    },
+    {
+      "symbol": "VEEA",
+      "rank_score": "1030.205884",
+      "rank_facts": {
+        "change_pct": "16.442953",
+        "composite": "30.205884",
+        "is_top_mover": true,
+        "next_earnings": null,
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+        "price": "3.47",
+        "recent_news": 1,
+        "signals": {
+          "atr_14_pct": "2.520186",
+          "bollinger_position": "0.621653",
+          "gap_pct": "0.698397",
+          "insufficient_history": false,
+          "macd_signal": "0.600888",
+          "range_position_20": "0.849013",
+          "rsi_14": "60.07895",
+          "sma_cross": 0,
+          "stochastic_k": "90.321252",
+          "volume_breakout": false,
+          "volume_ratio_20": "0.876293"
+        },
+        "spread_bps": "1.29598",
+        "volume": "80637844.675192"
+      }
+    },
+    {
+      "symbol": "NXL",
+      "rank_score": "1027.967477",
+      "rank_facts": {
+        "change_pct": "-14.204545",
+        "composite": "27.967477",
+        "is_top_mover": true,
+        "next_earnings": null,
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+        "price": "7.55",
+        "recent_news": 1,
+        "signals": {
+          "atr_14_pct": "2.520186",
+          "bollinger_position": "0.621653",
+          "gap_pct": "0.698397",
+          "insufficient_history": false,
+          "macd_signal": "0.600888",
+          "range_position_20": "0.849013",
+          "rsi_14": "60.07895",
+          "sma_cross": 0,
+          "stochastic_k": "90.321252",
+          "volume_breakout": false,
+          "volume_ratio_20": "0.876293"
+        },
+        "spread_bps": "1.29598",
+        "volume": "62336591.517206"
+      }
+    }
+  ],
+  "dropped": {
+    "bars_unavailable": 1,
+    "below_shortlist": 11567,
+    "earnings_blackout": 1,
+    "held": 2,
+    "no_recent_news": 1,
+    "not_equity_symbol": 378,
+    "price_below_floor": 624,
+    "spread_too_wide": 1
+  }
+}
