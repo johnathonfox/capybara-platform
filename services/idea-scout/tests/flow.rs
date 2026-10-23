@@ -463,13 +463,41 @@ async fn pinned_scan(
     .unwrap()
 }
 
+/// The one line the movers funnel added to each candidate after its
+/// snapshots were committed: `rank_facts.funnel` (F-44 D slice 2, so a day's
+/// ideas stay attributable after a flip to the swing funnel). Pretty-printed,
+/// it is exactly this line, indented under `rank_facts` and never its last
+/// key.
+const FUNNEL_LINE: &str = "        \"funnel\": \"movers_v1\",";
+
 /// Compares the request with its committed snapshot. The text is the same
 /// `Serialize` impl `CoreApi::post_candidates` sends (reqwest's `.json` is
 /// `serde_json::to_vec`); pretty-printing only adds whitespace, so a diff
 /// reads line by line.
+///
+/// The snapshot files predate `rank_facts.funnel` and are never edited, so
+/// exactly one [`FUNNEL_LINE`] per candidate is removed from the actual text
+/// first (asserted: one per candidate, no more, no fewer); every other byte
+/// must still match.
 fn assert_matches_snapshot(file: &str, req: &CandidatesReq) {
     let path = format!("{}/tests/snapshots/{file}", env!("CARGO_MANIFEST_DIR"));
-    let actual = serde_json::to_string_pretty(req).unwrap() + "\n";
+    let pretty = serde_json::to_string_pretty(req).unwrap() + "\n";
+    let mut removed = 0;
+    let mut actual = String::with_capacity(pretty.len());
+    for line in pretty.split_inclusive('\n') {
+        if line.trim_end_matches('\n') == FUNNEL_LINE {
+            removed += 1;
+        } else {
+            actual.push_str(line);
+        }
+    }
+    assert_eq!(
+        removed,
+        req.candidates.len(),
+        "each movers candidate carries exactly one rank_facts.funnel line \
+         ({FUNNEL_LINE:?}), the one key the funnel gained after \
+         tests/snapshots/{file} was committed\n--- actual ---\n{pretty}--- end actual ---"
+    );
     let expected = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     assert!(
         actual.as_bytes() == expected.as_slice(),
@@ -477,8 +505,11 @@ fn assert_matches_snapshot(file: &str, req: &CandidatesReq) {
          docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md). The \
          CandidatesReq this pinned scenario posts no longer matches it byte for byte, so \
          the movers funnel's output changed. If that change is intended, commit a NEW \
-         snapshot file and name it in the PR; never edit or regenerate this one.\n\
-         --- actual ---\n{actual}--- end actual ---"
+         snapshot file and name it in the PR; never edit or regenerate this one. (One \
+         line per candidate, rank_facts.funnel = \"movers_v1\", is removed before the \
+         comparison: the funnel gained that key after this file was committed, and the \
+         file stays as it was.)\n\
+         --- actual, without that line ---\n{actual}--- end actual ---"
     );
 }
 
