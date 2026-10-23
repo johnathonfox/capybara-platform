@@ -5,8 +5,10 @@
 pub mod config;
 pub mod context;
 pub mod core_api;
+pub mod facts;
 pub mod filters;
 pub mod scan;
 pub mod screener;
 pub mod status;
+pub mod swing;
 pub mod universe;
