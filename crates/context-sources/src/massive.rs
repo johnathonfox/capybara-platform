@@ -112,8 +112,35 @@ impl GroupedDailySource for Massive {
 
 impl DailyBarSource for Massive {
     async fn daily_bars(&self, symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
+        self.symbol_daily_bars(symbol, limit, None).await
+    }
+
+    /// The same request as [`daily_bars`](DailyBarSource::daily_bars) with
+    /// `to = until` and `from` the same window before it.
+    async fn daily_bars_until(
+        &self,
+        symbol: &str,
+        limit: u32,
+        until: NaiveDate,
+    ) -> SourceResult<Vec<DailyBar>> {
+        self.symbol_daily_bars(symbol, limit, Some(until)).await
+    }
+}
+
+impl Massive {
+    /// One symbol's daily aggregates, the request both [`DailyBarSource`]
+    /// methods send. Without `until`, `to` is today's UTC date read after the
+    /// pacer's wait, exactly as `daily_bars` always sent it; with it, `to` is
+    /// `until`, and a bar dated after `until` is dropped here as well. Either
+    /// way `from` is `bars_window(limit)` before `to`.
+    async fn symbol_daily_bars(
+        &self,
+        symbol: &str,
+        limit: u32,
+        until: Option<NaiveDate>,
+    ) -> SourceResult<Vec<DailyBar>> {
         self.pacer.slot().await;
-        let to = Utc::now().date_naive();
+        let to = until.unwrap_or_else(|| Utc::now().date_naive());
         let from = to - crate::alpaca::bars_window(limit);
         let (from, to) = (from.to_string(), to.to_string());
         let raw = self
@@ -135,6 +162,9 @@ impl DailyBarSource for Massive {
             .iter()
             .map(|a| map_agg(symbol, a))
             .collect::<SourceResult<Vec<_>>>()?;
+        if let Some(until) = until {
+            bars.retain(|b| b.session <= until);
+        }
         Ok(crate::alpaca::newest_ascending(&mut bars, limit))
     }
 }

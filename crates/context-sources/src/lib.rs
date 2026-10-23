@@ -33,6 +33,7 @@ mod pace;
 pub mod text;
 pub mod types;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -164,6 +165,45 @@ pub trait DailyBarSource {
         symbol: &str,
         limit: u32,
     ) -> impl Future<Output = SourceResult<Vec<DailyBar>>> + Send;
+
+    /// The newest `limit` completed daily bars at or before the New York
+    /// session `until`, oldest first. Live, `until` is the session being
+    /// scanned; replaying a past session, it keeps the later bars out, which
+    /// [`daily_bars`](Self::daily_bars) cannot (it reads up to now).
+    ///
+    /// The default reads `daily_bars(symbol, limit)` and drops the bars after
+    /// `until`, so it can return fewer than `limit` bars, or none for an
+    /// `until` older than the newest `limit` sessions. A vendor overrides it
+    /// with a real end bound on its request.
+    fn daily_bars_until(
+        &self,
+        symbol: &str,
+        limit: u32,
+        until: NaiveDate,
+    ) -> impl Future<Output = SourceResult<Vec<DailyBar>>> + Send {
+        // Called here, not inside the block, so the block holds only this
+        // `Send` future and not `&Self`: no `Sync` bound on implementors.
+        let bars = self.daily_bars(symbol, limit);
+        async move {
+            let mut bars = bars.await?;
+            bars.retain(|b| b.session <= until);
+            Ok(bars)
+        }
+    }
+}
+
+/// Daily bars for many symbols in one paced call (F-44 D's swing funnel reads
+/// its whole shortlist, and its benchmark, this way).
+pub trait MultiDailyBarSource {
+    /// Per symbol, the newest `limit` completed daily bars at or before the
+    /// New York session `until`, oldest first. A symbol is absent when the
+    /// vendor sent no bars for it, or sent a malformed bar for it.
+    fn daily_bars_many(
+        &self,
+        symbols: &[String],
+        limit: u32,
+        until: NaiveDate,
+    ) -> impl Future<Output = SourceResult<BTreeMap<String, Vec<DailyBar>>>> + Send;
 }
 
 /// One daily bar per listed US symbol for a whole session.
@@ -251,6 +291,57 @@ mod tests {
             "x".repeat(10_000),
         );
         assert_eq!(e.message.chars().count(), ERROR_EXCERPT_CHARS);
+    }
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 10, d).unwrap()
+    }
+
+    fn bar(session: NaiveDate) -> DailyBar {
+        let one = rust_decimal::Decimal::ONE;
+        DailyBar {
+            symbol: "X".into(),
+            session,
+            open: one,
+            high: one,
+            low: one,
+            close: one,
+            volume: one,
+            vwap: None,
+            trades: None,
+        }
+    }
+
+    /// Serves the newest `limit` of its sessions whatever the date, like a
+    /// vendor read with no end bound: it relies on the trait's default.
+    struct NoEndBound(Vec<DailyBar>);
+
+    impl DailyBarSource for NoEndBound {
+        async fn daily_bars(&self, _symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
+            let skip = self.0.len().saturating_sub(limit as usize);
+            Ok(self.0[skip..].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_until_drops_later_bars_and_can_return_fewer_than_asked() {
+        let src = NoEndBound((19..=23).map(|d| bar(day(d))).collect());
+        let sessions =
+            |bars: Vec<DailyBar>| bars.into_iter().map(|b| b.session).collect::<Vec<_>>();
+
+        // The session itself: exactly what `daily_bars` reads.
+        let live = src.daily_bars_until("X", 3, day(23)).await.unwrap();
+        assert_eq!(live, src.daily_bars("X", 3).await.unwrap());
+        assert_eq!(sessions(live), [day(21), day(22), day(23)]);
+
+        // A past session: later bars are dropped, not replaced by older ones,
+        // so three asked for can come back as one.
+        let past = src.daily_bars_until("X", 3, day(21)).await.unwrap();
+        assert_eq!(sessions(past), [day(21)]);
+
+        // Older than the newest `limit` sessions: nothing.
+        let older = src.daily_bars_until("X", 2, day(20)).await.unwrap();
+        assert!(older.is_empty());
     }
 
     #[test]
