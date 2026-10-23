@@ -1317,6 +1317,31 @@ async fn the_benchmark_missing_makes_relative_strength_neutral() {
     );
 }
 
+/// A symbol whose served bars stop the day before the session (halted on
+/// it, or the vendor late with its newest bar) drops as `bars_unavailable`
+/// before any bar rule: its setup would be judged from a close the
+/// candidate does not post.
+#[tokio::test]
+async fn bars_that_end_before_the_session_are_unavailable() {
+    let mut sc = Scenario::new();
+    // RALLY's 80 bars, each re-dated a day earlier: the same pattern, which
+    // would still be admitted and posted, ending on 2026-10-20.
+    for b in sc.bars.as_mut().unwrap().get_mut(RALLY).unwrap() {
+        b.session = b.session - Days::new(1);
+    }
+    assert_eq!(
+        sc.bars_of(RALLY).last().map(|b| b.session),
+        Some(d(2026, 10, 20))
+    );
+    let (req, drops) = sc.posted().await;
+    assert_eq!(drops.explain(RALLY), [dr::BARS_UNAVAILABLE]);
+    assert!(!symbols(&req).contains(&RALLY));
+    // It was asked for, with the rest of the shortlist.
+    assert!(sc.asked().bars[0].0.iter().any(|s| s == RALLY));
+    assert_eq!(req.ranked, 9);
+    assert!(markers(&req).is_empty(), "{:?}", req.dropped);
+}
+
 #[tokio::test]
 async fn a_failed_bars_call_fails_the_scan_and_posts_nothing() {
     let mut sc = Scenario::new();

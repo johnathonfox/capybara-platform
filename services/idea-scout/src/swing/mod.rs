@@ -113,10 +113,11 @@ struct Answered {
 /// 3. ONE multi-symbol bars call for the shortlist and the benchmark,
 ///    `cfg.bars_lookback` bars to the session. Its failure is
 ///    [`ScanError::Source`] (the scan retries next tick), never a
-///    zero-candidate post; a symbol absent from the answer drops as
-///    `bars_unavailable`; the benchmark absent (or too short for a 20-session
-///    return) is `degraded::benchmark_unavailable` once, and every
-///    relative-strength term is a neutral 0.5;
+///    zero-candidate post; a symbol absent from the answer, or whose bars do
+///    not end on the session, drops as `bars_unavailable`; the benchmark
+///    absent (or too short for a 20-session return) is
+///    `degraded::benchmark_unavailable` once, and every relative-strength
+///    term is a neutral 0.5;
 /// 4. ONE corporate-actions call over [`stage2::ca_query_window`] (down:
 ///    `degraded::corporate_actions_unavailable`, the rule skipped);
 /// 5. per shortlisted symbol, in shortlist order: [`stage2::bar_rules`],
@@ -217,6 +218,17 @@ pub async fn run_with_ledger(
             drops.record_drop(&row.symbol, drop_reason::BARS_UNAVAILABLE);
             continue;
         };
+        // Admission is measured on the session's own close: the close
+        // stage 1 recorded (`row.close`, the candidate's posted price) must
+        // be the last close the bar rules and the setups read. Bars that end
+        // earlier (a symbol halted on the session, a vendor late with its
+        // newest bar) would judge the setup, its level distance, reward to
+        // risk and stop from an older close while the candidate posts the
+        // session's, so they count as no bars.
+        if symbol_bars.last().map(|b| b.session) != Some(session) {
+            drops.record_drop(&row.symbol, drop_reason::BARS_UNAVAILABLE);
+            continue;
+        }
         let bar_facts = match stage2::bar_rules(symbol_bars, swing) {
             Ok(f) => f,
             Err(reason) => {
