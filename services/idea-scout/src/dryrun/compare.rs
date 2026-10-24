@@ -3672,6 +3672,28 @@ mod tests {
         assert!(!r.g0.pass);
     }
 
+    /// Every stored symbol in the walk, but one pair out of the stored
+    /// order: a miss on the order alone (the top five differ, so it is not
+    /// exact; X ahead of the last stored one is named, so only the order
+    /// keeps it from aligning).
+    #[test]
+    fn g0_misses_on_the_order_alone() {
+        let s = d("2026-10-02");
+        let walk = ["A", "X", "C", "B", "D", "E", "F"];
+        let r = compare(
+            &[Line::Session(movers_line(s, &walk, &["A", "B"]))],
+            stored_post(s, &ABCDE),
+        );
+        let g = session_of(&r, s);
+        assert_eq!(g.outcome, G0Outcome::Miss, "{g:?}");
+        assert_eq!(
+            g.causes,
+            ["out of order: stored A > B > C > D > E, replay A > C > B > D > E"]
+        );
+        assert_eq!(g.named.len(), 1);
+        assert_eq!(r.g0.reproduced, 0);
+    }
+
     #[test]
     fn g0_names_a_news_drop_and_an_order_flip() {
         let s = d("2026-10-02");
@@ -3827,6 +3849,25 @@ mod tests {
         // And a census session with no line is a miss.
         assert_eq!(session_of(&r, CENSUS_FIRST).outcome, G0Outcome::NoReplay);
         assert_eq!(r.g0.reproduced, 0);
+
+        // Nine census sessions reproduced, and 10-20 and 10-21 exactly too:
+        // those two are reported, never counted, so G0 stays at 9 and fails.
+        let (mut lines, mut ideas) = census_scenario(3);
+        for s in [d("2026-10-20"), d("2026-10-21")] {
+            let names: Vec<String> = (0..5).map(|i| format!("L{}X{i}", s.day())).collect();
+            let stored: Vec<(&str, bool)> = names.iter().map(|x| (x.as_str(), false)).collect();
+            ideas.extend(stored_post(s, &stored));
+            let walk: Vec<&str> = names.iter().map(String::as_str).collect();
+            lines.push(Line::Session(movers_line(s, &walk, &[])));
+        }
+        let r = compare(&lines, ideas);
+        for s in ["2026-10-20", "2026-10-21"] {
+            let late = session_of(&r, d(s));
+            assert!(!late.gated, "{s}");
+            assert_eq!(late.outcome, G0Outcome::Exact, "{s}");
+        }
+        assert_eq!(r.g0.reproduced, 9);
+        assert!(!r.g0.pass);
     }
 
     // ---------- G1 ----------
@@ -4355,8 +4396,24 @@ mod tests {
     /// n-th, each at `price` and `change_pct`, with a geometry that meets
     /// G1 at that price (stop 5% away, target 7.5%: reward to risk 1.5).
     fn pool(count: impl Fn(usize) -> usize, price: &str, change: &str) -> Vec<Line> {
+        let facts = pool_facts(price, change, Some("50000000"));
+        weekdays(CENSUS_FIRST, CENSUS_LAST)
+            .into_iter()
+            .enumerate()
+            .map(|(n, s)| {
+                let cands = (0..count(n))
+                    .map(|i| cand(&format!("P{n}Q{i}"), Some("long"), "50", facts.clone()))
+                    .collect();
+                Line::Session(scan_line(s, funnel::SWING_V1, cands))
+            })
+            .collect()
+    }
+
+    /// Facts at `price` with a geometry that meets G1 there (stop 5% away,
+    /// target 7.5%), `change` and `dollar_volume` (left out when `None`).
+    fn pool_facts(price: &str, change: &str, dollar_volume: Option<&str>) -> Value {
         let p: Decimal = price.parse().unwrap();
-        let facts = sfacts(
+        let mut f = sfacts(
             price,
             price,
             &(p * dec!(0.95)).to_string(),
@@ -4364,20 +4421,112 @@ mod tests {
             "1.5",
             &(p * dec!(0.05)).to_string(),
         );
+        f["change_pct"] = json!(change);
+        match dollar_volume {
+            Some(dv) => f["dollar_volume"] = json!(dv),
+            None => {
+                f.as_object_mut().unwrap().remove("dollar_volume");
+            }
+        }
+        f
+    }
+
+    /// Swing lines for every census session, five candidates each: the
+    /// i-th of the n-th session's symbol and facts are `cand_of(n, i)`.
+    fn pool_of(cand_of: impl Fn(usize, usize) -> (String, Value)) -> Vec<Line> {
         weekdays(CENSUS_FIRST, CENSUS_LAST)
             .into_iter()
             .enumerate()
             .map(|(n, s)| {
-                let cands = (0..count(n))
+                let cands = (0..5)
                     .map(|i| {
-                        let mut f = facts.clone();
-                        f["change_pct"] = json!(change);
-                        cand(&format!("P{n}Q{i}"), Some("long"), "50", f)
+                        let (symbol, facts) = cand_of(n, i);
+                        cand(&symbol, Some("long"), "50", facts)
                     })
                     .collect();
                 Line::Session(scan_line(s, funnel::SWING_V1, cands))
             })
             .collect()
+    }
+
+    /// Sixty candidates, half at $9 moving +2% and half at $10.40 moving
+    /// -9%: an even pool, so each median is the mean of the two middle
+    /// values, |move| 5.5 (within 6) and price 9.7 (under 10). Either
+    /// middle value alone would read 2 or 9, and 9 or 10.4.
+    #[test]
+    fn g3_medians_average_the_two_middle_values_of_an_even_pool() {
+        let lines = pool_of(|n, i| {
+            let facts = if (n * 5 + i) % 2 == 0 {
+                pool_facts("9", "2", Some("50000000"))
+            } else {
+                pool_facts("10.4", "-9", Some("50000000"))
+            };
+            (format!("P{n}Q{i}"), facts)
+        });
+        let g = compare(&lines, Vec::new()).g3;
+        assert_eq!(g.candidates, 60);
+        let m = |k: usize| (g.metrics[k].value.as_str(), g.metrics[k].pass);
+        assert_eq!(m(0), ("5.5", true));
+        assert_eq!(m(1), ("9.7", false));
+    }
+
+    /// Every metric exactly on its threshold passes: each |move| 6, each
+    /// price $10, each dollar volume $20,000,000; AMOD (a census row's
+    /// symbol) on six of the 60 (10%), and 36 distinct symbols (60%).
+    #[test]
+    fn g3_holds_each_metric_exactly_on_its_threshold() {
+        let mut others = 0;
+        let names: Vec<String> = (0..60)
+            .map(|j| {
+                if j % 5 == 0 && j / 5 < 6 {
+                    "AMOD".to_string()
+                } else {
+                    others += 1;
+                    format!("R{}", (others - 1) % 35)
+                }
+            })
+            .collect();
+        let lines = pool_of(|n, i| {
+            (
+                names[n * 5 + i].clone(),
+                pool_facts("10", "-6", Some("20000000")),
+            )
+        });
+        let ideas = vec![thesis_row("AMOD", CENSUS_FIRST, "a frenzy")];
+        let g = compare(&lines, ideas).g3;
+        let got: Vec<(&str, bool)> = g
+            .metrics
+            .iter()
+            .map(|m| (m.value.as_str(), m.pass))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("6", true),
+                ("10", true),
+                ("all 60", true),
+                ("6 of 60 (10%)", true),
+                ("36 of 60 (60%)", true)
+            ]
+        );
+        assert!(g.pass);
+    }
+
+    /// A candidate with no dollar volume fails "every dollar_volume": it
+    /// cannot be shown to meet the floor.
+    #[test]
+    fn g3_fails_every_dollar_volume_on_a_candidate_without_one() {
+        let lines = pool_of(|n, i| {
+            let dv = ((n, i) != (3, 1)).then_some("50000000");
+            (format!("P{n}Q{i}"), pool_facts("20", "2", dv))
+        });
+        let g = compare(&lines, Vec::new()).g3;
+        assert_eq!(
+            (g.metrics[2].value.as_str(), g.metrics[2].pass),
+            ("below: P3Q1", false)
+        );
+        // The other four pass: G3 itself still does (4 of 5).
+        assert!(g.metrics_pass);
     }
 
     #[test]
