@@ -211,7 +211,68 @@ Auth: v1 `api_key` query parameter (shown as `<redacted>`), host
 - Values are strings (`"3.88"`); FRED uses `"."` for a missing observation.
 - Daily series end 2026-09-30, monthly CPI/UNRATE end 2026-08-01: the latest release lags the session.
 
+## ETF holdings sources (ETF look-through S0), captured 2026-10-24
+
+Captured on the paper host for the ETF look-through
+(`docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`) by paper-run
+`etf-holdings-probe`
+([run 40140074720](https://github.com/johnathonfox/capybara-platform/actions/runs/40140074720),
+job 121009773112). The run printed every kept body base64 with the sha256 and
+byte count of the response bytes. Each file below was decoded from that log
+and matched both before it was committed. The Massive and Alpaca auth is as
+above. The iShares file needs no auth. Every request sent the User-Agent
+`capybara-paper-probe/1`. Record:
+`docs/verification/2026-10-24-etf-holdings-probe.md`.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|---|
+| `massive/etf_global_constituents_refused_2026-10-24.json` | 22:48:08Z | `GET https://api.massive.com/etf-global/v1/constituents?composite_ticker=SOXX&limit=100` | 403 | 167 | `d4929761…5883802d4` |
+| `massive/news_intc_2026-10-24.json` | 22:48:08Z | `GET https://api.massive.com/v2/reference/news?ticker=INTC&limit=10&order=desc&sort=published_utc` | 200 | 25447 | `c436efd1…a29a9383a` |
+| `massive/news_amd_2026-10-24.json` | 22:48:08Z | `GET https://api.massive.com/v2/reference/news?ticker=AMD&limit=10&order=desc&sort=published_utc` | 200 | 25014 | `516996bd…2cbbc5988` |
+| `ishares/soxx_holdings_2026-10-24.csv` | 22:48:09Z | `GET https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv` | 200 | 6396 | `efc6dd64…c7159059b` |
+| `alpaca/asset_soxs.json` | 22:48:09Z | `GET https://paper-api.alpaca.markets/v2/assets/SOXS` | 200 | 469 | `b22771da…bf60dd01b` |
+| `alpaca/asset_soxx.json` | 22:48:09Z | `GET https://paper-api.alpaca.markets/v2/assets/SOXX` | 200 | 474 | `a2c89d00…a57b792d1` |
+| `alpaca/asset_tqqq.json` | 22:48:09Z | `GET https://paper-api.alpaca.markets/v2/assets/TQQQ` | 200 | 451 | `05957b95…150c289ca` |
+
+- **ETF Global refused.** Massive refuses the ETF Global constituents on this
+  plan: `"You are not entitled to this data. Please upgrade your plan"`. It
+  also refused QQQ's constituents and SOXL's profile (`/etf-global/v1/profiles`),
+  which were not kept.
+- **The iShares file is plain CSV, LF line ends, no BOM.**
+  - Nine preamble lines: the fund name, `Fund Holdings as of,"Oct 22, 2026"`,
+    the inception date, shares outstanding, and four `-` lines.
+  - Then a blank line, the header
+    `Ticker,Name,Sector,Asset Class,Market Value,Weight (%),Notional Value,Quantity,Price,Location,Exchange,Currency,FX Rate,Market Currency,Accrual Date`,
+    and 34 rows, every field quoted.
+  - The rows are 30 `Equity`, one `Money Market`, one `Cash Collateral and
+    Margins`, one `Futures` (`IXTZ6`, weight 0.00) and one `Cash` (weight
+    -0.02).
+  - Weights are percent strings and sum to 100.00. Numbers carry thousands
+    separators (`"3,959,277,271.11"`).
+  - The foreign holdings appear under their US tickers, with `Location` saying
+    where the company is: TSM (Taiwan), SKHY (Korea (South)), ASML
+    (Netherlands), TSEM (Israel), ASX and UMC (Taiwan), ARM (United Kingdom),
+    STM (France).
+- **The other two iShares paths serve a web page, not the file.** The ajax
+  paths `…/1467271812596.ajax?fileType=csv&fileName=SOXX_holdings&dataType=fund`,
+  under both the `ishares-semiconductor-etf` and the
+  `ishares-phlx-semiconductor-etf` slug, return about 1.49 MB of HTML under a
+  `text/csv` content type. They were not kept.
+- **Fund names do not always show leverage, and margin is no leverage signal.**
+  - `TQQQ`'s name is `"ProShares UltraPro QQQ"`, with no `3X`.
+  - SOXS (−3x) carries 100/100 margin requirements, SOXL (+3x, `asset_soxl.json`)
+    75/90, TQQQ (+3x) 75/100, and SOXX (1x) 30/30.
+  - So the leverage factor comes from the fund registry, never from the name
+    or the margin.
+- **Every news article in both captures carries `insights`.** Each insight is
+  `{ticker, sentiment, sentiment_reasoning}` for each ticker it names, and
+  `sentiment` is one of `positive`, `neutral` or `negative`.
+  `sentiment_reasoning` is vendor model prose.
+
 ## Plan-tier refusals
 
-None. Every endpoint above answered 200 on the operator's plans (Alpaca SIP
-included). Massive serves DELAYED aggregates on this plan.
+- **Massive ETF Global.** `/etf-global/v1/constituents` and
+  `/etf-global/v1/profiles` answer 403 on the operator's Massive plan
+  (2026-10-24, above). It is a $99/month add-on per dataset.
+- **Everything else answered 200** on the operator's plans, Alpaca SIP included.
+  Massive serves DELAYED aggregates on this plan.

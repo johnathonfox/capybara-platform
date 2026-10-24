@@ -15,6 +15,11 @@
 //!   job log will do) judged against the stored ideas (`GET /ideas`, the
 //!   census body or its job log), the record's tables written to `--out`
 //!   (else printed), the verdict printed. No vendor, no database.
+//! - `calendar --from DATE --to DATE [--symbol SYMBOL]...`: the ETF
+//!   look-through's calendar probe (slice S1, `idea_scout::dryrun::calendar`).
+//!   Finnhub's earnings calendar asked for the window whole and as its two
+//!   halves, one `CALENDAR {json}` line: what only the halves list, and each
+//!   named symbol's events. Reads only `FINNHUB_*`.
 //!
 //! The funnels' JSON tracing shares stdout with the data lines, which is
 //! why every data line carries the `DRYRUN ` prefix; `RUST_LOG` defaults to
@@ -32,6 +37,9 @@ use clap::{Args, Parser, Subcommand};
 use context_sources::alpaca::Alpaca;
 use context_sources::finnhub::Finnhub;
 use context_sources::massive::Massive;
+use context_sources::EarningsSource;
+use idea_scout::config::finnhub_config;
+use idea_scout::dryrun::calendar;
 use idea_scout::dryrun::compare::{self, Report};
 use idea_scout::dryrun::replay::Live;
 use idea_scout::dryrun::run::{self, Clock, ExplainPair, RunArgs};
@@ -56,6 +64,8 @@ enum Command {
     Run(RunCmd),
     /// Judge a run's DRYRUN lines against the stored ideas.
     Compare(CompareCmd),
+    /// Ask the earnings calendar for a window whole and in halves.
+    Calendar(CalendarCmd),
 }
 
 #[derive(Args)]
@@ -90,6 +100,19 @@ struct CompareCmd {
     out: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct CalendarCmd {
+    /// The window's first day (YYYY-MM-DD).
+    #[arg(long)]
+    from: NaiveDate,
+    /// Its last day, inclusive.
+    #[arg(long)]
+    to: NaiveDate,
+    /// A symbol whose events to list (an ETF's holding). Repeatable.
+    #[arg(long = "symbol", value_name = "SYMBOL")]
+    symbols: Vec<String>,
+}
+
 fn main() -> ExitCode {
     if std::env::var_os("RUST_LOG").is_none() {
         // Set before tracing starts and before any thread exists.
@@ -105,6 +128,11 @@ fn main() -> ExitCode {
             .context("a tokio runtime")
             .and_then(|rt| rt.block_on(run(cmd))),
         Command::Compare(cmd) => compare(cmd),
+        Command::Calendar(cmd) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("a tokio runtime")
+            .and_then(|rt| rt.block_on(calendar(cmd))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -142,6 +170,26 @@ async fn run(cmd: RunCmd) -> anyhow::Result<()> {
         Err(e) => eprintln!("idea_scan_dryrun: a line did not serialize: {e}"),
     };
     run::run(&vendors, &cfg.scan, &args, &clock, &mut print).await?;
+    Ok(())
+}
+
+async fn calendar(cmd: CalendarCmd) -> anyhow::Result<()> {
+    anyhow::ensure!(cmd.from <= cmd.to, "--from is after --to");
+    let finnhub = Finnhub::new(
+        &finnhub_config(|key| std::env::var(key).ok()).context("Finnhub (FINNHUB_API_KEY)")?,
+    );
+    let mid = calendar::split_at(cmd.from, cmd.to);
+    let whole = finnhub.earnings(cmd.from, cmd.to).await?;
+    let first = finnhub.earnings(cmd.from, mid).await?;
+    let second = if mid < cmd.to {
+        finnhub
+            .earnings(mid + chrono::Duration::days(1), cmd.to)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let report = calendar::compare_windows(cmd.from, cmd.to, &whole, &first, &second, &cmd.symbols);
+    println!("CALENDAR {}", serde_json::to_string(&report)?);
     Ok(())
 }
 
@@ -238,5 +286,30 @@ mod tests {
             "b.json"
         ])
         .is_ok());
+    }
+
+    /// The calendar probe's command line parses, symbols repeatable.
+    #[test]
+    fn the_calendar_command_line_parses() {
+        let cli = Cli::try_parse_from([
+            "idea_scan_dryrun",
+            "calendar",
+            "--from",
+            "2026-10-26",
+            "--to",
+            "2026-11-24",
+            "--symbol",
+            "INTC",
+            "--symbol",
+            "TSM",
+        ])
+        .unwrap();
+        let Command::Calendar(cmd) = cli.command else {
+            panic!("not calendar")
+        };
+        assert_eq!(cmd.symbols, vec!["INTC".to_string(), "TSM".to_string()]);
+        assert!(
+            Cli::try_parse_from(["idea_scan_dryrun", "calendar", "--from", "2026-10-26"]).is_err()
+        );
     }
 }
