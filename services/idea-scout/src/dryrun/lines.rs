@@ -235,7 +235,10 @@ pub struct Twice {
     /// The `(session, funnel)` pairs that did not.
     #[serde(default)]
     pub differing: Vec<(NaiveDate, String)>,
-    /// Vendor calls pass 2 made; it must make none.
+    /// Reads pass 2 asked that pass 1's transcript did not hold. A replay
+    /// view never reaches a vendor, so none of these was a vendor call:
+    /// each is a read the first pass did not make, and any is a
+    /// determinism failure. (The name is the schema's, kept.)
     #[serde(default)]
     pub pass2_vendor_calls: u64,
 }

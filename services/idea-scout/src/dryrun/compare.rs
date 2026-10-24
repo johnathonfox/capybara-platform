@@ -123,9 +123,21 @@ pub const G1_MAX_LEVEL_DIST: Decimal = dec!(0.05);
 /// `|price - invalidation|` at least this many `structure.atr14` (the
 /// gate's noise stop).
 pub const G1_MIN_STOP_ATR: Decimal = dec!(0.5);
-/// A stated `geometry_rr` further than this from the recomputed one is
-/// flagged (the gate is on the recomputed value).
-pub const G1_RR_FLAG_TOLERANCE: Decimal = dec!(0.000001);
+/// The swing funnel writes `price`, `setup.level`, `setup.invalidation`,
+/// `setup.target_ref` and `structure.atr14` rounded to 6 dp (`scan::r6`),
+/// each within 5e-7 of the value it admitted on. A difference of two of
+/// them (the risk `|price - invalidation|`, the reward `|target_ref -
+/// price|`, the level's distance `|level - price|`) is therefore within
+/// this of the funnel's own, and G1 judges each limit up to it: a candidate
+/// the funnel admitted exactly on a limit is never failed for its rounding.
+pub const G1_DIFF_ROUNDING: Decimal = dec!(0.000001);
+/// The stop check's allowance on the risk: [`G1_DIFF_ROUNDING`] for the
+/// risk and the ATR's whole 5e-7 (the 0.5 multiple carries half of it).
+/// The stop fails only when `risk + this < 0.5 x atr14`.
+pub const G1_STOP_ROUNDING: Decimal = dec!(0.0000015);
+/// A stated `geometry_rr` is itself rounded to 6 dp: within this of the
+/// funnel's own reward to risk.
+pub const G1_STATED_ROUNDING: Decimal = dec!(0.0000005);
 /// No listed corporate action dated this many days before the session ...
 pub const G1_CA_LOOKBACK_DAYS: i64 = 30;
 /// ... to this many after it, where the feed answered.
@@ -1028,10 +1040,26 @@ pub struct G1 {
     /// Candidates whose corporate actions were checked (the feed answered).
     pub ca_checked: usize,
     pub violations: Vec<Violation>,
-    /// Stated `geometry_rr` against the recomputed one, beyond
-    /// [`G1_RR_FLAG_TOLERANCE`]: flagged, not gated.
+    /// Stated `geometry_rr` against the recomputed one, further apart than
+    /// the rounding of its inputs allows ([`rr_flag_bound`]): flagged, not
+    /// gated.
     pub rr_flags: Vec<RrFlag>,
     pub twice: TwiceCheck,
+}
+
+impl G1 {
+    /// `not judged: N sessions failed` when a swing session failed every
+    /// try: G1 holds on every session run, and a failed one was never
+    /// checked, so G1 does not pass.
+    pub fn not_judged(&self) -> Option<String> {
+        let n = self.sessions_failed.len();
+        (n > 0).then(|| {
+            format!(
+                "not judged: {n} session{} failed",
+                if n == 1 { "" } else { "s" }
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1889,13 +1917,52 @@ fn g1(run: &Run) -> G1 {
             out.rr_flags.extend(flag);
         }
     }
-    out.pass = out.violations.is_empty() && out.twice.pass;
+    out.pass = out.violations.is_empty() && out.sessions_failed.is_empty() && out.twice.pass;
     out
 }
 
+/// The recomputed reward to risk meets [`G1_MIN_RR`] up to the rounding:
+/// it fails only when even the largest the rounded values allow,
+/// `(reward + 1e-6) / (risk - 1e-6)`, is under the floor. A risk within the
+/// rounding of zero fails.
+fn rr_holds(reward: Decimal, risk: Decimal) -> bool {
+    risk > G1_DIFF_ROUNDING
+        && (reward + G1_DIFF_ROUNDING)
+            .checked_div(risk - G1_DIFF_ROUNDING)
+            .is_some_and(|rr| rr >= G1_MIN_RR)
+}
+
+/// The level is within [`G1_MAX_LEVEL_DIST`] of the price up to the
+/// rounding: it fails only when `(|level - price| - 1e-6) / price` is over
+/// it. `price` is positive.
+fn level_holds(level: Decimal, price: Decimal) -> bool {
+    ((level - price).abs() - G1_DIFF_ROUNDING)
+        .checked_div(price)
+        .is_some_and(|dist| dist <= G1_MAX_LEVEL_DIST)
+}
+
+/// The stop is at least [`G1_MIN_STOP_ATR`] ATRs away up to the rounding:
+/// it fails only when `risk + 1.5e-6 < 0.5 x atr14`.
+fn stop_holds(risk: Decimal, atr14: Decimal) -> bool {
+    risk + G1_STOP_ROUNDING >= G1_MIN_STOP_ATR * atr14
+}
+
+/// How far a stated `geometry_rr` may be from the recomputed `rr` before it
+/// is flagged: the recomputed one moves by up to `(1e-6 + rr x 1e-6) /
+/// risk` from the rounding of its inputs, and the stated one by
+/// [`G1_STATED_ROUNDING`] from its own.
+pub fn rr_flag_bound(rr: Decimal, risk: Decimal) -> Decimal {
+    (G1_DIFF_ROUNDING + rr * G1_DIFF_ROUNDING)
+        .checked_div(risk)
+        .unwrap_or(Decimal::MAX)
+        .saturating_add(G1_STATED_ROUNDING)
+}
+
 /// One swing candidate's G1 checks, every number recomputed from its
-/// `rank_facts` geometry; and the stated reward to risk, flagged where it
-/// differs from the recomputed.
+/// `rank_facts` geometry and judged up to the 6-dp rounding of the values
+/// it is recomputed from ([`G1_DIFF_ROUNDING`]); and the stated reward to
+/// risk, flagged where it differs from the recomputed by more than that
+/// rounding allows ([`rr_flag_bound`]).
 fn g1_candidate(session: NaiveDate, c: &Cand) -> (Vec<Violation>, Option<RrFlag>) {
     let mut v = Vec::new();
     let mut fail = |check: &'static str, detail: String| {
@@ -1933,10 +2000,17 @@ fn g1_candidate(session: NaiveDate, c: &Cand) -> (Vec<Violation>, Option<RrFlag>
         ),
         Some((s, Some(level), Some(inv), Some(target))) => {
             let risk = (price - inv).abs();
-            match (target - price).abs().checked_div(risk) {
-                None => fail(check::RR_BELOW_FLOOR, "invalidation at the price".into()),
+            let reward = (target - price).abs();
+            match reward.checked_div(risk).filter(|_| risk > G1_DIFF_ROUNDING) {
+                None => fail(
+                    check::RR_BELOW_FLOOR,
+                    format!(
+                        "invalidation within {} of the price",
+                        show(G1_DIFF_ROUNDING)
+                    ),
+                ),
                 Some(rr) => {
-                    if rr < G1_MIN_RR {
+                    if !rr_holds(reward, risk) {
                         fail(
                             check::RR_BELOW_FLOOR,
                             format!(
@@ -1948,7 +2022,7 @@ fn g1_candidate(session: NaiveDate, c: &Cand) -> (Vec<Violation>, Option<RrFlag>
                         );
                     }
                     if let Some(stated) = s.geometry_rr {
-                        if (stated - rr).abs() > G1_RR_FLAG_TOLERANCE {
+                        if (stated - rr).abs() > rr_flag_bound(rr, risk) {
                             flag = Some(RrFlag {
                                 session,
                                 symbol: c.symbol.clone(),
@@ -1959,8 +2033,8 @@ fn g1_candidate(session: NaiveDate, c: &Cand) -> (Vec<Violation>, Option<RrFlag>
                     }
                 }
             }
-            let dist = (level - price).abs() / price;
-            if dist > G1_MAX_LEVEL_DIST {
+            if !level_holds(level, price) {
+                let dist = (level - price).abs() / price;
                 fail(
                     check::LEVEL_TOO_FAR,
                     format!(
@@ -1973,7 +2047,7 @@ fn g1_candidate(session: NaiveDate, c: &Cand) -> (Vec<Violation>, Option<RrFlag>
             }
             match f.structure.as_ref().and_then(|s| s.atr14) {
                 None => fail(check::UNREADABLE, "no structure.atr14".into()),
-                Some(atr) if risk < G1_MIN_STOP_ATR * atr => fail(
+                Some(atr) if !stop_holds(risk, atr) => fail(
                     check::STOP_TOO_TIGHT,
                     format!("stop {} away, ATR {}", show(risk), show(atr)),
                 ),
@@ -2030,12 +2104,20 @@ fn twice_check(run: Option<&RunLine>) -> TwiceCheck {
             .collect();
         (false, format!("pass 2 differed: {}", pairs.join(", ")))
     } else if t.pass2_vendor_calls > 0 {
+        // A replay view never reaches a vendor: the field counts the reads
+        // pass 2 asked that pass 1's transcript did not hold.
         (
             false,
-            format!("pass 2 made {} vendor calls", t.pass2_vendor_calls),
+            format!(
+                "pass 2 asked {} reads pass 1 did not make",
+                t.pass2_vendor_calls
+            ),
         )
     } else {
-        (true, "identical, 0 pass-2 vendor calls".to_string())
+        (
+            true,
+            "identical, no pass-2 read outside pass 1's".to_string(),
+        )
     };
     TwiceCheck { pass, detail }
 }
@@ -2583,8 +2665,11 @@ impl Report {
         );
         let _ = writeln!(
             o,
-            "| G1 structural | {} | {} violations over {} candidates in {} sessions; --twice: {} |",
+            "| G1 structural | {} | {}{} violations over {} candidates in {} sessions; --twice: {} |",
             pass_fail(v.g1),
+            self.g1
+                .not_judged()
+                .map_or(String::new(), |n| format!("{n}; ")),
             self.g1.violations.len(),
             self.g1.candidates,
             self.g1.sessions,
@@ -2735,7 +2820,21 @@ impl Report {
 
     fn md_g1(&self, o: &mut String) {
         let g = &self.g1;
-        let _ = writeln!(o, "## G1, structural: {}\n", pass_fail(g.pass));
+        let _ = writeln!(
+            o,
+            "## G1, structural: {}{}\n",
+            pass_fail(g.pass),
+            g.not_judged().map_or(String::new(), |n| format!(" ({n})"))
+        );
+        let _ = writeln!(
+            o,
+            "Every limit is judged up to the 6-dp rounding of the recorded values: reward/risk fails only when (reward + {d}) / (risk - {d}) < {rr}, the level only when (|level - price| - {d}) / price > {lvl}, the stop only when risk + {stop} < {atr} x atr14.\n",
+            d = show(G1_DIFF_ROUNDING),
+            rr = show(G1_MIN_RR),
+            lvl = show(G1_MAX_LEVEL_DIST),
+            stop = show(G1_STOP_ROUNDING),
+            atr = show(G1_MIN_STOP_ATR)
+        );
         let _ = writeln!(
             o,
             "Checked: {} swing sessions ({} failed), {} candidates, {} short hints, {} with corporate actions checked. --twice: {}.\n",
@@ -2771,8 +2870,9 @@ impl Report {
         if !g.rr_flags.is_empty() {
             let _ = writeln!(
                 o,
-                "Stated `geometry_rr` differs from the recomputed by more than {} (flagged, not gated):\n",
-                show(G1_RR_FLAG_TOLERANCE)
+                "Stated `geometry_rr` differs from the recomputed by more than the rounding of its inputs allows, ({d} + rr x {d}) / risk + {s} (flagged, not gated):\n",
+                d = show(G1_DIFF_ROUNDING),
+                s = show(G1_STATED_ROUNDING)
             );
             let _ = writeln!(
                 o,
@@ -3076,6 +3176,7 @@ mod tests {
     use crate::dryrun::lines::{
         Explain, MoversCut, SplitCheckLine, SplitUndone, TodayInputs, Twice,
     };
+    use crate::scan::r6;
     use serde_json::json;
 
     fn d(s: &str) -> NaiveDate {
@@ -3583,6 +3684,139 @@ mod tests {
         assert!(
             found.contains(&("TIGHT", check::STOP_TOO_TIGHT)),
             "{found:?}"
+        );
+        assert!(!g.pass);
+    }
+
+    /// The swing funnel admits on its own unrounded geometry, equality
+    /// passing, and writes each value rounded to 6 dp. A climax stop
+    /// clamped to exactly 0.5 ATR, whose ATR (0.4000007) rounds up to
+    /// 0.400001, reads 0.2 from the line against 0.5 x 0.400001 = 0.2000005:
+    /// it holds up to the rounding (the review's case, which failed G1).
+    #[test]
+    fn g1_holds_a_clamped_stop_whose_atr_rounds_up() {
+        let (close, atr) = (dec!(10), dec!(0.4000007));
+        // The clamp: the stop exactly 0.5 ATR under the close.
+        let inv = close - dec!(0.5) * atr;
+        let target = dec!(10.7);
+        let rr = (target - close) / (close - inv);
+        let mut f = sfacts(
+            &r6(close).to_string(),
+            "9.9",
+            &r6(inv).to_string(),
+            &r6(target).to_string(),
+            &r6(rr).to_string(),
+            &r6(atr).to_string(),
+        );
+        f["setup"]["name"] = json!("climax_reversal");
+        assert_eq!(
+            (&f["setup"]["invalidation"], &f["structure"]["atr14"]),
+            (&json!("9.8"), &json!("0.400001"))
+        );
+        assert_eq!(f["setup"]["geometry_rr"], json!("3.499994"));
+        let g = g1_of(vec![cand("CLMX", Some("long"), "60", f)], good_twice());
+        assert_eq!(checks(&g), []);
+        // Stated 3.499994 against 3.5 recomputed: inside the rounding.
+        assert!(g.rr_flags.is_empty(), "{:?}", g.rr_flags);
+        assert!(g.pass, "{g:?}");
+    }
+
+    /// Each limit holds on the edge of its rounding allowance and fails
+    /// one 6-dp step past it: the stop at risk + 1.5e-6 = 0.5 x atr14, the
+    /// reward to risk at (reward + 1e-6) / (risk - 1e-6) = 1.5, the level at
+    /// (|level - price| - 1e-6) / price = 5%.
+    #[test]
+    fn g1_judges_each_limit_up_to_the_rounding_of_its_inputs() {
+        let mut stop_on = edge_facts();
+        stop_on["structure"]["atr14"] = json!("0.400003");
+        let mut stop_past = edge_facts();
+        stop_past["structure"]["atr14"] = json!("0.400004");
+        // Risk 0.200001: (0.299999 + 1e-6) / (0.200001 - 1e-6) = 1.5.
+        let rr_on = sfacts("5", "4.75", "4.799999", "5.299999", "1.5", "0.4");
+        let rr_past = sfacts("5", "4.75", "4.799999", "5.299998", "1.5", "0.4");
+        let mut level_on = edge_facts();
+        level_on["setup"]["level"] = json!("4.749999");
+        let mut level_past = edge_facts();
+        level_past["setup"]["level"] = json!("4.749998");
+        let g = g1_of(
+            vec![
+                cand("STOPON", Some("long"), "60", stop_on),
+                cand("STOPPAST", Some("long"), "59", stop_past),
+                cand("RRON", Some("long"), "58", rr_on),
+                cand("RRPAST", Some("long"), "57", rr_past),
+                cand("LEVELON", Some("long"), "56", level_on),
+                cand("LEVELPAST", Some("long"), "55", level_past),
+            ],
+            good_twice(),
+        );
+        assert_eq!(
+            checks(&g),
+            [
+                ("STOPPAST", check::STOP_TOO_TIGHT),
+                ("RRPAST", check::RR_BELOW_FLOOR),
+                ("LEVELPAST", check::LEVEL_TOO_FAR)
+            ]
+        );
+        // A risk within the rounding of zero fails, whatever the reward.
+        let flat = sfacts("5", "5", "4.999999", "6", "1000000", "0.000001");
+        let g = g1_of(vec![cand("FLAT", Some("long"), "60", flat)], good_twice());
+        assert_eq!(checks(&g), [("FLAT", check::RR_BELOW_FLOOR)]);
+    }
+
+    /// The stated reward to risk is flagged only past what the rounding of
+    /// its inputs allows, `(1e-6 + rr x 1e-6) / risk + 5e-7`. The review's
+    /// $12 candidate (stop 0.31 away, stated 2.413793, recomputed from the
+    /// 6-dp inputs 0.748277 / 0.31 = 2.4137968) is 3.8e-6 off, inside
+    /// 1.15e-5: not flagged. Stated 0.01 high, it is.
+    #[test]
+    fn g1_flags_a_stated_rr_only_past_the_rounding_of_its_inputs() {
+        let honest = sfacts("12", "12", "11.69", "12.748277", "2.413793", "0.5");
+        let lying = sfacts("12", "12", "11.69", "12.748277", "2.423797", "0.5");
+        let g = g1_of(
+            vec![
+                cand("HONEST", Some("long"), "60", honest),
+                cand("LIAR", Some("long"), "59", lying),
+            ],
+            good_twice(),
+        );
+        assert_eq!(checks(&g), []);
+        let flagged: Vec<(&str, Decimal)> = g
+            .rr_flags
+            .iter()
+            .map(|f| (f.symbol.as_str(), f.stated))
+            .collect();
+        assert_eq!(flagged, [("LIAR", dec!(2.423797))]);
+        assert_eq!(g.rr_flags[0].recomputed, dec!(2.413796774));
+        assert!(rr_flag_bound(dec!(2.413797), dec!(0.31)) > dec!(0.0000038));
+    }
+
+    /// A candidate with no setup, one with no `structure.atr14` (the stop
+    /// cannot be judged), and one whose corporate actions were checked but
+    /// not listed: each fails G1, by its own check.
+    #[test]
+    fn g1_fails_a_missing_setup_atr_or_action_list() {
+        let mut no_setup = edge_facts();
+        no_setup["setup"] = json!(null);
+        let mut no_atr = edge_facts();
+        no_atr["structure"].as_object_mut().unwrap().remove("atr14");
+        let mut no_list = edge_facts();
+        no_list["corporate_actions"] = json!(null);
+        assert_eq!(no_list["exclusions_checked"]["corporate_actions"], true);
+        let g = g1_of(
+            vec![
+                cand("NOSETUP", Some("long"), "60", no_setup),
+                cand("NOATR", Some("long"), "59", no_atr),
+                cand("NOLIST", Some("long"), "58", no_list),
+            ],
+            good_twice(),
+        );
+        assert_eq!(
+            checks(&g),
+            [
+                ("NOSETUP", check::NO_SETUP),
+                ("NOATR", check::UNREADABLE),
+                ("NOLIST", check::CORPORATE_ACTION_IN_WINDOW)
+            ]
         );
         assert!(!g.pass);
     }
@@ -4199,13 +4433,24 @@ mod tests {
             status: Some(503),
         });
         let r = compare(
-            &[Line::Session(failed)],
+            &[Line::Session(failed), run_line(good_twice())],
             vec![thesis_row("CTVA", s, "the spin-off")],
         );
         assert_eq!(
             r.g1.sessions_failed,
             ["2026-10-02: failed: alpaca upstream 503"]
         );
+        // No violation and a good --twice, but the session was never
+        // judged: G1 does not pass, and the record says why.
+        assert!(r.g1.violations.is_empty() && r.g1.twice.pass);
+        assert!(!r.g1.pass && !r.verdict.g1);
+        assert_eq!(
+            r.g1.not_judged().as_deref(),
+            Some("not judged: 1 session failed")
+        );
+        assert!(r
+            .markdown()
+            .contains("## G1, structural: FAIL (not judged: 1 session failed)"));
         assert_eq!(
             r.g3.per_session[0].error.as_deref(),
             Some("failed: alpaca upstream 503")

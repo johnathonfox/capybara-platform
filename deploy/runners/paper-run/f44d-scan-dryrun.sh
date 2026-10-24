@@ -36,14 +36,24 @@
 #   (a replay drop, below 15, out of order, an is_top_mover mismatch). Stored
 #   facts (price, change_pct, volume, composite, is_top_mover, atr_14_pct) are
 #   compared to 6 dp and every mismatch named. Pass: >= 10 of 12 reproduced.
-# G1, structural (gated, all must hold, every session). Every swing candidate:
-#   price >= IDEA_SWING_MIN_PRICE; a short hint only where shortable is true;
-#   a setup; recomputed from its rank_facts, never the stated numbers:
-#   reward/risk >= 1.5, level within 5% of the close, stop >= 0.5 ATR(14); no
-#   listed corporate action dated in [S - 30, S + 20] where the feed answered,
-#   unless a merger whose acquirer is its own acquiree. --twice byte-identical
-#   per session and funnel, with every list input reversed and 0 vendor calls
-#   in the second pass.
+# G1, structural (gated, all must hold, every session run; a swing session
+#   that failed every try was never judged, so G1 does not pass: "not judged:
+#   N sessions failed"). Every swing candidate: price >= IDEA_SWING_MIN_PRICE;
+#   a short hint only where shortable is true; a setup; recomputed from its
+#   rank_facts, never the stated numbers, and judged up to the 6-dp rounding
+#   of the recorded values (the funnel admits on unrounded values and writes
+#   price, level, invalidation, target_ref and atr14 each within 5e-7):
+#   reward/risk >= 1.5, failing only when (reward + 1e-6) / (risk - 1e-6)
+#   < 1.5 (a risk <= 1e-6 fails); level within 5% of the close, failing only
+#   when (|level - close| - 1e-6) / close > 5%; stop >= 0.5 ATR(14), failing
+#   only when risk + 1.5e-6 < 0.5 x atr14. A stated geometry_rr further from
+#   the recomputed than its inputs' rounding allows, (1e-6 + rr x 1e-6) / risk
+#   + 5e-7, is flagged, never gated. No listed corporate action dated in
+#   [S - 30, S + 20] where the feed answered, unless a merger whose acquirer
+#   is its own acquiree. --twice byte-identical per session and funnel
+#   (request bytes and drops ledger), with every list input reversed, and no
+#   read in the second pass that the first did not make (a replay never
+#   reaches a vendor; the run line counts such reads as pass2_vendor_calls).
 # G2, exclusion recall (gated). The 70 rows, classified by the census's own
 #   keywords (list A, case-insensitive substrings of the stored thesis):
 #   corporate action spin|split|merger|offer|pinned; not shortable
