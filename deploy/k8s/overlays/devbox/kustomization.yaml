@@ -139,7 +139,9 @@ configMapGenerator:
       # from 3 to 5, so a scan still posts up to 5. At 3, one armed family
       # caps a scan at 3, and G3's yield clause (5 on >= 6 of 12 sessions)
       # cannot pass. Replayed at 5, the setting passes G1-G3 (5 on 8 of 12).
-      # Delete that line to go back to 3.
+      # Delete the IDEA_SWING_MAX_PER_SETUP line to go back to 3. To arm all
+      # six setups again, delete it and the IDEA_SWING_SETUPS line: six were
+      # replayed only at 3.
       #
       # To flip back: IDEA_SCAN_FUNNEL=movers here. For an immediate stop:
       # `kubectl -n trading set env deploy/idea-scout IDEA_SCAN_FUNNEL=movers`,

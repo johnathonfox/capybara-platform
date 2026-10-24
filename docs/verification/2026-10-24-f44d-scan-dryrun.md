@@ -342,7 +342,8 @@ see G0.
 **Replayed before the flip, twice.** Both runs used the same sessions,
 population and `--explain` lists as the registered run, in
 `capybara-idea-scout:74a2c28…`, with the deployed defaults plus
-`IDEA_SWING_SETUPS=base_break,base_breakdown`. Both were read-only, like the
+`IDEA_SWING_SETUPS=base_break,base_breakdown`. The second also set
+`IDEA_SWING_MAX_PER_SETUP=5` (the default is 3). Both were read-only, like the
 others, and both are reported, not gated.
 
 | | At 3 per family (the default) | At 5 per family (the go-live setting) |

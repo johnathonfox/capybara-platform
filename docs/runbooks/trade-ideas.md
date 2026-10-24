@@ -123,8 +123,11 @@ live gate below.
 stop without a merge:
 `kubectl -n trading set env deploy/idea-scout IDEA_SCAN_FUNNEL=movers`.
 A deploy does not undo it, so remove it with `IDEA_SCAN_FUNNEL-` once the
-values file should apply again. The same goes for arming all six setups again:
-delete the `IDEA_SWING_SETUPS` line.
+values file should apply again. To arm all six setups again,
+delete both the `IDEA_SWING_SETUPS` and the `IDEA_SWING_MAX_PER_SETUP`
+lines. That returns to the setting the dry run passed: six setups at 3 per
+family. At 5 per family with 5 a scan, the quota would never fire, and one
+family could fill a scan.
 
 **The live gate (five scan days from 2026-10-26).** Check after each
 morning's committee runs, from the Ideas screen and the idea pages. Each of
