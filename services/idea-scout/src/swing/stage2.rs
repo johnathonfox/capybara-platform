@@ -214,7 +214,7 @@ pub fn ca_query_window(session: NaiveDate, cfg: &SwingConfig) -> (NaiveDate, Nai
 }
 
 /// `day` moved by `days`, saturating at the calendar's ends.
-fn shift(day: NaiveDate, days: i64) -> NaiveDate {
+pub(crate) fn shift(day: NaiveDate, days: i64) -> NaiveDate {
     let moved = Duration::try_days(days).and_then(|d| day.checked_add_signed(d));
     moved.unwrap_or(if days < 0 {
         NaiveDate::MIN

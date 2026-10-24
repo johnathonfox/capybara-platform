@@ -896,6 +896,9 @@ pub struct Report {
     pub g1: G1,
     pub g2: G2,
     pub g3: G3,
+    /// G1's corporate-action clause, G3 and yield again, without the swing
+    /// candidates an action listed ahead names: reported, never gated.
+    pub listed_ahead: ListedAheadSensitivity,
     pub g4: G4,
     pub ops: Ops,
     pub splits: Splits,
@@ -1284,6 +1287,38 @@ pub struct YieldRow {
     pub error: Option<String>,
 }
 
+/// "If Alpaca had listed them by the scan morning": the replay answers the
+/// swing funnel's corporate actions as processed by the scan day (decision
+/// 8), a lower bound of what the live scan saw. A merger processed later
+/// was unseeable then, but any other kind may have been listed ahead
+/// (`SessionLine::ca_listed_ahead`), and a live scan that saw one would not
+/// have posted the candidate it names. G1's corporate-action clause, G3 and
+/// yield, with those candidates removed (the one the live walk would have
+/// posted in its place is not known). Reported beside the result, never
+/// gated.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListedAheadSensitivity {
+    /// Every such action, by session.
+    pub actions: Vec<AheadAction>,
+    /// The swing candidates they name, removed below.
+    pub candidates: Vec<(NaiveDate, String)>,
+    /// G1's corporate-action violations as run ...
+    pub g1_ca_violations: usize,
+    /// ... and with those candidates removed.
+    pub g1_ca_violations_removed: usize,
+    /// G3 and yield with those candidates removed.
+    pub g3_removed: G3,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AheadAction {
+    pub session: NaiveDate,
+    pub symbol: String,
+    pub kind: String,
+    pub date: NaiveDate,
+    pub process_date: NaiveDate,
+}
+
 /// G4, hindsight: reported, never gated.
 #[derive(Debug, Clone, Serialize)]
 pub struct G4 {
@@ -1423,8 +1458,9 @@ pub struct OpsRow {
     pub calls: Calls,
     pub secs: f64,
     pub within: bool,
-    /// Swing only: actions in the query window the live scan could not have
-    /// seen (processed after its day), left out.
+    /// Swing only: actions in the query window processed after the scan
+    /// day, left out of its answer (a merger among them was unseeable then;
+    /// any other kind may have been listed ahead: [`ListedAheadSensitivity`]).
     pub ca_hindsight_excluded: Option<u64>,
     /// Later splits undone on the session's bars.
     pub splits_undone: usize,
@@ -1504,6 +1540,7 @@ fn judge(run: &Run, stored: &Stored) -> Report {
     let g1 = g1(run);
     let g2 = g2(run, stored);
     let g3 = g3(run, stored);
+    let listed_ahead = listed_ahead(run, stored, &g1);
     let g4 = g4(run, stored);
     let verdict = Verdict {
         population_matches: population.matches,
@@ -1521,6 +1558,7 @@ fn judge(run: &Run, stored: &Stored) -> Report {
         g1,
         g2,
         g3,
+        listed_ahead,
         g4,
         ops: ops(run),
         splits: splits(run),
@@ -2262,6 +2300,26 @@ fn recall(run: &Run, cat: Category, members: &[&Idea]) -> Recall {
 }
 
 fn g3(run: &Run, stored: &Stored) -> G3 {
+    g3_without(run, stored, &BTreeSet::new())
+}
+
+/// The swing candidates a scan of `session` posted, but those in `removed`
+/// (by session and symbol).
+fn kept<'a>(
+    scan: &'a Scan,
+    session: NaiveDate,
+    removed: &BTreeSet<(NaiveDate, String)>,
+) -> Vec<&'a Cand> {
+    scan.posted()
+        .iter()
+        .filter(|c| !removed.contains(&(session, c.symbol.clone())))
+        .collect()
+}
+
+/// G3 and yield over the census sessions' swing candidates but those in
+/// `removed`: none for the gated result, the listed-ahead ones for its
+/// sensitivity ([`ListedAheadSensitivity`]).
+fn g3_without(run: &Run, stored: &Stored, removed: &BTreeSet<(NaiveDate, String)>) -> G3 {
     let census: BTreeSet<NaiveDate> = weekdays(CENSUS_FIRST, CENSUS_LAST).into_iter().collect();
     let census_symbols: BTreeSet<&str> = stored.census_rows().map(|i| i.symbol.as_str()).collect();
     let mut days = census.clone();
@@ -2278,7 +2336,7 @@ fn g3(run: &Run, stored: &Stored) -> G3 {
             YieldRow {
                 session: *s,
                 gated: census.contains(s),
-                candidates: scan.map_or(0, |sc| sc.posted().len()),
+                candidates: scan.map_or(0, |sc| kept(sc, *s, removed).len()),
                 error: match scan {
                     None => Some("no swing_v1 line".into()),
                     Some(sc) => sc.error_text(),
@@ -2288,8 +2346,8 @@ fn g3(run: &Run, stored: &Stored) -> G3 {
         .collect();
     let cands: Vec<&Cand> = census
         .iter()
-        .filter_map(|s| run.scan(*s, funnel::SWING_V1))
-        .flat_map(|sc| sc.posted())
+        .filter_map(|s| Some((*s, run.scan(*s, funnel::SWING_V1)?)))
+        .flat_map(|(s, sc)| kept(sc, s, removed))
         .collect();
     let n = cands.len();
 
@@ -2392,6 +2450,42 @@ fn g3(run: &Run, stored: &Stored) -> G3 {
         metrics,
         yield_checks,
         per_session,
+    }
+}
+
+fn listed_ahead(run: &Run, stored: &Stored, g1: &G1) -> ListedAheadSensitivity {
+    let mut actions = Vec::new();
+    let mut removed: BTreeSet<(NaiveDate, String)> = BTreeSet::new();
+    for ((session, f), scan) in &run.scans {
+        if f != funnel::SWING_V1 {
+            continue;
+        }
+        for a in scan.line.ca_listed_ahead.iter().flatten() {
+            let symbol = bare(&a.symbol).to_string();
+            removed.insert((*session, symbol.clone()));
+            actions.push(AheadAction {
+                session: *session,
+                symbol,
+                kind: a.kind.clone(),
+                date: a.date,
+                process_date: a.process_date,
+            });
+        }
+    }
+    let ca: Vec<&Violation> = g1
+        .violations
+        .iter()
+        .filter(|v| v.check == check::CORPORATE_ACTION_IN_WINDOW)
+        .collect();
+    ListedAheadSensitivity {
+        g1_ca_violations: ca.len(),
+        g1_ca_violations_removed: ca
+            .iter()
+            .filter(|v| !removed.contains(&(v.session, v.symbol.clone())))
+            .count(),
+        g3_removed: g3_without(run, stored, &removed),
+        candidates: removed.into_iter().collect(),
+        actions,
     }
 }
 
@@ -2637,6 +2731,7 @@ impl Report {
         self.md_g1(&mut o);
         self.md_g2(&mut o);
         self.md_g3(&mut o);
+        self.md_listed_ahead(&mut o);
         self.md_g4(&mut o);
         self.md_ops(&mut o);
         self.md_splits(&mut o);
@@ -2700,6 +2795,16 @@ impl Report {
             pass_fail(v.g3),
             self.g3.metrics.iter().filter(|m| m.pass).count(),
             pass_fail(self.g3.yield_pass)
+        );
+        let la = &self.listed_ahead;
+        let _ = writeln!(
+            o,
+            "| If Alpaca had listed them by the scan morning | reported | never gated: {} swing candidates named by {} actions listed ahead; removed, G1's corporate-action clause {} violations, G3 {}, yield {} |",
+            la.candidates.len(),
+            la.actions.len(),
+            la.g1_ca_violations_removed,
+            pass_fail(la.g3_removed.pass),
+            pass_fail(la.g3_removed.yield_pass)
         );
         let _ = writeln!(o, "| G4 hindsight | reported | never gated |");
         let _ = writeln!(
@@ -3030,6 +3135,78 @@ impl Report {
         let _ = writeln!(o);
     }
 
+    fn md_listed_ahead(&self, o: &mut String) {
+        let la = &self.listed_ahead;
+        let _ = writeln!(
+            o,
+            "## If Alpaca had listed them by the scan morning (sensitivity, never gated)\n\nThe replay answers the swing funnel's corporate actions as processed by the scan morning. A merger processed later was unseeable then (Alpaca lists one only once processed); any other kind may have been listed ahead, and a live scan that saw one would not have posted the candidate it names. {} such actions, dated in the funnel's windows, name {} swing candidates. With those candidates removed (the one the live walk would have posted in its place is not known):\n",
+            la.actions.len(),
+            la.candidates.len()
+        );
+        let g = &la.g3_removed;
+        let metrics = |g: &G3| {
+            format!(
+                "{} of 5 metrics, {}",
+                g.metrics.iter().filter(|m| m.pass).count(),
+                pass_fail(g.metrics_pass)
+            )
+        };
+        let _ = writeln!(
+            o,
+            "| Criterion | As run | Those candidates removed |\n|---|---|---|"
+        );
+        let _ = writeln!(
+            o,
+            "| G1 corporate-action clause | {} violations | {} violations |",
+            la.g1_ca_violations, la.g1_ca_violations_removed
+        );
+        let _ = writeln!(o, "| G3 metrics | {} | {} |", metrics(&self.g3), metrics(g));
+        for (as_run, removed) in self.g3.metrics.iter().zip(&g.metrics) {
+            let _ = writeln!(
+                o,
+                "| - {} | {} | {} |",
+                cell(as_run.name),
+                cell(&as_run.value),
+                cell(&removed.value)
+            );
+        }
+        let _ = writeln!(
+            o,
+            "| Yield | {} | {} |",
+            pass_fail(self.g3.yield_pass),
+            pass_fail(g.yield_pass)
+        );
+        for (as_run, removed) in self.g3.yield_checks.iter().zip(&g.yield_checks) {
+            let _ = writeln!(
+                o,
+                "| - {} | {} | {} |",
+                as_run.name, as_run.value, removed.value
+            );
+        }
+        let _ = writeln!(
+            o,
+            "| G3 with yield | {} | {} |\n",
+            pass_fail(self.g3.pass),
+            pass_fail(g.pass)
+        );
+        if la.actions.is_empty() {
+            let _ = writeln!(o, "No action listed ahead names a swing candidate.\n");
+            return;
+        }
+        let _ = writeln!(
+            o,
+            "| Session | Symbol | Kind | Date | Processed |\n|---|---|---|---|---|"
+        );
+        for a in &la.actions {
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {} | {} |",
+                a.session, a.symbol, a.kind, a.date, a.process_date
+            );
+        }
+        let _ = writeln!(o);
+    }
+
     fn md_g4(&self, o: &mut String) {
         let _ = writeln!(
             o,
@@ -3076,7 +3253,7 @@ impl Report {
         );
         let _ = writeln!(
             o,
-            "| Session | Funnel | Calls | Massive | Alpaca | Finnhub | Redis | Seconds | Within | Splits undone | CA hindsight left out |\n|---|---|---|---|---|---|---|---|---|---|---|"
+            "| Session | Funnel | Calls | Massive | Alpaca | Finnhub | Redis | Seconds | Within | Splits undone | CA processed later, left out |\n|---|---|---|---|---|---|---|---|---|---|---|"
         );
         for r in &ops.rows {
             let _ = writeln!(
@@ -3240,6 +3417,7 @@ mod tests {
             movers: None,
             splits_undone: Vec::new(),
             ca_hindsight_excluded: None,
+            ca_listed_ahead: None,
             calls: Calls {
                 massive: 2,
                 alpaca: 40,
@@ -4213,6 +4391,66 @@ mod tests {
         assert!(!yield_of(&|n| if n == 11 { 0 } else { 5 }));
         // Five sessions with five.
         assert!(!yield_of(&|n| if n < 5 { 5 } else { 4 }));
+    }
+
+    /// The candidates an action listed ahead names are removed in a
+    /// sensitivity beside the result, never in it: three on each of three
+    /// sessions leaves those with two, so yield fails there while the gated
+    /// G3 passes; the one with a corporate-action violation leaves G1's
+    /// clause clean once removed.
+    #[test]
+    fn candidates_named_by_an_action_listed_ahead_are_removed_in_a_sensitivity() {
+        let mut lines = pool(|_| 5, "20", "2");
+        let census = weekdays(CENSUS_FIRST, CENSUS_LAST);
+        for (n, line) in lines.iter_mut().enumerate().take(3) {
+            let Line::Session(s) = line else {
+                unreachable!()
+            };
+            s.ca_listed_ahead = Some(
+                (0..3)
+                    .map(|i| lines::ListedAhead {
+                        symbol: format!("P{n}Q{i}"),
+                        kind: "forward_split".into(),
+                        date: census[n] + Duration::days(14),
+                        process_date: census[n] + Duration::days(13),
+                    })
+                    .collect(),
+            );
+        }
+        // P0Q0 also carries a listed action in its window: a G1 violation.
+        if let Line::Session(s) = &mut lines[0] {
+            s.req.as_mut().unwrap()["candidates"][0]["rank_facts"]["corporate_actions"] =
+                json!([{"kind": "spin_off", "date": CENSUS_FIRST, "symbols": ["P0Q0"]}]);
+        }
+        lines.push(run_line(good_twice()));
+        let r = compare(&lines, Vec::new());
+        assert!(r.g3.pass && r.verdict.g3);
+        assert_eq!(checks(&r.g1), [("P0Q0", check::CORPORATE_ACTION_IN_WINDOW)]);
+        let la = &r.listed_ahead;
+        assert_eq!((la.actions.len(), la.candidates.len()), (9, 9));
+        assert_eq!(la.candidates[0], (CENSUS_FIRST, "P0Q0".to_string()));
+        assert_eq!((la.g1_ca_violations, la.g1_ca_violations_removed), (1, 0));
+        let g = &la.g3_removed;
+        assert_eq!(g.candidates, 51);
+        assert_eq!(g.per_session[0].candidates, 2);
+        assert!(!g.yield_pass && !g.pass && g.metrics_pass);
+        assert_eq!(g.yield_checks[0].value, "9 of 12");
+        let md = r.markdown();
+        for want in [
+            "## If Alpaca had listed them by the scan morning (sensitivity, never gated)",
+            "| G1 corporate-action clause | 1 violations | 0 violations |",
+            "| Yield | PASS | FAIL |",
+            "| 2026-10-02 | P0Q0 | forward_split | 2026-10-16 | 2026-10-15 |",
+        ] {
+            assert!(md.contains(want), "{want} missing:\n{md}");
+        }
+        // Nothing listed ahead: the sensitivity is the result.
+        let r = compare(&pool(|_| 5, "20", "2"), Vec::new());
+        assert!(r.listed_ahead.candidates.is_empty());
+        assert_eq!(r.listed_ahead.g3_removed.candidates, r.g3.candidates);
+        assert!(r
+            .markdown()
+            .contains("No action listed ahead names a swing candidate."));
     }
 
     // ---------- G4 ----------

@@ -37,7 +37,7 @@ use super::lines::{
     Calls, Explain, Fate, ForwardBar, ForwardLine, Line, RunLine, SessionLine, SplitCheckLine,
     TodayInputs, Twice,
 };
-use super::replay::{add_calls, Finished, Memo, ScanTime, Split, Vendors, View};
+use super::replay::{add_calls, listed_ahead, Finished, Memo, ScanTime, Split, Vendors, View};
 
 /// The movers walk runs this many times `IDEA_SCAN_TOP_N` deep (decision
 /// 9): its first `top_n` are the live walk's, and the rest give G0 the
@@ -380,6 +380,9 @@ fn explain_one(
 
 /// The session line of `which`'s first pass on `at.session`; `None` when
 /// the scan resolved to another session (then it is not this session's).
+/// `swing` gives the corporate-action windows its listed-ahead actions are
+/// dated in.
+#[allow(clippy::too_many_arguments)]
 fn session_line(
     which: Which,
     at: &ScanTime,
@@ -388,6 +391,7 @@ fn session_line(
     first: &FirstPass,
     grouped: Option<&[DailyBar]>,
     explain: &BTreeSet<String>,
+    swing: &SwingConfig,
 ) -> anyhow::Result<Option<SessionLine>> {
     let (req, error, explained, later) = match &first.result {
         Ok((req, _)) if req.scan_date != at.session => return Ok(None),
@@ -426,6 +430,14 @@ fn session_line(
         ca_hindsight_excluded: match which {
             Which::Movers => None,
             Which::Swing => first.seen.ca_hindsight_excluded,
+        },
+        ca_listed_ahead: match (which, &first.result, &first.seen.ca_left_out) {
+            (Which::Swing, Ok((req, _)), Some(left_out)) => {
+                let symbols: Vec<String> =
+                    req.candidates.iter().map(|c| c.symbol.clone()).collect();
+                Some(listed_ahead(left_out, &symbols, at.session, swing))
+            }
+            _ => None,
         },
         calls: first.calls,
         secs: first.secs,
@@ -828,6 +840,7 @@ pub async fn run<V: Vendors>(
                 &first,
                 grouped.as_deref().map(Vec::as_slice),
                 &explain,
+                &cfg.swing,
             )?
             else {
                 continue;
@@ -917,7 +930,7 @@ mod tests {
 
     use super::*;
     use crate::dryrun::fakes::{self, d, market, s1, s2, s3, scan_cfg, started, today};
-    use crate::dryrun::lines::parse_log;
+    use crate::dryrun::lines::{parse_log, ListedAhead};
 
     fn clock() -> Clock {
         Clock {
@@ -1241,6 +1254,64 @@ mod tests {
         assert!(!run.config.contains_key("REDIS_URL"));
         assert_eq!(run.today_inputs.asset_count, Some(9));
         assert_eq!(&lines[lines.len() - 1], &Line::Run(run));
+    }
+
+    /// A swing candidate named by a corporate action processed after the
+    /// scan day is recorded beside the line: BASE's spin-off (ex 10-21) is
+    /// processed 10-20, after S1's and S2's scan mornings, so the replay
+    /// posts BASE there while Alpaca may already have listed the action. On
+    /// S3's (10-20) it is known, and the funnel drops BASE for it. compare
+    /// removes the named candidates in its sensitivity.
+    #[tokio::test]
+    async fn a_candidate_named_by_an_action_processed_later_is_listed_ahead() {
+        let mut m = market();
+        m.actions.push(fakes::split(
+            fakes::BASE,
+            context_sources::CorporateActionKind::SpinOff,
+            d(2026, 10, 21),
+            d(2026, 10, 20),
+            dec!(1),
+            dec!(1),
+        ));
+        let (_, lines) = run_on(&m, false, &["*:BASE"]).await;
+        let spin = ListedAhead {
+            symbol: fakes::BASE.into(),
+            kind: "spin_off".into(),
+            date: d(2026, 10, 21),
+            process_date: d(2026, 10, 20),
+        };
+        let swing = line(&lines, s1(), funnel::SWING_V1);
+        assert_eq!(candidates(swing), ["BASE", "RALLY"]);
+        assert_eq!(swing.ca_listed_ahead, Some(vec![spin.clone()]));
+        // The other actions processed later name no candidate.
+        assert_eq!(swing.ca_hindsight_excluded, Some(8));
+        assert_eq!(line(&lines, s1(), funnel::MOVERS_V1).ca_listed_ahead, None);
+        let swing = line(&lines, s3(), funnel::SWING_V1);
+        assert_eq!(
+            fate(swing, fakes::BASE),
+            dropped(dr::PENDING_CORPORATE_ACTION)
+        );
+        assert_eq!(swing.ca_listed_ahead, Some(Vec::new()));
+
+        let log: String = lines
+            .iter()
+            .map(|l| format!("{}\n", l.to_log_line().unwrap()))
+            .collect();
+        let report =
+            crate::dryrun::compare::run_compare(&log, &json!({"ideas": []}).to_string()).unwrap();
+        assert!(report
+            .listed_ahead
+            .candidates
+            .contains(&(s1(), fakes::BASE.to_string())));
+        let s1_kept = |g: &crate::dryrun::compare::G3| {
+            g.per_session
+                .iter()
+                .find(|r| r.session == s1())
+                .unwrap()
+                .candidates
+        };
+        assert_eq!(s1_kept(&report.g3), 2);
+        assert_eq!(s1_kept(&report.listed_ahead.g3_removed), 1);
     }
 
     /// Decision 10: the second pass came out the same with every list
