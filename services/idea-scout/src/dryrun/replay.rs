@@ -21,10 +21,14 @@
 //!   - the movers list rebuilt from the session's grouped bars (decision 1);
 //!   - no quotes at all (decision 2);
 //!   - news ended at the scan's `now` (decision 3);
-//!   - corporate actions as known on the scan morning, out of one query for
-//!     the whole run (decision 8);
-//!   - the asset list and the facts hash as they are today (the design says
-//!     so; the run line records it).
+//!   - corporate actions as processed by the scan morning, out of one query
+//!     for the whole run (decision 8). A merger processed later was
+//!     unseeable then; any other kind may have been listed ahead, and those
+//!     naming a swing candidate are recorded beside the result
+//!     ([`listed_ahead`]);
+//!   - the asset list, the facts hash and the earnings calendar as they are
+//!     today (the design says so for the first two; the run line records
+//!     all three).
 //!
 //! `--twice` (decision 10) runs a funnel again on [`View::replay`] of the
 //! first run's transcript: the same answers, every list among them reversed,
@@ -48,12 +52,14 @@ use context_sources::{
     SnapshotSource, SourceError, SourceResult, Vendor,
 };
 
+use crate::config::SwingConfig;
 use crate::facts::{FactsError, RedisFacts, UniverseFacts, UniverseFactsSource};
 use crate::scan::{r6, PREV_SESSION_LOOKBACK_DAYS};
 use crate::swing::stage1::one_per_symbol;
+use crate::swing::stage2::shift;
 use crate::universe::change_pct;
 
-use super::lines::{Calls, MoversCut, SplitUndone};
+use super::lines::{Calls, ListedAhead, MoversCut, SplitUndone};
 
 // ---------- the real reads ----------
 
@@ -302,21 +308,69 @@ pub fn splits_of(actions: &[CorporateAction]) -> Vec<Split> {
 }
 
 /// Decision 8: of `all` (the run's one query), the actions a scan on
-/// `scan_day` asking for processing dates `[from, to]` would have been
-/// answered: those processed in the window and by the scan day. Also how
-/// many in the window were processed after it, which the live scan could
-/// not have seen.
+/// `scan_day` asking for processing dates `[from, to]` is answered: those
+/// processed in the window and by the scan day. Also the ones in the window
+/// processed after it, left out. The feed carries no announcement date, so
+/// this is the lower bound of what the live scan saw: a merger processed
+/// later was unseeable then (Alpaca lists one only once processed), but any
+/// other kind may have been listed ahead ([`listed_ahead`]).
 pub fn as_known(
     all: &[CorporateAction],
     from: NaiveDate,
     to: NaiveDate,
     scan_day: NaiveDate,
-) -> (Vec<CorporateAction>, u64) {
+) -> (Vec<CorporateAction>, Vec<CorporateAction>) {
     let (known, later): (Vec<&CorporateAction>, Vec<&CorporateAction>) = all
         .iter()
         .filter(|a| from <= a.process_date && a.process_date <= to)
         .partition(|a| a.process_date <= scan_day);
-    (known.into_iter().cloned().collect(), later.len() as u64)
+    (
+        known.into_iter().cloned().collect(),
+        later.into_iter().cloned().collect(),
+    )
+}
+
+/// Of the actions [`as_known`] left out of a swing scan of `session`
+/// (`left_out`), those the live scan may well have seen: Alpaca lists a
+/// split, spin-off, stock dividend, redemption or worthless removal ahead
+/// of processing, up to two months ahead
+/// (`context-sources` golden `alpaca_corporate_actions_listed_ahead`),
+/// though never a merger (slice 0's captures). For each of `candidates`,
+/// every such action naming it and dated in the funnel's windows
+/// `[session - lookback, session + lookahead]`, where its rule would have
+/// dropped the candidate (`swing::stage2::corporate_action_rule`); each
+/// once, by symbol, kind and date.
+pub fn listed_ahead(
+    left_out: &[CorporateAction],
+    candidates: &[String],
+    session: NaiveDate,
+    cfg: &SwingConfig,
+) -> Vec<ListedAhead> {
+    use CorporateActionKind as K;
+    let from = shift(session, cfg.ca_lookback_days.saturating_neg());
+    let to = shift(session, cfg.ca_lookahead_days);
+    let mut out = BTreeSet::new();
+    for a in left_out {
+        if matches!(
+            a.kind,
+            K::CashMerger | K::StockMerger | K::StockAndCashMerger
+        ) || !(from <= a.date && a.date <= to)
+        {
+            continue;
+        }
+        for c in candidates {
+            let symbol = c.strip_suffix(".US").unwrap_or(c);
+            if a.symbols.iter().any(|s| s == symbol) {
+                out.insert(ListedAhead {
+                    symbol: symbol.to_string(),
+                    kind: a.kind.as_str().to_string(),
+                    date: a.date,
+                    process_date: a.process_date,
+                });
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Decision 1: the session's movers screener, rebuilt from its grouped bars
@@ -705,7 +759,9 @@ struct Seen {
     misses: u64,
     undone: BTreeMap<(String, NaiveDate), Decimal>,
     movers: Option<MoversCut>,
-    hindsight: Option<u64>,
+    /// The corporate actions [`as_known`] left out of this scan's answer;
+    /// `None` until it asks.
+    left_out: Option<Vec<CorporateAction>>,
 }
 
 /// One funnel's scan of one session, through every source it reads (the
@@ -738,8 +794,11 @@ pub struct Finished {
     /// The splits undone on a bar the scan read.
     pub splits_undone: Vec<SplitUndone>,
     /// Corporate actions in the window the swing funnel asked for that were
-    /// processed after the scan day; `None` when it never asked.
+    /// processed after the scan day, left out; `None` when it never asked.
     pub ca_hindsight_excluded: Option<u64>,
+    /// Those actions themselves, for [`listed_ahead`]; `None` when it never
+    /// asked.
+    pub ca_left_out: Option<Vec<CorporateAction>>,
 }
 
 /// When a replayed scan of a session runs, and so what it may see.
@@ -815,7 +874,8 @@ impl<'a, V: Vendors> View<'a, V> {
                     factor,
                 })
                 .collect(),
-            ca_hindsight_excluded: seen.hindsight,
+            ca_hindsight_excluded: seen.left_out.as_ref().map(|l| l.len() as u64),
+            ca_left_out: seen.left_out,
         }
     }
 
@@ -1096,7 +1156,8 @@ impl<V: Vendors> UniverseFactsSource for View<'_, V> {
 
 impl<V: Vendors> CorporateActionsSource for View<'_, V> {
     /// [`as_known`] on the scan day, from the run's one query; reversed in
-    /// pass 2. The actions left out for being processed later are counted.
+    /// pass 2. The actions left out for being processed later are kept
+    /// ([`Finished::ca_left_out`]).
     async fn corporate_actions(
         &self,
         from: NaiveDate,
@@ -1110,7 +1171,7 @@ impl<V: Vendors> CorporateActionsSource for View<'_, V> {
                 || async {
                     let all = self.memo.union_for(from, to)?;
                     let (known, later) = as_known(&all, from, to, self.scan_day);
-                    lock(&self.seen).hindsight = Some(later);
+                    lock(&self.seen).left_out = Some(later);
                     Ok(Arc::new(known))
                 },
                 not_recorded(Vendor::Alpaca),
@@ -1351,11 +1412,80 @@ mod tests {
             known.iter().map(|k| k.process_date).collect::<Vec<_>>(),
             [d(2026, 10, 10), d(2026, 10, 16)]
         );
-        assert_eq!(later, 1);
+        assert_eq!(
+            later.iter().map(|k| k.process_date).collect::<Vec<_>>(),
+            [d(2026, 10, 17)]
+        );
         // A session's window outside the run's query is refused, not
         // answered short.
         let view = View::record(&memo, at(s1(), s2()));
         assert!(view.corporate_actions(d(2026, 8, 1), to).await.is_err());
+    }
+
+    /// Of the actions processed after a scan's day, the ones Alpaca may
+    /// have listed ahead: not a merger, naming a candidate, and dated in
+    /// the funnel's windows `[S - 30, S + 20]` (both ends in). The feed's
+    /// repeat is listed once; a `.US` candidate matches its bare symbol.
+    #[test]
+    fn actions_left_out_are_listed_ahead_where_they_name_a_candidate() {
+        use CorporateActionKind as K;
+        let cfg = SwingConfig::defaults();
+        assert_eq!((cfg.ca_lookback_days, cfg.ca_lookahead_days), (30, 20));
+        let s = d(2026, 10, 22);
+        let act = |symbol: &str, kind: K, date: NaiveDate, processed: NaiveDate| {
+            fakes::split(symbol, kind, date, processed, dec!(1), dec!(2))
+        };
+        let left_out = vec![
+            // The 2026-10-23 capture's: ex 11-05 processed 11-04, and a
+            // stock dividend processed two weeks after its own date.
+            act("QUAL", K::ForwardSplit, d(2026, 11, 5), d(2026, 11, 4)),
+            act("QUAL", K::ForwardSplit, d(2026, 11, 5), d(2026, 11, 4)),
+            act("SCCO", K::StockDividend, d(2026, 11, 3), d(2026, 11, 19)),
+            // Each end of the windows.
+            act("MSGS", K::SpinOff, s + Duration::days(20), d(2026, 11, 10)),
+            act(
+                "EDGE",
+                K::WorthlessRemoval,
+                s - Duration::days(30),
+                d(2026, 10, 26),
+            ),
+            // One day past either end.
+            act(
+                "LATE",
+                K::ReverseSplit,
+                s + Duration::days(21),
+                d(2026, 11, 12),
+            ),
+            act(
+                "OLD",
+                K::Redemption,
+                s - Duration::days(31),
+                d(2026, 10, 26),
+            ),
+            // A merger is never listed ahead.
+            act("TAKE", K::CashMerger, d(2026, 10, 30), d(2026, 10, 30)),
+            // Not a candidate.
+            act("OTHER", K::ForwardSplit, d(2026, 11, 5), d(2026, 11, 4)),
+        ];
+        let candidates: Vec<String> = ["QUAL", "SCCO.US", "MSGS", "EDGE", "LATE", "OLD", "TAKE"]
+            .map(String::from)
+            .to_vec();
+        let listed = listed_ahead(&left_out, &candidates, s, &cfg);
+        let got: Vec<(&str, &str, NaiveDate)> = listed
+            .iter()
+            .map(|a| (a.symbol.as_str(), a.kind.as_str(), a.date))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("EDGE", "worthless_removal", s - Duration::days(30)),
+                ("MSGS", "spin_off", s + Duration::days(20)),
+                ("QUAL", "forward_split", d(2026, 11, 5)),
+                ("SCCO", "stock_dividend", d(2026, 11, 3)),
+            ]
+        );
+        assert_eq!(listed[3].process_date, d(2026, 11, 19));
+        assert!(listed_ahead(&left_out, &[], s, &cfg).is_empty());
     }
 
     /// Decision 3: news is read to the scan's `now`. LATE's only article

@@ -12,9 +12,19 @@
 #     from its grouped bars (top 20 gainers and losers by % change, no filter);
 #   - quotes: no snapshot is read, so the movers spread rule never drops;
 #   - held positions: the empty set;
-#   - the asset list and the facts hash are today's; corporate actions are
-#     filtered to those processed by the scan morning; splits after the scan
-#     morning are undone from today's split-adjusted bars.
+#   - the asset list and the facts hash are today's;
+#   - corporate actions are answered as processed by the scan morning (the
+#     feed has no announcement date). A merger processed later was unseeable
+#     then (Alpaca lists one only once processed). Any other kind (a split,
+#     spin-off, stock dividend, redemption or worthless removal) may have
+#     been listed ahead, so each one processed later that names a swing
+#     candidate and is dated in the funnel's windows [S - 30, S + 20] is
+#     recorded beside the result (the swing line's ca_listed_ahead), and
+#     compare reports G1's corporate-action clause, G3 and yield also with
+#     those candidates removed, labelled "if Alpaca had listed them by the
+#     scan morning", never gated;
+#   - splits after the scan morning are undone from today's split-adjusted
+#     bars.
 #
 # PRE-REGISTERED CRITERIA (written before the run; `idea_scan_dryrun compare`
 # computes them from this run's DRYRUN lines and the paper host's stored ideas,
@@ -74,6 +84,8 @@
 #   this order only, re-running each time, each move named in the record:
 #   IDEA_SWING_SHORTLIST 300 -> 500, IDEA_SWING_MAX_PER_SETUP 2 -> 3, base_break's
 #   volume ratio 1.5 -> 1.3, IDEA_SWING_MIN_DOLLAR_VOLUME $20M -> $10M.
+#   G3, yield and G1's corporate-action clause are also reported with the
+#   candidates an action listed ahead names removed (see above), never gated.
 # G4, hindsight (reported, never gated). From grouped bars over the next 5
 #   sessions: the first touch of +1.5 ATR against -1.0 ATR from the session
 #   close (both in one session counts as the stop), per setup and side; the

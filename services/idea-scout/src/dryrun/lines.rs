@@ -80,9 +80,22 @@ pub struct SessionLine {
     #[serde(default)]
     pub splits_undone: Vec<SplitUndone>,
     /// Corporate actions in the session's query window processed after the
-    /// scan day, which the live scan could not have seen (swing only).
+    /// scan day, left out of the swing funnel's answer (decision 8; swing
+    /// only). A merger among them was unseeable on the scan morning (Alpaca
+    /// lists one only once processed); any other kind may have been listed
+    /// ahead, and those that name a candidate are [`Self::ca_listed_ahead`].
     #[serde(default)]
     pub ca_hindsight_excluded: Option<u64>,
+    /// Swing only: for each candidate, every action left out above that
+    /// names it, is not a merger, and is dated in the funnel's windows
+    /// `[S - IDEA_SWING_CA_LOOKBACK_DAYS, S + IDEA_SWING_CA_LOOKAHEAD_DAYS]`.
+    /// Alpaca lists a split, spin-off, stock dividend, redemption or
+    /// worthless removal ahead of processing, so the live scan may have
+    /// seen it and dropped the candidate; `compare` reports the criteria
+    /// with these candidates removed beside the result. `None` when the
+    /// funnel did not come to candidates or never asked for actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_listed_ahead: Option<Vec<ListedAhead>>,
     /// Every read this scan made, whether the run's memo answered it or a
     /// vendor did: what the scan costs live (the design's per-session
     /// budget). The run line's `calls_total` counts the vendor calls.
@@ -150,6 +163,19 @@ pub struct SplitUndone {
     /// inverse.
     #[serde(with = "rust_decimal::serde::str")]
     pub factor: Decimal,
+}
+
+/// A corporate action processed after a swing scan's day, which Alpaca may
+/// have listed by then ([`SessionLine::ca_listed_ahead`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ListedAhead {
+    /// The candidate it names.
+    pub symbol: String,
+    /// The vendor's name for its kind (`forward_split`).
+    pub kind: String,
+    /// Its own date (the ex-date of a split), which the funnel's rule reads.
+    pub date: NaiveDate,
+    pub process_date: NaiveDate,
 }
 
 /// Vendor calls by source. Redis is counted with them: the design's call
@@ -406,6 +432,7 @@ mod tests {
                 factor: dec!(0.016666666666666666666666667),
             }],
             ca_hindsight_excluded: None,
+            ca_listed_ahead: None,
             calls: Calls {
                 massive: 2,
                 alpaca: 41,
@@ -430,6 +457,12 @@ mod tests {
                 }),
                 movers: None,
                 ca_hindsight_excluded: Some(12),
+                ca_listed_ahead: Some(vec![ListedAhead {
+                    symbol: "QUAL".into(),
+                    kind: "forward_split".into(),
+                    date: d("2026-11-05"),
+                    process_date: d("2026-11-04"),
+                }]),
                 ..session_line()
             }),
             // A null cut, inside the tagged enum.
