@@ -20,6 +20,9 @@
 //! - `brief_ops`: hand-written strategy briefs (DECISIONS 22): the operator's
 //!   request to author a strategy, the brief worker's report, core-api's
 //!   verdict views. Same additive-only rule.
+//! - `admin_settings`: hand-written admin settings (DECISIONS 26): the
+//!   operational switches an admin flips, their allow-list, core-api's views
+//!   and history. Same additive-only rule.
 //! - `levels_ask`: hand-written "Ask the analyst" for a bracket's levels
 //!   (DECISIONS 24): the ask, the analyst's facts and proposal, core-api's
 //!   check. Same additive-only rule.
@@ -37,6 +40,7 @@ pub mod proto {
     }
 }
 
+pub mod admin_settings;
 pub mod brief_ops;
 pub mod feeds;
 pub mod followed;
