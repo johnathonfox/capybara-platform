@@ -150,5 +150,6 @@ labels and drops that text at the boundary.
   `idea_scan_dryrun calendar` deployed first, because the Finnhub key is
   allowed only in the harness's idea-scout mode, whose image has no curl. Its
   scenario is `deploy/runners/paper-run/etf-calendar-probe.sh`.
-- **The iShares terms of use** for an automated daily fetch are not reviewed.
-  That is the operator's call (design open decision 1).
+- **The iShares terms of use** for an automated daily fetch: the operator
+  accepted them (2026-10-24: "i'm comfortable with it, why not."). The fetch
+  is one file per fund per night (design open decision 1).
