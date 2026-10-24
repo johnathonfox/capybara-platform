@@ -11,8 +11,9 @@ ARG SERVICE
 ARG TOOLS=""
 # Further binaries of SERVICE's own package (its src/bin/), shipped beside it
 # at /usr/local/bin/<binary>. Empty for every service but agent-runner, whose
-# image carries `idea_replay` (the F-44 dry run); ci.yml's `images` matrix
-# passes it. Mirrors SERVICE_BINS in deploy/build/Dockerfile.services.
+# image carries `idea_replay` (the F-44 dry run), and idea-scout, whose image
+# carries `idea_scan_dryrun` (the F-44 D scan dry run); ci.yml's `images`
+# matrix passes it. Mirrors SERVICE_BINS in deploy/build/Dockerfile.services.
 ARG BINS=""
 RUN apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler cmake build-essential pkg-config \

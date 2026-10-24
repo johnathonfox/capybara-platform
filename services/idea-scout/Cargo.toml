@@ -40,6 +40,9 @@ axum = { workspace = true }
 # The swing funnel's universe facts (`facts.rs`): one HMGET of the hash
 # universe-facts publishes (#226), read-only.
 redis = { workspace = true }
+# The scan dry run's command line (`src/bin/idea_scan_dryrun.rs`, F-44 D
+# slice 3).
+clap = { workspace = true }
 
 [dev-dependencies]
 context-sources = { path = "../../crates/context-sources", features = ["fixtures"] }

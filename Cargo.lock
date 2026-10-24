@@ -3205,6 +3205,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "clap",
  "common",
  "context-sources",
  "contracts",

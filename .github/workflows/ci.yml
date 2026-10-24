@@ -995,6 +995,11 @@ jobs:
           # deploy/build/Dockerfile.services.
           - service: agent-runner
             bins: idea_replay
+          # And for idea-scout: its image also carries `idea_scan_dryrun`,
+          # the F-44 D scan dry run. Mirrors SERVICE_BINS in
+          # deploy/build/Dockerfile.services.
+          - service: idea-scout
+            bins: idea_scan_dryrun
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -1010,7 +1015,8 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile || 'Dockerfile' }}
           # One arg per line; an empty line is dropped, so web-ui gets none,
-          # only the consolidator gets TOOLS and only agent-runner BINS.
+          # only the consolidator gets TOOLS and only agent-runner and
+          # idea-scout BINS.
           build-args: |
             ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
             ${{ matrix.tools && format('TOOLS={0}', matrix.tools) || '' }}

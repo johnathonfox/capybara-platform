@@ -31,10 +31,11 @@ ARG TOOLS="gap-stats backfill universe-facts"
 ARG TOOLS_IMAGE=consolidator
 # Further binaries of a service's own package (its src/bin/), as
 # `service:binary` pairs, shipped in that service's image at
-# /usr/local/bin/<binary>: agent-runner's `idea_replay`, the F-44 dry run the
-# paper-run harness starts from that image. The root `Dockerfile` does the
-# same through its BINS arg; keep the two lists in step.
-ARG SERVICE_BINS="agent-runner:idea_replay"
+# /usr/local/bin/<binary>: agent-runner's `idea_replay`, the F-44 dry run, and
+# idea-scout's `idea_scan_dryrun`, the F-44 D scan dry run; the paper-run
+# harness starts each from its service's image. The root `Dockerfile` does
+# the same through its BINS arg; keep the two lists in step.
+ARG SERVICE_BINS="agent-runner:idea_replay idea-scout:idea_scan_dryrun"
 # The target dir is a cache mount, so binaries are copied to /out to land in
 # the layer. /out/extra/<service>/ is what that service's image gains besides
 # its own binary: TOOLS for TOOLS_IMAGE, its SERVICE_BINS for a service that
