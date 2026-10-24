@@ -507,6 +507,21 @@ fn alpaca_corporate_actions_named_map() {
         reverse,
         ["AMTD", "CAPS", "FRGT", "GP", "INNI", "OBAI"].map(|s| (symbols(&[s]), oct19))
     );
+
+    // Each reverse split carries its ratio as sent (AMTD: 60 old shares
+    // became 1), and nothing else carries one.
+    let rates: Vec<(Decimal, Decimal)> = mapped[1..]
+        .iter()
+        .map(|a| {
+            let r = a.rates.expect("a split carries its rates");
+            (r.old_rate, r.new_rate)
+        })
+        .collect();
+    assert_eq!(
+        rates,
+        [60, 30, 10, 5, 200, 20].map(|old| (Decimal::from(old), Decimal::ONE))
+    );
+    assert_eq!(spin.rates, None);
 }
 
 /// Six weeks of the whole market: every action maps once, each dated by its
@@ -536,6 +551,27 @@ fn alpaca_corporate_actions_market_map() {
     assert!(mapped.iter().all(|a| !a.symbols.is_empty()));
 
     let by_id = |id: &str| mapped.iter().find(|a| a.id == id).unwrap();
+
+    // Every forward and reverse split carries its ratio; no other kind does.
+    let split = |k| {
+        matches!(
+            k,
+            CorporateActionKind::ForwardSplit | CorporateActionKind::ReverseSplit
+        )
+    };
+    assert!(mapped.iter().all(|a| a.rates.is_some() == split(a.kind)));
+    // DXJ's 3-for-1 on 2026-10-09: 1 old share became 3.
+    let dxj = by_id("9d1bd707-e3ac-4baa-bd79-492fdf593e77");
+    assert_eq!(
+        (dxj.kind, dxj.symbols.clone(), dxj.date),
+        (
+            CorporateActionKind::ForwardSplit,
+            symbols(&["DXJ"]),
+            d(2026, 10, 9)
+        )
+    );
+    let r = dxj.rates.unwrap();
+    assert_eq!((r.old_rate, r.new_rate), (dec!(1), dec!(3)));
 
     // A unit split names the unit, the share and the warrant, on its
     // effective date.

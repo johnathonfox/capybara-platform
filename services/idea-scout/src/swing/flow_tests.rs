@@ -1228,6 +1228,7 @@ async fn the_rank_facts_are_the_candidates_own_numbers() {
         process_date,
         symbols: vec![BREAKS.into()],
         acquirer: None,
+        rates: None,
     };
     sc.actions.as_mut().unwrap().extend([
         action(
