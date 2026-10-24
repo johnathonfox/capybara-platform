@@ -357,9 +357,12 @@ Record: `docs/verification/<date>-f44d-scan-dryrun.md`, both funnels' top 5
 per session side by side. The go-live PR may be opened only when G0–G3 pass.
 
 **Run, 2026-10-24** (`docs/verification/2026-10-24-f44d-scan-dryrun.md`):
-- G0 failed, 2 of 12. The replay cannot see the live spread drops, which
-  push posted names below its 15-deep walk. The rebuilt movers agree on 72
-  of 74 stored flags.
+- G0 failed, 2 of 12.
+  - On 6 misses a posted name sits below the replay's 15-deep walk, likely
+    because of live drops it cannot see (spread or held).
+  - On 4 the inputs differ, so a deeper walk reproduces at most 8. The
+    rebuilt movers differ on 2 sessions; the others are PSKY and SKYD.
+  - The rebuilt movers agree on 72 of 74 scheduled-post flags.
 - G1 and G2 passed.
 - G3 passed after the registered loosening's step 2.
 - Go-live is not allowed until G0 is resolved, which is the operator's call.

@@ -2077,10 +2077,12 @@ change what idea-scout hands the committee, as its own PR.
               live news check pages one request per article.
         - [x] The run on the paper host, 2026-10-24 (paper-run runs
               40096068759 and 40097413652, read-only): **go-live not
-              allowed.** G0 fails, 2 of 12 movers sessions reproduced: the
-              replay cannot see the live scan's spread drops, which push the
-              posted names below its 15-deep walk. The rebuilt movers agree
-              on 72 of 74 stored flags. G1 and G2 pass. G3's yield failed at
+              allowed.** G0 fails, 2 of 12 movers sessions reproduced. On 6
+              misses a posted name sits below the replay's 15-deep walk,
+              likely unseen live drops (spread or held). On 4 the inputs
+              differ (the rebuilt movers on 2, PSKY, SKYD), so no deeper walk
+              reaches the registered 10. The rebuilt movers agree on 72 of 74
+              scheduled-post flags. G1 and G2 pass. G3's yield failed at
               the defaults, five candidates on 2 of 12 sessions, held back by
               the per-family quota. The registered loosening's step 2
               (`IDEA_SWING_SHORTLIST` 500, `IDEA_SWING_MAX_PER_SETUP` 3)
@@ -2088,8 +2090,9 @@ change what idea-scout hands the committee, as its own PR.
               those the defaults. G4, never gated: the pullback family hit
               its target first on 0 of 32. Record:
               `docs/verification/2026-10-24-f44d-scan-dryrun.md`. Found:
-              `F-46`, the movers funnel reads a same-day reverse split as a
-              move (SKYD). G0's way forward is the operator's call.
+              `F-46`, the movers funnel posted SKYD's spin-off ex-date as a
+              +52% move (it was −24%). G0's way forward is the operator's
+              call.
   - [ ] 4. Go-live on devbox (one values line); five live sessions
         against the live gate; the live record.
 
