@@ -84,8 +84,9 @@ fn ns(t: DateTime<Utc>) -> i64 {
 
 /// `run_at` on `date` in New York, as UTC. A time inside a DST gap (none of
 /// the plausible scan times) resolves to the earliest valid instant, else
-/// `None`.
-fn slot(date: NaiveDate, run_at: NaiveTime) -> Option<DateTime<Utc>> {
+/// `None`. The dry run (`dryrun::run`) puts a replayed scan at the same
+/// instant.
+pub(crate) fn slot(date: NaiveDate, run_at: NaiveTime) -> Option<DateTime<Utc>> {
     let local = New_York.from_local_datetime(&date.and_time(run_at));
     local
         .earliest()

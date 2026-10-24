@@ -25,8 +25,9 @@ use crate::filters;
 use crate::universe::{self, Drops, Ranked};
 use contracts::idea_ops::{degraded, funnel};
 
-/// How far back to look for a session (weekend + a holiday).
-const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
+/// How far back to look for a session (weekend + a holiday). The dry run's
+/// rebuilt movers list (`dryrun::replay`) walks back as far.
+pub(crate) const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
