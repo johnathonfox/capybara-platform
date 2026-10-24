@@ -2118,6 +2118,37 @@ change what idea-scout hands the committee, as its own PR.
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.
 
+### ETF look-through: the committee reads an ETF's holdings (operator request 2026-10-24: "scan the underlying companies in the etf for earnings and sentiment")
+
+Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
+- **What it does:** for an ETF idea, deterministic code in idea-scout looks
+  up the fund's holdings and pulls their earnings dates from the calendar it
+  already fetches. It also gives the committee the fund's identity, its
+  leverage and the decay from the daily reset, plus the holdings' vendor
+  sentiment counts and breadth.
+- **The gate:** it flags a holding that reports inside the hold, instead of
+  `EarningsUnknown` on every ETF.
+- **The source:** an admin setting, `ishares`, `massive` or `off` (operator:
+  "an admin ui to just set if it should use massive or ishares").
+- **Prompted by** "Next earnings date unknown." on a SOXL committee run.
+
+- [x] S0. Holdings probe on the paper host (paper-run run 40140074720, read-only): Massive's
+      ETF Global answers 403 on this plan; iShares' `latest-holdings.csv` for
+      SOXX parses (30 equities, weights in percent summing to 100.00, as of the
+      previous session); leverage cannot be read from the broker's name or
+      margins. Seven captured frames are fixtures. Record:
+      `docs/verification/2026-10-24-etf-holdings-probe.md`.
+- [ ] S1. Calendar probe: `idea_scan_dryrun calendar` (with this spec) and
+      `etf-calendar-probe.sh`, run once deployed. It answers two questions:
+      does a 30-day window keep every row its halves list, and are the foreign
+      listings (TSM, ASML) in the calendar?
+- [ ] S2. Fund identity, leverage registry (`contracts/registry/funds.yaml`), decay (dark).
+- [ ] S3. Holdings (iShares and Massive adapters behind the setting) and holding earnings (dark).
+- [ ] S4. Vendor sentiment counts and breadth (dark).
+- [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status.
+- [ ] S6. Judged by `idea_replay` against pre-registered gates, then switched on for devbox.
+- [ ] S7. Optional: paraphrased top-holding headlines.
+
 ### The operator's phone: Telegram, `telegram-bot` (operator request 2026-10-22: "design a telegram bot interface")
 
 Design and alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`
