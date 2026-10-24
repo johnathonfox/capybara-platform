@@ -1879,6 +1879,9 @@ fn later_drops(scan: &Scan, symbol: &str) -> Vec<String> {
         .collect()
 }
 
+/// The hint on a price, move or volume that differs from the stored one.
+const SPLIT_OR_REVISION: &str = "split or vendor revision";
+
 /// The six stored facts against the replay's, each to [`FACT_DP`] places.
 fn fact_mismatches(symbol: &str, stored: &MoversFacts, replay: &MoversFacts) -> Vec<FactMismatch> {
     let eq = |a: Option<Decimal>, b: Option<Decimal>| {
@@ -1896,9 +1899,17 @@ fn fact_mismatches(symbol: &str, stored: &MoversFacts, replay: &MoversFacts) -> 
             });
         }
     };
-    dec_field("price", "split", stored.price, replay.price);
-    dec_field("change_pct", "split", stored.change_pct, replay.change_pct);
-    dec_field("volume", "split", stored.volume, replay.volume);
+    // A split the replay undid, one the live scan read unadjusted, or the
+    // vendor's later revision of the session's volume: the session line's
+    // `splits_undone` tells the first apart, not this hint.
+    dec_field("price", SPLIT_OR_REVISION, stored.price, replay.price);
+    dec_field(
+        "change_pct",
+        SPLIT_OR_REVISION,
+        stored.change_pct,
+        replay.change_pct,
+    );
+    dec_field("volume", SPLIT_OR_REVISION, stored.volume, replay.volume);
     dec_field(
         "composite",
         "bars window",
@@ -3776,8 +3787,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("B", "price", "split"),
-                ("B", "volume", "split"),
+                ("B", "price", SPLIT_OR_REVISION),
+                ("B", "volume", SPLIT_OR_REVISION),
                 ("C", "signals.atr_14_pct", "bars window")
             ]
         );
