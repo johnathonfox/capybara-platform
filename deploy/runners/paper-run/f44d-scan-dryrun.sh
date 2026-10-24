@@ -12,7 +12,11 @@
 #     from its grouped bars (top 20 gainers and losers by % change, no filter);
 #   - quotes: no snapshot is read, so the movers spread rule never drops;
 #   - held positions: the empty set;
-#   - the asset list and the facts hash are today's;
+#   - the asset list, the facts hash and the earnings calendar are today's
+#     (the run line says so): Finnhub's calendar for a past window gives the
+#     dates as they finally stood, so a G0 miss whose replay reason is
+#     earnings_blackout is named "earnings_blackout (today's calendar)"; it
+#     stays a miss;
 #   - corporate actions are answered as processed by the scan morning (the
 #     feed has no announcement date). A merger processed later was unseeable
 #     then (Alpaca lists one only once processed). Any other kind (a split,
@@ -43,7 +47,9 @@
 #   symbol the replay ranks ahead of the last stored one, not stored, is named
 #   as an unseen live drop: cooldown or already_open (from the stored ideas),
 #   else spread_or_held. Any other difference is a miss, named with its cause
-#   (a replay drop, below 15, out of order, an is_top_mover mismatch). Stored
+#   (a replay drop, with no_recent_news named "news differs" and
+#   earnings_blackout "today's calendar"; below 15; out of order; an
+#   is_top_mover mismatch). Stored
 #   facts (price, change_pct, volume, composite, is_top_mover, atr_14_pct) are
 #   compared to 6 dp and every mismatch named. Pass: >= 10 of 12 reproduced.
 # G1, structural (gated, all must hold, every session run; a swing session
