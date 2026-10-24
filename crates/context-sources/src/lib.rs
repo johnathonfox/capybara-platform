@@ -17,7 +17,8 @@
 //!   job (CLAUDE.md legacy lessons);
 //! - daily bars carry their New York session date, not a vendor timestamp,
 //!   and can be read up to a past session (`until`) so a replay sees only
-//!   the bars that session had;
+//!   the bars that session had; news can be read up to a past moment the
+//!   same way ([`NewsSource::news_until`]);
 //! - a corporate action carries the one date its kind is dated by, and
 //!   every symbol its vendor model names except an acquirer (a reverse
 //!   split that renames names only its old ticker: the SDK's model lacks
@@ -232,6 +233,32 @@ pub trait NewsSource {
         since: DateTime<Utc>,
         limit: u32,
     ) -> impl Future<Output = SourceResult<Vec<NewsItem>>> + Send;
+
+    /// The newest `limit` items about `symbol` published in
+    /// `[since, until]`, newest first. Replaying a past scan, `until` is the
+    /// scan's own now, which keeps the news published after it out;
+    /// [`news`](Self::news) reads up to the real now.
+    ///
+    /// The default reads `news(symbol, since, limit)` and drops the items
+    /// published after `until`, so it can return fewer than `limit`, or none
+    /// when the newest `limit` are all later. A vendor overrides it with a
+    /// real end bound on its request.
+    fn news_until(
+        &self,
+        symbol: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: u32,
+    ) -> impl Future<Output = SourceResult<Vec<NewsItem>>> + Send {
+        // Called here, not inside the block, as `daily_bars_until` does: no
+        // `Sync` bound on implementors.
+        let items = self.news(symbol, since, limit);
+        async move {
+            let mut items = items.await?;
+            items.retain(|n| n.published_at <= until);
+            Ok(items)
+        }
+    }
 }
 
 /// The broker's view of an asset: tradable, shortable, active.
@@ -368,6 +395,72 @@ mod tests {
         // Older than the newest `limit` sessions: nothing.
         let older = src.daily_bars_until("X", 2, day(20)).await.unwrap();
         assert!(older.is_empty());
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(2026, 10, 2, hour, 0, 0).unwrap()
+    }
+
+    fn article(hour: u32) -> NewsItem {
+        NewsItem {
+            vendor: Vendor::Alpaca,
+            publisher: None,
+            headline: format!("at {hour}"),
+            summary: None,
+            url: None,
+            published_at: at(hour),
+            symbols: vec!["X".into()],
+        }
+    }
+
+    /// Serves the newest `limit` of its items published at or after
+    /// `since`, whatever the date, like a vendor read with no end bound: it
+    /// relies on the trait's default `news_until`.
+    struct NoNewsEnd(Vec<NewsItem>);
+
+    impl NewsSource for NoNewsEnd {
+        async fn news(
+            &self,
+            _symbol: &str,
+            since: DateTime<Utc>,
+            limit: u32,
+        ) -> SourceResult<Vec<NewsItem>> {
+            let mut items: Vec<NewsItem> = self
+                .0
+                .iter()
+                .filter(|n| n.published_at >= since)
+                .cloned()
+                .collect();
+            items.sort_by_key(|n| std::cmp::Reverse(n.published_at));
+            items.truncate(limit as usize);
+            Ok(items)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_news_until_drops_later_items_and_can_return_fewer_than_asked() {
+        let src = NoNewsEnd([9, 10, 11, 12].map(article).to_vec());
+        let hours = |items: Vec<NewsItem>| {
+            items
+                .into_iter()
+                .map(|n| n.published_at)
+                .collect::<Vec<_>>()
+        };
+
+        // Up to the newest item: exactly what `news` reads.
+        let all = src.news_until("X", at(9), at(12), 2).await.unwrap();
+        assert_eq!(all, src.news("X", at(9), 2).await.unwrap());
+        assert_eq!(hours(all), [at(12), at(11)]);
+
+        // `until` is inclusive, and later items are dropped, not replaced
+        // by earlier ones: two asked for come back as one.
+        let past = src.news_until("X", at(9), at(11), 2).await.unwrap();
+        assert_eq!(hours(past), [at(11)]);
+
+        // The newest `limit` are all later: nothing.
+        let none = src.news_until("X", at(9), at(10), 2).await.unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]
