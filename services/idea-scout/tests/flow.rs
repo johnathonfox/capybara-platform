@@ -15,10 +15,12 @@ use context_sources::{
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
+use contracts::idea_ops::degraded;
 use idea_scout::config::{ContextConfig, ScanConfig};
 use idea_scout::context::{self, Gathered};
 use idea_scout::core_api::CandidatesReq;
 use idea_scout::scan;
+use idea_scout::universe::Drops;
 
 const LIMITS: TextLimits = TextLimits {
     headline_chars: 200,
@@ -571,6 +573,68 @@ async fn the_movers_funnel_fails_open_exactly_as_its_snapshot() {
         .all(|c| c.rank_facts["is_top_mover"] == false
             && c.rank_facts["spread_bps"].is_null()
             && c.rank_facts["next_earnings"].is_null()));
+}
+
+/// [`pinned_scan`]'s inputs through [`scan::run_with_ledger`].
+async fn pinned_ledger(
+    movers: &impl MoversSource,
+    snaps: &impl SnapshotSource,
+    earnings: &impl EarningsSource,
+) -> (CandidatesReq, Drops) {
+    let grouped = FakeGrouped {
+        asked: Mutex::new(Vec::new()),
+    };
+    scan::run_with_ledger(
+        session(),
+        pinned_now(),
+        &HELD.iter().map(|s| s.to_string()).collect(),
+        &grouped,
+        movers,
+        &PinnedBars,
+        snaps,
+        earnings,
+        &FakeNews(QUIET.iter().map(|s| s.to_string()).collect()),
+        &pinned_cfg(),
+    )
+    .await
+    .unwrap()
+}
+
+/// `run` posts `run_with_ledger`'s request byte for byte, and its counts
+/// are the ledger's, on both pinned scenarios (so the snapshots above pin
+/// the ledger's request too). The ledger names each drop's symbol, the
+/// degraded markers none, and a candidate is never in it.
+#[tokio::test]
+async fn run_posts_the_ledgers_counts() {
+    let check = |req: CandidatesReq, (with_ledger, drops): (CandidatesReq, Drops)| {
+        assert_eq!(
+            serde_json::to_vec(&req).unwrap(),
+            serde_json::to_vec(&with_ledger).unwrap()
+        );
+        assert_eq!(&req.dropped, drops.counts());
+        let markers: i64 = degraded::ALL.iter().map(|m| drops.count(m)).sum();
+        let traced = i64::try_from(drops.trace().len()).unwrap();
+        assert_eq!(traced + markers, drops.counts().values().sum::<i64>());
+        for c in &req.candidates {
+            assert!(drops.explain(&c.symbol).is_empty(), "{}", c.symbol);
+        }
+        for held in HELD {
+            assert_eq!(drops.explain(held), ["held"]);
+        }
+        drops
+    };
+    let drops = check(
+        pinned_scan(&FakeAlpaca, &CapturedQuotes, &pinned_earnings()).await,
+        pinned_ledger(&FakeAlpaca, &CapturedQuotes, &pinned_earnings()).await,
+    );
+    assert_eq!(drops.explain(BLACKOUT), ["earnings_blackout"]);
+    assert_eq!(drops.explain(WIDE[0]), ["spread_too_wide"]);
+    let drops = check(
+        pinned_scan(&Down, &Down, &Down).await,
+        pinned_ledger(&Down, &Down, &Down).await,
+    );
+    assert_eq!(drops.count(degraded::MOVERS_UNAVAILABLE), 1);
+    assert_eq!(drops.explain(SHORT_HISTORY[0]), ["insufficient_history"]);
 }
 
 fn nvda_gathered() -> Gathered {

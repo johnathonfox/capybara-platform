@@ -113,6 +113,9 @@ pub(crate) async fn previous_session(
     Err(ScanError::NoSession(session))
 }
 
+/// The movers scan: the latest session at or before `as_of`, to at most
+/// `cfg.top_n` candidates. See [`run_with_ledger`], which this wraps; the
+/// posted `dropped` counts are its ledger's.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     as_of: NaiveDate,
@@ -126,6 +129,43 @@ pub async fn run(
     news_src: &impl NewsSource,
     cfg: &ScanConfig,
 ) -> Result<CandidatesReq, ScanError> {
+    run_with_ledger(
+        as_of,
+        now,
+        held,
+        grouped,
+        movers_src,
+        bars_src,
+        snaps,
+        earnings_src,
+        news_src,
+        cfg,
+    )
+    .await
+    .map(|(req, _)| req)
+}
+
+/// [`run`], and the drops ledger behind its counts: which symbol dropped
+/// for which reason, in the order the funnel met it (slice 3's dry run
+/// explains a symbol from it, as it does the swing funnel's). The
+/// request's `dropped` equals the ledger's counts.
+///
+/// The ledger records drops only: a candidate, and a symbol ranked but
+/// never reached by the walk (it stops at `cfg.top_n`), have no entry, as a
+/// symbol not in the session has none.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_ledger(
+    as_of: NaiveDate,
+    now: DateTime<Utc>,
+    held: &HashSet<String>,
+    grouped: &impl GroupedDailySource,
+    movers_src: &impl MoversSource,
+    bars_src: &impl DailyBarSource,
+    snaps: &impl SnapshotSource,
+    earnings_src: &impl EarningsSource,
+    news_src: &impl NewsSource,
+    cfg: &ScanConfig,
+) -> Result<(CandidatesReq, Drops), ScanError> {
     let mut drops = Drops::new();
     let (session, today) = latest_session(grouped, as_of).await?;
     let prev = previous_session(grouped, session).await?;
@@ -223,11 +263,12 @@ pub async fn run(
         });
     }
 
-    Ok(CandidatesReq {
+    let req = CandidatesReq {
         scan_date: session,
         universe: i32::try_from(universe_size).unwrap_or(i32::MAX),
         ranked: i32::try_from(ranked_count).unwrap_or(i32::MAX),
         candidates: out,
-        dropped: drops.into_counts(),
-    })
+        dropped: drops.counts().clone(),
+    };
+    Ok((req, drops))
 }
