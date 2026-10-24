@@ -156,8 +156,9 @@ pub fn bar_rules(
 /// one kept has the highest volume, then the highest close. Stage 1 reads
 /// only a row's close and volume, so the key is total over what it reads:
 /// the copy kept, and every verdict on it, is the same whatever order the
-/// copies came in.
-fn one_per_symbol(bars: &[DailyBar]) -> BTreeMap<&str, &DailyBar> {
+/// copies came in. Shared with the dry run's rebuilt movers list
+/// (`dryrun::replay`), so both read a repeated row the same way.
+pub(crate) fn one_per_symbol(bars: &[DailyBar]) -> BTreeMap<&str, &DailyBar> {
     let mut by_symbol: BTreeMap<&str, &DailyBar> = BTreeMap::new();
     for b in bars {
         by_symbol

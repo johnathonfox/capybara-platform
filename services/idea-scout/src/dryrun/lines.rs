@@ -83,7 +83,9 @@ pub struct SessionLine {
     /// scan day, which the live scan could not have seen (swing only).
     #[serde(default)]
     pub ca_hindsight_excluded: Option<u64>,
-    /// Vendor calls this scan made (memoized answers cost none).
+    /// Every read this scan made, whether the run's memo answered it or a
+    /// vendor did: what the scan costs live (the design's per-session
+    /// budget). The run line's `calls_total` counts the vendor calls.
     #[serde(default)]
     pub calls: Calls,
     /// Wall-clock seconds the scan took.
@@ -210,6 +212,8 @@ pub struct RunLine {
     /// `VmHWM`; `None` where the platform does not say.
     #[serde(default)]
     pub peak_rss_kb: Option<u64>,
+    /// Vendor calls the whole run made: a read its memo answered costs none,
+    /// and the second pass of `--twice` makes none.
     #[serde(default)]
     pub calls_total: Calls,
     pub twice: Twice,
