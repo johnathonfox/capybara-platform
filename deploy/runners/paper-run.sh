@@ -24,7 +24,7 @@
 #   - give a scenario a vendor DATA key only when it declares one with a
 #     `# paper-run-secrets: MASSIVE_API_KEY` line (#226: what the Massive
 #     plan's reference endpoints return). MASSIVE_API_KEY is the only key a
-#     scenario may name; it reads market data and cannot place an order;
+#     curl scenario may name; it reads market data and cannot place an order;
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
 #     SELECT);
@@ -37,7 +37,20 @@
 #     and, with `# paper-run-candidate: NAME`, the prompt files under
 #     services/agent-runner/prompts/candidates/NAME/ at /candidate (a
 #     ConfigMap made for the run and deleted after it). It runs without
-#     lib.sh, and is not flat-checked: it cannot send an order.
+#     lib.sh, and is not flat-checked: it cannot send an order;
+#   - run a scenario that declares `# paper-run-image: idea-scout` in the
+#     DEPLOYED idea-scout image instead (F-44 D slice 3's scan dry run,
+#     `idea_scan_dryrun`). That pod gets idea-scout's ConfigMaps (the
+#     Deployment's configMapRefs only, never its secretRef: that is the whole
+#     of trading-secrets, BOT_SERVICE_TOKEN with it) and, by secretKeyRef,
+#     exactly the four vendor DATA keys the scan reads, every one declared on
+#     the scenario's one `# paper-run-secrets:` line: MASSIVE_API_KEY
+#     FINNHUB_API_KEY IDEA_ALPACA_KEY_ID IDEA_ALPACA_SECRET_KEY. No core-api
+#     token, no PGPASSWORD, no volume, no service-account token, no
+#     `# paper-run-candidate:`, and no label but `kubectl run`'s own (an
+#     `app: idea-scout` pod would join idea-scout's Service). It runs without
+#     lib.sh, under requests 25m/64Mi and limits 1 CPU/512Mi, and is not
+#     flat-checked: it cannot send an order.
 # Secrets never reach argv or a log line: curl reads them from its
 # environment (`--variable %NAME`, `--expand-header`), as
 # deploy/runners/probe-quote-feed.sh does.
@@ -93,8 +106,11 @@ secrets_of() { sed -n 's/^# paper-run-secrets: \(.*\)$/\1/p' "$DIR/$1.sh" | head
 image_of() { sed -n 's/^# paper-run-image: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
 candidate_of() { sed -n 's/^# paper-run-candidate: \(.*\)$/\1/p' "$DIR/$1.sh" | head -1; }
 CANDIDATES=services/agent-runner/prompts/candidates
+# The idea-scout mode's keys: every one required, no other allowed.
+IDEA_SCOUT_KEYS="MASSIVE_API_KEY FINNHUB_API_KEY IDEA_ALPACA_KEY_ID IDEA_ALPACA_SECRET_KEY"
 for s in "$@"; do
   mode="$(image_of "$s")"
+  required=""
   case "$mode" in
     "") allowed=MASSIVE_API_KEY ;;
     agent-runner) allowed=ANTHROPIC_API_KEY
@@ -105,17 +121,38 @@ for s in "$@"; do
       if ! grep -qx POSTGRES_PASSWORD <<<"$secret_keys"; then
         echo "::error::trading-secrets has no POSTGRES_PASSWORD (scenario $s reads the database)"; exit 1
       fi ;;
-    *) echo "::error::scenario $s asks for image '$mode'; only agent-runner may be named"; exit 1 ;;
+    idea-scout) allowed="$IDEA_SCOUT_KEYS" required="$IDEA_SCOUT_KEYS"
+      if [ -n "$(candidate_of "$s")" ]; then
+        echo "::error::scenario $s names a candidate; only agent-runner mode takes one"; exit 1
+      fi
+      # secrets_of reads the first line only: a second would be ignored.
+      if [ "$(grep -c '^# paper-run-secrets: ' "$DIR/$s.sh")" -ne 1 ]; then
+        echo "::error::scenario $s must declare its keys on exactly one '# paper-run-secrets:' line"; exit 1
+      fi ;;
+    *) echo "::error::scenario $s asks for image '$mode'; only agent-runner or idea-scout may be named"; exit 1 ;;
   esac
-  for k in $(secrets_of "$s"); do
-    if [ "$k" != "$allowed" ]; then
-      echo "::error::scenario $s declares $k; only $allowed may be declared${mode:+ in $mode mode}"; exit 1
-    fi
+  declared="$(secrets_of "$s")"
+  for k in $declared; do
+    case " $allowed " in
+      *" $k "*) ;;
+      *) echo "::error::scenario $s declares $k; only $allowed may be declared${mode:+ in $mode mode}"; exit 1 ;;
+    esac
     if ! grep -qx "$k" <<<"$secret_keys"; then
       echo "::error::trading-secrets has no $k (declared by scenario $s)"
       exit 1
     fi
   done
+  # Every required key declared, and no word twice: the declared set is
+  # exactly the required one.
+  for k in $required; do
+    case " $declared " in
+      *" $k "*) ;;
+      *) echo "::error::scenario $s does not declare $k; $mode mode needs exactly: $required"; exit 1 ;;
+    esac
+  done
+  if [ -n "$required" ] && [ "$(wc -w <<<"$declared")" -ne "$(wc -w <<<"$required")" ]; then
+    echo "::error::scenario $s declares '$declared'; $mode mode needs exactly: $required"; exit 1
+  fi
 done
 image="$(kubectl -n "$NS" get deploy core-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
 echo "core-api trades on $PAPER; image $image"
@@ -151,6 +188,27 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "volumes": vol
     "env": [key("POSTGRES_PASSWORD", "PGPASSWORD")] + [key(k) for k in os.environ["EXTRA"].split()],
     "volumeMounts": mounts,
     "resources": {"requests": {"cpu": "25m", "memory": "32Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
+}]}}))
+')"
+  elif [ "$(image_of "$s")" = idea-scout ]; then
+    run_image="$(kubectl -n "$NS" get deploy idea-scout -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    # The configMapRefs only. The Deployment's secretRef is the whole of
+    # trading-secrets, BOT_SERVICE_TOKEN with it; this jsonpath leaves it out.
+    is_cms="$(kubectl -n "$NS" get deploy idea-scout -o jsonpath='{.spec.template.spec.containers[0].envFrom[*].configMapRef.name}')"
+    if [ -z "$run_image" ] || [ -z "$is_cms" ]; then
+      echo "::error::idea-scout has no image or no ConfigMap in envFrom; refusing scenario $s"; exit 1
+    fi
+    echo "scenario $s runs in $run_image (ConfigMaps: $is_cms; keys: $(secrets_of "$s"))"
+    overrides="$(POD="$pod" IMAGE="$run_image" SCRIPT="$(cat "$DIR/$s.sh")" EXTRA="$(secrets_of "$s")" CMS="$is_cms" python3 -c '
+import json, os
+key = lambda name: {"name": name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
+print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
+    "name": os.environ["POD"],
+    "image": os.environ["IMAGE"],
+    "command": ["sh", "-c", os.environ["SCRIPT"]],
+    "envFrom": [{"configMapRef": {"name": n}} for n in os.environ["CMS"].split()],
+    "env": [key(k) for k in os.environ["EXTRA"].split()],
+    "resources": {"requests": {"cpu": "25m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
 }]}}))
 ')"
   else
