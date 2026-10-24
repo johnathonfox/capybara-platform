@@ -1214,13 +1214,13 @@ async fn a_pick_past_the_first_snapshots_window_is_spread_checked() {
 /// from its fixture by hand: DFAC, a pullback (`sx::pullback`) on 16M
 /// shares. And a corporate action in the window the funnel asked for that
 /// the rule does not count is recorded under its symbol, in the entry's
-/// shape.
+/// shape, a takeover with its acquirer.
 #[tokio::test]
 async fn the_rank_facts_are_the_candidates_own_numbers() {
     let mut sc = Scenario::new();
-    // BREAKS: a split 35 days before the session (the rule looks back 30)
-    // and a spin-off 25 days after it (the rule looks ahead 20), both
-    // processed inside the query window.
+    // BREAKS: a takeover 36 days and a split 35 days before the session
+    // (the rule looks back 30), and a spin-off 25 days after it (the rule
+    // looks ahead 20), all processed inside the query window.
     let action = |id: &str, kind, date, process_date| CorporateAction {
         id: id.into(),
         kind,
@@ -1242,6 +1242,15 @@ async fn the_rank_facts_are_the_candidates_own_numbers() {
             d(2026, 9, 16),
             d(2026, 9, 17),
         ),
+        CorporateAction {
+            acquirer: Some("BUYR".into()),
+            ..action(
+                "test-takeover",
+                CorporateActionKind::CashMerger,
+                d(2026, 9, 15),
+                d(2026, 9, 15),
+            )
+        },
     ]);
     let (req, _) = sc.posted().await;
 
@@ -1292,23 +1301,33 @@ async fn the_rank_facts_are_the_candidates_own_numbers() {
     assert_eq!(structure("atr14"), r6(atr));
     assert_eq!(structure("atr_pct"), r6(atr / close * dec!(100)));
 
-    // BREAKS: neither action is counted, so it is posted, and both are
-    // recorded, by date, each as `{kind, date, process_date, symbols}`.
+    // BREAKS: no action is counted, so it is posted, and all three are
+    // recorded, by date, each as `{kind, date, process_date, symbols,
+    // acquirer}`; the acquirer is null but for the takeover.
     let breaks = &candidate(&req, BREAKS).rank_facts;
     assert_eq!(
         breaks["corporate_actions"],
         serde_json::json!([
             {
+                "kind": "cash_merger",
+                "date": "2026-09-15",
+                "process_date": "2026-09-15",
+                "symbols": [BREAKS],
+                "acquirer": "BUYR",
+            },
+            {
                 "kind": "forward_split",
                 "date": "2026-09-16",
                 "process_date": "2026-09-17",
                 "symbols": [BREAKS],
+                "acquirer": null,
             },
             {
                 "kind": "spin_off",
                 "date": "2026-11-15",
                 "process_date": "2026-11-14",
                 "symbols": [BREAKS],
+                "acquirer": null,
             },
         ])
     );

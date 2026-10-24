@@ -512,6 +512,9 @@ fn rank_facts(
         .iter()
         .map(|(k, v)| (k.to_string(), json!(r6(*v))))
         .collect();
+    // `acquirer` (null but for a merger that names one) lets a reader tell
+    // a takeover from a fund reorganization (acquirer among the symbols)
+    // without the feed; the index already leaves reorganizations out.
     let corporate_actions = ca_index.map(|index| {
         index
             .for_symbol(&p.row.symbol)
@@ -522,6 +525,7 @@ fn rank_facts(
                     "date": a.date,
                     "process_date": a.process_date,
                     "symbols": a.symbols,
+                    "acquirer": a.acquirer,
                 })
             })
             .collect::<Vec<_>>()
