@@ -49,7 +49,8 @@ pub struct SessionLine {
     /// The session scanned (`as_of`, and the request's `scan_date`).
     pub session: NaiveDate,
     /// The New York date the live scan of it ran on: the first weekday
-    /// after the session.
+    /// after the session, or the session itself for a scan time at or
+    /// after the close (`run::scan_time`).
     pub scan_day: NaiveDate,
     /// The scan's `now`: `scan_day` at `IDEA_SCAN_AT_ET`, New York, as UTC.
     pub now: DateTime<Utc>,
