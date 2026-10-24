@@ -1,15 +1,15 @@
 # paper-run-image: idea-scout
 # paper-run-secrets: MASSIVE_API_KEY FINNHUB_API_KEY IDEA_ALPACA_KEY_ID IDEA_ALPACA_SECRET_KEY
 # paper-run-deadline: 1500
-# F-44 D slice 4: the operator's go-live choice (2026-10-24: "option 2, breakout
-# setups only") replayed before the values flip. The deployed defaults
-# (IDEA_SWING_SHORTLIST 500, IDEA_SWING_MAX_PER_SETUP 3 per family, from the
-# registered loosening) with IDEA_SWING_SETUPS=base_break,base_breakdown, the
-# breakout family only. The same sessions, populations and criteria as
-# f44d-scan-dryrun.sh; G0 is unchanged by a swing knob and was overridden by the
-# operator. Reported, not gated: what the go-live pool and yield look like. One
-# family armed caps a scan at 3. Read-only: no core-api token, no database, no
-# order.
+# F-44 D slice 4: the operator's choice (2026-10-24: "option 2, breakout setups
+# only") first replayed at the deployed defaults (IDEA_SWING_SHORTLIST 500,
+# IDEA_SWING_MAX_PER_SETUP 3 per family, from the registered loosening) with
+# IDEA_SWING_SETUPS=base_break,base_breakdown, the breakout family only. The
+# same sessions, populations and criteria as f44d-scan-dryrun.sh; G0 is
+# unchanged by a swing knob and was overridden by the operator. Reported, not
+# gated. One family armed caps a scan at 3, so G3's yield clause cannot pass;
+# the go-live setting (5 per family) is f44d-scan-dryrun-breakout5. Read-only:
+# no core-api token, no database, no order.
 set -eu
 start=$(date +%s)
 STORED="2026-10-02:AMOD 2026-10-02:APUS 2026-10-02:CTVA 2026-10-02:NAUT 2026-10-02:PCVX 2026-10-02:PTC
