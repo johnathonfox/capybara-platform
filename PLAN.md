@@ -2134,8 +2134,9 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
 
 - [x] S0. Holdings probe on the paper host (paper-run run 40140074720, read-only): Massive's
       ETF Global answers 403 on this plan; iShares' `latest-holdings.csv` for
-      SOXX parses (30 equities, weights in percent summing to 100.00, as of the
-      previous session); leverage cannot be read from the broker's name or
+      SOXX parses (34 rows, 30 of them equities at 99.96% of weight; weights
+      are percent strings summing to 100.00; holdings as of Thursday 10-22, one
+      session behind the last close); leverage cannot be read from the broker's name or
       margins. Seven captured frames are fixtures. Record:
       `docs/verification/2026-10-24-etf-holdings-probe.md`.
 - [ ] S1. Calendar probe: `idea_scan_dryrun calendar` (with this spec) and

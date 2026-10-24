@@ -57,7 +57,8 @@ skips them on a refusal by design.
 ## The iShares file
 
 - **Shape:**
-  - Nine preamble lines, then a blank line, a header and 34 quoted rows.
+  - Eight preamble lines, then a blank line, the header (line 10), 34 quoted
+    rows and a trailing blank line.
   - The preamble opens with `iShares Semiconductor ETF` and
     `Fund Holdings as of,"Oct 22, 2026"`.
   - CSV with LF line ends and no BOM.
@@ -132,8 +133,13 @@ labels and drops that text at the boundary.
   `latest-holdings.csv`. The ajax URL the research expected returns a web page.
 - **§9's toggle defaults to `ishares`.** Its Massive status reads "refused" on
   this plan.
-- **The staleness limit** for iShares holdings allows a weekend. The file is
-  one session behind on a weekday and three days behind on a Saturday.
+- **The staleness limit** for iShares holdings allows a weekend.
+  - On Saturday 10-24 the file was two days old: dated Thursday 10-22, one
+    session behind Friday's close.
+  - The weekday lag was not observed.
+  - If the lag is always one session, the file is up to four days old on a
+    Monday, and five after a Monday holiday. The spec's 7-day limit covers
+    both.
 - **The CSV parser:**
   - skips the preamble up to the `Ticker,` header;
   - strips thousands separators;
