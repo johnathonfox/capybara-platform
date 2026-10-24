@@ -81,8 +81,9 @@ Rules, in order; the first failure is the drop reason (new reasons marked *):
 The facts rules apply only where the field is present.
 
 Then the survivors are sorted by session dollar volume (close × volume),
-descending, then symbol. The top `IDEA_SWING_SHORTLIST=300` are kept; the
-rest drop as `below_shortlist`. Config validation holds
+descending, then symbol. The top `IDEA_SWING_SHORTLIST=500` are kept (300
+until the dry run's registered loosening, step 1); the rest drop as
+`below_shortlist`. Config validation holds
 `IDEA_SCAN_TOP_N ≤ SHORTLIST ≤ 500`, so stage 2's bar request stays within
 four pages.
 
@@ -233,8 +234,10 @@ The walk keeps today's order until `IDEA_SCAN_TOP_N=5` survive:
   market is closed; the dollar-volume floor stands for liquidity. `spread_bps`
   and the quote time are recorded either way.
 - **Earnings blackout** and **news:** unchanged.
-- **Per-setup quota:** `IDEA_SWING_MAX_PER_SETUP=2` (`setup_quota_full`*), so
-  one family cannot fill the day.
+- **Per-setup quota:** `IDEA_SWING_MAX_PER_SETUP=3` per family (pullback,
+  breakout, climax; `setup_quota_full`*), so one family cannot fill the day.
+  It was 2 until the dry run's registered loosening, step 2: at 2, yield
+  failed (`docs/verification/2026-10-24-f44d-scan-dryrun.md`).
 
 `direction_hint` follows `IDEA_SWING_HINT=setup|structural|off`:
 - `setup` (the default): the setup's side.
@@ -352,6 +355,14 @@ and peak memory.
 
 Record: `docs/verification/<date>-f44d-scan-dryrun.md`, both funnels' top 5
 per session side by side. The go-live PR may be opened only when G0–G3 pass.
+
+**Run, 2026-10-24** (`docs/verification/2026-10-24-f44d-scan-dryrun.md`):
+- G0 failed, 2 of 12. The replay cannot see the live spread drops, which
+  push posted names below its 15-deep walk. The rebuilt movers agree on 72
+  of 74 stored flags.
+- G1 and G2 passed.
+- G3 passed after the registered loosening's step 2.
+- Go-live is not allowed until G0 is resolved, which is the operator's call.
 
 **Live gate.** Five trading days on devbox with `IDEA_SCAN_FUNNEL=swing`,
 and LLM spend inside the existing $5 daily cap (about 25 runs). Each must

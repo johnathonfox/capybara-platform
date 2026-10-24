@@ -1,0 +1,309 @@
+# F-44 D on the paper host, 2026-10-24: the scan dry run against G0–G4
+
+**Question:** before the paper host's morning scan uses the swing funnel
+(`swing_v1`), would it have done what the spec claims on the sessions the
+movers funnel actually scanned? The criteria G0–G4 were written into
+`deploy/runners/paper-run/f44d-scan-dryrun.sh` in #298, before any run.
+
+**Code:** #298 (`3c41c22`), deployed by ci run 40094818582 (deploy-devbox
+12:48:24Z to 12:49:35Z, all green).
+**Runs:**
+- paper-run `f44d-scan-dryrun`, run 40096068759 (job 120878481571), 12:57Z to
+  13:03Z, 357 s, in `ghcr.io/johnathonfox/capybara-idea-scout:3c41c22e…`. The
+  registered defaults.
+- paper-run `f44d-scan-dryrun-loosen`, run 40097413652 (job 120882453198),
+  13:16Z to 13:28Z, 725 s. G3's registered loosening, steps 1 and 2 (below).
+- The stored ideas: paper-run `ideas-census`, run 40043892497 (00:13Z, 141
+  ideas, 84 from scans).
+
+**Read-only:** the pod held the deployed idea-scout image, its ConfigMap and
+exactly `MASSIVE_API_KEY FINNHUB_API_KEY IDEA_ALPACA_KEY_ID
+IDEA_ALPACA_SECRET_KEY`. It had no core-api token, no database password and no
+service-account token, and it sent no order.
+
+**Judged by:** `idea_scan_dryrun compare` on each run's DRYRUN lines and the
+census body. The full outputs are beside this record in
+`2026-10-24-f44d-scan-dryrun/` (`compare-run1.md`, `compare-step1.md`,
+`compare-step2.md`).
+
+## Verdict
+
+| Criterion | Registered defaults | Loosening step 1 (shortlist 500) | Step 2 (and 3 per family) |
+|---|---|---|---|
+| Population (12 sessions, 70 rows, 68 pairs) | as registered | as registered | as registered |
+| **G0** faithfulness (≥ 10 of 12) | **FAIL**, 2 of 12 | FAIL, 2 of 12 | FAIL, 2 of 12 |
+| **G1** structural (all, every session) | PASS, 0 of 67 | PASS, 0 of 69 | PASS, 0 of 80 |
+| **G2** exclusion recall | PASS, 100% in all four | PASS, 100% | PASS, 100% |
+| **G3** pool (4 of 5) | 5 of 5 | 5 of 5 | 5 of 5 |
+| **G3** yield | **FAIL**, five on 2 of 12 | FAIL, five on 2 of 12 | **PASS**, five on 12 of 12 |
+| G4 hindsight | reported | reported | reported |
+
+**Go-live: not allowed.** G0 fails as registered, at every step. G1, G2 and
+G3 pass at step 2, and the threshold commit beside this record makes step 2's
+values the defaults, as the spec says it does when the loosening order is
+used. Whether, and how, G0 is judged again is the operator's decision (below).
+
+`--twice` came out identical at all three configurations: every scan's
+request bytes and drops ledger, with every list input reversed and no read
+in the second pass that the first did not make.
+
+## What the replay could not see
+
+These are as the scenario's header states them:
+- The movers screener has no date. Each session's movers were rebuilt from
+  its grouped bars: the top 20 gainers and top 20 losers by % change, with no
+  filter.
+- No quote was read, so the movers spread rule never dropped a name. This
+  is what G0 turns on.
+- Held positions are the empty set.
+- The asset list, the facts hash and the earnings calendar are today's
+  (14,398 assets).
+- Corporate actions are as processed by each scan morning. Actions listed
+  ahead but processed later are reported beside the result (G3 below).
+- Splits after the scan morning were undone from today's split-adjusted bars.
+  The run checked that this was right: **40 of 40** splits whose ex-date
+  session and the session before it were both read show today's basis
+  (`close_on / close_before` near 1, not near the ratio).
+
+## G0: the movers funnel, replayed (FAIL, 2 of 12)
+
+G0 says the replay's machinery is faithful before any swing number is read.
+On each census session, the stored scheduled post (08:30 New York) had to
+appear in the replay's first 15 movers candidates, in its stored order. Every
+symbol the replay ranked ahead of the last stored one, and that live did not
+post, had to be named as an unseen live drop.
+
+| Session | Verdict | Why (`compare-run1.md` has every name) |
+|---|---|---|
+| 10-02 | miss | SSM ranked below 15 (11 names ahead of it, none posted) |
+| 10-05 | miss | EWZ and PAGS below 15; PSKY dropped `below_shortlist` (live: "unknown to the broker") |
+| 10-06 | miss | AIXI and JAGX below 15 |
+| 10-07 | miss | BSP below 15; XRPN rebuilt as a mover, stored not one |
+| 10-08 | miss | SDEV rebuilt as a mover, stored not one, so it ranks ahead of CMG and AAOI |
+| 10-09 | miss | NAUT and VZ below 15 |
+| 10-12 | miss | SVC below 15 |
+| 10-13 | miss | YFOR and FUN below 15 |
+| 10-14 | miss | order: SKYD (see below) |
+| 10-15 | **reproduced** | stored set in the walk, in order; 9 unseen drops named |
+| 10-16 | **reproduced** | stored set in the walk, in order; 3 unseen drops named |
+| 10-19 | miss | ANNX below 15 |
+
+The post-census sessions are reported, never gated. 10-21 and 10-22 align and
+10-20 misses (XPEV below 15).
+
+**What fails is depth, not the machinery.** On 8 of the 10 misses a stored
+name sits below position 15 of the replay's walk. The live scan read quotes
+the replay cannot. It dropped the wide-spread names at the top of each list
+and walked deeper than 15 to fill five. That leaves 10 or more unseen drops
+ahead of the last stored name on most sessions. The registered rule named
+those drops but stopped looking at 15. Three things say the rebuilt inputs
+are close:
+- **Movers.** The rebuilt list agrees with the stored `is_top_mover` on 72 of
+  74 scheduled-post rows; the two differences are XRPN on 10-07 and SDEV on
+  10-08. The re-scans that ran after the open, 4 rows, carry 10-05's live
+  list instead.
+- **Facts.** Price, change, composite and ATR% equal the stored values to 6 dp
+  on every stored name the replay ranked, apart from:
+  - SKYD;
+  - on 10-07, the composites of LPCN, DKI, AIXI and XRPN and the ATR%s of
+    LPCN and DKI, whose daily-bar windows differ;
+  - volumes, which differ by a few shares, up to 0.47% (CRWV). These are the
+    vendor's later revisions, far smaller than any split ratio.
+- **Order.** Where stored names appear, they appear in stored order on all
+  but three sessions: 10-07, 10-08 and 10-14.
+
+**SKYD, 10-14: the live movers scan read a reverse split as a +52% move.**
+The live post recorded `change_pct` 52.32 from a previous close of 4.635. The
+replay reads that session's previous close as 9.27, twice 4.635, so a 1-for-2
+reverse split, and a move of −23.84%. At 08:30 on 10-15 Massive's bar for
+10-13 was not yet on the new basis. This is the scanner's F-41 case, in
+idea-scout's movers funnel. The swing funnel drops a move like that
+(`move_too_extended`, or `corporate_action` once the split is listed).
+
+## G1: structural (PASS)
+
+- **Registered defaults:** 67 swing candidates over 16 sessions, 38 with a
+  short hint.
+- **Step 2:** 80 candidates, 51 with a short hint.
+- **Result, both:** 0 violations, 0 sessions failed.
+
+Every candidate:
+- closed at or above $5;
+- carried a setup;
+- was hinted short only where the asset list said `shortable: true`;
+- had no listed corporate action dated in its windows.
+
+Reward to risk, the level's distance and the stop against ATR(14) were
+recomputed from `rank_facts`, up to the 6-dp rounding of the recorded values.
+Every one met 1.5, 5% and 0.5 ATR.
+
+## G2: exclusion recall (PASS, 100% in every category)
+
+The 70 census rows were classified by the census's own keywords (list A)
+and by a word-bounded list B, which is printed, not gated. None of the
+categories' rows is posted by `swing_v1` at its session, and no
+not-shortable row is posted as a short. At every step:
+- corporate action: 11 of 11;
+- not shortable: 28 of 28;
+- illiquid, penny or frenzy: 25 of 25;
+- extended or chasing: 30 of 30.
+
+This is close to trivial: the swing pool shares 2 or 3 symbols with the 70
+rows (G3). The registered question "which rule catches these" has an answer
+that matters:
+
+| Named case | What drops it in `swing_v1`, over the 16 sessions at the registered defaults |
+|---|---|
+| CTVA (the spin-off) | `too_volatile` or `move_too_extended` in its first week, then `below_shortlist` (at step 2's shortlist of 500, `too_volatile` on 7 sessions) |
+| AMTD, CAPS, FRGT, GP, OBAI (the 10-19 reverse splits) | `price_below_floor` (AMTD also `move_too_extended`, `dollar_volume_below_floor`) |
+| INNI | never in the grouped bars |
+| SDEV, VEEA, NXL | `price_below_floor`, sometimes `move_too_extended` |
+| SLN, PCRX, OPCH, BMBL (the cash takeovers) | `move_too_extended` on the offer day, then `dollar_volume_below_floor` or `below_shortlist` (BMBL also `price_below_floor`) |
+| PTC (pinned to an offer) | `pinned_after_gap` on 7 sessions, `run_too_extended` on 2 |
+
+The corporate-actions rule caught **none** of the named cases. Over every
+session at step 2 it dropped 18 symbols (`corporate_action`) and 1
+(`pending_corporate_action`). The price floor, the move limits and the
+dollar-volume floor do that work. `pinned_after_gap` is the one rule that
+holds a pinned takeover (PTC) after its gap, which is what it was built for.
+
+## G3: the pool, and the registered loosening (PASS at step 2)
+
+| Measure | Needs | Defaults | Step 1 | Step 2 |
+|---|---|---|---|---|
+| Swing candidates on the 12 sessions | | 49 | 50 | 60 |
+| median one-day move | ≤ 6% | 1.82% | 1.76% | 1.80% |
+| median price | ≥ $10 | $188.12 | $158.07 | $144.94 |
+| every dollar volume ≥ $20M | all | all 49 | all 50 | all 60 |
+| share among the 70 rows' symbols | ≤ 10% | 4.1% | 4.0% | 5.0% |
+| distinct symbols / candidates | ≥ 60% | 81.6% | 86.0% | 85.0% |
+| sessions with ≥ 3 | ≥ 10 of 12 | 12 | 12 | 12 |
+| sessions with ≥ 1 | 12 of 12 | 12 | 12 | 12 |
+| **sessions with 5** | **≥ 6 of 12** | **2** | **2** | **12** |
+
+The census's scan candidates had a median one-day move of 22.8% and 33 of 69
+under $5. The swing pool's median move is 1.8% and none is under $5.
+
+**Why yield failed at the defaults:** the quota, not the pool.
+`IDEA_SWING_MAX_PER_SETUP` counts per family: pullback, breakout and
+climax. Each session admitted 12 to 49 setups, and `setup_quota_full`
+dropped 8 to 38 of them. The climax family rarely fires, so two families of
+2 stopped the walk at 4.
+
+**The loosening** followed the registered order, cumulatively, with a re-run
+each time:
+- step 1, `IDEA_SWING_SHORTLIST` 300 → 500: no change in yield;
+- step 2, also `IDEA_SWING_MAX_PER_SETUP` 2 → 3 per family: five candidates
+  on all 12 sessions.
+
+Steps 3 and 4 were not needed.
+
+**Listed ahead (sensitivity, never gated).** Some swing candidates are named
+by an action Alpaca may have listed before the scan morning (processed later):
+- one at the defaults (SOXX's 11-05 forward split, on 10-16);
+- two at step 2.
+
+With them removed, G1's corporate-action clause, G3 and yield are unchanged.
+
+**What G3 does not measure:** concentration. On 10-06 to 10-09 the step-2 pool
+holds seven `rally_to_resistance` shorts on five utility names: ETR, AEP,
+XLU, SO and XEL. 20 of the 80 step-2 candidates are ETFs, and 51 are hinted
+short.
+
+## G4: hindsight (reported, never gated)
+
+Each candidate was scored on the first touch, within 5 sessions, of +1.5 ATR
+against −1.0 ATR from the session close (both in one session = the stop).
+Swing candidates are taken on their setup's side. The movers sets and the
+stored rows are taken both ways. Step 2's figures:
+
+| Group | N | Target first | Hit rate | ± 95% |
+|---|---|---|---|---|
+| base_break long | 11 | 3 | 27.3% | 26.3% |
+| base_breakdown short | 26 | 8 | 30.8% | 17.7% |
+| climax_top short | 1 | 0 | 0% | |
+| rally_to_resistance short | 19 | 0 | **0%** | |
+| trend_pullback long | 13 | 0 | **0%** | |
+| swing, all long | 24 | 3 | 12.5% | 13.2% |
+| swing, all short | 46 | 8 | 17.4% | 11.0% |
+| movers replay sets, long / short | 67 / 67 | 15 / 23 | 22.4% / 34.3% | 10.0% / 11.4% |
+| the stored 70 rows, long / short | 67 / 66 | 18 / 15 | 26.9% / 22.7% | 10.6% / 10.1% |
+
+G4 is not gated. At N ≈ 60 it cannot separate a rule from noise, and the
+fixed ±ATR geometry is not the setups' own levels. Its job is to catch a
+systematically wrong side, and the pullback family (`trend_pullback` and
+`rally_to_resistance`) hit the target first on **0 of 32**.
+
+A hand recount from the forward lines gives the same counts. The labels are
+not inverted:
+- the shorts sat below a falling SMA50, mostly utilities that then rallied;
+- the longs (QCOM, CVX) sat above a rising SMA50 and then fell.
+
+The breakout family is near the movers sets' rates. The defaults' run shows
+the same split: pullbacks 1 of 28.
+
+## Operations
+
+| | Defaults | Step 1 | Step 2 |
+|---|---|---|---|
+| sessions | 16 | 16 | 16 |
+| seconds | 356.5 | 363.6 | 360.7 |
+| vendor calls (Massive / Alpaca / Finnhub / Redis) | 1089 (23 / 1034 / 16 / 16) | 1093 | 1105 |
+| peak memory | 103 MB | 109 MB | 109 MB |
+
+Per scan: at most 75 calls and 21.6 s for movers, which walks 15 deep here,
+against 5 live. Swing used at most 20 calls and 4.8 s. All are within the
+spec's 90 calls and 60 s.
+
+## Both funnels, top 5 per session (step 2)
+
+| Session | movers_v1 (replay) | swing_v1 |
+|---|---|---|
+| 10-02 | ZNB, CYCU, AMOD, AIXI, QTEX | CBRS ↓ base_breakdown, APP ↓ base_breakdown, IBRX ↑ base_break, VRT ↓ rally_to_resistance, CVX ↑ trend_pullback |
+| 10-05 | MI, SAIQ, PTC, QTEX, VEEA | CMG ↓, JNJ ↓, INSM ↓ base_breakdown; CEG ↓ rally_to_resistance; QCOM ↑ trend_pullback |
+| 10-06 | XHG, VCIG, AVBP, IPDN, OLOX | MRVL ↑, ALAB ↑ base_break; XBI ↓ base_breakdown; PGR ↓, ETR ↓ rally_to_resistance |
+| 10-07 | PFAI, LPCN, NXTS, LGCL, SXTC | TLN ↑ base_break; IREN ↓, SKYD ↓ base_breakdown; AEP ↓, XLU ↓ rally_to_resistance |
+| 10-08 | FLYE, PCRX, AIXI, SAIQ, SDEV | ALB ↓, RVMD ↓ base_breakdown; PLTR ↑ base_break; SO ↓, XEL ↓ rally_to_resistance |
+| 10-09 | ZYBT, WFF, XRTX, VEEA, JZ | PLTR ↑, GME ↑ base_break; XLU ↓, XLP ↓, SO ↓ rally_to_resistance |
+| 10-12 | CLWT, MNDR, LNKS, SKYA, YMAT | NVDA ↑, SMH ↑, TSM ↑ trend_pullback; BMY ↓ base_breakdown; CCI ↑ base_break |
+| 10-13 | JYD, YJ, IZM, TCRT, BMBL | KKR ↓, ASTS ↓ base_breakdown; TSM ↑, LITE ↑, SPCX ↑ trend_pullback |
+| 10-14 | GENK, MXCT, AEHL, TDIC, GLND | KKR ↓, GDX ↓, ITB ↓ base_breakdown; GM ↓ rally_to_resistance; IVV ↑ trend_pullback |
+| 10-15 | SPRC, XLAB, WETO, FMC, BETR | SOXX ↓, TSM ↓, SKHY ↓ base_breakdown; XLF ↓ rally_to_resistance; DDOG ↑ trend_pullback |
+| 10-16 | XLAB, GUTS, SMX, WORX, CRWV | SMH ↓, SOXX ↓ base_breakdown; EXE ↑ base_break; XLF ↓, IEF ↓ rally_to_resistance |
+| 10-19 | AAME, FUFU, EXYN, WORX, SLN | TLT ↓ rally_to_resistance; VST ↑, SNPS ↑ trend_pullback; FLEX ↓ base_breakdown; DKS ↓ climax_top |
+| 10-20 | BRZE, SAIQ, MYGN, WORX, AIXI | RIO ↓ base_breakdown; ISRG ↑, NOC ↑ base_break; MBB ↓ rally_to_resistance; VST ↑ trend_pullback |
+| 10-21 | POM, AHT, SPHL, OLOX, INVE | ALK ↓, T ↓, RIO ↓ base_breakdown; MBB ↓, IEF ↓ rally_to_resistance |
+| 10-22 | STAK, AVTX, XLAB, POM, NCPL | GDX ↓, QQQ ↓ base_breakdown; IBM ↑ base_break; MSFT ↑ trend_pullback; VZ ↓ rally_to_resistance |
+| 10-23 | BOLT, AARD, CLRO, AIOK, MGNX | HWM ↓, CBRE ↓ base_breakdown; AMT ↑ base_break; META ↑ climax_reversal; NTAP ↑ trend_pullback |
+
+↑ long, ↓ short (the setup's side; the hint under `IDEA_SWING_HINT=setup`).
+The movers column is the replay's first 5, which is not what live posted;
+see G0.
+
+## Decisions for the operator
+
+1. **G0.** It fails as registered, and the evidence says the cause is the
+   unseen spread drops, not the replay. Three ways forward:
+   - Replay the spread from historical quotes as of the scan morning, walk
+     the whole ranked list, and judge G0 again under a rule written down
+     before that run.
+   - Walk deeper without quotes, as a diagnostic only.
+   - Accept the diagnosis and go to the five live sessions on G1–G3 and the
+     live gate.
+
+   Each changes a pre-registered gate, so it is not made here.
+2. **The pullback family's 0 of 32** (G4, never gated). Go live with all
+   six setups, or arm only the breakout family (`IDEA_SWING_SETUPS`, one
+   values line) until the live record says more.
+3. **The spec's open decisions** still stand for the go-live PR: whether the
+   hint binds from day one, ETFs in the pool (20 of 80 here), and the
+   corporate-action lookahead.
+
+## Found on the way
+
+- **The movers funnel reads a same-day reverse split as a move (SKYD,
+  10-14).** It is F-41's defect, in idea-scout; recorded in BACKLOG.
+- **`compare` labelled every price, move and volume mismatch "split".** It now
+  says "split or vendor revision", and the session line's `splits_undone`
+  tells a split apart. Only the label changed. The appendix outputs were
+  produced with the corrected label.

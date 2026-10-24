@@ -2061,7 +2061,7 @@ change what idea-scout hands the committee, as its own PR.
         Reviewed (six lenses, two skeptics each); the review's fixes landed,
         among them a missing facts hash or an empty asset list now counting
         as down rather than as an answer.
-  - [ ] 3. `idea_scan_dryrun` through a new harness mode; the record
+  - [x] 3. `idea_scan_dryrun` through a new harness mode; the record
         against pre-registered criteria G0–G4. Lands in two parts, since the
         harness runs only the deployed image.
         - [x] The tool (both funnels on past sessions, bounded at each
@@ -2075,7 +2075,21 @@ change what idea-scout hands the committee, as its own PR.
               landed, among them G1 judging each limit up to the 6-dp
               rounding of the recorded facts. Found on the way: `F-45`, the
               live news check pages one request per article.
-        - [ ] The run on the paper host and the record.
+        - [x] The run on the paper host, 2026-10-24 (paper-run runs
+              40096068759 and 40097413652, read-only): **go-live not
+              allowed.** G0 fails, 2 of 12 movers sessions reproduced: the
+              replay cannot see the live scan's spread drops, which push the
+              posted names below its 15-deep walk. The rebuilt movers agree
+              on 72 of 74 stored flags. G1 and G2 pass. G3's yield failed at
+              the defaults, five candidates on 2 of 12 sessions, held back by
+              the per-family quota. The registered loosening's step 2
+              (`IDEA_SWING_SHORTLIST` 500, `IDEA_SWING_MAX_PER_SETUP` 3)
+              passes, with five on all 12, and the threshold commit makes
+              those the defaults. G4, never gated: the pullback family hit
+              its target first on 0 of 32. Record:
+              `docs/verification/2026-10-24-f44d-scan-dryrun.md`. Found:
+              `F-46`, the movers funnel reads a same-day reverse split as a
+              move (SKYD). G0's way forward is the operator's call.
   - [ ] 4. Go-live on devbox (one values line); five live sessions
         against the live gate; the live record.
 
