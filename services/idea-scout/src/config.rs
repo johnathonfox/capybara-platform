@@ -3,8 +3,15 @@
 //! (`capybara-dashboard/app/config.py` `structural_filter_*`). The swing
 //! funnel's (F-44 D, `IDEA_SWING_*`) are the design's
 //! (`docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md`)
-//! and resolve through the pure [`SwingConfig::resolve`], so they are tested
-//! without touching the process environment.
+//! and resolve through the pure [`SwingConfig::resolve`].
+//!
+//! Every loader is a pure resolver over a knob reader (`get(key)`, `Some`
+//! when set), so each is tested without touching the process environment,
+//! with a `from_env` twin on the real one. The scout composes them all
+//! ([`ScoutConfig::resolve`]); slice 3's dry run takes only the pieces a
+//! scan reads ([`ScanConfig::resolve`], [`alpaca_config`],
+//! [`massive_config`], [`finnhub_config`], [`text_limits`]), none of which
+//! reads `IDEA_SCOUT_ENABLED`, core-api's URL or token, or FRED's keys.
 
 use std::fmt::Display;
 use std::str::FromStr;
@@ -12,7 +19,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use chrono::NaiveTime;
-use common::config::{env_or, env_parse};
 use context_sources::alpaca::{AlpacaConfig, Feed};
 use context_sources::finnhub::FinnhubConfig;
 use context_sources::fred::FredConfig;
@@ -431,132 +437,213 @@ pub struct ContextConfig {
     pub macro_observations: u32,
 }
 
+/// The process environment as a knob reader, for the `from_env` twins of
+/// the pure resolvers.
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// A string knob, or `default` when unset (`common::config::env_or` on a
+/// reader).
+fn or(get: Get, key: &str, default: &str) -> String {
+    get(key).unwrap_or_else(|| default.to_string())
+}
+
+/// A knob parsed as `T`, or `default` when unset or unparseable: the
+/// silent fallback `common::config::env_parse` has always given these
+/// (the swing knobs' [`knob_count`] refuses instead).
+fn parsed<T: FromStr>(get: Get, key: &str, default: T) -> T {
+    get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// One half of the Alpaca key pair. `IDEA_`-prefixed keys win when the pair is
 /// set (both halves), so a host can give idea-scout its own market-data keys
 /// without handing `ALPACA_*` to every service there: on the paper host that
 /// would arm feed-handlers' stream on the same account and contend for its
 /// two market-data connections (BACKLOG F-15). The halves are never mixed:
 /// either both come from `IDEA_ALPACA_*` or both from `ALPACA_*`.
-fn secret_pair_member(key: &str, other: &str) -> anyhow::Result<String> {
-    let scoped = |k: &str| {
-        std::env::var(format!("IDEA_{k}"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    };
+fn secret_pair_member(get: Get, key: &str, other: &str) -> anyhow::Result<String> {
+    let scoped = |k: &str| get(&format!("IDEA_{k}")).filter(|v| !v.trim().is_empty());
     match (scoped(key), scoped(other)) {
         (Some(v), Some(_)) => Ok(v),
         (Some(_), None) | (None, Some(_)) => {
             bail!("IDEA_{key} and IDEA_{other} must be set together")
         }
-        (None, None) => secret(key),
+        (None, None) => secret(get, key),
     }
 }
 
-fn secret(key: &str) -> anyhow::Result<String> {
-    let v = std::env::var(key).with_context(|| format!("{key} not set"))?;
+fn secret(get: Get, key: &str) -> anyhow::Result<String> {
+    // `NotPresent` as the cause, so the error reads as it did when this
+    // read `std::env::var` itself.
+    let v = get(key)
+        .ok_or(std::env::VarError::NotPresent)
+        .with_context(|| format!("{key} not set"))?;
     if v.trim().is_empty() {
         bail!("{key} is empty");
     }
     Ok(v)
 }
 
-fn dec(key: &str, default: &str) -> anyhow::Result<Decimal> {
-    let raw = env_or(key, default);
+fn dec(get: Get, key: &str, default: &str) -> anyhow::Result<Decimal> {
+    let raw = or(get, key, default);
     Decimal::from_str(raw.trim()).with_context(|| format!("{key}={raw:?} is not a decimal"))
 }
 
-fn ms(key: &str, default: u64) -> Duration {
-    Duration::from_millis(env_parse(key, default))
+fn ms(get: Get, key: &str, default: u64) -> Duration {
+    Duration::from_millis(parsed(get, key, default))
+}
+
+/// `VENDOR_HTTP_TIMEOUT_SECS`, shared by the Alpaca and FRED adapters.
+fn vendor_timeout(get: Get) -> Duration {
+    Duration::from_secs(parsed(get, "VENDOR_HTTP_TIMEOUT_SECS", 30))
+}
+
+/// The caps on vendor news text (`IDEA_NEWS_HEADLINE_CHARS`, 200;
+/// `IDEA_NEWS_SUMMARY_CHARS`, 600), shared by every adapter that reads news.
+pub fn text_limits(get: impl Fn(&str) -> Option<String>) -> TextLimits {
+    let get: Get = &get;
+    TextLimits {
+        headline_chars: parsed(get, "IDEA_NEWS_HEADLINE_CHARS", 200),
+        summary_chars: parsed(get, "IDEA_NEWS_SUMMARY_CHARS", 600),
+    }
+}
+
+/// `ALPACA_DATA_FEED`: `sip` (the default) or `iex`, in any case; anything
+/// else is an error.
+fn alpaca_feed(get: Get) -> anyhow::Result<Feed> {
+    match or(get, "ALPACA_DATA_FEED", "sip")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "sip" => Ok(Feed::Sip),
+        "iex" => Ok(Feed::Iex),
+        other => bail!("ALPACA_DATA_FEED={other:?}: expected sip or iex"),
+    }
+}
+
+/// Every Alpaca field, with the feed resolved by the caller and the trading
+/// host's scheme left to it: the scout checks the feed before its token and
+/// the scheme last ([`ScoutConfig::resolve`]), [`alpaca_config`] both here.
+fn alpaca_fields(get: Get, feed: Feed) -> anyhow::Result<AlpacaConfig> {
+    Ok(AlpacaConfig {
+        key_id: secret_pair_member(get, "ALPACA_KEY_ID", "ALPACA_SECRET_KEY")?,
+        secret_key: secret_pair_member(get, "ALPACA_SECRET_KEY", "ALPACA_KEY_ID")?,
+        data_base_url: or(get, "ALPACA_DATA_REST_URL", "https://data.alpaca.markets"),
+        trading_base_url: or(
+            get,
+            "ALPACA_TRADING_REST_URL",
+            "https://paper-api.alpaca.markets",
+        ),
+        feed,
+        // Paper is ~200 req/min: one call per 300 ms stays under it.
+        min_interval: ms(get, "ALPACA_MIN_INTERVAL_MS", 300),
+        timeout: vendor_timeout(get),
+        connect_timeout: Duration::from_secs(parsed(get, "VENDOR_CONNECT_TIMEOUT_SECS", 10)),
+        text: text_limits(get),
+    })
+}
+
+/// The scout is a paper-default service like every other: a live trading
+/// host is a values-file promotion, and asset lookups are the only
+/// trading-host calls it makes (read-only).
+fn require_https_trading_host(alpaca: &AlpacaConfig) -> anyhow::Result<()> {
+    if !alpaca.trading_base_url.starts_with("https://") {
+        bail!("ALPACA_TRADING_REST_URL must be https");
+    }
+    Ok(())
+}
+
+/// The Alpaca adapter's config from `get`: the feed, the key pair
+/// (`IDEA_ALPACA_*` when both are set, else `ALPACA_*`, see
+/// [`secret_pair_member`]), the data and trading hosts (the trading host
+/// must be https), the pacing and timeouts, and [`text_limits`].
+pub fn alpaca_config(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<AlpacaConfig> {
+    let get: Get = &get;
+    let alpaca = alpaca_fields(get, alpaca_feed(get)?)?;
+    require_https_trading_host(&alpaca)?;
+    Ok(alpaca)
+}
+
+/// The Massive adapter's config from `get`: `MASSIVE_API_KEY` (required),
+/// `MASSIVE_BASE_URL` (the SDK's host when unset), the pacing, and
+/// [`text_limits`].
+pub fn massive_config(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<MassiveConfig> {
+    let get: Get = &get;
+    Ok(MassiveConfig {
+        api_key: secret(get, "MASSIVE_API_KEY")?,
+        base_url: get("MASSIVE_BASE_URL"),
+        min_interval: ms(get, "MASSIVE_MIN_INTERVAL_MS", 250),
+        text: text_limits(get),
+    })
+}
+
+/// The Finnhub adapter's config from `get`: `FINNHUB_API_KEY` (required),
+/// `FINNHUB_BASE_URL` (the SDK's host when unset), the pacing, and
+/// [`text_limits`].
+pub fn finnhub_config(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<FinnhubConfig> {
+    let get: Get = &get;
+    Ok(FinnhubConfig {
+        api_key: secret(get, "FINNHUB_API_KEY")?,
+        base_url: get("FINNHUB_BASE_URL"),
+        // Free tier: 60/min.
+        min_interval: ms(get, "FINNHUB_MIN_INTERVAL_MS", 1_100),
+        text: text_limits(get),
+    })
 }
 
 impl ScoutConfig {
     /// `Ok(None)` when the worker is switched off (the base default).
     pub fn from_env() -> anyhow::Result<Option<Self>> {
-        if !env_parse("IDEA_SCOUT_ENABLED", false) {
+        Self::resolve(process_env)
+    }
+
+    /// The whole scout's config from `get`: `Ok(None)` unless
+    /// `IDEA_SCOUT_ENABLED` is true, and then nothing else is read. Built
+    /// from the same pieces a dry run uses ([`alpaca_config`],
+    /// [`massive_config`], [`finnhub_config`], [`ScanConfig::resolve`]),
+    /// plus what only the scout needs: core-api's URL and token, FRED and
+    /// the context loop.
+    ///
+    /// The first error is the one it has always been: the Alpaca feed, then
+    /// `BOT_SERVICE_TOKEN`, the Alpaca, Massive, Finnhub and FRED keys, the
+    /// scan's knobs, and last the knobs against each other and the trading
+    /// host's scheme.
+    pub fn resolve(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let get: Get = &get;
+        if !parsed(get, "IDEA_SCOUT_ENABLED", false) {
             return Ok(None);
         }
-        let text = TextLimits {
-            headline_chars: env_parse("IDEA_NEWS_HEADLINE_CHARS", 200),
-            summary_chars: env_parse("IDEA_NEWS_SUMMARY_CHARS", 600),
-        };
-        let timeout = Duration::from_secs(env_parse("VENDOR_HTTP_TIMEOUT_SECS", 30));
-        let trading_base = env_or(
-            "ALPACA_TRADING_REST_URL",
-            "https://paper-api.alpaca.markets",
-        );
-        let feed = match env_or("ALPACA_DATA_FEED", "sip")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "sip" => Feed::Sip,
-            "iex" => Feed::Iex,
-            other => bail!("ALPACA_DATA_FEED={other:?}: expected sip or iex"),
-        };
-        let run_at = env_or("IDEA_SCAN_AT_ET", "17:00");
+        let feed = alpaca_feed(get)?;
         let cfg = Self {
-            core_api_url: env_or("CORE_API_URL", "http://core-api:8080")
+            core_api_url: or(get, "CORE_API_URL", "http://core-api:8080")
                 .trim_end_matches('/')
                 .to_string(),
-            service_token: secret("BOT_SERVICE_TOKEN")?,
-            alpaca: AlpacaConfig {
-                key_id: secret_pair_member("ALPACA_KEY_ID", "ALPACA_SECRET_KEY")?,
-                secret_key: secret_pair_member("ALPACA_SECRET_KEY", "ALPACA_KEY_ID")?,
-                data_base_url: env_or("ALPACA_DATA_REST_URL", "https://data.alpaca.markets"),
-                trading_base_url: trading_base,
-                feed,
-                // Paper is ~200 req/min: one call per 300 ms stays under it.
-                min_interval: ms("ALPACA_MIN_INTERVAL_MS", 300),
-                timeout,
-                connect_timeout: Duration::from_secs(env_parse("VENDOR_CONNECT_TIMEOUT_SECS", 10)),
-                text,
-            },
-            massive: MassiveConfig {
-                api_key: secret("MASSIVE_API_KEY")?,
-                base_url: std::env::var("MASSIVE_BASE_URL").ok(),
-                min_interval: ms("MASSIVE_MIN_INTERVAL_MS", 250),
-                text,
-            },
-            finnhub: FinnhubConfig {
-                api_key: secret("FINNHUB_API_KEY")?,
-                base_url: std::env::var("FINNHUB_BASE_URL").ok(),
-                // Free tier: 60/min.
-                min_interval: ms("FINNHUB_MIN_INTERVAL_MS", 1_100),
-                text,
-            },
+            service_token: secret(get, "BOT_SERVICE_TOKEN")?,
+            alpaca: alpaca_fields(get, feed)?,
+            massive: massive_config(get)?,
+            finnhub: finnhub_config(get)?,
             fred: FredConfig {
-                api_key: secret("FRED_API_KEY")?,
-                base_url: std::env::var("FRED_BASE_URL").ok(),
-                min_interval: ms("FRED_MIN_INTERVAL_MS", 600),
-                timeout,
+                api_key: secret(get, "FRED_API_KEY")?,
+                base_url: get("FRED_BASE_URL"),
+                min_interval: ms(get, "FRED_MIN_INTERVAL_MS", 600),
+                timeout: vendor_timeout(get),
             },
-            scan: ScanConfig {
-                run_at_et: NaiveTime::parse_from_str(&run_at, "%H:%M")
-                    .with_context(|| format!("IDEA_SCAN_AT_ET={run_at:?}: expected HH:MM"))?,
-                top_n: env_parse("IDEA_SCAN_TOP_N", 5),
-                movers_top: env_parse("IDEA_SCAN_MOVERS_TOP", 20),
-                shortlist: env_parse("IDEA_SCAN_SHORTLIST", 40),
-                bars_lookback: env_parse("IDEA_BARS_LOOKBACK", 80),
-                min_price: dec("IDEA_MIN_PRICE", "1")?,
-                min_avg_volume_20d: dec("IDEA_MIN_AVG_VOLUME_20D", "500000")?,
-                max_spread_bps: dec("IDEA_MAX_SPREAD_BPS", "50")?,
-                earnings_blackout_days: env_parse("IDEA_EARNINGS_BLACKOUT_DAYS", 2),
-                earnings_lookahead_days: env_parse("IDEA_EARNINGS_LOOKAHEAD_DAYS", 14),
-                news_days_back: env_parse("IDEA_NEWS_DAYS_BACK", 7),
-                news_min_articles: env_parse("IDEA_NEWS_MIN_ARTICLES", 1),
-                mover_bonus: dec("IDEA_MOVER_BONUS", "1000")?,
-                funnel: Funnel::resolve(|key| std::env::var(key).ok())?,
-                swing: SwingConfig::from_env()?,
-            },
+            scan: ScanConfig::resolve(get)?,
             context: ContextConfig {
-                poll: Duration::from_secs(env_parse("IDEA_CONTEXT_POLL_SECS", 30)),
-                claim_limit: env_parse("IDEA_CONTEXT_CLAIM_LIMIT", 5),
-                news_limit: env_parse("IDEA_NEWS_LIMIT", 8),
-                macro_series: env_or("IDEA_MACRO_SERIES", "DFF,DGS10,DGS2,VIXCLS,CPIAUCSL,UNRATE")
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                macro_observations: env_parse("IDEA_MACRO_OBSERVATIONS", 5),
+                poll: Duration::from_secs(parsed(get, "IDEA_CONTEXT_POLL_SECS", 30)),
+                claim_limit: parsed(get, "IDEA_CONTEXT_CLAIM_LIMIT", 5),
+                news_limit: parsed(get, "IDEA_NEWS_LIMIT", 8),
+                macro_series: or(
+                    get,
+                    "IDEA_MACRO_SERIES",
+                    "DFF,DGS10,DGS2,VIXCLS,CPIAUCSL,UNRATE",
+                )
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+                macro_observations: parsed(get, "IDEA_MACRO_OBSERVATIONS", 5),
             },
         };
         cfg.validate()?;
@@ -565,17 +652,45 @@ impl ScoutConfig {
 
     fn validate(&self) -> anyhow::Result<()> {
         self.scan.validate()?;
-        // The scout is a paper-default service like every other: a live
-        // trading host is a values-file promotion, and asset lookups are the
-        // only trading-host calls it makes (read-only).
-        if !self.alpaca.trading_base_url.starts_with("https://") {
-            bail!("ALPACA_TRADING_REST_URL must be https");
-        }
-        Ok(())
+        require_https_trading_host(&self.alpaca)
     }
 }
 
 impl ScanConfig {
+    /// Every scan knob from `get`, both funnels' (the swing knobs through
+    /// [`SwingConfig::resolve`]); it reads no secret. `IDEA_SCAN_AT_ET` and
+    /// the decimals refuse a value that does not parse; the whole-number
+    /// knobs fall back to their defaults, as they always have. The knobs
+    /// are not checked against each other here: that is [`Self::validate`],
+    /// which the scout runs once every vendor key has resolved.
+    pub fn resolve(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let get: Get = &get;
+        let run_at = or(get, "IDEA_SCAN_AT_ET", "17:00");
+        Ok(Self {
+            run_at_et: NaiveTime::parse_from_str(&run_at, "%H:%M")
+                .with_context(|| format!("IDEA_SCAN_AT_ET={run_at:?}: expected HH:MM"))?,
+            top_n: parsed(get, "IDEA_SCAN_TOP_N", 5),
+            movers_top: parsed(get, "IDEA_SCAN_MOVERS_TOP", 20),
+            shortlist: parsed(get, "IDEA_SCAN_SHORTLIST", 40),
+            bars_lookback: parsed(get, "IDEA_BARS_LOOKBACK", 80),
+            min_price: dec(get, "IDEA_MIN_PRICE", "1")?,
+            min_avg_volume_20d: dec(get, "IDEA_MIN_AVG_VOLUME_20D", "500000")?,
+            max_spread_bps: dec(get, "IDEA_MAX_SPREAD_BPS", "50")?,
+            earnings_blackout_days: parsed(get, "IDEA_EARNINGS_BLACKOUT_DAYS", 2),
+            earnings_lookahead_days: parsed(get, "IDEA_EARNINGS_LOOKAHEAD_DAYS", 14),
+            news_days_back: parsed(get, "IDEA_NEWS_DAYS_BACK", 7),
+            news_min_articles: parsed(get, "IDEA_NEWS_MIN_ARTICLES", 1),
+            mover_bonus: dec(get, "IDEA_MOVER_BONUS", "1000")?,
+            funnel: Funnel::resolve(get)?,
+            swing: SwingConfig::resolve(get)?,
+        })
+    }
+
+    /// [`ScanConfig::resolve`] on the process environment.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::resolve(process_env)
+    }
+
     /// The scan's knobs against each other, whichever funnel runs (each
     /// swing knob's own checks are [`SwingConfig::resolve`]'s):
     /// `0 < IDEA_SCAN_TOP_N`, at most `IDEA_SCAN_SHORTLIST` and at most
@@ -978,5 +1093,213 @@ mod tests {
         movers.validate().unwrap();
         movers.bars_lookback = 54;
         movers.validate().unwrap_err();
+    }
+
+    /// The keys only the scout itself reads: its switch, core-api's URL and
+    /// token, and FRED's (slice 3's dry run reads none of them).
+    const SCOUT_ONLY: [&str; 6] = [
+        "IDEA_SCOUT_ENABLED",
+        "CORE_API_URL",
+        "BOT_SERVICE_TOKEN",
+        "FRED_API_KEY",
+        "FRED_BASE_URL",
+        "FRED_MIN_INTERVAL_MS",
+    ];
+
+    /// The four secrets the harness's idea-scout mode gives the dry run.
+    const DRY_RUN_KEYS: [(&str, &str); 4] = [
+        ("MASSIVE_API_KEY", "massive-key"),
+        ("FINNHUB_API_KEY", "finnhub-key"),
+        ("IDEA_ALPACA_KEY_ID", "idea-key-id"),
+        ("IDEA_ALPACA_SECRET_KEY", "idea-secret"),
+    ];
+
+    /// The dry-run keys plus the scout's own: everything the scout needs.
+    fn scout_keys() -> Vec<(&'static str, &'static str)> {
+        let mut pairs = DRY_RUN_KEYS.to_vec();
+        pairs.extend([
+            ("IDEA_SCOUT_ENABLED", "true"),
+            ("BOT_SERVICE_TOKEN", "token"),
+            ("FRED_API_KEY", "fred-key"),
+        ]);
+        pairs
+    }
+
+    /// `env(pairs)`, but asking it for a [`SCOUT_ONLY`] key or any `FRED_*`
+    /// panics.
+    fn dry_run_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let set = env(pairs);
+        move |key| {
+            assert!(
+                !SCOUT_ONLY.contains(&key) && !key.starts_with("FRED_"),
+                "a dry-run piece read {key}"
+            );
+            set(key)
+        }
+    }
+
+    #[test]
+    fn the_dry_run_pieces_never_read_the_scouts_own_keys() {
+        let get = dry_run_env(&DRY_RUN_KEYS);
+        let alpaca = alpaca_config(&get).unwrap();
+        assert_eq!(
+            (alpaca.key_id.as_str(), alpaca.secret_key.as_str()),
+            ("idea-key-id", "idea-secret")
+        );
+        assert_eq!(massive_config(&get).unwrap().api_key, "massive-key");
+        assert_eq!(finnhub_config(&get).unwrap().api_key, "finnhub-key");
+        assert_eq!(text_limits(&get).headline_chars, 200);
+        let scan = ScanConfig::resolve(&get).unwrap();
+        scan.validate().unwrap();
+        ScanConfig {
+            funnel: Funnel::Swing,
+            ..scan
+        }
+        .validate()
+        .unwrap();
+
+        // The scout's own loader reads every one of them, so the guard
+        // above is not a list of keys nobody reads.
+        let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let set = env(&scout_keys());
+        ScoutConfig::resolve(|key| {
+            asked.borrow_mut().insert(key.to_string());
+            set(key)
+        })
+        .unwrap()
+        .unwrap();
+        for key in SCOUT_ONLY {
+            assert!(asked.borrow().contains(key), "{key}");
+        }
+    }
+
+    /// The scout's config is the dry run's pieces, each resolved from the
+    /// same keys, plus its own.
+    #[test]
+    fn the_scout_is_the_dry_run_pieces_and_its_own_keys() {
+        let mut pairs = scout_keys();
+        pairs.extend([
+            ("CORE_API_URL", "http://core:9090/"),
+            ("ALPACA_DATA_FEED", "IEX"),
+            ("ALPACA_MIN_INTERVAL_MS", "400"),
+            ("MASSIVE_BASE_URL", "https://massive.test"),
+            ("FINNHUB_MIN_INTERVAL_MS", "1200"),
+            ("IDEA_NEWS_HEADLINE_CHARS", "150"),
+            ("IDEA_SCAN_AT_ET", "08:30"),
+            ("IDEA_SCAN_FUNNEL", "swing"),
+            ("IDEA_MIN_PRICE", "2.5"),
+            ("IDEA_SWING_SHORTLIST", "250"),
+            ("FRED_MIN_INTERVAL_MS", "700"),
+        ]);
+        let cfg = ScoutConfig::resolve(env(&pairs)).unwrap().unwrap();
+        let debug = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        let get = env(&pairs);
+        assert_eq!(debug(&cfg.alpaca), debug(&alpaca_config(&get).unwrap()));
+        assert_eq!(debug(&cfg.massive), debug(&massive_config(&get).unwrap()));
+        assert_eq!(debug(&cfg.finnhub), debug(&finnhub_config(&get).unwrap()));
+        assert_eq!(debug(&cfg.scan), debug(&ScanConfig::resolve(&get).unwrap()));
+
+        // Each value from its key, not its default.
+        assert_eq!(cfg.core_api_url, "http://core:9090");
+        assert_eq!(cfg.service_token, "token");
+        assert_eq!(cfg.alpaca.feed, Feed::Iex);
+        assert_eq!(cfg.alpaca.min_interval, Duration::from_millis(400));
+        assert_eq!(cfg.alpaca.text, text_limits(&get));
+        assert_eq!(cfg.massive.text.headline_chars, 150);
+        assert_eq!(
+            cfg.massive.base_url.as_deref(),
+            Some("https://massive.test")
+        );
+        assert_eq!(cfg.finnhub.min_interval, Duration::from_millis(1200));
+        assert_eq!(cfg.fred.api_key, "fred-key");
+        assert_eq!(cfg.fred.min_interval, Duration::from_millis(700));
+        assert_eq!(
+            cfg.scan.run_at_et,
+            NaiveTime::from_hms_opt(8, 30, 0).unwrap()
+        );
+        assert_eq!(cfg.scan.funnel, Funnel::Swing);
+        assert_eq!(cfg.scan.min_price, dec!(2.5));
+        assert_eq!(cfg.scan.swing.shortlist, 250);
+    }
+
+    fn scout_error(pairs: &[(&str, &str)]) -> String {
+        match ScoutConfig::resolve(env(pairs)) {
+            Ok(c) => panic!("resolved to {c:?}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_scout_fails_in_the_order_it_always_has() {
+        // Switched off: nothing else is read.
+        let off = |key: &str| {
+            assert_eq!(key, "IDEA_SCOUT_ENABLED");
+            None
+        };
+        assert!(ScoutConfig::resolve(off).unwrap().is_none());
+
+        // Each key missing in turn, core-api's token first.
+        let mut pairs = vec![("IDEA_SCOUT_ENABLED", "true")];
+        for (key, value) in [
+            ("BOT_SERVICE_TOKEN", "token"),
+            ("ALPACA_KEY_ID", "key-id"),
+            ("ALPACA_SECRET_KEY", "secret"),
+            ("MASSIVE_API_KEY", "massive-key"),
+            ("FINNHUB_API_KEY", "finnhub-key"),
+            ("FRED_API_KEY", "fred-key"),
+        ] {
+            assert_eq!(scout_error(&pairs), format!("{key} not set"));
+            pairs.push((key, value));
+        }
+        assert!(ScoutConfig::resolve(env(&pairs)).unwrap().is_some());
+
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut all = pairs.clone();
+            all.extend_from_slice(extra);
+            all
+        };
+        // A bad feed has always come before the token.
+        let e = scout_error(&[("IDEA_SCOUT_ENABLED", "true"), ("ALPACA_DATA_FEED", "otc")]);
+        assert!(e.contains("ALPACA_DATA_FEED"), "{e}");
+        // The scan's knobs come after every key...
+        let mut no_fred = with(&[("IDEA_SCAN_AT_ET", "noon")]);
+        no_fred.retain(|(k, _)| *k != "FRED_API_KEY");
+        assert_eq!(scout_error(&no_fred), "FRED_API_KEY not set");
+        let e = scout_error(&with(&[("IDEA_SCAN_AT_ET", "noon")]));
+        assert!(e.contains("IDEA_SCAN_AT_ET"), "{e}");
+        // ...then the knobs against each other, then the trading host.
+        let http = ("ALPACA_TRADING_REST_URL", "http://paper-api.alpaca.markets");
+        let e = scout_error(&with(&[http, ("IDEA_SCAN_TOP_N", "0")]));
+        assert!(e.contains("IDEA_SCAN_SHORTLIST"), "{e}");
+        assert_eq!(
+            scout_error(&with(&[http])),
+            "ALPACA_TRADING_REST_URL must be https"
+        );
+        // The dry run's Alpaca piece refuses that host on its own.
+        let e = alpaca_config(env(&with(&[http]))).unwrap_err();
+        assert_eq!(e.to_string(), "ALPACA_TRADING_REST_URL must be https");
+    }
+
+    /// `IDEA_ALPACA_*` wins only as a pair; one half alone is refused, and
+    /// a blank pair falls back to `ALPACA_*`.
+    #[test]
+    fn the_alpaca_pair_is_never_mixed() {
+        let plain = [("ALPACA_KEY_ID", "key-id"), ("ALPACA_SECRET_KEY", "secret")];
+        let c = alpaca_config(env(&plain)).unwrap();
+        assert_eq!(
+            (c.key_id.as_str(), c.secret_key.as_str()),
+            ("key-id", "secret")
+        );
+        let mut half = plain.to_vec();
+        half.push(("IDEA_ALPACA_KEY_ID", "idea-key-id"));
+        let e = alpaca_config(env(&half)).unwrap_err().to_string();
+        assert!(e.contains("must be set together"), "{e}");
+        let mut blank = plain.to_vec();
+        blank.extend([("IDEA_ALPACA_KEY_ID", " "), ("IDEA_ALPACA_SECRET_KEY", "")]);
+        let c = alpaca_config(env(&blank)).unwrap();
+        assert_eq!(
+            (c.key_id.as_str(), c.secret_key.as_str()),
+            ("key-id", "secret")
+        );
     }
 }
