@@ -1303,13 +1303,28 @@ mod tests {
     /// are read back on the old basis (prices / 60, volume x 60). S2's scan
     /// morning is the ex-date itself, so nothing is undone there. FUTR's
     /// split is ex 10-27, after the read (10-24): the vendors have not
-    /// applied it, so it is undone nowhere.
+    /// applied it, so it is undone nowhere. TODAY's 1-to-4 split goes ex on
+    /// the read day itself (processed 10-22): the vendors have applied it,
+    /// so it is undone (prices x 4, volume / 4).
     #[tokio::test]
     async fn later_splits_are_undone_and_no_others() {
+        const TODAY: &str = "TODAY";
         let mut m = market();
         for (day, rows) in m.grouped.iter_mut() {
             rows.push(row(fakes::FUTR, *day, dec!(40), dec!(1000)));
         }
+        m.grouped
+            .get_mut(&s1())
+            .unwrap()
+            .push(row(TODAY, s1(), dec!(20), dec!(1000)));
+        m.actions.push(fakes::split(
+            TODAY,
+            CorporateActionKind::ForwardSplit,
+            today(),
+            d(2026, 10, 22),
+            dec!(1),
+            dec!(4),
+        ));
         let memo = memo(&m).await;
 
         let view = View::record(&memo, at(s1(), s2()));
@@ -1329,6 +1344,11 @@ mod tests {
         );
         assert_eq!(amtd.vwap, Some(dec!(0.505)));
         assert_eq!(of(&rows, fakes::FUTR).close, dec!(40));
+        let on_the_read_day = of(&rows, TODAY);
+        assert_eq!(
+            (on_the_read_day.close, on_the_read_day.volume),
+            (dec!(80), dec!(250))
+        );
         assert_eq!(of(&rows, fakes::PULL), of(&m.grouped[&s1()], fakes::PULL));
 
         let bars = view.daily_bars(fakes::AMTD, 80).await.unwrap();
@@ -1346,11 +1366,18 @@ mod tests {
         let seen = view.finish();
         assert_eq!(
             seen.splits_undone,
-            [SplitUndone {
-                symbol: fakes::AMTD.into(),
-                ex_date: s3(),
-                factor: Decimal::ONE / dec!(60),
-            }]
+            [
+                SplitUndone {
+                    symbol: fakes::AMTD.into(),
+                    ex_date: s3(),
+                    factor: Decimal::ONE / dec!(60),
+                },
+                SplitUndone {
+                    symbol: TODAY.into(),
+                    ex_date: today(),
+                    factor: dec!(4),
+                }
+            ]
         );
         // Read to the session, never to now.
         let asked = m.asked();

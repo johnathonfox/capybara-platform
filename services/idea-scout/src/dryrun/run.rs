@@ -1009,6 +1009,21 @@ mod tests {
             .collect()
     }
 
+    /// Each candidate and its `is_top_mover`, in the request's order.
+    fn top_movers(line: &SessionLine) -> Vec<(String, bool)> {
+        line.req.as_ref().unwrap()["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["symbol"].as_str().unwrap().to_string(),
+                    c["rank_facts"]["is_top_mover"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
     fn fate(line: &SessionLine, symbol: &str) -> (Fate, Vec<String>, Option<usize>) {
         let e = &line.explain[symbol];
         (e.fate, e.reasons.clone(), e.rank)
@@ -1157,6 +1172,14 @@ mod tests {
         // S2, scanned Monday 10-19, AMTD's ex-date: nothing undone, AMTD
         // at 30, and the split known and ahead of the session.
         let movers = line(&lines, s2(), funnel::MOVERS_V1);
+        // Friday against Thursday: every symbol -0.99%, MOVR -23% and
+        // WARNr -50%, so the gainers are the first two by name.
+        let cut = movers.movers.as_ref().unwrap();
+        assert_eq!(cut.symbols, ["AMTD", "BASE", "WARNr", "MOVR"]);
+        assert_eq!(
+            (cut.gainer_cut_pct, cut.loser_cut_pct),
+            (Some(dec!(-0.990099)), Some(dec!(-23.076923)))
+        );
         assert!(movers.splits_undone.is_empty());
         assert_eq!(
             fate(movers, fakes::AMTD),
@@ -1176,6 +1199,28 @@ mod tests {
 
         // S3: NEWCO lists with no close before; AMTD's split is behind it.
         let movers = line(&lines, s3(), funnel::MOVERS_V1);
+        // A Monday: the movers list is rebuilt against Friday 10-16, past
+        // the weekend's empty grouped reads. WARNr +100% and MOVR +30%
+        // gain; every other symbol +2%, so the two "losers" are the first
+        // two by name, and the candidates among them are top movers.
+        let cut = movers.movers.as_ref().unwrap();
+        assert_eq!(cut.symbols, ["WARNr", "MOVR", "AMTD", "BASE"]);
+        assert_eq!(
+            (cut.gainer_cut_pct, cut.loser_cut_pct),
+            (Some(dec!(30)), Some(dec!(2)))
+        );
+        assert_eq!(
+            top_movers(movers),
+            [
+                ("MOVR", true),
+                ("BASE", true),
+                ("AMTD", true),
+                ("RALLY", false),
+                ("LATE", false),
+                ("PULL", false)
+            ]
+            .map(|(s, m)| (s.to_string(), m))
+        );
         assert_eq!(fate(movers, fakes::NEWCO), dropped(dr::NO_PREVIOUS_CLOSE));
         assert_eq!(fate(movers, fakes::WARNR), dropped(dr::NOT_EQUITY_SYMBOL));
         // A Monday: grouped for Monday, then Sunday, Saturday and Friday.
@@ -1382,6 +1427,100 @@ mod tests {
             .unwrap()["rank_facts"]["change_pct"]
             .clone();
         assert_eq!(pull, json!("94.728"));
+    }
+
+    /// `--twice` compares each symbol's drop reasons, not only the counts:
+    /// two ledgers that drop the same number for each reason, but swap which
+    /// symbol each was for, differ. The order across symbols is not
+    /// compared (pass 2 reverses the rows on purpose).
+    #[test]
+    fn twice_compares_which_symbol_each_drop_was_for() {
+        let req = || CandidatesReq {
+            scan_date: s1(),
+            universe: 3,
+            ranked: 1,
+            candidates: Vec::new(),
+            dropped: BTreeMap::from([
+                (dr::HELD.to_string(), 1),
+                (dr::PRICE_BELOW_FLOOR.to_string(), 1),
+            ]),
+        };
+        let drops = |order: &[(&str, &'static str)]| {
+            let mut d = Drops::new();
+            for (symbol, reason) in order {
+                d.record_drop(symbol, reason);
+            }
+            d
+        };
+        let x_held = [("X", dr::HELD), ("Y", dr::PRICE_BELOW_FLOOR)];
+        let y_held = [("Y", dr::HELD), ("X", dr::PRICE_BELOW_FLOOR)];
+        let a: Scanned = Ok((req(), drops(&x_held)));
+        assert!(!same(&a, &Ok((req(), drops(&y_held)))));
+        assert!(same(&a, &Ok((req(), drops(&x_held)))));
+        // The same drops, recorded in the other order across symbols.
+        let reversed = [("Y", dr::PRICE_BELOW_FLOOR), ("X", dr::HELD)];
+        assert!(same(&a, &Ok((req(), drops(&reversed)))));
+    }
+
+    /// A read pass 2 asks that pass 1 did not make is counted on the run
+    /// line, and no vendor is asked it. PULL's repeated row the session
+    /// before S1 (as in the test above) moves it +94.7% in pass 1 and +1%
+    /// in pass 2; with a three-symbol shortlist (two movers and the
+    /// largest other move), pass 1 shortlists PULL and pass 2 LATE (first
+    /// by name of the +1% ties), whose bars and news pass 1 never read.
+    #[tokio::test]
+    async fn twice_counts_the_reads_pass_two_asks_that_pass_one_did_not() {
+        let mut m = market();
+        let before = d(2026, 10, 14);
+        m.grouped.get_mut(&before).unwrap().push(fakes::row(
+            fakes::PULL,
+            before,
+            dec!(50),
+            dec!(10),
+        ));
+        let cfg = ScanConfig {
+            shortlist: 3,
+            ..scan_cfg()
+        };
+        let (run, _) = run_with(&m, &cfg, true, &[]).await;
+        assert!(run.twice.pass2_vendor_calls > 0, "{:?}", run.twice);
+        assert!(!run.twice.identical);
+        assert_eq!(run.twice.differing, [(s1(), funnel::MOVERS_V1.to_string())]);
+        // Pass 2 asked no vendor anything: the run made a single run's calls.
+        let once = {
+            let mut o = market();
+            o.grouped = m.grouped.clone();
+            o
+        };
+        let (single, _) = run_with(&once, &cfg, false, &[]).await;
+        assert_eq!(single.calls_total, run.calls_total);
+    }
+
+    /// A forward window where the symbol has no row on one session (halted,
+    /// or delisted) is one bar short, so not complete, though five sessions
+    /// were read: BASE has no 10-20 row.
+    #[tokio::test]
+    async fn a_forward_window_missing_a_row_is_not_complete() {
+        let mut m = market();
+        m.grouped
+            .get_mut(&d(2026, 10, 20))
+            .unwrap()
+            .retain(|b| b.symbol != fakes::BASE);
+        let (_, lines) = run_on(&m, false, &[]).await;
+        let fwd = forwards(&lines);
+        let of = |symbol: &str| {
+            *fwd.iter()
+                .find(|f| f.session == s1() && f.symbol == symbol)
+                .unwrap()
+        };
+        let base = of(fakes::BASE);
+        assert_eq!(
+            base.bars.iter().map(|b| b.date).collect::<Vec<_>>(),
+            [s2(), s3(), d(2026, 10, 21), d(2026, 10, 22)]
+        );
+        assert!(!base.complete);
+        let movr = of(fakes::MOVR);
+        assert!(movr.complete && movr.bars.len() == FORWARD_SESSIONS);
     }
 
     /// A funnel whose vendor keeps failing is tried three times, then
