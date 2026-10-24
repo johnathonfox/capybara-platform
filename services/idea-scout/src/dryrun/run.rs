@@ -747,7 +747,8 @@ fn explain_symbols(pairs: &[ExplainPair], session: NaiveDate) -> BTreeSet<String
 }
 
 /// The dry run: every weekday from `args.from` to `args.to` that has grouped
-/// bars is a session, scanned by the movers funnel (walked
+/// bars, and is before the run's own New York day, is a session, scanned
+/// by the movers funnel (walked
 /// [`MOVERS_WALK_FACTOR`] times `top_n` deep) and then the swing funnel,
 /// each through a [`View`] of the session; with `args.twice`, each scan
 /// runs again from what it saw right after. Then the forward bars of every
@@ -799,6 +800,13 @@ pub async fn run<V: Vendors>(
     let mut forward: Vec<(NaiveDate, Vec<String>)> = Vec::new();
 
     for session in weekdays(args.from, args.to) {
+        // Only completed sessions: the run's own New York day, or a later
+        // one, has no final bars to replay (and its grouped answer may be
+        // a partial day's).
+        if session >= clock.today {
+            tracing::warn!(%session, today = %clock.today, "dry run: not a completed session; stopping there");
+            break;
+        }
         // Decision 5: a weekday with no grouped bars is no session. A read
         // that failed decides nothing: the scans read it again, retrying,
         // and say why if it fails for them too.
@@ -1348,6 +1356,33 @@ mod tests {
             m.asked().grouped,
             [12, 13, 14, 11, 10, 9, 15, 16, 19, 20, 21, 22, 23].map(|day| d(2026, 10, day))
         );
+    }
+
+    /// The run's own New York day is no completed session, even with bars:
+    /// read on 10-23, the run stops at 10-22 and never reads 10-23's bars,
+    /// as a session or as a forward bar (the last is yesterday's).
+    #[tokio::test]
+    async fn only_completed_sessions_are_scanned() {
+        let m = market();
+        let args = RunArgs {
+            from: d(2026, 10, 22),
+            to: d(2026, 10, 26),
+            twice: false,
+            explain: Vec::new(),
+        };
+        let clock = Clock {
+            today: d(2026, 10, 23),
+            ..clock()
+        };
+        let mut lines = Vec::new();
+        let run = run(&m, &scan_cfg(), &args, &clock, &mut |l| lines.push(l))
+            .await
+            .unwrap();
+        assert_eq!(run.sessions, 1);
+        assert!(sessions(&lines)
+            .iter()
+            .all(|s| s.session == d(2026, 10, 22)));
+        assert!(!m.asked().grouped.contains(&d(2026, 10, 23)));
     }
 
     #[test]
