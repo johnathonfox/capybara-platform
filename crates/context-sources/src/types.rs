@@ -254,6 +254,20 @@ pub struct CorporateAction {
     /// merger that names none: a cash merger may have no acquirer symbol (an
     /// unlisted or private buyer). An empty name reads as `None`.
     pub acquirer: Option<String>,
+    /// A forward or reverse split's ratio as the vendor states it; `None`
+    /// for every other kind. Daily bars come split-adjusted to the day they
+    /// are read, so a replay of a session before the split needs the ratio
+    /// to read them on that session's basis (F-44 D slice 3's dry run).
+    pub rates: Option<SplitRates>,
+}
+
+/// A split's ratio: `old_rate` shares before it became `new_rate` after it
+/// (a 1-for-60 reverse split is 60 to 1, a 3-for-1 forward split 1 to 3).
+/// A price on the old basis times `new_rate / old_rate` is on the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SplitRates {
+    pub old_rate: Decimal,
+    pub new_rate: Decimal,
 }
 
 /// When in the day a company reports.

@@ -561,7 +561,9 @@ pub fn map_listed_asset(a: &Asset) -> ListedAsset {
 /// `new_symbol`, `old_symbol`, `alternate_symbol` and `acquiree_symbol`,
 /// never `acquirer_symbol`. The SDK's reverse split has no `new_symbol`, so
 /// a reverse split that renames names only its old ticker (see below). A
-/// merger carries its `acquirer_symbol` apart, as [`CorporateAction::acquirer`].
+/// merger carries its `acquirer_symbol` apart, as [`CorporateAction::acquirer`],
+/// and a forward or reverse split its `old_rate` and `new_rate`, as
+/// [`CorporateAction::rates`].
 pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction> {
     use CorporateActionKind as K;
     // Destructured in full, so an SDK that adds a group fails to compile
@@ -591,8 +593,12 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
     // a listed rename, VTAK to VJET (ex 2026-10-05), and Alpaca lists no name
     // change for it either (paper-run `ca-renames`, 2026-10-23). The new
     // ticker is a known gap until the SDK's model carries `new_symbol`.
-    out.extend(reverse_splits.iter().map(|a| {
-        action(
+    out.extend(reverse_splits.iter().map(|a| CorporateAction {
+        rates: Some(SplitRates {
+            old_rate: a.old_rate,
+            new_rate: a.new_rate,
+        }),
+        ..action(
             &a.id,
             K::ReverseSplit,
             a.ex_date,
@@ -601,8 +607,12 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
             None,
         )
     }));
-    out.extend(forward_splits.iter().map(|a| {
-        action(
+    out.extend(forward_splits.iter().map(|a| CorporateAction {
+        rates: Some(SplitRates {
+            old_rate: a.old_rate,
+            new_rate: a.new_rate,
+        }),
+        ..action(
             &a.id,
             K::ForwardSplit,
             a.ex_date,
@@ -702,7 +712,8 @@ pub fn map_corporate_actions(raw: &am::CorporateActions) -> Vec<CorporateAction>
 /// One mapped action. `named` is every symbol it names, in any order and
 /// possibly repeated or empty; the result keeps each non-empty one once,
 /// sorted. `acquirer` is a merger's acquirer as sent (`None` for every
-/// other kind); an empty one is kept as `None`.
+/// other kind); an empty one is kept as `None`. No split rates: a split's
+/// caller sets them.
 fn action(
     id: &str,
     kind: CorporateActionKind,
@@ -723,6 +734,7 @@ fn action(
         process_date,
         symbols: symbols.into_iter().map(str::to_string).collect(),
         acquirer: acquirer.filter(|s| !s.is_empty()).map(str::to_string),
+        rates: None,
     }
 }
 
