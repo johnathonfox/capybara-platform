@@ -150,6 +150,45 @@ fn alpaca_news_is_cleaned_and_capped() {
     }
 }
 
+/// The bounded read (`news_until`) on the same capture: only the articles
+/// published in `[since, until]`, both ends inclusive, newest first, cut to
+/// `limit`, whatever order the pages came in. The capture's stamps, newest
+/// first: 10-02 01:54:21, then 10-01 19:04:58, 18:20:24, 17:35:10,
+/// 16:50:07, 15:53:33, 15:25:59, 15:11:52.
+#[test]
+fn alpaca_news_until_keeps_the_window_newest_first() {
+    let raw: alpaca_rs_client::data::models::NewsResponse = fixture("alpaca/news_nvda.json");
+    let t = |h, m, s| Utc.with_ymd_and_hms(2026, 10, 1, h, m, s).unwrap();
+    let (since, until) = (t(15, 25, 59), t(18, 20, 24));
+    let stamps =
+        |items: Vec<NewsItem>| -> Vec<_> { items.into_iter().map(|n| n.published_at).collect() };
+
+    let all = cs::alpaca::map_news_until(&raw.news, since, until, 50, LIMITS);
+    assert_eq!(
+        stamps(all),
+        [
+            t(18, 20, 24),
+            t(17, 35, 10),
+            t(16, 50, 7),
+            t(15, 53, 33),
+            t(15, 25, 59)
+        ]
+    );
+    let newest = cs::alpaca::map_news_until(&raw.news, since, until, 1, LIMITS);
+    assert_eq!(newest.len(), 1);
+    assert!(newest[0]
+        .headline
+        .starts_with("'Nvidia, SoftBank Make Final $20B Investment"));
+
+    let mut reversed = raw.news.clone();
+    reversed.reverse();
+    assert_eq!(
+        cs::alpaca::map_news_until(&reversed, since, until, 3, LIMITS),
+        cs::alpaca::map_news_until(&raw.news, since, until, 3, LIMITS)
+    );
+    assert!(cs::alpaca::map_news_until(&raw.news, since, t(15, 0, 0), 50, LIMITS).is_empty());
+}
+
 #[test]
 fn alpaca_assets() {
     let nvda: alpaca_rs_client::trading::models::Asset = fixture("alpaca/asset_nvda.json");

@@ -287,6 +287,65 @@ impl NewsSource for Alpaca {
             .take(limit as usize)
             .collect())
     }
+
+    /// [`news_until_request`]'s one call, in one pacer slot, read by
+    /// [`map_news_until`]. Unlike [`news`](NewsSource::news), the window is
+    /// closed at `until`, and pages hold [`NEWS_PAGE`] articles whatever
+    /// `limit` is, so the SDK's walk over every page costs one request per
+    /// [`NEWS_PAGE`] articles published in `[since, until]`.
+    async fn news_until(
+        &self,
+        symbol: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: u32,
+    ) -> SourceResult<Vec<NewsItem>> {
+        self.pacer.slot().await;
+        let req = news_until_request(symbol, since, until);
+        let raw = self.news.news(&req).await.map_err(vendor_err)?;
+        Ok(map_news_until(&raw.news, since, until, limit, self.text))
+    }
+}
+
+/// Articles per page of a bounded news request: the vendor's largest
+/// (`limit` is "1 to 50" on `GET /v1beta1/news`). The SDK follows every
+/// `next_page_token`, so the page size sets how many requests one call
+/// costs, never which articles it answers; the caller's `limit` is cut
+/// after the walk.
+const NEWS_PAGE: u32 = 50;
+
+/// The request [`NewsSource::news_until`] sends: `start = since` and
+/// `end = until` (both inclusive on the wire), [`NEWS_PAGE`] articles a
+/// page, newest first.
+fn news_until_request(symbol: &str, since: DateTime<Utc>, until: DateTime<Utc>) -> NewsRequest {
+    let mut req = NewsRequest::for_symbols([symbol]);
+    req.start = Some(since);
+    req.end = Some(until);
+    req.limit = Some(NEWS_PAGE);
+    req.sort = Some(Sort::Desc);
+    req
+}
+
+/// A bounded news answer as [`NewsSource::news_until`] returns it: each
+/// article mapped ([`map_news`]), only those published in `[since, until]`
+/// kept (the request asks for exactly that; the result promises it whatever
+/// the vendor sent), newest first, then the newest `limit`. The sort is
+/// stable, so articles stamped alike keep the vendor's order.
+pub fn map_news_until(
+    raw: &[am::NewsArticle],
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    limit: u32,
+    limits: TextLimits,
+) -> Vec<NewsItem> {
+    let mut items: Vec<NewsItem> = raw
+        .iter()
+        .filter_map(|a| map_news(a, limits))
+        .filter(|n| since <= n.published_at && n.published_at <= until)
+        .collect();
+    items.sort_by_key(|n| std::cmp::Reverse(n.published_at));
+    items.truncate(limit as usize);
+    items
 }
 
 impl AssetSource for Alpaca {
@@ -818,6 +877,27 @@ mod tests {
         for k in CorporateActionKind::ALL {
             assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
         }
+    }
+
+    /// The crate has no HTTP seam, so this pins the request as the SDK
+    /// serializes it into the query string: both ends of the window, a
+    /// page of the vendor's largest size whatever the caller's `limit`, and
+    /// newest first.
+    #[test]
+    fn the_bounded_news_request_closes_the_window_at_until() {
+        let since = Utc.with_ymd_and_hms(2026, 9, 28, 12, 30, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 10, 5, 12, 30, 0).unwrap();
+        let req = news_until_request("CTVA", since, until);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "symbols": "CTVA",
+                "start": "2026-09-28T12:30:00Z",
+                "end": "2026-10-05T12:30:00Z",
+                "limit": 50,
+                "sort": "desc",
+            })
+        );
     }
 
     #[test]
