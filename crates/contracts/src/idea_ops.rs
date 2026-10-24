@@ -80,6 +80,9 @@ pub mod scan_note {
     pub const WEEKEND: &str = "weekend";
     /// Every attempt failed; the next weekday tries again.
     pub const GAVE_UP: &str = "gave_up";
+    /// An admin paused the daily scan (`admin_settings::IDEA_DAILY_SCAN`):
+    /// no scan today, and the next runs at the next slot once it is lifted.
+    pub const PAUSED: &str = "paused";
 }
 
 /// [`ScanAttempt::outcome`].
@@ -416,6 +419,14 @@ pub struct ScoutReport {
     pub stale_after_secs: Option<u64>,
     #[serde(default)]
     pub stalled: bool,
+    /// Whether the daily scan is paused (`admin_settings::IDEA_DAILY_SCAN`)
+    /// as the scout last read it from core-api; `None` before its first read,
+    /// or from a scout that predates the setting.
+    #[serde(default)]
+    pub scan_paused: Option<bool>,
+    /// When the scout last read that setting successfully.
+    #[serde(default)]
+    pub scan_switch_read_at_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -636,9 +647,21 @@ mod tests {
             poll_secs: Some(30),
             stale_after_secs: Some(120),
             stalled: false,
+            scan_paused: Some(true),
+            scan_switch_read_at_ns: Some(8),
         };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<ScoutReport>(&json).unwrap(), r);
+    }
+
+    /// The pause fields are additive (DECISIONS 26): a report from a scout
+    /// that predates them reads as `None`, never as "on".
+    #[test]
+    fn a_scout_report_without_the_pause_fields_reads_none() {
+        let older = r#"{"kind":"idea_scout","generated_at_ns":2,"started_at_ns":1,
+            "enabled":true,"state":"running"}"#;
+        let r: ScoutReport = serde_json::from_str(older).unwrap();
+        assert_eq!((r.scan_paused, r.scan_switch_read_at_ns), (None, None));
     }
 
     /// `ScanSchedule.funnel` is additive (F-44 D): a schedule from a scout
