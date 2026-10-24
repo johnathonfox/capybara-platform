@@ -125,6 +125,24 @@ configMapGenerator:
       # analysing at the open is simply ready a little later. The code
       # default (17:00 ET, after the close) scans that day instead.
       - IDEA_SCAN_AT_ET=08:30
+      # THE SWING FUNNEL (F-44 D slice 4; operator decision 2026-10-24:
+      # "option 2, breakout setups only"). The scout ranks swing setups, not
+      # the session's biggest movers
+      # (docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md).
+      #
+      # Its dry run (docs/verification/2026-10-24-f44d-scan-dryrun.md)
+      # failed G0, the movers replay's faithfulness: 2 of 12 sessions. The
+      # operator overrode G0 and chose the five-day live gate on G1-G3.
+      #
+      # Only the breakout family is armed: the pullback family hit its
+      # target first on 0 of 32 in the dry run. With one family armed, a
+      # scan posts at most IDEA_SWING_MAX_PER_SETUP (3) candidates.
+      #
+      # To flip back: IDEA_SCAN_FUNNEL=movers here. For an immediate stop:
+      # `kubectl -n trading set env deploy/idea-scout IDEA_SCAN_FUNNEL=movers`,
+      # which a deploy does not undo (remove it with `IDEA_SCAN_FUNNEL-`).
+      - IDEA_SCAN_FUNNEL=swing
+      - IDEA_SWING_SETUPS=base_break,base_breakdown
       # READ-ONLY NET WORTH (DECISIONS 18, operator decision 2026-10-04):
       # bank-sync syncs Plaid balances every 6h into its own `banking`
       # database. It never moves money. PLAID_ENV comes from the capybara-paper

@@ -2093,8 +2093,26 @@ change what idea-scout hands the committee, as its own PR.
               `F-46`, the movers funnel posted SKYD's spin-off ex-date as a
               +52% move (it was −24%). G0's way forward is the operator's
               call.
-  - [ ] 4. Go-live on devbox (one values line); five live sessions
-        against the live gate; the live record.
+  - [ ] 4. Go-live on devbox; five live sessions against the live gate;
+        the live record. Operator decision 2026-10-24, "option 2, breakout
+        setups only": G0 is overridden (DECISIONS 21's addendum) and only
+        the breakout family is armed, so a scan posts at most 3.
+        - [x] The devbox lines (`IDEA_SCAN_FUNNEL=swing`,
+              `IDEA_SWING_SETUPS=base_break,base_breakdown`), the runbook's
+              two funnels and live gate, and the DECISIONS 21 addendum. The
+              setting was replayed first (`f44d-scan-dryrun-breakout`,
+              paper-run run 40133403178, read-only):
+              - G1 and G2 pass (45 candidates over 16 sessions);
+              - every session has at least 1, and 14 of 16 have 3;
+              - 32 of the 45 are shorts;
+              - G4: 27.3% long, 32.1% short, beside the movers sets.
+
+              Recorded as a section of the dry-run record.
+        - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
+              live gate. The committee needs Anthropic credit: the 10-23
+              scan's four runs failed on the balance.
+        - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
+              then F-44's box above and a #235 comment.
 
 ### The operator's phone: Telegram, `telegram-bot` (operator request 2026-10-22: "design a telegram bot interface")
 
