@@ -133,6 +133,24 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     fills in a form, it does not send it. Runs alongside the automated
     strategy factory, not instead of it. Rationale: the legacy edge came from
     this human-approved flow (see the 2026-10-01 audit). (2026-10-01)
+    - **Addendum (2026-10-24, F-44 D): a scan funnel is judged before a
+      values flip.**
+      - A new version of idea-scout's funnel (`IDEA_SCAN_FUNNEL`) reaches the
+        paper host's morning scan only after a dry run over past sessions,
+        judged by criteria written down before the run (`idea_scan_dryrun`
+        and its `compare`, through the paper-run harness's `idea-scout`
+        mode).
+      - Its algorithm constants (the setups' offsets and bands, the score's
+        terms) are versioned with the funnel, as `swing_v1`. Changing one
+        makes a new version, judged the same way. Its operating thresholds
+        are configuration.
+      - `swing_v1`'s dry run failed one gate, G0: the movers replay
+        reproduced 2 of 12 sessions. The operator overrode it and chose the
+        five-day live gate on the gates that passed (G1–G3), with the
+        breakout setups only (operator, 2026-10-24: "option 2, breakout
+        setups only"). Record: `docs/verification/2026-10-24-f44d-scan-dryrun.md`.
+      - What stands: the scan calls no model, and an idea still only fills
+        in a form.
 
 22. **Strategy briefs: the operator asks, agents author, the gate decides, an
     admin activates.** An admin writes a brief in the web UI: a registry

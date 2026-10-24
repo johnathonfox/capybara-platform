@@ -367,6 +367,18 @@ per session side by side. The go-live PR may be opened only when G0–G3 pass.
 - G3 passed after the registered loosening's step 2.
 - Go-live is not allowed until G0 is resolved, which is the operator's call.
 
+**Operator decision, 2026-10-24** ("option 2, breakout setups only"):
+- G0 is overridden: no replay fix reaches the registered 10 of 12, and G1 to
+  G3 passed. The live gate below decides instead. DECISIONS 21's addendum
+  records the override.
+- Only the breakout family goes live (`IDEA_SWING_SETUPS=base_break,
+  base_breakdown`). The pullback family hit its target first on 0 of 32, and
+  the climax family stays off with it.
+- With one family armed, a scan posts at most `IDEA_SWING_MAX_PER_SETUP` (3)
+  candidates. The live gate's "no 0-candidate day" still applies.
+- Unchanged from this spec: the hint binds at `setup`, ETFs stay in, and the
+  corporate-action lookahead stays at 20 days.
+
 **Live gate.** Five trading days on devbox with `IDEA_SCAN_FUNNEL=swing`,
 and LLM spend inside the existing $5 daily cap (about 25 runs). Each must
 hold:

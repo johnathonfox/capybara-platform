@@ -22,8 +22,9 @@ path.
 ## The automatic devbox day
 
 1. **08:30 ET (5:30 AM PT), weekdays:** idea-scout scans the latest
-   completed session (Monday's run covers Friday), posts up to 5 candidates,
-   then gathers their context. It makes up to 3 attempts a day if a vendor
+   completed session (Monday's run covers Friday), posts up to 5 candidates
+   (up to 3 under the swing funnel's breakout-only setting, below), then
+   gathers their context. It makes up to 3 attempts a day if a vendor
    errors. Saturday and Sunday never scan.
 2. **As each idea reaches `ready`:** the committee claims and analyzes it on
    Anthropic. It reads its own scoped settings (`IDEA_LLM_PROVIDER`,
@@ -68,6 +69,66 @@ immediate stop without a merge:
 `kubectl -n trading set env deploy/idea-scout IDEA_SCOUT_ENABLED=false` (and
 `deploy/agent-runner IDEA_WORKER_ENABLED=false`). Remove those again with
 `KEY-` before re-enabling, because a deploy does not undo them.
+
+## What the scan ranks: two funnels (F-44 D)
+
+`IDEA_SCAN_FUNNEL` picks one. Base and the code default are `movers`. The
+devbox overlay sets `swing` (operator decision 2026-10-24) for the five-day
+live gate below.
+
+| Funnel | What it posts | `rank_facts.funnel` |
+|---|---|---|
+| `movers` | The session's biggest movers by v1's composite, with a +1000 bonus for the Alpaca screener's top movers. No direction hint. | `movers_v1` |
+| `swing` | Liquid names (at least $5 and $20M of dollar volume), with corporate actions, frenzies and pinned takeovers dropped. Each has a named setup whose level, stop and reward-to-risk already meet the gate's limits. The hint is the setup's side. | `swing_v1` |
+
+**The swing funnel on the paper host:**
+- **Breakout setups only.** `IDEA_SWING_SETUPS=base_break,base_breakdown`:
+  in the dry run the pullback setups hit their target first on 0 of 32.
+  Expect mostly shorts: replayed over 16 sessions with this setting, 32 of
+  45 candidates were `base_breakdown` shorts.
+- **Up to 3 candidates a scan.** `IDEA_SWING_MAX_PER_SETUP` counts per family
+  (3), and one family is armed.
+- **The direction hint binds.** `IDEA_SWING_HINT=setup` hints the setup's
+  side, and core-api's gate fails an idea that goes against it
+  (`DirectionHintMismatch`). If that happens on more than 1 scan run in 5,
+  step the hint down to `structural` (long-only on names that cannot be
+  shorted, otherwise no hint) or `off`, with one values line.
+- **Why a name was or was not picked.**
+  - The status page's scout board shows the scan's funnel and its drop
+    counts. Each reason is a constant in `contracts::idea_ops`: for example
+    `move_too_extended`, `corporate_action` and `pinned_after_gap`. The
+    `*_unavailable` markers name a source the scan failed open on.
+  - The idea page shows **Funnel** and **Setup**, and the ranking facts:
+    the setup's level, invalidation, target and reward to risk, the
+    structure (SMAs, ATR, 20-session return against SPY), shortability, the
+    facts hash, and any corporate actions checked.
+  - The facts are a sort key, not a forecast. core-api's gate recomputes
+    every level.
+
+**To flip back to `movers`:** set `IDEA_SCAN_FUNNEL=movers` in
+`deploy/k8s/overlays/devbox/kustomization.yaml` and merge. For an immediate
+stop without a merge:
+`kubectl -n trading set env deploy/idea-scout IDEA_SCAN_FUNNEL=movers`.
+A deploy does not undo it, so remove it with `IDEA_SCAN_FUNNEL-` once the
+values file should apply again. The same goes for arming all six setups again:
+delete the `IDEA_SWING_SETUPS` line.
+
+**The live gate (five scan days from 2026-10-26).** Check after each
+morning's committee runs, from the Ideas screen and the status page. Each of
+these must hold over the five:
+- at least 40% of scan ideas approved by the risk manager and passing the
+  gate;
+- no `no_trade` that names a corporate action, a penny stock or frenzy, or
+  non-shortability;
+- no `ShortNotShortable` violation on a scan idea;
+- `DirectionHintMismatch` on at most 1 scan run in 5, or the hint steps
+  down;
+- no scan day with 0 candidates for a funnel reason. A failed vendor is not
+  a funnel reason.
+
+The committee's spend stays inside the daily cap ($5). The record goes in
+`docs/verification/<date>-f44d-scan-live.md`. The dry run that came before
+it is `docs/verification/2026-10-24-f44d-scan-dryrun.md`.
 
 ## Arming elsewhere (a manual session)
 
