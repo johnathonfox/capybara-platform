@@ -300,9 +300,12 @@ Broker: tradable true, shortable true, easy to borrow true
 
 ## 7. Open decisions for the operator
 
-1. **Where do holdings come from?** Decided (operator, 2026-10-24): an admin toggle (§9), starting at `ishares` because S0 showed Massive refuses. Still open:
-   - accepting iShares' terms of use for an automated daily fetch (not yet reviewed);
-   - whether to buy the $99/month Constituents add-on, to cover QQQ, TQQQ, SMH or XLK. The toggle makes switching one click once it is bought.
+1. **Where do holdings come from?** Decided (operator, 2026-10-24): an admin toggle (§9), starting at `ishares` because S0 showed Massive refuses.
+   - **iShares terms: accepted** (operator, 2026-10-24: "i'm comfortable with it, why not."). The fetch stays polite:
+     - one file per fund per night, under the User-Agent `capybara-paper`;
+     - no retries beyond the scout's own;
+     - failing open with a marker if iShares blocks it or changes the format.
+   - **Still open:** whether to buy the $99/month Constituents add-on, to cover QQQ, TQQQ, SMH or XLK. The toggle makes switching one click once it is bought.
 2. **How deep should sentiment go?** Default: vendor label counts plus price breadth, with no new text reaching a model. Build S7 (paraphrased top-holding headlines) only if the S6 replay shows the committee needs them.
 3. **Gate floors.** Default: one holding ≥ 5% of the fund, or ≥ 25% of fund weight, reporting inside the holding period raises a flag. `EarningsUnknown` stays when dates are checked for under 50% of weight. These start as defaults and are tuned with `--gate-only` ($0) before they are trusted.
 4. **Earnings calendar window.** Default: keep 14 days, with the "not checked beyond window" flag. Raise to 30 on devbox only if the S1 probe shows the 30-day calendar is complete; this also changes earnings flags on single stocks.
