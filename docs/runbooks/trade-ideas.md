@@ -94,14 +94,27 @@ live gate below.
   step the hint down to `structural` (long-only on names that cannot be
   shorted, otherwise no hint) or `off`, with one values line.
 - **Why a name was or was not picked.**
-  - The status page's scout board shows the scan's funnel and its drop
-    counts. Each reason is a constant in `contracts::idea_ops`: for example
-    `move_too_extended`, `corporate_action` and `pinned_after_gap`. The
-    `*_unavailable` markers name a source the scan failed open on.
-  - The idea page shows **Funnel** and **Setup**, and the ranking facts:
-    the setup's level, invalidation, target and reward to risk, the
-    structure (SMAs, ATR, 20-session return against SPY), shortability, the
-    facts hash, and any corporate actions checked.
+  - On the Ideas screen, the Idea pipeline strip's Scanner row names the
+    funnel (`funnel swing_v1`). The "Latest recorded scan" line lists that
+    scan's drop counts in words. Each reason is a constant in
+    `contracts::idea_ops::drop_reason`: for example `move_too_extended`,
+    `corporate_action` and `pinned_after_gap`.
+  - A source the scan carried on without shows as a DEGRADED line. These
+    are the keys in `contracts::idea_ops::degraded::ALL`. The swing funnel
+    can record `asset_list_unavailable`, `universe_facts_unavailable`,
+    `corporate_actions_unavailable`, `benchmark_unavailable`,
+    `earnings_calendar_unavailable` and `snapshots_unavailable`.
+    `bars_unavailable` is not one of them: it is a per-symbol drop, "no
+    daily bars".
+  - The idea page's "Why the scanner picked it" shows **Funnel** and
+    **Setup** (name and side), then price, day change, volume, spread and
+    news. "Shortable" and "ATR(14)" are under "Data it was judged against",
+    from the gathered context.
+  - The rest of the swing ranking facts are stored with the idea
+    (`trade_ideas.rank_facts`) but not shown on the page yet: the setup's
+    level, invalidation, target and reward to risk, the structure (SMAs,
+    ATR, 20-session return against SPY), shortability and borrow, the
+    universe facts, and the corporate actions checked.
   - The facts are a sort key, not a forecast. core-api's gate recomputes
     every level.
 
@@ -114,7 +127,7 @@ values file should apply again. The same goes for arming all six setups again:
 delete the `IDEA_SWING_SETUPS` line.
 
 **The live gate (five scan days from 2026-10-26).** Check after each
-morning's committee runs, from the Ideas screen and the status page. Each of
+morning's committee runs, from the Ideas screen and the idea pages. Each of
 these must hold over the five:
 - at least 40% of scan ideas approved by the risk manager and passing the
   gate;

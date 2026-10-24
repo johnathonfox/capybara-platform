@@ -145,10 +145,15 @@ allowed but requires updating this file and CLAUDE.md in the same change.
         makes a new version, judged the same way. Its operating thresholds
         are configuration.
       - `swing_v1`'s dry run failed one gate, G0: the movers replay
-        reproduced 2 of 12 sessions. The operator overrode it and chose the
-        five-day live gate on the gates that passed (G1–G3), with the
-        breakout setups only (operator, 2026-10-24: "option 2, breakout
-        setups only"). Record: `docs/verification/2026-10-24-f44d-scan-dryrun.md`.
+        reproduced 2 of 12 sessions. G1–G3 passed with all six setups
+        armed. The operator overrode G0 and chose the five-day live gate,
+        with the breakout setups only (operator, 2026-10-24: "option 2,
+        breakout setups only").
+      - Replayed, that setting passes G1, G2 and G3's five pool metrics. It
+        cannot meet G3's yield clause, "5 candidates on ≥ 6 of 12 sessions"
+        (0 of 12), because one armed family at 3 per family caps a scan at
+        3. Going live with it sets that clause aside as well. Record:
+        `docs/verification/2026-10-24-f44d-scan-dryrun.md`.
       - What stands: the scan calls no model, and an idea still only fills
         in a form.
 

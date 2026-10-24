@@ -2096,7 +2096,8 @@ change what idea-scout hands the committee, as its own PR.
   - [ ] 4. Go-live on devbox; five live sessions against the live gate;
         the live record. Operator decision 2026-10-24, "option 2, breakout
         setups only": G0 is overridden (DECISIONS 21's addendum) and only
-        the breakout family is armed, so a scan posts at most 3.
+        the breakout family is armed. A scan posts at most 3, so G3's
+        yield clause "5 on ≥ 6 sessions" is set aside too.
         - [x] The devbox lines (`IDEA_SCAN_FUNNEL=swing`,
               `IDEA_SWING_SETUPS=base_break,base_breakdown`), the runbook's
               two funnels and live gate, and the DECISIONS 21 addendum. The
