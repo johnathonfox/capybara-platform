@@ -789,8 +789,10 @@ impl<'a, V: Vendors> View<'a, V> {
         Self::new(memo, at, Mode::Replay(transcript))
     }
 
-    /// Reads a second-pass view could not answer: each would have been a
-    /// vendor call.
+    /// Reads a second-pass view could not answer: each one the first pass
+    /// did not make. None reaches a vendor (the view answers them with an
+    /// error); any is a determinism failure. The run line reports their sum
+    /// as `twice.pass2_vendor_calls`.
     pub fn misses(&self) -> u64 {
         lock(&self.seen).misses
     }

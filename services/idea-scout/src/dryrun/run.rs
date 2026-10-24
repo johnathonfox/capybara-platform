@@ -845,6 +845,7 @@ pub async fn run<V: Vendors>(
             if args.twice {
                 let view = View::replay(&memo, &first.seen.transcript, at);
                 let again = scan_with(which, &view, &at, which_cfg).await;
+                // Reads pass 1 did not make: no vendor is asked them.
                 twice.pass2_vendor_calls += view.misses();
                 if !same(&first.result, &again) {
                     twice.identical = false;
