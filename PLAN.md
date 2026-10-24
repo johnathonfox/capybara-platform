@@ -2062,7 +2062,20 @@ change what idea-scout hands the committee, as its own PR.
         among them a missing facts hash or an empty asset list now counting
         as down rather than as an answer.
   - [ ] 3. `idea_scan_dryrun` through a new harness mode; the record
-        against pre-registered criteria G0–G4.
+        against pre-registered criteria G0–G4. Lands in two parts, since the
+        harness runs only the deployed image.
+        - [x] The tool (both funnels on past sessions, bounded at each
+              session; movers rebuilt from the session's grouped bars; no
+              quotes; news, corporate actions and later splits as of the scan
+              morning; `--twice` from each scan's own recorded answers),
+              `compare`, the harness's `idea-scout` mode (idea-scout's
+              ConfigMaps and exactly its four vendor data keys), and
+              `f44d-scan-dryrun` with G0–G4 in its header before any run.
+              Reviewed (six lenses, two skeptics each); the review's fixes
+              landed, among them G1 judging each limit up to the 6-dp
+              rounding of the recorded facts. Found on the way: `F-45`, the
+              live news check pages one request per article.
+        - [ ] The run on the paper host and the record.
   - [ ] 4. Go-live on devbox (one values line); five live sessions
         against the live gate; the live record.
 
