@@ -369,13 +369,16 @@ per session side by side. The go-live PR may be opened only when G0–G3 pass.
 
 **Operator decision, 2026-10-24** ("option 2, breakout setups only"):
 - G0 is overridden: no replay fix reaches the registered 10 of 12, and G1 to
-  G3 passed. The live gate below decides instead. DECISIONS 21's addendum
-  records the override.
+  G3 passed with all six setups. The live gate below decides instead.
+  DECISIONS 21's addendum records the override.
 - Only the breakout family goes live (`IDEA_SWING_SETUPS=base_break,
   base_breakdown`). The pullback family hit its target first on 0 of 32, and
   the climax family stays off with it.
 - With one family armed, a scan posts at most `IDEA_SWING_MAX_PER_SETUP` (3)
-  candidates. The live gate's "no 0-candidate day" still applies.
+  candidates. Replayed, the setting passes G1, G2 and G3's five metrics, but
+  it cannot meet G3's yield clause "5 on ≥ 6 sessions" (0 of 12). That
+  clause is set aside with G0. The live gate's "no 0-candidate day" still
+  applies.
 - Unchanged from this spec: the hint binds at `setup`, ETFs stay in, and the
   corporate-action lookahead stays at 20 days.
 

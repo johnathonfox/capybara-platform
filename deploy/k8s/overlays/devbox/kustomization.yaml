@@ -132,11 +132,12 @@ configMapGenerator:
       #
       # Its dry run (docs/verification/2026-10-24-f44d-scan-dryrun.md)
       # failed G0, the movers replay's faithfulness: 2 of 12 sessions. The
-      # operator overrode G0 and chose the five-day live gate on G1-G3.
+      # operator overrode G0 and chose the five-day live gate.
       #
       # Only the breakout family is armed: the pullback family hit its
       # target first on 0 of 32 in the dry run. With one family armed, a
-      # scan posts at most IDEA_SWING_MAX_PER_SETUP (3) candidates.
+      # scan posts at most IDEA_SWING_MAX_PER_SETUP (3) candidates, so G3's
+      # yield clause (5 on >= 6 of 12 sessions) is set aside as well.
       #
       # To flip back: IDEA_SCAN_FUNNEL=movers here. For an immediate stop:
       # `kubectl -n trading set env deploy/idea-scout IDEA_SCAN_FUNNEL=movers`,

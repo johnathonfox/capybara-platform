@@ -332,8 +332,8 @@ see G0.
 ## The operator's decision, and the go-live config replayed (slice 4)
 
 **Decision, 2026-10-24:** "option 2, breakout setups only".
-- G0 is overridden. The scout goes to the five-day live gate on G1–G3,
-  recorded in DECISIONS 21's addendum.
+- G0 is overridden. The scout goes to the five-day live gate, recorded in
+  DECISIONS 21's addendum.
 - Only the breakout family is armed (`IDEA_SWING_SETUPS=base_break,
   base_breakdown`).
 - The hint stays at `setup`, ETFs stay in, and the corporate-action
@@ -354,7 +354,9 @@ Reported, not gated. Output: `2026-10-24-f44d-scan-dryrun/compare-breakout.md`.
   - 30 of 33 distinct.
 
   Yield is capped at 3 by construction: one family armed and 3 per family.
-  So "5 on ≥ 6 sessions" cannot pass. Every one of the 16 sessions has at
+  So G3's yield clause "5 on ≥ 6 sessions" cannot pass (0 of 12), and going
+  live with this setting sets it aside with G0. Its other two checks pass:
+  ≥ 3 on 10 of 12, ≥ 1 on 12 of 12. Every one of the 16 sessions has at
   least one candidate:
   - 3 on 14;
   - 2 on 10-12;
@@ -369,7 +371,8 @@ Reported, not gated. Output: `2026-10-24-f44d-scan-dryrun/compare-breakout.md`.
   | `base_break` long | 11 | 3 | 27.3% | 26.3% |
   | `base_breakdown` short | 28 | 9 | 32.1% | 17.3% |
 
-  These sit with the movers sets (22.4% long, 34.3% short), not below them.
+  Both are inside the movers sets' 95% bands (22.4% ± 10.0 long, 34.3% ±
+  11.4 short).
   The pullback family's 0 of 32 has no counterpart here.
 - **Listed ahead (sensitivity):** two candidates name an action that may
   have been listed by the scan morning:
