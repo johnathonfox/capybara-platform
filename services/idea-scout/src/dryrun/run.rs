@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Context;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc, Weekday};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
@@ -47,6 +47,14 @@ pub const MOVERS_WALK_FACTOR: usize = 3;
 /// A funnel's tries on a session: the first and two more after a vendor
 /// failure (the scout's own `MAX_SCAN_ATTEMPTS`).
 pub const ATTEMPTS: u32 = 3;
+
+/// The regular session's close, New York: a scan at or after it scans that
+/// day's session (the scout's own `us_close`, `main.rs`). A market fact, not
+/// configuration.
+pub const US_CLOSE_ET: NaiveTime = match NaiveTime::from_hms_opt(16, 0, 0) {
+    Some(t) => t,
+    None => panic!("not a time"),
+};
 
 /// Sessions of grouped bars after each session, for G4 (decision 14).
 pub const FORWARD_SESSIONS: usize = 5;
@@ -206,17 +214,23 @@ fn weekdays(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
         .collect()
 }
 
-/// Decision 5: the live scan of `session` ran on the first weekday after it
-/// at `IDEA_SCAN_AT_ET`, New York (08:30 on the paper host), which is the
-/// scan's `now` (the instant the scout itself would use: `status::slot`).
-/// Its news reads end there, or at the run's own start when that instant is
-/// still ahead.
+/// Decision 5, as the scout's own `scan_as_of` (`main.rs`) has it: the live
+/// scan of `session` ran at `IDEA_SCAN_AT_ET`, New York, on the first
+/// weekday after it (08:30 on the paper host), or, at a time at or after the
+/// close ([`US_CLOSE_ET`]; the code default, 17:00), on the session's own
+/// day. That instant is the scan's `now` (the one the scout itself would
+/// use: `status::slot`). Its news reads end there, or at the run's own
+/// start when that instant is still ahead.
 pub fn scan_time(
     session: NaiveDate,
     cfg: &ScanConfig,
     started: DateTime<Utc>,
 ) -> anyhow::Result<ScanTime> {
-    let scan_day = next_weekday(session);
+    let scan_day = if cfg.run_at_et >= US_CLOSE_ET {
+        session
+    } else {
+        next_weekday(session)
+    };
     let now = status::slot(scan_day, cfg.run_at_et)
         .with_context(|| format!("{scan_day} {} is no New York instant", cfg.run_at_et))?;
     Ok(ScanTime {
@@ -1497,6 +1511,42 @@ mod tests {
         let at = scan_time(d(2026, 10, 23), &cfg, started()).unwrap();
         assert_eq!(at.now, fakes::scan_now(d(2026, 10, 26)));
         assert_eq!(at.news_until, started());
+    }
+
+    /// At or after the 16:00 close the scout scans that day's session
+    /// (`scan_as_of`): a 17:00 schedule (the code default) replays Friday
+    /// 10-16 on Friday at 17:00 New York, 21:00Z, not on Monday; 16:00 is
+    /// already the close. 15:59 is the next weekday's, as 08:30 is.
+    #[test]
+    fn an_after_close_scan_time_scans_the_session_itself() {
+        let at_et = |h: u32, m: u32| ScanConfig {
+            run_at_et: NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            ..scan_cfg()
+        };
+        let friday = d(2026, 10, 16);
+        let at = scan_time(friday, &at_et(17, 0), started()).unwrap();
+        assert_eq!(at.scan_day, friday);
+        assert_eq!(at.now.to_rfc3339(), "2026-10-16T21:00:00+00:00");
+        assert_eq!(at.news_until, at.now);
+        let at = scan_time(friday, &at_et(16, 0), started()).unwrap();
+        assert_eq!(at.scan_day, friday);
+        let at = scan_time(friday, &at_et(15, 59), started()).unwrap();
+        assert_eq!(at.scan_day, d(2026, 10, 19));
+        let at = scan_time(friday, &at_et(8, 30), started()).unwrap();
+        assert_eq!(
+            (at.scan_day, at.now),
+            (d(2026, 10, 19), fakes::scan_now(d(2026, 10, 19)))
+        );
+        // The default is after the close.
+        let default = ScanConfig::resolve(|_| None).unwrap();
+        assert_eq!(
+            default.run_at_et,
+            NaiveTime::from_hms_opt(17, 0, 0).unwrap()
+        );
+        assert_eq!(
+            scan_time(friday, &default, started()).unwrap().scan_day,
+            friday
+        );
     }
 
     /// The four keys the harness gives the run and the ConfigMap's knobs

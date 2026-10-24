@@ -806,7 +806,8 @@ pub struct Finished {
 pub struct ScanTime {
     pub session: NaiveDate,
     /// The New York date of the live scan: the first weekday after the
-    /// session.
+    /// session, or the session itself for a scan time at or after the close
+    /// (`run::scan_time`).
     pub scan_day: NaiveDate,
     /// The scan's `now`: `scan_day` at `IDEA_SCAN_AT_ET`, New York.
     pub now: DateTime<Utc>,
