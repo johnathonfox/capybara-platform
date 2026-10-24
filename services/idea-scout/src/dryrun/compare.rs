@@ -798,12 +798,19 @@ fn is_open(status: &str) -> bool {
     OPEN_STATUSES.contains(&status)
 }
 
+/// A replay's drop reasons as G0 names them. Two read an input that is not
+/// the scan morning's: the news (bounded at the scan's `now`, but not
+/// necessarily what the vendor then held) and the earnings calendar (read
+/// today, a past window's dates as they finally stood). A miss for either
+/// stays a miss; the name says where it came from.
 fn reasons_text(reasons: &[String]) -> String {
     reasons
         .iter()
         .map(|r| {
             if r == drop_reason::NO_RECENT_NEWS {
                 format!("{r} (news differs)")
+            } else if r == drop_reason::EARNINGS_BLACKOUT {
+                format!("{r} (today's calendar)")
             } else {
                 r.clone()
             }
@@ -2836,9 +2843,13 @@ impl Report {
         );
         let _ = writeln!(
             o,
-            "Today's inputs, not each session's: asset list {}, universe facts {}, {} assets listed.\n",
+            "Today's inputs, not each session's: asset list {}, universe facts {}, earnings calendar {}, {} assets listed.\n",
             r.today_inputs.asset_list,
             r.today_inputs.universe_facts,
+            r.today_inputs
+                .earnings_calendar
+                .as_deref()
+                .unwrap_or("not recorded"),
             r.today_inputs
                 .asset_count
                 .map_or("n/a".into(), |n| n.to_string())
@@ -3467,6 +3478,7 @@ mod tests {
             today_inputs: TodayInputs {
                 asset_list: "today".into(),
                 universe_facts: "today".into(),
+                earnings_calendar: Some("today".into()),
                 asset_count: Some(14_400),
             },
         })
@@ -3676,6 +3688,37 @@ mod tests {
                 "out of order: stored A > B > C > D > E, replay A > C > B > D"
             ]
         );
+    }
+
+    /// The earnings calendar is today's: a stored symbol the replay dropped
+    /// for its blackout is a miss named as today's calendar, as a news drop
+    /// is named "news differs". The run line says the calendar was today's.
+    #[test]
+    fn g0_names_an_earnings_blackout_miss_as_todays_calendar() {
+        let s = d("2026-10-02");
+        let walk = ["A", "B", "C", "D", "F"];
+        let mut line = movers_line(s, &walk, &["A", "B"]);
+        line.explain.insert(
+            "E".into(),
+            Explain {
+                fate: Fate::Dropped,
+                reasons: vec![drop_reason::EARNINGS_BLACKOUT.into()],
+                rank: None,
+            },
+        );
+        let r = compare(
+            &[Line::Session(line), run_line(good_twice())],
+            stored_post(s, &ABCDE),
+        );
+        let g = session_of(&r, s);
+        assert_eq!(g.outcome, G0Outcome::Miss);
+        assert_eq!(
+            g.causes,
+            ["E: dropped (earnings_blackout (today's calendar))"]
+        );
+        assert!(r.markdown().contains(
+            "Today's inputs, not each session's: asset list today, universe facts today, earnings calendar today,"
+        ));
     }
 
     #[test]

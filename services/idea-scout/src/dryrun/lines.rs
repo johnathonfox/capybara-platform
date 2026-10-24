@@ -269,11 +269,17 @@ pub struct Twice {
     pub pass2_vendor_calls: u64,
 }
 
-/// The inputs that are today's, not each session's (the design says so).
+/// The inputs that are today's, not each session's (the design says so of
+/// the first two).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodayInputs {
     pub asset_list: String,
     pub universe_facts: String,
+    /// Finnhub's earnings calendar, read today for each session's window:
+    /// a past window's dates as they finally stood, not as the scan morning
+    /// knew them. `None` on a line from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earnings_calendar: Option<String>,
     /// Active assets listed; `None` when the list did not answer.
     #[serde(default)]
     pub asset_count: Option<u64>,
@@ -512,6 +518,7 @@ mod tests {
                 today_inputs: TodayInputs {
                     asset_list: "today".into(),
                     universe_facts: "today".into(),
+                    earnings_calendar: Some("today".into()),
                     asset_count: Some(14_400),
                 },
             }),

@@ -917,6 +917,7 @@ pub async fn run<V: Vendors>(
         today_inputs: TodayInputs {
             asset_list: "today".into(),
             universe_facts: "today".into(),
+            earnings_calendar: Some("today".into()),
             asset_count: memo.asset_count(),
         },
     };
@@ -1253,6 +1254,7 @@ mod tests {
         assert_eq!(run.config["dry_run.movers_walk_top_n"], json!(6));
         assert!(!run.config.contains_key("REDIS_URL"));
         assert_eq!(run.today_inputs.asset_count, Some(9));
+        assert_eq!(run.today_inputs.earnings_calendar.as_deref(), Some("today"));
         assert_eq!(&lines[lines.len() - 1], &Line::Run(run));
     }
 

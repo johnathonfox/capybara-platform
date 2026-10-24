@@ -1182,7 +1182,9 @@ impl<V: Vendors> CorporateActionsSource for View<'_, V> {
 }
 
 impl<V: Vendors> EarningsSource for View<'_, V> {
-    /// The calendar for the window; reversed in pass 2.
+    /// Today's calendar for the window: a past window's dates as they
+    /// finally stood, not as the scan morning knew them (the run line and
+    /// G0's naming say so). Reversed in pass 2.
     async fn earnings(&self, from: NaiveDate, to: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
         self.count(Source::Finnhub);
         let events = self
