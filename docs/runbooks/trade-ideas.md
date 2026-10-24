@@ -22,9 +22,8 @@ path.
 ## The automatic devbox day
 
 1. **08:30 ET (5:30 AM PT), weekdays:** idea-scout scans the latest
-   completed session (Monday's run covers Friday), posts up to 5 candidates
-   (up to 3 under the swing funnel's breakout-only setting, below), then
-   gathers their context. It makes up to 3 attempts a day if a vendor
+   completed session (Monday's run covers Friday), posts up to 5 candidates,
+   then gathers their context. It makes up to 3 attempts a day if a vendor
    errors. Saturday and Sunday never scan.
 2. **As each idea reaches `ready`:** the committee claims and analyzes it on
    Anthropic. It reads its own scoped settings (`IDEA_LLM_PROVIDER`,
@@ -84,10 +83,11 @@ live gate below.
 **The swing funnel on the paper host:**
 - **Breakout setups only.** `IDEA_SWING_SETUPS=base_break,base_breakdown`:
   in the dry run the pullback setups hit their target first on 0 of 32.
-  Expect mostly shorts: replayed over 16 sessions with this setting, 32 of
-  45 candidates were `base_breakdown` shorts.
-- **Up to 3 candidates a scan.** `IDEA_SWING_MAX_PER_SETUP` counts per family
-  (3), and one family is armed.
+  Expect mostly shorts: replayed over 16 sessions with this setting, 47 of
+  70 candidates were `base_breakdown` shorts.
+- **Up to 5 candidates a scan.** `IDEA_SWING_MAX_PER_SETUP` counts per
+  family. With one family armed, the default 3 would cap a scan at 3, so
+  the devbox sets it to 5.
 - **The direction hint binds.** `IDEA_SWING_HINT=setup` hints the setup's
   side, and core-api's gate fails an idea that goes against it
   (`DirectionHintMismatch`). If that happens on more than 1 scan run in 5,

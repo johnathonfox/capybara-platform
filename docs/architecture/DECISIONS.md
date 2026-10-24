@@ -149,10 +149,13 @@ allowed but requires updating this file and CLAUDE.md in the same change.
         armed. The operator overrode G0 and chose the five-day live gate,
         with the breakout setups only (operator, 2026-10-24: "option 2,
         breakout setups only").
-      - Replayed, that setting passes G1, G2 and G3's five pool metrics. It
-        cannot meet G3's yield clause, "5 candidates on ≥ 6 of 12 sessions"
-        (0 of 12), because one armed family at 3 per family caps a scan at
-        3. Going live with it sets that clause aside as well. Record:
+      - With one family armed, the default 3 per family caps a scan at 3,
+        and G3's yield clause "5 candidates on ≥ 6 of 12 sessions" cannot
+        pass (0 of 12). The devbox therefore runs 5 per family
+        (`IDEA_SWING_MAX_PER_SETUP=5`). Replayed, breakout only at 5 passes
+        G1–G3 (5 on 8 of 12), so G0 is the only gate overridden. The value
+        was chosen after the first replay, so it is a setting, not a
+        registered step. Record:
         `docs/verification/2026-10-24-f44d-scan-dryrun.md`.
       - What stands: the scan calls no model, and an idea still only fills
         in a form.

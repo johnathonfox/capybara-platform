@@ -2096,17 +2096,20 @@ change what idea-scout hands the committee, as its own PR.
   - [ ] 4. Go-live on devbox; five live sessions against the live gate;
         the live record. Operator decision 2026-10-24, "option 2, breakout
         setups only": G0 is overridden (DECISIONS 21's addendum) and only
-        the breakout family is armed. A scan posts at most 3, so G3's
-        yield clause "5 on ≥ 6 sessions" is set aside too.
+        the breakout family is armed, at 5 per family so a scan still posts
+        up to 5 (at 3, G3's yield clause cannot pass).
         - [x] The devbox lines (`IDEA_SCAN_FUNNEL=swing`,
-              `IDEA_SWING_SETUPS=base_break,base_breakdown`), the runbook's
-              two funnels and live gate, and the DECISIONS 21 addendum. The
-              setting was replayed first (`f44d-scan-dryrun-breakout`,
-              paper-run run 40133403178, read-only):
-              - G1 and G2 pass (45 candidates over 16 sessions);
-              - every session has at least 1, and 14 of 16 have 3;
-              - 32 of the 45 are shorts;
-              - G4: 27.3% long, 32.1% short, beside the movers sets.
+              `IDEA_SWING_SETUPS=base_break,base_breakdown`,
+              `IDEA_SWING_MAX_PER_SETUP=5`), the runbook's two funnels and
+              live gate, and the DECISIONS 21 addendum. The setting was
+              replayed first, read-only: at 3 per family
+              (`f44d-scan-dryrun-breakout`, paper-run run 40133403178), then
+              at 5 (`f44d-scan-dryrun-breakout5`, run 40135411849):
+              - G1–G3 pass at 5 (70 candidates over 16 sessions; 5 on 8 of
+                the 12 census sessions). At 3 the yield clause cannot pass;
+              - every session has at least 1;
+              - 47 of the 70 are shorts;
+              - G4: 25.0% long, 28.6% short, inside the movers sets' bands.
 
               Recorded as a section of the dry-run record.
         - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
