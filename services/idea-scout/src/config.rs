@@ -148,6 +148,12 @@ pub const CAP_TIERS: [&str; 5] = ["nano", "micro", "small", "mid", "large"];
 /// design's default; the setups' own pattern constants are versioned in code
 /// (`swing/setups.rs`), not configured. An empty list knob turns its rule
 /// off.
+///
+/// Two defaults are the design's loosening order's first two steps, not its
+/// tables' values: `IDEA_SWING_SHORTLIST` 300 -> 500 and
+/// `IDEA_SWING_MAX_PER_SETUP` 2 -> 3. At 300 and 2 the slice-3 dry run
+/// failed G3's yield; with both moves, cumulatively, the yield passed
+/// (`docs/verification/2026-10-24-f44d-scan-dryrun.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwingConfig {
     /// Stage 1: a session close below this drops as `price_below_floor`
@@ -173,8 +179,8 @@ pub struct SwingConfig {
     /// (`IDEA_SWING_EXCLUDE_SIC`, `6770`). Empty excludes none.
     pub exclude_sic: Vec<String>,
     /// Stage 1: the survivors kept, by dollar volume; the rest drop as
-    /// `below_shortlist` (`IDEA_SWING_SHORTLIST`, 300; at most
-    /// [`MAX_SWING_SHORTLIST`], at least `IDEA_SCAN_TOP_N`).
+    /// `below_shortlist` (`IDEA_SWING_SHORTLIST`, 500, the loosening order's
+    /// step 1; at most [`MAX_SWING_SHORTLIST`], at least `IDEA_SCAN_TOP_N`).
     pub shortlist: usize,
     /// Stage 2: the relative-strength benchmark, fetched with the shortlist
     /// (`IDEA_SWING_BENCHMARK`, `SPY`; an equity symbol).
@@ -228,7 +234,8 @@ pub struct SwingConfig {
     /// [`SetupName::ALL`] order; non-empty, no repeats).
     pub setups: Vec<SetupName>,
     /// The walk: candidates per setup family before the rest drop as
-    /// `setup_quota_full` (`IDEA_SWING_MAX_PER_SETUP`, 2).
+    /// `setup_quota_full` (`IDEA_SWING_MAX_PER_SETUP`, 3, the loosening
+    /// order's step 2).
     pub max_per_setup: usize,
     /// The candidates' direction hint (`IDEA_SWING_HINT`, `setup`).
     pub hint: SwingHint,
@@ -314,7 +321,7 @@ impl SwingConfig {
             .map(|c| c.to_ascii_uppercase())
             .collect();
 
-        let shortlist = knob_count(get, "IDEA_SWING_SHORTLIST", 300usize)?;
+        let shortlist = knob_count(get, "IDEA_SWING_SHORTLIST", 500usize)?;
         if shortlist == 0 || shortlist > MAX_SWING_SHORTLIST {
             bail!("IDEA_SWING_SHORTLIST ({shortlist}) must be 1..={MAX_SWING_SHORTLIST}");
         }
@@ -362,7 +369,7 @@ impl SwingConfig {
                 setups
             }
         };
-        let max_per_setup = knob_count(get, "IDEA_SWING_MAX_PER_SETUP", 2usize)?;
+        let max_per_setup = knob_count(get, "IDEA_SWING_MAX_PER_SETUP", 3usize)?;
         if max_per_setup == 0 {
             bail!("IDEA_SWING_MAX_PER_SETUP must be at least 1");
         }
@@ -779,7 +786,7 @@ mod tests {
                 excluded_cap_tiers: strings(&["nano", "micro"]),
                 asset_classes: strings(&["CS", "ADRC", "ETF"]),
                 exclude_sic: strings(&["6770"]),
-                shortlist: 300,
+                shortlist: 500,
                 benchmark: "SPY".into(),
                 min_avg_volume_20d: dec!(1000000),
                 max_atr_pct: dec!(10),
@@ -795,7 +802,7 @@ mod tests {
                 min_geometry_rr: dec!(1.5),
                 min_stop_atr: dec!(0.5),
                 setups: SetupName::ALL.to_vec(),
-                max_per_setup: 2,
+                max_per_setup: 3,
                 hint: SwingHint::Setup,
                 redis_url: "redis://redis:6379".into(),
             }
@@ -814,7 +821,7 @@ mod tests {
             ("IDEA_SWING_EXCLUDED_CAP_TIERS", "Nano, MICRO ,small"),
             ("IDEA_SWING_ASSET_CLASSES", "cs, adrc"),
             ("IDEA_SWING_EXCLUDE_SIC", "6770,6799"),
-            ("IDEA_SWING_SHORTLIST", "500"),
+            ("IDEA_SWING_SHORTLIST", "450"),
             ("IDEA_SWING_BENCHMARK", " QQQ "),
             ("IDEA_SWING_MIN_AVG_VOLUME_20D", "750000"),
             ("IDEA_SWING_MAX_ATR_PCT", "8"),
@@ -830,7 +837,7 @@ mod tests {
             ("IDEA_SWING_MIN_GEOMETRY_RR", "2"),
             ("IDEA_SWING_MIN_STOP_ATR", "0.75"),
             ("IDEA_SWING_SETUPS", "climax_top, base_break,trend_pullback"),
-            ("IDEA_SWING_MAX_PER_SETUP", "3"),
+            ("IDEA_SWING_MAX_PER_SETUP", "6"),
             ("IDEA_SWING_HINT", " Structural "),
             ("REDIS_URL", "redis://cache:6380"),
         ];
@@ -851,7 +858,7 @@ mod tests {
                 excluded_cap_tiers: strings(&["nano", "micro", "small"]),
                 asset_classes: strings(&["CS", "ADRC"]),
                 exclude_sic: strings(&["6770", "6799"]),
-                shortlist: 500,
+                shortlist: 450,
                 benchmark: "QQQ".into(),
                 min_avg_volume_20d: dec!(750000),
                 max_atr_pct: dec!(8),
@@ -871,7 +878,7 @@ mod tests {
                     SetupName::BaseBreak,
                     SetupName::TrendPullback
                 ],
-                max_per_setup: 3,
+                max_per_setup: 6,
                 hint: SwingHint::Structural,
                 redis_url: "redis://cache:6380".into(),
             }

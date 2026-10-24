@@ -309,6 +309,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::config::MAX_SWING_SHORTLIST;
     use contracts::idea_ops::degraded;
 
     fn cfg() -> SwingConfig {
@@ -1006,7 +1007,10 @@ mod tests {
                 ..b.clone()
             })
             .collect();
-        let c = cfg();
+        // The most the config allows, which the captured market fills
+        // with names to spare (`below_shortlist` below).
+        let mut c = cfg();
+        c.shortlist = MAX_SWING_SHORTLIST;
         let (kept, drops) = stage1(&today, &prev, None, None, &c);
         let dropped: i64 = drops.counts().values().sum();
         assert_eq!(kept.len() as i64 + dropped, today.len() as i64);

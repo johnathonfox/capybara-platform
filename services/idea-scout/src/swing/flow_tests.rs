@@ -43,7 +43,7 @@ use contracts::idea_ops::{degraded, drop_reason as dr, funnel};
 use super::names::{SetupFamily, SetupName};
 use super::setups::{self, fixtures as sx, Choice, Limits};
 use super::{indicators, run, run_with_ledger, score};
-use crate::config::{Funnel, ScanConfig, SwingConfig, SwingHint};
+use crate::config::{Funnel, ScanConfig, SwingConfig, SwingHint, MAX_SWING_SHORTLIST};
 use crate::core_api::CandidatesReq;
 use crate::facts::{FactsError, UniverseFacts, UniverseFactsSource};
 use crate::scan::{r6, ScanError};
@@ -363,6 +363,10 @@ fn scan_cfg() -> ScanConfig {
             // The 23 survivors of stage 1 less the one with the least
             // dollar volume.
             shortlist: 22,
+            // Two of a family, so the pullbacks' third (QUOTA) drops for
+            // the quota: the ledger and the posted six are this value's,
+            // not the default's.
+            max_per_setup: 2,
             ..SwingConfig::defaults()
         },
     }
@@ -1892,7 +1896,14 @@ async fn the_captured_market_screens_to_a_liquid_shortlist() {
     sc.facts = Some(HashMap::new());
     sc.cfg = ScanConfig {
         top_n: 5,
-        swing: SwingConfig::defaults(),
+        swing: SwingConfig {
+            // The most the config allows, which the captured market fills
+            // with names to spare (`below_shortlist` below).
+            shortlist: MAX_SWING_SHORTLIST,
+            // At most two of a family, as asserted below.
+            max_per_setup: 2,
+            ..SwingConfig::defaults()
+        },
         ..scan_cfg()
     };
     let series: [fn() -> Vec<DailyBar>; 7] = [
