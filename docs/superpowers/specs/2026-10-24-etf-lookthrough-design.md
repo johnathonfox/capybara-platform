@@ -55,9 +55,9 @@ NEEDS_OPEN=0
 **Keys and how they stay out of the log:**
 - `MASSIVE_API_KEY` is the only key curl mode allows (`deploy/runners/paper-run.sh:104`).
 - The pod already holds the paper Alpaca keys and `$TRADING`. It uses them for read-only GETs, as `massive-reference.sh` does.
-- Requests reuse `massive-reference.sh`'s `mget()`: `--variable %MASSIVE_API_KEY --expand-header 'Authorization: Bearer {{MASSIVE_API_KEY}}'`. The key never reaches argv, a URL or the log, and headers are written to a file that is never printed.
+- Massive requests go through the probe's own `mget()`: `--variable %MASSIVE_API_KEY --expand-header 'Authorization: Bearer {{MASSIVE_API_KEY}}'`, as in `massive-reference.sh`. The key never reaches argv, a URL or the log, and no response headers are saved.
 - Each body is printed raw with the sha256 of its own bytes, as fixture material.
-- The User-Agent is a fixed neutral string (`capybara-paper-probe/1`) with no personal email.
+- Massive and iShares requests send a fixed neutral User-Agent (`capybara-paper-probe/1`) with no personal email. The first run's Alpaca reads sent curl's default; the script now sends it everywhere.
 
 **Requests:**
 
@@ -103,9 +103,9 @@ It checks three things:
 
 **Result (S0, 2026-10-24; run 40140074720).**
 - Every Massive ETF Global request answered 403, "You are not entitled to this data".
-- I1 and I2's ajax URLs return a web page (1.49 MB of HTML under `text/csv`), not the file.
-- `https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv` returns the file:
-  - nine preamble lines (`Fund Holdings as of,"Oct 22, 2026"`), then a header and 34 rows;
+- I1's ajax URL returns a web page, about 1.49 MB of HTML under `text/csv`, not the file. That holds under both the `ishares-semiconductor-etf` and the `ishares-phlx-semiconductor-etf` slug.
+- I2 (`https://www.ishares.com/us/products/239705/ishares-semiconductor-etf/latest-holdings.csv`) returns the file:
+  - eight preamble lines (`Fund Holdings as of,"Oct 22, 2026"`), a blank line, a header, 34 rows and a trailing blank line;
   - 30 `Equity` rows and 4 cash or futures rows;
   - weights in percent that sum to 100.00.
 - The M7 news calls carry `insights` on every article.
@@ -257,7 +257,7 @@ Broker: tradable true, shortable true, easy to borrow true
 | **S2** Identity, leverage, decay (dark) | `AssetInfo.name` (`types.rs:110`, `alpaca.rs:757`, `fixtures.rs:101`); `funds.yaml` plus schema, validator and loader; the fund check, the `fund` payload and the decay computation; the header lines behind `IDEA_BRIEF_FUND_FACTS=false`; idea_replay `--render-only`, `--symbols`, `--brief-fund-facts`. | Golden tests on `asset_soxl.json` and the S0 Alpaca frames; `just contracts`; `build()` decay maths; **D1** = `--render-only` on the paper host shows every stored stock brief byte-identical with the flag off and on ($0). Then devbox sets `IDEA_LOOKTHROUGH_ENABLED=true` for idea-scout only, so fund contexts accumulate while the brief stays unchanged. |
 | **S3** Holdings and holding earnings (dark) | `FundHoldingsSource` trait (`lib.rs` traits section) with both adapters behind §9's setting. The iShares adapter is golden-tested on the captured file. The Massive adapter is typed through `massive-rs` and tested on its captured refusal; its row mapping gets a golden test from the first 200 frame after the add-on is bought. Until that frame exists, §9 shows Massive as refused or unverified; a pure map function plus the basis checks; `Gathered` and `build` changes (`context.rs:24-33`, `:100-196`; literal at `tests/flow.rs:640`); the `holdings` payload and chip; the Fund block and holdings-earnings line behind the flag; the candidate prompts. | Golden tests on S0 frames only; fail-open tests for timeout, 403, stale and swap-heavy books; on the paper host, an operator Analyze of SOXL and SOXS (about $0.25), then `--render-only --brief-fund-facts on`. **D2** = rendered lines equal a recomputation from the payload. |
 | **S4** Sentiment counts and breadth (dark) | `map_insights` plus up to 3–5 Massive news calls; one `daily_bars_many` call; `holdings_news` chip. | Golden test on `massive/news_nvda.json` (`PROVENANCE.md:105`); render-only on the paper host. |
-| **S5** Typed gate and UI | Migration 0029; facts plumbing; new flags and floors; `describe_flag`; `market_view`; Holdings table; `idea_replay --gate-only`; §9's admin toggle with each source's status, and a DECISIONS entry for the first data-source choice made in the UI. For contexts stored before 0029, it projects the three gate fields from `payload.holdings`. | Unit tests and proptests; `--gate-only` ($0) prints old vs new flags per fund idea to tune 5% / 25% / 50%; look at a SOXL idea page on the paper host (read-only UI, so no order run). |
+| **S5** Typed gate and UI | Migration 0029; facts plumbing; new flags and floors; `describe_flag`; `market_view`; Holdings table; `idea_replay --gate-only`; §9's admin toggle with each source's status, its own history table and route (a migration beside 0029), and a DECISIONS entry for the first data-source choice made in the UI. For contexts stored before 0029, it projects the three gate fields from `payload.holdings`. | Unit tests and proptests; `--gate-only` ($0) prints old vs new flags per fund idea to tune 5% / 25% / 50%; look at a SOXL idea page on the paper host (read-only UI, so no order run). |
 | **S6** Judge and switch on | `idea_replay --rerun-analysts`, which re-runs steps 1–2 (today `ideas/replay.rs:80-137` replays them from storage, so analyst prompt changes would be invisible); `etf-replay.sh` (agent-runner mode, `# paper-run-candidate: etf-lookthrough`, `--cap-usd 8 --run-cap-usd 0.50`). Arm A is live prompts with the flag off; arm B is candidates with the flag on, over fund runs gathered since S2. | Pre-registered gates: **L1** median cost ≤ 1.10× A and no run over $0.30; **L2** no more truncated analyst turns than A; **L3** every holding tied to earnings is in the brief with the same days, SOXS's sign is right, and no stated leverage or number contradicts the brief; **L4** ≥ 80% of fund runs name a reporting holding. Then devbox `IDEA_BRIEF_FUND_FACTS=true`, prompts promoted, 5 live runs recorded (SOXL, SOXS, SOXX, SMH, QQQ; about $0.65), `docs/runbooks/trade-ideas.md`, PLAN.md and a DECISIONS entry. |
 | **S7** Optional: paraphrased holding headlines | A second `neutralize` with the fixed label `holdings-news-feed`; one cap on total characters (1500); fail-open; turn `guardrail_paraphrase_holdings`; `role_label` (`services/web-ui/src/ideas/agents.rs:60`); `is_news` changed to `role.starts_with("guardrail_paraphrase")` (`idea_detail.rs:569`). | A guardrail test with an injected headline; **L5** in replay: no paraphrase carries a URL or an imperative. |
 
@@ -328,7 +328,8 @@ The operator asked for deterministic code that checks an ETF for its underlying 
 **The setting.**
 - core-api stores one admin setting, `etf_holdings_source`: `ishares`, `massive` or `off`.
 - It follows the followed-equities pattern (`services/core-api/src/followed/http.rs`): only an admin changes it, and any session reads it.
-- Each change is written to the admin action log (`/admin/actions`, `services/core-api/src/admin/history.rs`) with who, when, the old value and the new.
+- Each change is written to the setting's own history table, `etf_holdings_source_history (id, value_old, value_new, changed_by, changed_at)`, served on its own admin-only route; the panel reads "who set it and when" from it.
+- It does not go in `admin_actions` (`/admin/actions`). That is the emergency-sweep log (cancel all, flatten all, panic). The web UI reads any other row there as an unreadable, not-clean sweep, and an extra row would break its `panic_started` → `panic` pairing (`services/web-ui/src/admin/history.rs`).
 - Until an admin sets it, the value comes from `IDEA_ETF_HOLDINGS_SOURCE_DEFAULT` (devbox `ishares`, everywhere else `off`), so a fresh database behaves as the values file says.
 - Secrets and endpoints stay in env: `MASSIVE_API_KEY`, and the iShares file URL template `IDEA_ISHARES_HOLDINGS_URL`.
 

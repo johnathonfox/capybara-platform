@@ -220,11 +220,15 @@ Captured on the paper host for the ETF look-through
 job 121009773112). The run printed every kept body base64 with the sha256 and
 byte count of the response bytes. Each file below was decoded from that log
 and matched both before it was committed. The Massive and Alpaca auth is as
-above. The iShares file needs no auth. Every request sent the User-Agent
-`capybara-paper-probe/1`. Record:
-`docs/verification/2026-10-24-etf-holdings-probe.md`.
+above. The iShares file needs no auth. Every Massive and iShares request sent
+the User-Agent `capybara-paper-probe/1`; the three Alpaca asset GETs sent
+curl's default. Record: `docs/verification/2026-10-24-etf-holdings-probe.md`.
 
-| File | Captured (UTC) | Endpoint | HTTP | Bytes | sha256 |
+**Capture times.** The pod ran from 22:47:57Z to 22:48:09Z. The times below are
+when the harness printed each line of the pod's log, after the pod ended. They
+are not per-request capture times, which were not logged.
+
+| File | Logged (UTC) | Endpoint | HTTP | Bytes | sha256 |
 |---|---|---|---|---|---|
 | `massive/etf_global_constituents_refused_2026-10-24.json` | 22:48:08Z | `GET https://api.massive.com/etf-global/v1/constituents?composite_ticker=SOXX&limit=100` | 403 | 167 | `d4929761…5883802d4` |
 | `massive/news_intc_2026-10-24.json` | 22:48:08Z | `GET https://api.massive.com/v2/reference/news?ticker=INTC&limit=10&order=desc&sort=published_utc` | 200 | 25447 | `c436efd1…a29a9383a` |
@@ -239,7 +243,7 @@ above. The iShares file needs no auth. Every request sent the User-Agent
   also refused QQQ's constituents and SOXL's profile (`/etf-global/v1/profiles`),
   which were not kept.
 - **The iShares file is plain CSV, LF line ends, no BOM.**
-  - Nine preamble lines: the fund name, `Fund Holdings as of,"Oct 22, 2026"`,
+  - Eight preamble lines: the fund name, `Fund Holdings as of,"Oct 22, 2026"`,
     the inception date, shares outstanding, and four `-` lines.
   - Then a blank line, the header
     `Ticker,Name,Sector,Asset Class,Market Value,Weight (%),Notional Value,Quantity,Price,Location,Exchange,Currency,FX Rate,Market Currency,Accrual Date`,
