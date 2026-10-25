@@ -2141,10 +2141,19 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
       session behind the last close); leverage cannot be read from the broker's name or
       margins. Seven captured frames are fixtures. Record:
       `docs/verification/2026-10-24-etf-holdings-probe.md`.
-- [ ] S1. Calendar probe: `idea_scan_dryrun calendar` (with this spec) and
-      `etf-calendar-probe.sh`, run once deployed. It answers two questions:
-      does a 30-day window keep every row its halves list, and are the foreign
-      listings (TSM, ASML) in the calendar?
+- [x] S1. Calendar probe: `idea_scan_dryrun calendar` and `etf-calendar-probe.sh`
+      (paper-run run 40211726793, read-only). **Finnhub caps a request at
+      1,500 rows, latest dates first**, so a window in earnings season loses
+      its earliest dates. That includes the scout's own 14-day lookahead, so
+      the scan's blackout and the gate's earnings flag were reading a short
+      calendar. Fixed on this branch: the adapter splits a full page until
+      every window is under the cap (BACKLOG F-47). A past window under the
+      cap comes back whole. TSM, ASML and five other foreign listings
+      (10.33% of SOXX) are not in the calendar; ARM is. Record:
+      `docs/verification/2026-10-25-etf-calendar-probe.md`.
+      - [ ] Rerun `etf-calendar-probe` once the split deploys: the whole
+            window lists more than 1,500 rows and loses nothing to its
+            halves.
 - [ ] S2. Fund identity, leverage registry (`contracts/registry/funds.yaml`), decay (dark).
 - [ ] S3. Holdings (iShares and Massive adapters behind the setting) and holding earnings (dark).
 - [ ] S4. Vendor sentiment counts and breadth (dark).

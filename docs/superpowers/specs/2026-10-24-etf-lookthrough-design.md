@@ -112,6 +112,12 @@ It checks three things:
 - SOXS's and TQQQ's names and margins show that leverage cannot be read from the broker.
 - The fixtures and their provenance: `crates/context-sources/tests/fixtures/PROVENANCE.md` ("ETF holdings sources").
 
+**Result (S1, 2026-10-25; run 40211726793; record `docs/verification/2026-10-25-etf-calendar-probe.md`).**
+- **The calendar caps a request at 1,500 rows, latest dates first.** 10-26 to 11-24 whole and both its halves answered exactly 1,500. The whole lost 1,497 early-November pairs the halves list (AMD 11-03, QCOM 11-04 and ARM 11-05 among SOXX's holdings).
+- **The scout's own 14-day lookahead is capped in season too.** The adapter now splits a full page until every window is under the cap (BACKLOG F-47). The lookahead can grow at the cost of requests, not rows.
+- **A past window under the cap comes back whole:** 10-05 to 10-23, 669 rows, and nothing lost to its halves.
+- **Foreign listings:** ARM is listed. TSM, SKHY, ASML, TSEM, ASX, UMC and STM are in neither window: 10.33% of SOXX's weight. S3 counts a holding the calendar does not list as unknown weight, never as "no earnings".
+
 ### Decision rule (written into the probe's verification record)
 
 **Outcome: rule 2, iShares.** With §9's toggle the rule picks the default, and the admin can change it.
