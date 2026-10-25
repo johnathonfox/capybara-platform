@@ -196,8 +196,9 @@ and the web UI reads any other row there as an unreadable sweep.
   - the automatic day and the live gate's paused-day rule.
 - **CLAUDE.md:** the current-state line and the config convention.
 - **PLAN:** a section for this.
-- **ETF spec §9** reuses this store (amended once the ETF PR, #301, is on
-  main).
+- **ETF spec §9** reuses this store: `etf_holdings_source` is its second key,
+  and the ETF look-through's own migration moves to 0030 (amended in this
+  PR, after the ETF PR merged).
 
 ## The F-44 D live gate
 

@@ -2148,7 +2148,7 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
 - [ ] S2. Fund identity, leverage registry (`contracts/registry/funds.yaml`), decay (dark).
 - [ ] S3. Holdings (iShares and Massive adapters behind the setting) and holding earnings (dark).
 - [ ] S4. Vendor sentiment counts and breadth (dark).
-- [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status.
+- [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status (`etf_holdings_source`, a key in the DECISIONS 26 settings store; the look-through's own migration is 0030).
 - [ ] S6. Judged by `idea_replay` against pre-registered gates, then switched on for devbox.
 - [ ] S7. Optional: paraphrased top-holding headlines.
 
@@ -2166,9 +2166,12 @@ Design: `docs/superpowers/specs/2026-10-24-idea-scan-pause-design.md`
 - **The settings store:** core-api's `admin_settings`, with history. It is
   generic, so the ETF look-through's holdings source reuses it.
 
-- [ ] Settings store and routes in core-api, the ideas changes, idea-scout's
+- [x] Settings store and routes in core-api, the ideas changes, idea-scout's
       gate and report, the Ideas screen control and strip lines, DECISIONS 26
       and the runbook. Tested with unit tests and Postgres integration tests.
+      A review's findings are fixed: a resume after the slot does not scan
+      that day across a restart, and a scan that already ran wins over a
+      later pause.
 - [ ] On the paper host after deploy:
       - the scout's report carries `scan_paused: false`;
       - an admin pause shows on the strip within a tick, and the next
