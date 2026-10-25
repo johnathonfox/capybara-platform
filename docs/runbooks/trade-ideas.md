@@ -175,13 +175,18 @@ these must hold over the five:
   a funnel reason.
 
 **Paused days do not count.**
-- **A day the daily scan was paused at its slot** (no scan ran; today's line
-  reads "Paused by an admin") is not a scan day. It neither counts toward the
-  five nor fails the 0-candidate clause.
-- **A scan day is void only when the pause cost it a verdict:** one of its
-  scan ideas expired without one while the scan was paused (its `expires_at`
-  falls inside a paused interval of the setting's history). The 40%
-  denominator would then count an idea the committee never saw.
+- **A day the scout skipped for the pause** (no scan recorded for the date;
+  its line read "Paused by an admin") is not a scan day. It neither counts
+  toward the five nor fails the 0-candidate clause. That includes a pause
+  set after the slot, while the scan ran or between failed attempts, and a
+  resume after the slot.
+- **A scan day is void only when the pause may have cost it a verdict:** one
+  of its scan ideas expired without one, and the scan was paused at some time
+  between that idea's `created_at` and its `expires_at` (a paused interval of
+  the setting's history overlaps the idea's life). An idea the pause held
+  until shortly before its expiry, and that the committee then did not reach,
+  counts too. The 40% denominator would otherwise count an idea the pause
+  kept from the committee.
   - A pause after the scan posted does not void the day by itself. A day
     with 0 candidates, or whose scan ideas were all graded (before the
     pause, or after a resume within their 24 hours), stays a scan day and
