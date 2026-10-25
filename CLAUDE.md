@@ -22,7 +22,8 @@ Thirteen services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
 `telegram-bot` 2026-10-23, alerts and read-only commands on the operator's
 phone, health-only until armed, see `docs/runbooks/telegram-bot.md`; trade ideas
 run automatically on the paper host only, ranked from 2026-10-26 by the swing
-funnel's breakout setups on a five-day live gate (F-44 D), see
+funnel's breakout setups on a five-day live gate (F-44 D), unless an admin
+pauses the daily idea scan on `/ideas` (DECISIONS 26), see
 `docs/runbooks/trade-ideas.md`), the equity spine reads SIP, and
 the LLM strategy factory is armed for authoring. Since 2026-10-09 an admin can
 ask the agents for a strategy on `/factory` (strategy briefs, DECISIONS 22;
@@ -141,7 +142,8 @@ deploy/
   `oms.order_events.v1`. Partition key = `instrument_id`.
 - Errors: `thiserror` in library crates, `anyhow` only at binary edges.
 - Config via env + overlay values. No config constants in code. No secrets in
-  code, manifests, or this file.
+  code, manifests, or this file. An admin setting (DECISIONS 26) may narrow
+  what env arms, never arm.
 - Shared dependency versions live in `[workspace.dependencies]`.
 - Conventional commits; one small PR per PLAN.md task.
 

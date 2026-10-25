@@ -2185,10 +2185,28 @@ async fn post_activation(
     path: &str,
     csrf_token: Option<String>,
 ) -> Result<ActivationOutcome, ServerFnError> {
-    let empty = serde_json::json!({});
+    post_for_outcome(
+        path,
+        "/strategies/activation",
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+/// POST `body` to `path` with the CSRF token, and say what came of it in
+/// [`ActivationOutcome`]'s three answers. `log_path` is the fixed literal
+/// logged in place of `path`.
+#[cfg(feature = "server")]
+async fn post_for_outcome<T: Serialize + ?Sized>(
+    path: &str,
+    log_path: &'static str,
+    body: &T,
+    csrf_token: Option<String>,
+) -> Result<ActivationOutcome, ServerFnError> {
     let resp = match crate::server::proxy::forward_post_json_csrf(
         path,
-        &empty,
+        body,
         csrf_header_value(csrf_token.as_deref()),
     )
     .await
@@ -2196,13 +2214,13 @@ async fn post_activation(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(
-                path = "/strategies/activation",
+                path = log_path,
                 kind = safe_error_kind(&e),
                 "core-api proxy request failed"
             );
             // NOT an Err. The request may have reached core-api and taken
             // effect; claiming it failed would invite a second attempt against
-            // an unknown state. The screen re-reads the pointer instead.
+            // an unknown state. The screen re-reads the state instead.
             return Ok(ActivationOutcome::Unreachable);
         }
     };
@@ -3572,6 +3590,33 @@ mod activation_guard_tests {
         assert!(err.to_string().contains("request rejected"), "got: {err}");
     }
 
+    #[tokio::test]
+    async fn set_idea_scan_refuses_without_a_request_context() {
+        // Same pin as activation: an Ok(Unreachable) here means the origin
+        // check is gone.
+        let _pin = UnroutableCoreApi::pin();
+        for paused in [true, false] {
+            let err = set_idea_scan(paused, None)
+                .await
+                .expect_err("set_idea_scan must refuse without same-origin proof");
+            assert!(err.to_string().contains("request rejected"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn the_idea_scan_switch_posts_the_contracts_key_and_values() {
+        use contracts::admin_settings::{known, IDEA_DAILY_SCAN};
+        assert_eq!(
+            IDEA_SCAN_SETTING_PATH,
+            format!("/settings/{IDEA_DAILY_SCAN}")
+        );
+        let k = known(IDEA_DAILY_SCAN).unwrap();
+        assert!(k.accepts(idea_scan_value(true)) && k.accepts(idea_scan_value(false)));
+        assert_ne!(idea_scan_value(true), idea_scan_value(false));
+        // Resuming is setting it back to what an unset key reads as.
+        assert_eq!(idea_scan_value(false), k.default);
+    }
+
     #[test]
     fn a_traversal_id_never_becomes_an_activation_path() {
         for id in ["../admin/panic?", "..", "a/b", "x?y", ""] {
@@ -3885,6 +3930,61 @@ pub async fn idea_worker() -> Result<contracts::idea_ops::IdeaWorkerReport, Serv
 #[server]
 pub async fn idea_scout() -> Result<contracts::idea_ops::ScoutReport, ServerFnError> {
     forward_get_json("/ideas/scout", "/ideas/scout", "idea scout status", None).await
+}
+
+/// core-api's path for the daily idea scan setting (DECISIONS 26). Fixed:
+/// nothing a caller sends is spliced into it (#118).
+#[cfg(feature = "server")]
+const IDEA_SCAN_SETTING_PATH: &str = "/settings/idea_daily_scan";
+
+/// The daily idea scan's admin setting (DECISIONS 26): on, or paused by whom
+/// and when. core-api's stored value, which the scout applies on its next
+/// tick; any signed-in session may read it. An `Err` is unknown, never on.
+#[server]
+pub async fn idea_scan_setting() -> Result<contracts::admin_settings::SettingView, ServerFnError> {
+    forward_get_json(
+        IDEA_SCAN_SETTING_PATH,
+        IDEA_SCAN_SETTING_PATH,
+        "daily idea scan setting",
+        None,
+    )
+    .await
+}
+
+/// Pause (`paused`) or resume the daily idea scan: `POST
+/// /settings/idea_daily_scan` with `{"value": "paused"}` or `{"value": "on"}`.
+///
+/// **Admin-only at core-api, and that gate is the real one**, as for
+/// [`activate_version`]: this proxy forwards the session cookie and CSRF
+/// token and adds no authority. The path is fixed and the value is one of
+/// the contract's constants, never text the caller sends.
+#[server]
+pub async fn set_idea_scan(
+    paused: bool,
+    csrf_token: Option<String>,
+) -> Result<ActivationOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("set_idea_scan")?;
+    let body = contracts::admin_settings::SetSetting {
+        value: idea_scan_value(paused).to_string(),
+    };
+    post_for_outcome(
+        IDEA_SCAN_SETTING_PATH,
+        IDEA_SCAN_SETTING_PATH,
+        &body,
+        csrf_token,
+    )
+    .await
+}
+
+/// The setting's value for a pause (`true`) or a resume.
+#[cfg(feature = "server")]
+fn idea_scan_value(paused: bool) -> &'static str {
+    use contracts::admin_settings::idea_daily_scan;
+    if paused {
+        idea_daily_scan::PAUSED
+    } else {
+        idea_daily_scan::ON
+    }
 }
 
 /// Committee runs across every idea (UI gap #76) over `days` New York days,

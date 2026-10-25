@@ -18,6 +18,8 @@ pub mod idea_status;
 pub mod market_session;
 pub mod order_ticket;
 pub mod positions_panel;
+/// The daily idea scan's pause switch on the Ideas screen (DECISIONS 26).
+pub mod scan_pause;
 /// The app shell every protected route renders inside: mode strip, side
 /// nav, top bar and account bar (UI review, 2026-10).
 pub mod shell;

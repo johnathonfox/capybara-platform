@@ -8,11 +8,29 @@ use serde::Serialize;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+use contracts::admin_settings::{idea_daily_scan, IDEA_DAILY_SCAN};
+
 use super::gate::ContextFacts;
 use super::state::{self, Event, IdeaStatus};
 
 /// The statuses the partial unique index counts as open, as a SQL list.
 const OPEN_SQL: &str = "('pending','gathering','ready','analyzing','analyzed','loaded')";
+
+/// Claim order for both claims: the operator's requests first (ad hoc ones,
+/// and scan ideas the operator asked for with Analyze), then oldest first.
+const CLAIM_ORDER: &str = "(origin = 'adhoc' OR requested_by IS NOT NULL) DESC, created_at";
+
+/// The daily-scan pause (DECISIONS 26) as a claim condition, inside the
+/// claim's own statement: an operator's request is claimable whatever the
+/// setting, any other scan idea only while `admin_settings` does not hold
+/// the pause. `$key` and `$paused` are the placeholders the caller binds to
+/// [`IDEA_DAILY_SCAN`] and [`idea_daily_scan::PAUSED`].
+fn unless_paused(key: u8, paused: u8) -> String {
+    format!(
+        "(origin = 'adhoc' OR requested_by IS NOT NULL
+           OR NOT EXISTS (SELECT 1 FROM admin_settings WHERE key = ${key} AND value = ${paused}))"
+    )
+}
 
 const COLS: &str = "id, symbol, origin, scan_date, direction_hint, rank_score, rank_facts, \
     status, status_reason, attempts, direction, rating, entry_px, stop_px, target_px, \
@@ -234,6 +252,26 @@ pub async fn insert_adhoc(
     }
 }
 
+/// Analyze on a symbol whose open idea is a scan idea not yet analysed
+/// (pending, gathering, ready, or analyzing, whose run can lapse back to
+/// ready): mark it as `by`'s request, so the daily-scan pause no longer holds
+/// it and it is claimed like an ad hoc one. True when it marked; false for
+/// any other idea, or one already requested. It stays a scan idea, so the ad
+/// hoc daily cap does not count it.
+pub async fn request_scan_idea(pool: &PgPool, id: &str, by: &str) -> Result<bool, sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE trade_ideas SET requested_by = $2, updated_at = now()
+         WHERE id = $1 AND origin = 'scan' AND requested_by IS NULL
+           AND status IN ('pending', 'gathering', 'ready', 'analyzing')",
+    )
+    .bind(id)
+    .bind(by)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(marked > 0)
+}
+
 pub async fn count_adhoc_since(pool: &PgPool, since: DateTime<Utc>) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM trade_ideas WHERE origin = 'adhoc' AND created_at >= $1",
@@ -365,7 +403,8 @@ pub async fn latest_scan(pool: &PgPool) -> Result<Option<ScanSummary>, sqlx::Err
 }
 
 /// pending -> gathering for up to `limit` ideas, oldest first, operator
-/// requests before scan candidates.
+/// requests before scan candidates. While the daily scan is paused, only
+/// operator requests: no vendor calls for context nobody will grade.
 pub async fn claim_context(
     pool: &PgPool,
     limit: i64,
@@ -376,11 +415,15 @@ pub async fn claim_context(
            lease_until = now() + make_interval(secs => $2::double precision), updated_at = now()
          WHERE id IN (
            SELECT id FROM trade_ideas WHERE status = 'pending' AND expires_at > now()
-           ORDER BY (origin = 'adhoc') DESC, created_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING {COLS}"
+             AND {held}
+           ORDER BY {CLAIM_ORDER} LIMIT $1 FOR UPDATE SKIP LOCKED)
+         RETURNING {COLS}",
+        held = unless_paused(3, 4)
     ))
     .bind(limit)
     .bind(lease_secs as f64)
+    .bind(IDEA_DAILY_SCAN)
+    .bind(idea_daily_scan::PAUSED)
     .fetch_all(pool)
     .await?;
     rows.iter().map(idea_from).collect()
@@ -580,17 +623,22 @@ pub struct Claimed {
 }
 
 /// ready -> analyzing for one idea (operator requests first), opening a run
-/// row. `None` when nothing is ready.
+/// row. `None` when nothing is ready, or nothing but scan ideas the daily
+/// scan's pause holds.
 pub async fn claim_analysis(
     pool: &PgPool,
     lease_secs: i64,
     max_attempts: i16,
 ) -> Result<Option<Claimed>, IdeaDbError> {
     let mut tx = pool.begin().await?;
-    let id: Option<String> = sqlx::query_scalar(
+    let id: Option<String> = sqlx::query_scalar(&format!(
         "SELECT id FROM trade_ideas WHERE status = 'ready' AND expires_at > now()
-         ORDER BY (origin = 'adhoc') DESC, created_at LIMIT 1 FOR UPDATE SKIP LOCKED",
-    )
+           AND {held}
+         ORDER BY {CLAIM_ORDER} LIMIT 1 FOR UPDATE SKIP LOCKED",
+        held = unless_paused(1, 2)
+    ))
+    .bind(IDEA_DAILY_SCAN)
+    .bind(idea_daily_scan::PAUSED)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(id) = id else {
@@ -1021,5 +1069,16 @@ mod tests {
         assert!(!is_idea_id("idea_0123456789abcdef0123456789ABCDEF"));
         assert!(!is_idea_id("../etc/passwd"));
         assert!(!is_idea_id(&format!("{id}0")));
+    }
+
+    #[test]
+    fn the_pause_condition_binds_its_key_and_value_and_passes_operator_requests() {
+        let sql = unless_paused(3, 4);
+        assert!(
+            sql.starts_with("(origin = 'adhoc' OR requested_by IS NOT NULL"),
+            "{sql}"
+        );
+        assert!(sql.contains("key = $3 AND value = $4"), "{sql}");
+        assert!(CLAIM_ORDER.starts_with("(origin = 'adhoc' OR requested_by IS NOT NULL) DESC"));
     }
 }

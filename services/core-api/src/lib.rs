@@ -25,6 +25,7 @@ pub mod reconcile;
 pub mod risk;
 pub mod risk_health;
 pub mod scanner;
+pub mod settings;
 pub mod strategy_registry;
 pub mod submit;
 pub mod system;

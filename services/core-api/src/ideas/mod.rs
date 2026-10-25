@@ -12,6 +12,11 @@
 //! - **The operator** (human session) asks for an analysis, dismisses, or
 //!   loads an idea into the order ticket. Only the operator's own submit ever
 //!   sends an order; nothing here touches the order path.
+//!
+//! **The daily scan's pause** (DECISIONS 26, `crate::settings`): while an
+//! admin has paused it, `/ideas/candidates` answers 409 `scan_paused`, and
+//! neither claim hands out a scan idea unless the operator asked for it with
+//! Analyze (`requested_by`). Ad hoc ideas run as ever.
 pub mod config;
 pub mod db;
 pub mod gate;

@@ -558,6 +558,10 @@ async fn build_routes(d: BuildRoutes) -> Router {
         // Gap #82: admin-only and pool-only, so sweep history stays readable
         // on a host that has just been disarmed.
         .merge(core_api::admin::history::router(pool.clone()))
+        // DECISIONS 26: admin settings (the daily idea scan's pause), read by
+        // idea-scout and the web UI, changed by an admin. Pool-only and
+        // always mounted, whatever the submission arm.
+        .merge(core_api::settings::router(pool.clone()))
         .merge(scanner_router)
         // Gap #56: feed-handlers' own arming report, passed through.
         .merge(core_api::feeds::router(feeds_state))

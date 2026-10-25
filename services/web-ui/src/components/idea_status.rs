@@ -179,11 +179,38 @@ pub fn error_class_label(class: &str) -> String {
 }
 
 /// The scan schedule as the scout computes it, or `None` when it has none
-/// (disabled, or a report without one).
+/// (disabled, or a report without one). Paused by an admin, as the scout
+/// last read the setting, it says so and never "due now".
 pub fn schedule_line(r: &ScoutReport) -> Option<String> {
+    schedule_text(r, scout_read_paused(r))
+}
+
+/// The empty Ready tab's hint: [`schedule_line`], but paused whenever
+/// core-api's setting (`setting_paused`, when it could be read) says so. The
+/// scout reads that setting before any scan, so a pause it has not applied
+/// yet still means no scan; the hint never promises one.
+pub fn scan_hint(r: &ScoutReport, setting_paused: Option<bool>) -> Option<String> {
+    schedule_text(r, setting_paused.unwrap_or_else(|| scout_read_paused(r)))
+}
+
+/// Whether the scout last read the daily scan as paused. `None` (a scout
+/// that predates the setting, or has not read it yet) is not paused.
+pub fn scout_read_paused(r: &ScoutReport) -> bool {
+    r.scan_paused == Some(true)
+}
+
+fn schedule_text(r: &ScoutReport, paused: bool) -> Option<String> {
     // A stopped or stalled scout runs no scan, whatever its schedule says.
     if r.state != scout_state::RUNNING || r.stalled {
         return None;
+    }
+    if paused {
+        let when = r
+            .schedule
+            .as_ref()
+            .map(|s| format!(" · weekdays {} ET when on", s.at_et))
+            .unwrap_or_default();
+        return Some(format!("Daily scan paused by an admin{when}"));
     }
     let s = r.schedule.as_ref()?;
     let window = match s.window.as_str() {
@@ -233,16 +260,23 @@ pub fn today_line(r: &ScoutReport) -> (Tone, String) {
         .unwrap_or(0);
     match t.note.as_deref() {
         Some(scan_note::WEEKEND) => return (Tone::Neutral, "Weekend: no scan today.".into()),
+        Some(scan_note::PAUSED) => {
+            return (
+                Tone::Neutral,
+                "Paused by an admin: no scan today; Analyze requests still run.".into(),
+            )
+        }
         Some(scan_note::ALREADY_RAN_TODAY) => {
             return (
                 Tone::Good,
                 "Today's scan already ran (before the scout last restarted).".into(),
             )
         }
+        // Also a failed read of the daily scan setting while a scan was due.
         Some(scan_note::CORE_API_UNREACHABLE) => {
             return (
                 Tone::Warn,
-                "Waiting for core-api: the scout could not check whether today's scan already ran, so it has not scanned yet.".into(),
+                "Waiting for core-api: the scout could not check whether today's scan already ran or is paused, so it has not scanned yet.".into(),
             )
         }
         Some(scan_note::GAVE_UP) => {
@@ -453,25 +487,47 @@ pub fn split_dropped(v: &serde_json::Value) -> (Vec<(String, i64)>, Vec<String>)
 }
 
 /// The pipeline strip: the worker and the scout, each from its own report.
+///
+/// `scan_paused` is core-api's daily scan setting (DECISIONS 26) when it
+/// could be read: core-api, not the scout, holds scan ideas back from the
+/// worker, so the worker row's "held" line follows the setting, and the
+/// scout's own last read only when the setting is unknown.
 #[component]
 pub fn PipelineStrip(
     worker: Option<Result<IdeaWorkerReport, ServerFnError>>,
     scout: Option<Result<ScoutReport, ServerFnError>>,
+    scan_paused: Option<bool>,
 ) -> Element {
+    let scout_off = matches!(&scout, Some(Ok(r)) if r.state == scout_state::DISABLED);
+    let scout_paused = matches!(&scout, Some(Ok(r)) if scout_read_paused(r));
+    let scan_held = !scout_off && scan_paused.unwrap_or(scout_paused);
     rsx! {
         section { class: "mb-4 rounded-xl border border-slate-200 bg-white p-3 text-sm",
             "aria-label": "Idea pipeline",
             div { class: "mb-2 flex items-baseline justify-between",
                 span { class: MICRO_LABEL, "Idea pipeline · this deployment" }
             }
-            WorkerRow { worker }
+            WorkerRow { worker, scan_held }
             ScoutRows { scout }
         }
     }
 }
 
+/// Under the worker row while the daily scan is paused: what the worker
+/// still does. `None` for a worker that is off or stopped, which runs
+/// nothing either way.
+pub fn scan_held_line(r: &IdeaWorkerReport, scan_held: bool) -> Option<&'static str> {
+    let runs = !matches!(
+        r.state.as_str(),
+        worker_state::DISABLED | worker_state::STOPPED
+    );
+    (scan_held && runs).then_some(
+        "Scan ideas are held while the daily scan is paused; Analyze requests still run.",
+    )
+}
+
 #[component]
-fn WorkerRow(worker: Option<Result<IdeaWorkerReport, ServerFnError>>) -> Element {
+fn WorkerRow(worker: Option<Result<IdeaWorkerReport, ServerFnError>>, scan_held: bool) -> Element {
     match worker {
         None => rsx! {
             div { class: "text-xs text-slate-500", "Committee worker · reading…" }
@@ -490,6 +546,7 @@ fn WorkerRow(worker: Option<Result<IdeaWorkerReport, ServerFnError>>) -> Element
             let provider = provider_chip(&r);
             let facts = worker_facts(&r);
             let current = r.current.clone();
+            let held = scan_held_line(&r, scan_held);
             rsx! {
                 div { class: "flex flex-wrap items-center gap-2",
                     span { class: "font-medium text-slate-700", "Committee worker" }
@@ -507,6 +564,9 @@ fn WorkerRow(worker: Option<Result<IdeaWorkerReport, ServerFnError>>) -> Element
                     for f in facts {
                         span { class: "text-xs text-slate-500", "{f}" }
                     }
+                }
+                if let Some(line) = held {
+                    div { class: "mt-1 text-xs text-slate-600", "{line}" }
                 }
             }
         }
@@ -540,10 +600,23 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
                 .clone()
                 .unwrap_or_else(|| "IDEA_SCOUT_ENABLED".into());
             let (ttone, today) = today_line(&r);
+            let paused = (!disabled && scout_read_paused(&r)).then(|| {
+                r.scan_switch_read_at_ns
+                    .map(|t| {
+                        format!(
+                            "The scout last read the daily scan as paused at {}.",
+                            format_et(t)
+                        )
+                    })
+                    .unwrap_or_else(|| "The scout last read the daily scan as paused.".into())
+            });
             rsx! {
                 div { class: "mt-2 flex flex-wrap items-center gap-2",
                     span { class: "font-medium text-slate-700", "Scanner" }
                     span { class: chip_class(tone), "{label}" }
+                    if let Some(title) = paused {
+                        span { class: chip_class(Tone::Warn), title: "{title}", "SCAN PAUSED" }
+                    }
                     if disabled {
                         span { class: "text-xs text-slate-600", "{flag} is off on this deployment: no daily scan runs here." }
                     } else if let Some(s) = schedule {
@@ -690,7 +763,22 @@ mod tests {
             poll_secs: Some(30),
             stale_after_secs: Some(660),
             stalled: false,
+            scan_paused: None,
+            scan_switch_read_at_ns: None,
         }
+    }
+
+    /// The scout as it reports itself paused (`idea-scout`'s `snapshot()`):
+    /// nothing due, no next time, today's note `paused`.
+    fn paused_scout() -> ScoutReport {
+        let mut r = scout();
+        let s = r.schedule.as_mut().unwrap();
+        s.due = false;
+        s.next_at_ns = None;
+        r.today.as_mut().unwrap().note = Some(scan_note::PAUSED.into());
+        r.scan_paused = Some(true);
+        r.scan_switch_read_at_ns = Some(NOW - 20 * S);
+        r
     }
 
     #[test]
@@ -872,6 +960,7 @@ mod tests {
             PipelineStripProps {
                 worker: Some(Err(ServerFnError::new("x"))),
                 scout: Some(Err(ServerFnError::new("x"))),
+                scan_paused: None,
             },
         );
         assert!(html.contains("UNKNOWN"));
@@ -897,6 +986,7 @@ mod tests {
             PipelineStripProps {
                 worker: Some(Ok(worker("idle"))),
                 scout: Some(Ok(off)),
+                scan_paused: None,
             },
         );
         assert!(
@@ -915,6 +1005,7 @@ mod tests {
                 PipelineStripProps {
                     worker: Some(Ok(worker("idle"))),
                     scout: Some(Ok(scout)),
+                    scan_paused: None,
                 },
             )
         };
@@ -930,5 +1021,202 @@ mod tests {
             html.contains("Daily scan") && !html.contains("funnel "),
             "{html}"
         );
+    }
+
+    const PAUSED_LINE: &str = "Daily scan paused by an admin · weekdays 08:30 ET when on";
+    const HELD_LINE: &str =
+        "Scan ideas are held while the daily scan is paused; Analyze requests still run.";
+
+    fn strip(scout: ScoutReport, scan_paused: Option<bool>) -> String {
+        crate::testing::render(
+            PipelineStrip,
+            PipelineStripProps {
+                worker: Some(Ok(worker("idle"))),
+                scout: Some(Ok(scout)),
+                scan_paused,
+            },
+        )
+    }
+
+    #[test]
+    fn a_paused_scout_says_paused_and_never_due_now() {
+        assert_eq!(schedule_line(&paused_scout()).as_deref(), Some(PAUSED_LINE));
+        // Even a report that still says due (one tick behind) promises nothing.
+        let mut due = paused_scout();
+        due.schedule.as_mut().unwrap().due = true;
+        due.schedule.as_mut().unwrap().next_at_ns = Some(NOW);
+        let line = schedule_line(&due).unwrap();
+        assert_eq!(line, PAUSED_LINE);
+        assert!(
+            !line.contains("due now") && !line.contains("next"),
+            "{line}"
+        );
+        // Paused without a schedule: paused, and no guessed time.
+        let mut bare = paused_scout();
+        bare.schedule = None;
+        assert_eq!(
+            schedule_line(&bare).as_deref(),
+            Some("Daily scan paused by an admin")
+        );
+        // A stopped or stalled scout runs no scan, paused or not.
+        let mut stopped = paused_scout();
+        stopped.state = scout_state::STOPPED.into();
+        assert_eq!(schedule_line(&stopped), None);
+        let mut stalled = paused_scout();
+        stalled.stalled = true;
+        assert_eq!(schedule_line(&stalled), None);
+    }
+
+    #[test]
+    fn the_empty_hint_follows_core_apis_setting_before_the_scout_reads_it() {
+        // Paused in core-api, not yet read by the scout: no scan is promised.
+        assert_eq!(
+            scan_hint(&scout(), Some(true)).as_deref(),
+            Some(PAUSED_LINE)
+        );
+        // The setting unread: the scout's own read decides.
+        assert_eq!(
+            scan_hint(&paused_scout(), None).as_deref(),
+            Some(PAUSED_LINE)
+        );
+        assert_eq!(scan_hint(&scout(), None), schedule_line(&scout()));
+        // Resumed in core-api, the scout one tick behind: the schedule, with
+        // no next time (the paused report has none) and never "due now".
+        let line = scan_hint(&paused_scout(), Some(false)).unwrap();
+        assert!(line.starts_with("Daily scan · weekdays 08:30 ET"), "{line}");
+        assert!(
+            !line.contains("due now") && !line.contains("next"),
+            "{line}"
+        );
+        // A disabled scout runs no scan, whatever the setting says.
+        let mut off = scout();
+        off.state = scout_state::DISABLED.into();
+        assert_eq!(scan_hint(&off, Some(true)), None);
+    }
+
+    #[test]
+    fn today_reads_a_paused_day_and_weekend_and_a_scan_that_ran_still_win() {
+        assert_eq!(
+            today_line(&paused_scout()),
+            (
+                Tone::Neutral,
+                "Paused by an admin: no scan today; Analyze requests still run.".to_string()
+            )
+        );
+        let mut weekend = paused_scout();
+        weekend.today.as_mut().unwrap().note = Some(scan_note::WEEKEND.into());
+        assert_eq!(today_line(&weekend).1, "Weekend: no scan today.");
+        // Paused after today's scan posted: the scout leaves the note unset,
+        // and today reads as the scan it ran.
+        let mut ran = paused_scout();
+        let t = ran.today.as_mut().unwrap();
+        t.note = None;
+        t.attempts = 1;
+        t.done = true;
+        ran.last_attempt = Some(ScanAttempt {
+            at_ns: NOW - 600 * S,
+            outcome: scan_outcome::POSTED.into(),
+            as_of: None,
+            session_date: None,
+            universe: None,
+            ranked: None,
+            posted: Some(5),
+            inserted: Some(2),
+            macro_stored: None,
+            failure: None,
+        });
+        let (tone, line) = today_line(&ran);
+        assert_eq!(tone, Tone::Good);
+        assert!(line.contains("5 posted, 2 new ideas"), "{line}");
+        // A failed read of the setting while due defers like the already-ran
+        // check, and says both.
+        let mut deferred = scout();
+        deferred.today.as_mut().unwrap().note = Some(scan_note::CORE_API_UNREACHABLE.into());
+        let (tone, line) = today_line(&deferred);
+        assert_eq!(tone, Tone::Warn);
+        assert!(line.contains("already ran or is paused"), "{line}");
+    }
+
+    #[test]
+    fn the_strip_while_paused_shows_the_chip_and_holds_scan_ideas() {
+        let html = strip(paused_scout(), Some(true));
+        assert!(html.contains("SCAN PAUSED"), "{html}");
+        assert!(
+            html.contains("RUNNING"),
+            "the scout still gathers context: {html}"
+        );
+        assert!(html.contains(PAUSED_LINE), "{html}");
+        assert!(
+            html.contains("Paused by an admin: no scan today; Analyze requests still run."),
+            "{html}"
+        );
+        assert_eq!(crate::testing::count(&html, HELD_LINE), 1, "{html}");
+        assert!(
+            !html.contains("due now") && !html.contains("· next"),
+            "{html}"
+        );
+
+        // The setting unread: the scout's own read decides the held line.
+        assert!(strip(paused_scout(), None).contains(HELD_LINE));
+        // Paused in core-api before the scout has read it: core-api already
+        // holds scan ideas, and the scanner row has no chip yet.
+        let ahead = strip(scout(), Some(true));
+        assert!(ahead.contains(HELD_LINE), "{ahead}");
+        assert!(!ahead.contains("SCAN PAUSED"), "{ahead}");
+        // Resumed in core-api, the scout one tick behind: nothing is held,
+        // while the scanner row still says what the scout last read.
+        let behind = strip(paused_scout(), Some(false));
+        assert!(!behind.contains(HELD_LINE), "{behind}");
+        assert!(behind.contains("SCAN PAUSED"), "{behind}");
+
+        // A disabled scout: no chip, no held line, the flag line stays.
+        let mut off = scout();
+        off.state = scout_state::DISABLED.into();
+        off.enabled = false;
+        off.flag = Some("IDEA_SCOUT_ENABLED".into());
+        off.scan_paused = Some(true);
+        let html = strip(off, Some(true));
+        assert!(
+            !html.contains("SCAN PAUSED") && !html.contains(HELD_LINE),
+            "{html}"
+        );
+        assert!(html.contains("IDEA_SCOUT_ENABLED is off"), "{html}");
+    }
+
+    #[test]
+    fn a_worker_that_is_off_or_stopped_is_not_said_to_run_analyze() {
+        assert_eq!(scan_held_line(&worker("idle"), true), Some(HELD_LINE));
+        assert_eq!(scan_held_line(&worker("analyzing"), true), Some(HELD_LINE));
+        assert_eq!(scan_held_line(&worker("idle"), false), None);
+        assert_eq!(scan_held_line(&worker("disabled"), true), None);
+        assert_eq!(scan_held_line(&worker("stopped"), true), None);
+    }
+
+    #[test]
+    fn a_report_without_the_pause_fields_reads_as_before() {
+        // A scout that predates the setting sends neither field.
+        let mut v = serde_json::to_value(scout()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        assert!(o.remove("scan_paused").is_some());
+        assert!(o.remove("scan_switch_read_at_ns").is_some());
+        let old: ScoutReport = serde_json::from_value(v).unwrap();
+        assert_eq!(old, scout());
+        let line = schedule_line(&old).unwrap();
+        assert!(
+            line.starts_with("Daily scan · weekdays 08:30 ET · premarket")
+                && line.contains("· next "),
+            "{line}"
+        );
+        assert!(today_line(&old).1.starts_with("No attempt yet today"));
+        let html = strip(old, None);
+        assert!(
+            !html.contains("SCAN PAUSED") && !html.contains(HELD_LINE) && !html.contains("paused"),
+            "{html}"
+        );
+        // Read as not paused, explicitly so.
+        let mut on = scout();
+        on.scan_paused = Some(false);
+        assert_eq!(schedule_line(&on), schedule_line(&scout()));
+        assert!(!strip(on, Some(false)).contains("SCAN PAUSED"));
     }
 }

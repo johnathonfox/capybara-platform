@@ -4,7 +4,8 @@
 //! #74/#75) and every committee run (gap #76).
 //!
 //! The scan time is never assumed: it is the scanner's own report, and when
-//! that cannot be read no time is shown at all (gap #77).
+//! that cannot be read no time is shown at all (gap #77). An admin can pause
+//! the daily scan here (DECISIONS 26); paused, no hint promises a scan.
 //!
 //! Nothing here can place an order. "Analyze" queues work for the agents and
 //! "Dismiss" (on the detail screen) closes an idea; loading an idea into the
@@ -19,6 +20,7 @@ use crate::api::{self, IdeaBudget, IdeaView, LatestScan};
 use crate::app::Route;
 use crate::components::idea_runs::IdeaRuns;
 use crate::components::idea_status::{self, PipelineStrip};
+use crate::components::scan_pause::{self, ScanPauseControl};
 use crate::ideas::{self, AnalyzeNext, Tab, TABS};
 
 /// Re-fetch cadence. Analyses take minutes; 20s is fresh enough to watch one
@@ -61,10 +63,20 @@ pub fn Ideas() -> Element {
         let _ = tick();
         api::idea_worker().await
     });
-    let scout = use_resource(move || async move {
+    let mut scout = use_resource(move || async move {
         let _ = tick();
         api::idea_scout().await
     });
+    // core-api's daily scan setting (DECISIONS 26): who paused it and when.
+    let mut setting = use_resource(move || async move {
+        let _ = tick();
+        api::idea_scan_setting().await
+    });
+    // The ROLE decides who may pause, as on activation (R-BL7). Three
+    // answers: a role still loading or unreadable is not "not an admin".
+    let user = use_resource(api::current_user);
+    let role: Option<Result<Option<String>, ()>> =
+        user().map(|r| r.map(|u| u.map(|u| u.role)).map_err(|_| ()));
     let mut run_days = use_signal(|| 7u32);
     // Tagged with the window it answers, so a new window reads "loading"
     // instead of showing the old window's totals under the new button.
@@ -74,9 +86,13 @@ pub fn Ideas() -> Element {
         (days, api::idea_runs(days).await)
     });
     let mut tab = use_signal(|| Tab::Actionable);
-    // The empty-state hint names the scan time only when the scanner said it.
+    let scan_paused = setting()
+        .and_then(|r| r.ok())
+        .map(|v| scan_pause::is_paused(&v));
+    // The empty-state hint names the scan time only when the scanner said it,
+    // and promises no scan while the daily scan is paused.
     let scan_hint = match scout() {
-        Some(Ok(r)) => idea_status::schedule_line(&r),
+        Some(Ok(r)) => idea_status::scan_hint(&r, scan_paused),
         _ => None,
     };
 
@@ -89,7 +105,17 @@ pub fn Ideas() -> Element {
                 }
 
                 BudgetLine { budget: budget() }
-                PipelineStrip { worker: worker(), scout: scout() }
+                PipelineStrip { worker: worker(), scout: scout(), scan_paused }
+                if scan_pause::offers_control(scout().as_ref()) {
+                    ScanPauseControl {
+                        setting: setting(),
+                        role,
+                        on_changed: move |_| {
+                            setting.restart();
+                            scout.restart();
+                        },
+                    }
+                }
                 match scan() {
                     Some(Ok(latest)) => rsx! { ScanLine { latest, on_pick: move |t| tab.set(t) } },
                     Some(Err(_)) => rsx! {
