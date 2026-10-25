@@ -104,8 +104,10 @@ and the web UI reads any other row there as an unreadable sweep.
 - **`POST /ideas/claim`'s answers do not change.** 204 when nothing is
   claimable; the worker maps any other answer to an error state.
 - **`POST /ideas/analyze`:** when the open idea it returns is a scan idea in
-  `pending`, `gathering` or `ready` with `requested_by` null, set
-  `requested_by` to the caller's username. This happens paused or not. The
+  `pending`, `gathering`, `ready` or `analyzing` with `requested_by` null, set
+  `requested_by` to the caller's username. `analyzing` is included because a
+  run whose lease lapses goes back to `ready`, where the pause would
+  otherwise hold it. This happens paused or not. The
   ad hoc daily cap keeps counting only `origin = 'adhoc'` rows.
 - **The expiry sweep** is unchanged. A lapsed `analyzing` idea goes back to
   `ready`, where the predicate holds it while paused.
@@ -202,12 +204,16 @@ and the web UI reads any other row there as an unreadable sweep.
 
 ## The F-44 D live gate
 
-- A day paused at its slot is not a scan day. It neither counts toward the
-  five nor fails the zero-candidates clause.
-- A scan day is void only when the pause cost it a verdict: one of its scan
-  ideas expired unjudged while the scan was paused (its `expires_at` inside a
-  paused interval of the setting's history), so the 40% denominator would
-  count an idea the committee never saw. A pause after the scan posted does
+- A day the scout skipped for the pause (no scan recorded for the date) is
+  not a scan day: paused at the slot, paused after it (mid-scan or between
+  failed attempts), or resumed after it. It neither counts toward the five
+  nor fails the zero-candidates clause.
+- A scan day is void only when the pause may have cost it a verdict: one of
+  its scan ideas expired unjudged, and a paused interval of the setting's
+  history overlaps that idea's life (`created_at` to `expires_at`). That
+  includes an idea held until shortly before its expiry and not reached after
+  the resume. The 40% denominator would otherwise count an idea the pause kept
+  from the committee. A pause after the scan posted does
   not void the day by itself: a day with zero candidates, or whose scan ideas
   were all graded (before the pause, or after a resume within their 24 h),
   counts.
