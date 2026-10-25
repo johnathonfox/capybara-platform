@@ -2113,7 +2113,8 @@ change what idea-scout hands the committee, as its own PR.
 
               Recorded as a section of the dry-run record.
         - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
-              live gate. The committee needs Anthropic credit: the 10-23
+              live gate (a paused or voided day moves the window later; see
+              the runbook). The committee needs Anthropic credit: the 10-23
               scan's four runs failed on the balance.
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.
@@ -2149,6 +2150,30 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
 - [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status.
 - [ ] S6. Judged by `idea_replay` against pre-registered gates, then switched on for devbox.
 - [ ] S7. Optional: paraphrased top-holding headlines.
+
+### Pause the daily idea scan from the UI (operator request 2026-10-24: "an admin toggle to turn off the daily analysis of the scanner/ideas")
+
+Design: `docs/superpowers/specs/2026-10-24-idea-scan-pause-design.md`
+(DECISIONS 26).
+- **The switch:** admins set "Daily idea scan" to on or paused on `/ideas`.
+- **While paused:**
+  - idea-scout runs no scheduled scan;
+  - core-api refuses scan candidates and holds unanalysed scan ideas from the
+    committee and from context gathering;
+  - the operator's Analyze requests still run.
+- **What stays:** env still arms the services; the setting only pauses them.
+- **The settings store:** core-api's `admin_settings`, with history. It is
+  generic, so the ETF look-through's holdings source reuses it.
+
+- [ ] Settings store and routes in core-api, the ideas changes, idea-scout's
+      gate and report, the Ideas screen control and strip lines, DECISIONS 26
+      and the runbook. Tested with unit tests and Postgres integration tests.
+- [ ] On the paper host after deploy:
+      - the scout's report carries `scan_paused: false`;
+      - an admin pause shows on the strip within a tick, and the next
+        weekday's slot does not scan;
+      - an Analyze still completes while paused;
+      - Resume.
 
 ### The operator's phone: Telegram, `telegram-bot` (operator request 2026-10-22: "design a telegram bot interface")
 

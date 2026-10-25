@@ -10,6 +10,13 @@
 //! Facts about this process only, relative to `started_at_ns`: a failure from
 //! before a restart is gone, and the report says when the restart was. A
 //! failure is a coarse class (vendor, kind, status), never the vendor's text.
+//!
+//! The daily-scan switch (`admin_settings::IDEA_DAILY_SCAN`, DECISIONS 26)
+//! is reported as the scout last read it (`scan_paused`, and when). While it
+//! is paused the schedule is never due and names no next slot, and a date the
+//! scout has not ticked on yet reads `paused` (a weekend still reads
+//! `weekend`). Who paused it, and when, is core-api's to say, not this
+//! report's.
 
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +82,8 @@ fn blank(started_at_ns: i64, enabled: bool, state: &str) -> ScoutReport {
         poll_secs: None,
         stale_after_secs: None,
         stalled: false,
+        scan_paused: None,
+        scan_switch_read_at_ns: None,
     }
 }
 
@@ -149,6 +158,13 @@ pub fn failure_of(e: &anyhow::Error) -> ScanFailure {
             source: scan_source::CORE_API.into(),
             kind: scan_failure::STATUS.into(),
             status: Some(*status),
+        },
+        // The tick reads this one as a paused day, not a failure; classed
+        // here as what it is on the wire should it ever be reported.
+        Some(CoreApiError::ScanPaused) => ScanFailure {
+            source: scan_source::CORE_API.into(),
+            kind: scan_failure::STATUS.into(),
+            status: Some(409),
         },
         // A transport failure, or an error this mapping does not know: both
         // are "core-api could not be asked" from the scan's side.
@@ -237,6 +253,15 @@ impl ScoutBoard {
         self.with(|i| i.report.last_attempt = Some(attempt));
     }
 
+    /// The daily-scan switch as a tick read it from core-api at
+    /// `read_at_ns`. A failed read leaves the last one in place.
+    pub fn scan_switch(&self, paused: bool, read_at_ns: i64) {
+        self.with(|i| {
+            i.report.scan_paused = Some(paused);
+            i.report.scan_switch_read_at_ns = Some(read_at_ns);
+        });
+    }
+
     fn stopped(&self, how: &str) {
         self.with(|i| {
             i.report.state = scout_state::STOPPED.into();
@@ -246,26 +271,39 @@ impl ScoutBoard {
 
     /// The report as of `now`: the schedule's next slot and whether one is
     /// due, a day that has rolled over since the last tick read fresh, and
-    /// `stalled` when a running loop has not ticked within its bound.
+    /// `stalled` when a running loop has not ticked within its bound. While
+    /// the daily scan is paused no slot is next and none is due.
     pub fn snapshot(&self, now: DateTime<Utc>) -> ScoutReport {
         self.with(|i| {
             let mut out = i.report.clone();
             let now_ns = ns(now);
             out.generated_at_ns = now_ns;
+            let paused = out.scan_paused == Some(true);
             let today = now.with_timezone(&New_York).date_naive();
             let current = i.day.filter(|d| d.date == today);
             if current.is_none() {
                 // The last tick was on an earlier date: today has not started.
+                let note = if !weekday(today) {
+                    Some(scan_note::WEEKEND)
+                } else if paused {
+                    Some(scan_note::PAUSED)
+                } else {
+                    None
+                };
                 out.today = Some(ScanDay {
                     date_et: today.to_string(),
                     attempts: 0,
                     done: false,
-                    note: (!weekday(today)).then(|| scan_note::WEEKEND.into()),
+                    note: note.map(Into::into),
                     deferred_at_ns: None,
                 });
             }
             if let Some(s) = &i.schedule {
-                let (next, due) = next_scan_at(now, s.run_at_et, current, s.max_attempts);
+                let (next, due) = if paused {
+                    (None, false)
+                } else {
+                    next_scan_at(now, s.run_at_et, current, s.max_attempts)
+                };
                 out.schedule = Some(ScanSchedule {
                     at_et: s.run_at_et.format("%H:%M").to_string(),
                     window: s.window.into(),
@@ -531,6 +569,125 @@ mod tests {
         assert_eq!(
             stopped.schedule.unwrap().funnel.as_deref(),
             Some(funnel::SWING_V1)
+        );
+    }
+
+    #[test]
+    fn paused_after_the_slot_nothing_is_due_or_next_and_the_switch_shows() {
+        let b = board();
+        // Friday 2026-10-09 09:00 ET, after the 08:30 slot, no attempt yet:
+        // on, the slot is due.
+        let now = at("2026-10-09T13:00:00Z");
+        b.day(
+            DayState {
+                date: "2026-10-09".parse().unwrap(),
+                attempts: 0,
+                done: false,
+            },
+            None,
+            None,
+        );
+        assert!(b.snapshot(now).schedule.unwrap().due);
+        // Paused (the tick marks the day done with the note `paused`).
+        b.scan_switch(true, ns(now));
+        b.day(
+            DayState {
+                date: "2026-10-09".parse().unwrap(),
+                attempts: 0,
+                done: true,
+            },
+            Some(scan_note::PAUSED),
+            None,
+        );
+        let r = b.snapshot(now);
+        let s = r.schedule.unwrap();
+        assert_eq!((s.due, s.next_at_ns), (false, None));
+        assert_eq!(s.at_et, "08:30");
+        assert_eq!(
+            (r.scan_paused, r.scan_switch_read_at_ns),
+            (Some(true), Some(ns(now)))
+        );
+        assert_eq!(r.today.unwrap().note.as_deref(), Some(scan_note::PAUSED));
+        // Even a day the tick left due (paused between ticks) is not due.
+        b.day(
+            DayState {
+                date: "2026-10-09".parse().unwrap(),
+                attempts: 1,
+                done: false,
+            },
+            None,
+            None,
+        );
+        let s = b.snapshot(now).schedule.unwrap();
+        assert_eq!((s.due, s.next_at_ns), (false, None));
+        // Resumed: the schedule is the scout's own again (done today, so
+        // Monday's slot).
+        b.scan_switch(false, ns(now));
+        b.day(
+            DayState {
+                date: "2026-10-09".parse().unwrap(),
+                attempts: 0,
+                done: true,
+            },
+            Some(scan_note::PAUSED),
+            None,
+        );
+        let r = b.snapshot(now);
+        let s = r.schedule.unwrap();
+        assert_eq!(
+            (s.due, s.next_at_ns),
+            (false, Some(ns(at("2026-10-12T12:30:00Z"))))
+        );
+        assert_eq!(r.scan_paused, Some(false));
+    }
+
+    #[test]
+    fn a_new_date_while_paused_reads_paused_and_a_weekend_still_reads_weekend() {
+        let b = board();
+        // The last tick was Thursday's, paused.
+        b.scan_switch(true, ns(at("2026-10-08T23:59:00Z")));
+        b.day(
+            DayState {
+                date: "2026-10-08".parse().unwrap(),
+                attempts: 0,
+                done: true,
+            },
+            Some(scan_note::PAUSED),
+            None,
+        );
+        // Friday before any tick: a weekday, so `paused`.
+        let fri = b.snapshot(at("2026-10-09T11:00:00Z")).today.unwrap();
+        assert_eq!((fri.date_et.as_str(), fri.done), ("2026-10-09", false));
+        assert_eq!(fri.note.as_deref(), Some(scan_note::PAUSED));
+        // Saturday: a weekend never scans, paused or not.
+        let sat = b.snapshot(at("2026-10-10T16:00:00Z"));
+        assert_eq!(sat.today.unwrap().note.as_deref(), Some(scan_note::WEEKEND));
+        assert_eq!(sat.schedule.unwrap().next_at_ns, None);
+        // On, a new weekday has no note, as before the switch existed.
+        b.scan_switch(false, ns(at("2026-10-08T23:59:30Z")));
+        assert_eq!(
+            b.snapshot(at("2026-10-09T11:00:00Z")).today.unwrap().note,
+            None
+        );
+    }
+
+    #[test]
+    fn a_board_that_never_read_the_switch_reports_none_and_schedules_as_before() {
+        let d = ScoutBoard::disabled("IDEA_SCOUT_ENABLED", 0);
+        let r = d.snapshot(at("2026-10-09T13:00:00Z"));
+        assert_eq!((r.scan_paused, r.scan_switch_read_at_ns), (None, None));
+        let r = board().snapshot(at("2026-10-09T13:00:00Z"));
+        assert_eq!((r.scan_paused, r.scan_switch_read_at_ns), (None, None));
+        assert!(r.schedule.unwrap().due);
+        assert_eq!(r.today.unwrap().note, None);
+    }
+
+    #[test]
+    fn a_paused_refusal_is_classed_as_core_apis_409() {
+        let f = failure_of(&anyhow::Error::from(CoreApiError::ScanPaused));
+        assert_eq!(
+            (f.source.as_str(), f.kind.as_str(), f.status),
+            ("core_api", "status", Some(409))
         );
     }
 }

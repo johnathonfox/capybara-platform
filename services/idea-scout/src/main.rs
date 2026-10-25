@@ -8,6 +8,14 @@
 //! `loop { tick; sleep }`, like the scanner and strategy-controller. A tick
 //! failure is logged, metered and retried next tick, never fatal. Off unless
 //! `IDEA_SCOUT_ENABLED=true` (base overlay leaves it off).
+//!
+//! An admin can pause the scan from the web UI (`admin_settings::
+//! IDEA_DAILY_SCAN`, DECISIONS 26); every tick reads that switch from
+//! core-api. Paused when a scan is due, today is done without a scan or an
+//! attempt used, so lifting the pause later that day waits for the next slot;
+//! a switch that cannot be read defers a due scan. The env flag still decides
+//! whether the scout runs at all. Context gathering runs on every tick either
+//! way: the operator's Analyze requests do not wait on the scan.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +26,10 @@ use context_sources::alpaca::Alpaca;
 use context_sources::finnhub::Finnhub;
 use context_sources::fred::Fred;
 use context_sources::massive::Massive;
+use contracts::admin_settings::idea_daily_scan;
 use contracts::idea_ops::{scan_note, scan_outcome, scan_window, ScanAttempt};
 use idea_scout::config::{Funnel, ScoutConfig};
-use idea_scout::core_api::CoreApi;
+use idea_scout::core_api::{CoreApi, CoreApiError};
 use idea_scout::facts::RedisFacts;
 use idea_scout::status::{self, DayState, ScoutBoard};
 use idea_scout::{context, scan, swing};
@@ -56,16 +65,24 @@ struct Scout {
     /// funnel: it connects per read, so the movers funnel never touches
     /// Redis.
     facts: RedisFacts,
-    /// Today's scan attempts and whether one succeeded. Bounded so a vendor
-    /// outage costs a few retries, not a scan every tick all evening. A
-    /// restart repeats at most one scan; core-api dedupes open ideas.
+    /// Today's scan attempts and whether today is done (a scan succeeded,
+    /// one ran before a restart, or the daily scan was paused when due).
+    /// Bounded so a vendor outage costs a few retries, not a scan every tick
+    /// all evening. A restart repeats at most one scan; core-api dedupes open
+    /// ideas.
     scan_day: Option<(NaiveDate, u32, bool)>,
     /// The last session this process posted. A run that resolves to the same
     /// session again (a premarket run after a holiday) posts nothing.
     scanned_session: Option<NaiveDate>,
-    /// Why a date did not scan, kept for the rest of that date (today: only
-    /// "already ran before this restart").
+    /// Why a date did not scan, kept for the rest of that date ("already ran
+    /// before this restart", or "paused").
     day_note: Option<(NaiveDate, &'static str)>,
+    /// The daily-scan switch as last read from core-api (`Some(true)`:
+    /// paused); `None` until the first read succeeds. A failed read keeps it.
+    scan_paused: Option<bool>,
+    /// Whether the last read of the switch failed: the failure is logged
+    /// once, not every tick.
+    switch_unreadable: bool,
     /// What `GET /ideas/scout` reports.
     board: Arc<ScoutBoard>,
 }
@@ -121,6 +138,77 @@ fn already_scanned(finished_at: Option<chrono::DateTime<Utc>>, today_et: NaiveDa
 /// Scan attempts per New York date before giving up until tomorrow.
 const MAX_SCAN_ATTEMPTS: u32 = 3;
 
+/// Whether a scan is due at `time` (New York) on a date whose latest
+/// scannable session is `scan_date` (`None`: a weekend), with `attempts` made
+/// and the date `done` or not.
+fn scan_due(
+    scan_date: Option<NaiveDate>,
+    time: NaiveTime,
+    run_at: NaiveTime,
+    attempts: u32,
+    done: bool,
+) -> bool {
+    scan_date.is_some() && time >= run_at && !done && attempts < MAX_SCAN_ATTEMPTS
+}
+
+/// What the daily-scan switch does to a tick's scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Scan if due, as before the switch existed.
+    Open,
+    /// Due, but the switch could not be read: wait for the next tick, as
+    /// when core-api cannot say whether today's scan already ran.
+    Defer,
+    /// Due and paused: today is done without a scan, and no attempt is used.
+    Pause,
+}
+
+/// The switch's say on a tick, given whether a scan is `due` and this tick's
+/// read of the switch (`None`: the read failed). Only a due scan is gated;
+/// otherwise a failed read or a pause changes nothing here, and `today_note`
+/// says the rest.
+fn gate(due: bool, switch: Option<bool>) -> Gate {
+    match (due, switch) {
+        (false, _) | (true, Some(false)) => Gate::Open,
+        (true, None) => Gate::Defer,
+        (true, Some(true)) => Gate::Pause,
+    }
+}
+
+/// Today's note on the report: this tick's own (a deferral), else the one
+/// kept for the date (already ran, paused), else what the day is: a weekend,
+/// out of attempts, or paused before today's scan (`paused` is the last
+/// known switch, kept across a failed read). A day whose scan already ran
+/// keeps its own line; the schedule shows the pause.
+fn today_note(
+    tick: Option<&'static str>,
+    kept: Option<&'static str>,
+    day: DayState,
+    paused: bool,
+) -> Option<&'static str> {
+    tick.or(kept).or_else(|| {
+        if matches!(day.date.weekday(), Weekday::Sat | Weekday::Sun) {
+            Some(scan_note::WEEKEND)
+        } else if !day.done && day.attempts >= MAX_SCAN_ATTEMPTS {
+            Some(scan_note::GAVE_UP)
+        } else if paused && !day.done {
+            Some(scan_note::PAUSED)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether a failed scan was core-api refusing its candidates because an
+/// admin paused the daily scan after it started: a paused day, not a failed
+/// attempt.
+fn paused_refusal(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<CoreApiError>(),
+        Some(CoreApiError::ScanPaused)
+    )
+}
+
 impl Scout {
     async fn tick(&mut self) -> anyhow::Result<()> {
         let now = Utc::now();
@@ -133,14 +221,38 @@ impl Scout {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        // A weekend never scans, so it never asks core-api either (a failed
-        // check there would read as "waiting for core-api" on a day with no
-        // scan at all).
+        // The admin switch, read on every tick (before the slot and at
+        // weekends too, so the report shows a pause before it matters). A
+        // failed read only defers a due scan; never `?` here, or a core-api
+        // blip would also skip the context loop below.
+        let switch = self.read_switch(now).await;
+        // A weekend never scans, so it never asks core-api whether it
+        // already did (a failed check there would read as "waiting for
+        // core-api" on a day with no scan at all).
         let scan_date = scan_as_of(today, et.time());
-        let mut due = scan_date.is_some()
-            && et.time() >= self.cfg.scan.run_at_et
-            && !done
-            && attempts < MAX_SCAN_ATTEMPTS;
+        let mut due = scan_due(
+            scan_date,
+            et.time(),
+            self.cfg.scan.run_at_et,
+            attempts,
+            done,
+        );
+        // On every due tick, not only the first: a pause between failed
+        // attempts stops the retries.
+        match gate(due, switch) {
+            Gate::Open => {}
+            Gate::Defer => {
+                tracing::warn!("could not read the daily scan setting; retrying next tick");
+                note = Some(scan_note::CORE_API_UNREACHABLE);
+                deferred_at_ns = Some(unix_ns(now));
+                due = false;
+            }
+            Gate::Pause => {
+                tracing::info!("the daily scan is paused; not scanning today");
+                self.pause_today(today, attempts);
+                due = false;
+            }
+        }
         // First due tick of the day in this process: ask core-api whether
         // today's scan already happened (before a restart). If core-api
         // can't answer, wait for the next tick rather than scan: a scan
@@ -167,11 +279,22 @@ impl Scout {
             }
         }
         if let Some(as_of) = scan_date.filter(|_| due) {
-            let result = self.scan(as_of, now).await;
-            self.scan_day = Some((today, attempts + 1, result.is_ok()));
-            match result {
-                Ok(a) => self.board.attempt(a),
+            match self.scan(as_of, now).await {
+                Ok(a) => {
+                    self.scan_day = Some((today, attempts + 1, true));
+                    self.board.attempt(a);
+                }
+                // Paused after this scan started: core-api refused its
+                // candidates and recorded no scan. Today is paused, as if the
+                // pause had come first; the attempt is not counted.
+                Err(e) if paused_refusal(&e) => {
+                    tracing::info!(
+                        "the daily scan was paused during this scan; core-api refused its candidates"
+                    );
+                    self.pause_today(today, attempts);
+                }
                 Err(e) => {
+                    self.scan_day = Some((today, attempts + 1, false));
                     self.board.attempt(status::failed_attempt(now, &e));
                     tracing::error!(error = %e, attempt = attempts + 1, "scan failed");
                     metrics::counter!("idea_scout_errors_total").increment(1);
@@ -182,27 +305,58 @@ impl Scout {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        let note = note
-            .or(self.day_note.filter(|(d, _)| *d == today).map(|(_, n)| n))
-            .or_else(|| {
-                if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) {
-                    Some(scan_note::WEEKEND)
-                } else if !done && attempts >= MAX_SCAN_ATTEMPTS {
-                    Some(scan_note::GAVE_UP)
-                } else {
-                    None
-                }
-            });
-        self.board.day(
-            DayState {
-                date: today,
-                attempts,
-                done,
-            },
-            note,
-            deferred_at_ns,
-        );
+        let day = DayState {
+            date: today,
+            attempts,
+            done,
+        };
+        let kept = self.day_note.filter(|(d, _)| *d == today).map(|(_, n)| n);
+        let note = today_note(note, kept, day, self.scan_paused == Some(true));
+        self.board.day(day, note, deferred_at_ns);
         self.contexts(today, now).await
+    }
+
+    /// The daily-scan switch for this tick: `Some(paused)`, or `None` when
+    /// core-api could not say (the last known value stays, here and on the
+    /// report). Logs only when the value, or whether it can be read,
+    /// changes: the tick runs every poll.
+    async fn read_switch(&mut self, now: chrono::DateTime<Utc>) -> Option<bool> {
+        match self.core.scan_paused().await {
+            Ok(paused) => {
+                let value = if paused {
+                    idea_daily_scan::PAUSED
+                } else {
+                    idea_daily_scan::ON
+                };
+                if self.scan_paused != Some(paused) {
+                    tracing::info!(value, "daily scan setting");
+                } else if self.switch_unreadable {
+                    tracing::info!(value, "daily scan setting readable again");
+                }
+                self.scan_paused = Some(paused);
+                self.switch_unreadable = false;
+                self.board.scan_switch(paused, unix_ns(now));
+                Some(paused)
+            }
+            Err(e) => {
+                if !self.switch_unreadable {
+                    tracing::warn!(
+                        error = %e,
+                        "could not read the daily scan setting; keeping the last known value"
+                    );
+                }
+                self.switch_unreadable = true;
+                None
+            }
+        }
+    }
+
+    /// Marks `today` done without a scan because the daily scan is paused:
+    /// the `attempts` already made stay, none is added, and lifting the pause
+    /// later today waits for the next slot.
+    fn pause_today(&mut self, today: NaiveDate, attempts: u32) {
+        self.scan_day = Some((today, attempts, true));
+        self.day_note = Some((today, scan_note::PAUSED));
     }
 
     /// One scan attempt. `Ok` is what it did (posted, nothing to scan, or a
@@ -394,6 +548,8 @@ async fn main() -> anyhow::Result<()> {
                 scan_day: None,
                 scanned_session: None,
                 day_note: None,
+                scan_paused: None,
+                switch_unreadable: false,
                 board: board.clone(),
                 cfg,
             };
@@ -465,5 +621,138 @@ mod tests {
     fn weekends_never_scan() {
         assert_eq!(scan_as_of(d(2026, 10, 3), t(8, 30)), None);
         assert_eq!(scan_as_of(d(2026, 10, 4), t(17, 0)), None);
+    }
+
+    fn day(date: NaiveDate, attempts: u32, done: bool) -> DayState {
+        DayState {
+            date,
+            attempts,
+            done,
+        }
+    }
+
+    #[test]
+    fn the_switch_gates_only_a_due_scan() {
+        // Paused when due: no scan, today done.
+        assert_eq!(gate(true, Some(true)), Gate::Pause);
+        // Unreadable when due: defer to the next tick, as the already-ran
+        // check does.
+        assert_eq!(gate(true, None), Gate::Defer);
+        // On: as before the switch existed.
+        assert_eq!(gate(true, Some(false)), Gate::Open);
+        // Not due (before the slot, a weekend, done, out of attempts):
+        // nothing to gate, whatever the read.
+        for switch in [Some(true), Some(false), None] {
+            assert_eq!(gate(false, switch), Gate::Open);
+        }
+    }
+
+    #[test]
+    fn a_due_unreadable_switch_says_core_api_and_a_not_due_one_says_nothing() {
+        let fri = d(2026, 10, 9);
+        // Due and deferred: the tick's own note, over a pause known from an
+        // earlier read.
+        assert_eq!(
+            today_note(
+                Some(scan_note::CORE_API_UNREACHABLE),
+                None,
+                day(fri, 0, false),
+                true
+            ),
+            Some(scan_note::CORE_API_UNREACHABLE)
+        );
+        // Not due: no note of its own; the last known value still shows.
+        assert_eq!(today_note(None, None, day(fri, 0, false), false), None);
+        assert_eq!(
+            today_note(None, None, day(fri, 0, false), true),
+            Some(scan_note::PAUSED)
+        );
+    }
+
+    #[test]
+    fn paused_reads_paused_unless_today_already_scanned_or_is_a_weekend() {
+        let fri = d(2026, 10, 9);
+        let sat = d(2026, 10, 10);
+        // Before the slot, paused.
+        assert_eq!(
+            today_note(None, None, day(fri, 0, false), true),
+            Some(scan_note::PAUSED)
+        );
+        // The pause came after today's scan: that scan's line stands.
+        assert_eq!(today_note(None, None, day(fri, 1, true), true), None);
+        assert_eq!(
+            today_note(
+                None,
+                Some(scan_note::ALREADY_RAN_TODAY),
+                day(fri, 0, true),
+                true
+            ),
+            Some(scan_note::ALREADY_RAN_TODAY)
+        );
+        // A weekend never scans, paused or not.
+        assert_eq!(
+            today_note(None, None, day(sat, 0, false), true),
+            Some(scan_note::WEEKEND)
+        );
+        // Out of attempts before the pause: it gave up.
+        assert_eq!(
+            today_note(None, None, day(fri, 3, false), true),
+            Some(scan_note::GAVE_UP)
+        );
+        // On: no note, as before the switch existed.
+        assert_eq!(today_note(None, None, day(fri, 0, false), false), None);
+    }
+
+    /// The tick's sequence for a pause when the scan is due, then lifted
+    /// later the same day: the gate pauses, today is done without an
+    /// attempt and reads `paused`, and the lifted switch does not make it
+    /// due again before the next slot.
+    #[test]
+    fn a_pause_when_due_marks_today_done_and_lifting_it_waits_for_the_next_slot() {
+        let fri = d(2026, 10, 9);
+        let scan_date = scan_as_of(fri, t(9, 0));
+        assert!(scan_due(scan_date, t(9, 0), t(8, 30), 0, false));
+        assert_eq!(gate(true, Some(true)), Gate::Pause);
+        // What `pause_today` leaves: no attempt, done, the date's note.
+        let paused_day = day(fri, 0, true);
+        assert_eq!(
+            today_note(None, Some(scan_note::PAUSED), paused_day, true),
+            Some(scan_note::PAUSED)
+        );
+        // Lifted at 11:00: not due, so the gate has nothing to open, and the
+        // day keeps its note.
+        let due = scan_due(scan_as_of(fri, t(11, 0)), t(11, 0), t(8, 30), 0, true);
+        assert!(!due);
+        assert_eq!(gate(due, Some(false)), Gate::Open);
+        assert_eq!(
+            today_note(None, Some(scan_note::PAUSED), paused_day, false),
+            Some(scan_note::PAUSED)
+        );
+        // Monday (a new date) is due at its slot again.
+        let mon = d(2026, 10, 12);
+        assert!(scan_due(
+            scan_as_of(mon, t(8, 30)),
+            t(8, 30),
+            t(8, 30),
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn only_core_apis_paused_refusal_reads_as_a_paused_day() {
+        assert!(paused_refusal(&anyhow::Error::from(
+            CoreApiError::ScanPaused
+        )));
+        for e in [
+            anyhow::Error::from(CoreApiError::Status {
+                status: 409,
+                body: "{\"error\":\"duplicate\"}".into(),
+            }),
+            anyhow::Error::from(CoreApiError::Transport("down".into())),
+            anyhow::anyhow!("scan_paused"),
+        ] {
+            assert!(!paused_refusal(&e), "{e}");
+        }
     }
 }

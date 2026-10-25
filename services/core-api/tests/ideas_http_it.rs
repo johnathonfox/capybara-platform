@@ -4,12 +4,15 @@
 //!    cargo test -p core-api --test ideas_http_it -- --ignored --test-threads=1`.
 //!
 //! Every test uses its own random symbol and deletes only its own rows.
+//! `pool()` also deletes the daily-scan setting (DECISIONS 26), so a failed
+//! pause test cannot leave scan candidates refused for the rest.
 use std::sync::Arc;
 
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
 };
+use contracts::admin_settings::{idea_daily_scan, IDEA_DAILY_SCAN};
 use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
 use core_api::ideas::{router, IdeasConfig, IdeasState};
 use rust_decimal::Decimal;
@@ -21,7 +24,31 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    unpause(&pool).await;
     pool
+}
+
+/// Pause the daily scan as an admin's change would leave it (the settings
+/// routes themselves are `settings_http_it`'s).
+async fn pause(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO admin_settings (key, value, updated_by) VALUES ($1, $2, 'it')
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(IDEA_DAILY_SCAN)
+    .bind(idea_daily_scan::PAUSED)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Back to the default: no row.
+async fn unpause(pool: &sqlx::PgPool) {
+    sqlx::query("DELETE FROM admin_settings WHERE key = $1")
+        .bind(IDEA_DAILY_SCAN)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 fn cfg() -> IdeasConfig {
@@ -692,4 +719,246 @@ async fn the_run_log_lists_runs_across_ideas_as_classes_not_text() {
     for sym in [a, b, c] {
         cleanup(&pool, &sym).await;
     }
+}
+
+/// Context-claim until nothing pending is left to claim, returning every id
+/// handed out. Each call moves what it returns to gathering, so this ends.
+async fn drain_context(app: &axum::Router) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        let (s, v) = call(app, "POST", "/ideas/context/claim?limit=20", None, SERVICE).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let ideas = v["ideas"].as_array().unwrap();
+        if ideas.is_empty() {
+            return seen;
+        }
+        seen.extend(ideas.iter().map(|i| i["id"].as_str().unwrap().to_string()));
+    }
+    panic!("context claims never ran dry");
+}
+
+/// Analysis-claim until a 204, returning every id handed out.
+async fn drain_analysis(app: &axum::Router) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        let (s, v) = call(app, "POST", "/ideas/claim", None, SERVICE).await;
+        if s == StatusCode::NO_CONTENT {
+            return seen;
+        }
+        assert_eq!(s, StatusCode::OK, "{v}");
+        seen.push(v["claimed"]["idea"]["id"].as_str().unwrap().to_string());
+    }
+    panic!("analysis claims never ran dry");
+}
+
+async fn store_context(app: &axum::Router, id: &str) {
+    let ctx = json!({
+        "as_of_session": "2026-10-01",
+        "facts": {"reference_px": "99.50", "shortable": true, "atr14": "3.00", "earnings_in_days": 40},
+        "payload": {"bars": []}, "source_status": {"news": "ok"}
+    });
+    let (s, v) = call(
+        app,
+        "PUT",
+        &format!("/ideas/{id}/context"),
+        Some(ctx),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Post one scan candidate for `sym` on `date`, returning its idea id.
+async fn scan_idea(app: &axum::Router, date: &str, sym: &str) -> String {
+    let (s, v) = call(
+        app,
+        "POST",
+        "/ideas/candidates",
+        Some(json!({"scan_date": date, "candidates": [{"symbol": sym, "direction_hint": "long"}]})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["inserted"][0]["symbol"], sym, "{v}");
+    v["inserted"][0]["id"].as_str().unwrap().to_string()
+}
+
+async fn idea(app: &axum::Router, id: &str) -> Value {
+    let (s, v) = call(app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["idea"].clone()
+}
+
+/// DECISIONS 26: while an admin has paused the daily scan, core-api takes no
+/// scan candidates and hands out no scan idea for context or grading, unless
+/// the operator asks for it with Analyze; ad hoc ideas run as ever, and an
+/// unpause releases what was held.
+#[tokio::test]
+#[ignore]
+async fn the_daily_scan_pause_holds_scan_ideas_but_not_the_operators() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    // Far-future sessions no real scan writes; both rows are removed below.
+    let (posted, refused) = ("2099-12-29", "2099-12-30");
+    let (a, b, c, d) = (symbol(), symbol(), symbol(), symbol());
+
+    // Before the pause: scan idea A taken to ready, scan idea D pending,
+    // ad hoc idea B pending.
+    let id_a = scan_idea(&app, posted, &a).await;
+    assert!(drain_context(&app).await.contains(&id_a));
+    store_context(&app, &id_a).await;
+    assert_eq!(idea(&app, &id_a).await["status"], "ready");
+    let id_d = scan_idea(&app, posted, &d).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": b})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id_b = v["id"].as_str().unwrap().to_string();
+
+    pause(&pool).await;
+
+    // Candidates are refused whole: no idea, and the scan is not recorded.
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/candidates",
+        Some(json!({"scan_date": refused, "universe": 100, "ranked": 10,
+            "candidates": [{"symbol": c, "direction_hint": "long"}]})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v, json!({"error": "scan_paused"}));
+    let scans: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM idea_scans WHERE session_date = $1::date")
+            .bind(refused)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(scans, 0, "a refused scan records no idea_scans row");
+    let ideas_c: i64 = sqlx::query_scalar("SELECT count(*) FROM trade_ideas WHERE symbol = $1")
+        .bind(&c)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ideas_c, 0);
+
+    // Context: the ad hoc idea is gathered, the pending scan idea held.
+    let gathered = drain_context(&app).await;
+    assert!(gathered.contains(&id_b), "{gathered:?}");
+    assert!(
+        !gathered.contains(&id_d),
+        "a scan idea gathered while paused"
+    );
+    assert_eq!(idea(&app, &id_d).await["status"], "pending");
+
+    // Grading: the ad hoc idea is claimed, the ready scan idea held.
+    store_context(&app, &id_b).await;
+    let claimed = drain_analysis(&app).await;
+    assert!(claimed.contains(&id_b), "{claimed:?}");
+    assert!(!claimed.contains(&id_a), "a scan idea claimed while paused");
+    assert_eq!(idea(&app, &id_a).await["status"], "ready");
+
+    // Analyze on A's symbol returns the scan idea and makes it the
+    // operator's request: claimable while paused, and not counted against
+    // the ad hoc cap.
+    let (_, before) = call(&app, "GET", "/ideas/budget", None, HUMAN).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": a})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"id": id_a, "existing": true}));
+    let row = idea(&app, &id_a).await;
+    assert_eq!(
+        (row["origin"].as_str(), row["requested_by"].as_str()),
+        (Some("scan"), Some("it"))
+    );
+    let (_, after) = call(&app, "GET", "/ideas/budget", None, HUMAN).await;
+    assert_eq!(after["adhoc_today"], before["adhoc_today"]);
+    let claimed = drain_analysis(&app).await;
+    assert!(
+        claimed.contains(&id_a),
+        "a requested scan idea is claimable: {claimed:?}"
+    );
+
+    // Unpaused, the held scan idea is gathered and graded as before. Analyze
+    // marks it while not paused too.
+    unpause(&pool).await;
+    let gathered = drain_context(&app).await;
+    assert!(gathered.contains(&id_d), "{gathered:?}");
+    store_context(&app, &id_d).await;
+    assert!(idea(&app, &id_d).await["requested_by"].is_null());
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": d})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(idea(&app, &id_d).await["requested_by"], "it");
+    let claimed = drain_analysis(&app).await;
+    assert!(claimed.contains(&id_d), "{claimed:?}");
+
+    for sym in [a, b, c, d] {
+        cleanup(&pool, &sym).await;
+    }
+    sqlx::query("DELETE FROM idea_scans WHERE session_date IN ($1::date, $2::date)")
+        .bind(posted)
+        .bind(refused)
+        .execute(&pool)
+        .await
+        .unwrap();
+    unpause(&pool).await;
+}
+
+/// Unpaused, a ready scan idea is claimable as ever, and Analyze leaves a
+/// scan idea already being analysed unmarked.
+#[tokio::test]
+#[ignore]
+async fn analyze_marks_a_scan_idea_still_being_analysed() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let date = "2099-12-28";
+    let sym = symbol();
+    let id = scan_idea(&app, date, &sym).await;
+    assert!(drain_context(&app).await.contains(&id));
+    store_context(&app, &id).await;
+    let claimed = drain_analysis(&app).await;
+    assert!(
+        claimed.contains(&id),
+        "unpaused, a scan idea is claimed: {claimed:?}"
+    );
+    // Analyzing now: Analyze returns it and marks it, so a run that lapses
+    // back to ready while the scan is paused is not held.
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], id.as_str());
+    let row = idea(&app, &id).await;
+    assert_eq!(row["status"], "analyzing");
+    assert!(!row["requested_by"].is_null(), "{row}");
+    cleanup(&pool, &sym).await;
+    sqlx::query("DELETE FROM idea_scans WHERE session_date = $1::date")
+        .bind(date)
+        .execute(&pool)
+        .await
+        .unwrap();
 }

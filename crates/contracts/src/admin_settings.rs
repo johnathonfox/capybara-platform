@@ -68,6 +68,10 @@ pub mod refusal {
     pub const UNKNOWN_KEY: &str = "unknown_setting";
     /// 422: not a value the key takes.
     pub const BAD_VALUE: &str = "bad_value";
+    /// 409 from `POST /ideas/candidates`: the daily idea scan is paused
+    /// ([`IDEA_DAILY_SCAN`](super::IDEA_DAILY_SCAN)). idea-scout reads it as
+    /// a paused day, not a failed attempt.
+    pub const SCAN_PAUSED: &str = "scan_paused";
 }
 
 /// `GET /settings/{key}` (any signed-in caller, the service principal

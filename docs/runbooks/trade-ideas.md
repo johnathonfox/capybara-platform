@@ -21,6 +21,9 @@ path.
 
 ## The automatic devbox day
 
+Unless an admin has paused the daily idea scan on the Ideas screen (below),
+which shows who paused it and when:
+
 1. **08:30 ET (5:30 AM PT), weekdays:** idea-scout scans the latest
    completed session (Monday's run covers Friday), posts up to 5 candidates,
    then gathers their context. It makes up to 3 attempts a day if a vendor
@@ -62,12 +65,37 @@ the account and contend for its two connections (BACKLOG F-15).
 If the overlay arms a worker and a key it needs is still missing, the step
 fails before anything is applied and names the missing keys.
 
-**To pause it:** set the two `*_ENABLED` lines in
-`deploy/k8s/overlays/devbox/kustomization.yaml` to false and merge. For an
-immediate stop without a merge:
+**To pause the daily scan (when you are not testing it):** on the Ideas
+screen, an admin presses **Pause** next to "Daily idea scan" and confirms
+(DECISIONS 26).
+- **What stops:**
+  - no scheduled scan runs; a scan due today is marked done with the note
+    "paused";
+  - core-api refuses scan candidates;
+  - the committee and context gathering skip unanalysed scan ideas. They wait,
+    and expire after 24 hours.
+- **What keeps working:** your own **Analyze** requests are gathered and
+  graded as before. Analyze on a symbol that has a waiting scan idea releases
+  that idea to the committee.
+- **What the screen shows:** the pause, who set it and when, on the Ideas
+  screen and in the pipeline strip. The committee row reads idle rather than
+  stuck.
+- **Lifting it:** **Resume** starts again from the next 08:30 ET slot. It
+  never scans the same day it was paused through. Scan ideas still waiting and
+  not yet expired are graded once resumed.
+- **Where it is stored:** in core-api's database (`admin_settings`, with
+  every change in `admin_setting_history`). It survives deploys and restarts.
+- **While paused, Analyze runs get no macro snapshot**, because only a scan
+  stores one. This already happens at weekends.
+
+**To stop everything (a full stop, Analyze included):** set the two
+`*_ENABLED` lines in `deploy/k8s/overlays/devbox/kustomization.yaml` to false
+and merge. For an immediate stop without a merge:
 `kubectl -n trading set env deploy/idea-scout IDEA_SCOUT_ENABLED=false` (and
 `deploy/agent-runner IDEA_WORKER_ENABLED=false`). Remove those again with
-`KEY-` before re-enabling, because a deploy does not undo them.
+`KEY-` before re-enabling, because a deploy does not undo them. Where the
+scout is off, the Ideas screen offers no pause control: the setting can only
+pause what env arms.
 
 ## What the scan ranks: two funnels (F-44 D)
 
@@ -141,6 +169,14 @@ these must hold over the five:
   down;
 - no scan day with 0 candidates for a funnel reason. A failed vendor is not
   a funnel reason.
+
+**Paused days do not count.**
+- **A day the daily scan is paused** (above) is not a scan day. It neither
+  counts toward the five nor fails the 0-candidate clause.
+- **A pause set after a day's scan has posted voids that day.** Its scan ideas
+  are held, so the 40% denominator would be wrong.
+- **The five days move later** by the number of paused and voided days.
+- **The record** lists both kinds, from `GET /settings/idea_daily_scan/history`.
 
 The committee's spend stays inside the daily cap ($5). The record goes in
 `docs/verification/<date>-f44d-scan-live.md`. The dry run that came before

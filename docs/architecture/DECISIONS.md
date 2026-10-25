@@ -258,3 +258,35 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       with a Gemini brainstorm to measure the design against. Design and
       the alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`.
       (2026-10-23)
+
+26. **An admin setting may narrow what env arms; it never arms.** core-api
+    stores a small allow-listed set of operational switches
+    (`contracts::admin_settings`, `admin_settings` and
+    `admin_setting_history`). An admin changes them in the web UI, and every
+    change records who, when, the old value and the new. An unset key reads
+    as its default. The first is `idea_daily_scan` (`on` | `paused`).
+    Paused, idea-scout runs no scheduled scan, core-api refuses scan
+    candidates and holds unanalysed scan ideas, and the operator's own
+    Analyze requests still run.
+    - What stands: env and the overlay values decide what is armed where.
+      `check_overlay_policy.py` still enforces them, and principle 7 still
+      holds, since livebox and prod arm nothing a setting could pause.
+      Secrets and endpoints stay in env, and no setting sits in an order path
+      (principles 1 and 2).
+    - What it clarifies: CLAUDE.md's "config via env + overlay values" covers
+      deployment configuration. An admin setting is operational state, like
+      an activation pointer (22) or the followed set (23). It may only pause
+      what env arms, or choose among options env arms. A new key is a code
+      change: an entry in the allow-list, so core-api refuses keys and values
+      it does not know.
+    - What it refuses: reusing `admin_actions`, which is the emergency-sweep
+      log. The web UI reads any other row there as an unreadable sweep, and
+      an extra row breaks the `panic_started` → `panic` pairing.
+    - Rationale: the operator asked for a toggle to stop the committee's
+      automatic grading when they are not testing it (2026-10-24: "can i
+      have an admin toggle to turn off the daily analysis of the
+      scanner/ideas too"). Until now the only stop was a `kubectl set env`
+      that a deploy does not undo. The ETF look-through's holdings source
+      is the next setting. Design:
+      `docs/superpowers/specs/2026-10-24-idea-scan-pause-design.md`.
+      (2026-10-24)

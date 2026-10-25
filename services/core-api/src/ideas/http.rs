@@ -139,9 +139,20 @@ async fn analyze(
     let Some(symbol) = normalize_symbol(&req.symbol) else {
         return err(StatusCode::UNPROCESSABLE_ENTITY, "not a US equity symbol");
     };
-    // An existing open idea is returned before any cap is spent.
+    // An existing open idea is returned before any cap is spent. A scan idea
+    // not yet analysed becomes the operator's request, so the daily scan's
+    // pause no longer holds it (DECISIONS 26), paused or not.
     match db::open_idea_for(&st.pool, &symbol).await {
-        Ok(Some(id)) => return Json(json!({ "id": id, "existing": true })).into_response(),
+        Ok(Some(id)) => {
+            match db::request_scan_idea(&st.pool, &id, &user.username).await {
+                Ok(true) => {
+                    tracing::info!(id = %id, symbol, by = %user.username, "scan idea requested")
+                }
+                Ok(false) => {}
+                Err(e) => return internal(e, "request_scan_idea"),
+            }
+            return Json(json!({ "id": id, "existing": true })).into_response();
+        }
         Ok(None) => {}
         Err(e) => return internal(e, "open_idea_for"),
     }
@@ -487,7 +498,27 @@ struct CandidatesReq {
     dropped: BTreeMap<String, i64>,
 }
 
+/// `POST /ideas/candidates`'s refusal while an admin has paused the daily
+/// scan (DECISIONS 26).
+pub const SCAN_PAUSED: &str = contracts::admin_settings::refusal::SCAN_PAUSED;
+
 async fn candidates(State(st): State<IdeasState>, Json(req): Json<CandidatesReq>) -> Response {
+    // Read once: a pause set mid-request lets this batch through, and the
+    // claims hold its ideas. Paused, nothing is inserted and the scan is not
+    // recorded, so an unpause later the same day does not read as "already
+    // ran today".
+    match crate::settings::db::daily_scan_paused(&st.pool).await {
+        Ok(true) => {
+            tracing::info!(
+                scan_date = %req.scan_date,
+                candidates = req.candidates.len(),
+                "scan candidates refused: the daily idea scan is paused"
+            );
+            return err(StatusCode::CONFLICT, SCAN_PAUSED);
+        }
+        Ok(false) => {}
+        Err(e) => return internal(e, "daily scan setting"),
+    }
     let now = Utc::now();
     let cooldown_since = now - Duration::hours(st.cfg.cooldown_hours);
     let expires = now + Duration::hours(st.cfg.pending_max_age_hours);

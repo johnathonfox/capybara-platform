@@ -1,11 +1,14 @@
 //! core-api's idea routes, as the scout sees them. core-api is the only
 //! writer of idea state (B2); the scout authenticates with the service token
-//! and core-api's guard admits it to the service routes only.
+//! and core-api's guard admits it to the service routes only. It also reads
+//! one admin setting there, the daily-scan switch (DECISIONS 26), which any
+//! signed-in caller may read and only an admin may change.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use contracts::admin_settings::{idea_daily_scan, IDEA_DAILY_SCAN};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +19,16 @@ pub enum CoreApiError {
     Status { status: u16, body: String },
     #[error("core-api transport: {0}")]
     Transport(String),
+    /// `POST /ideas/candidates` answered 409 `{"error":"scan_paused"}`: an
+    /// admin paused the daily scan after this scan started. A paused day,
+    /// not a failed attempt.
+    #[error("core-api refused the candidates: the daily scan is paused")]
+    ScanPaused,
 }
+
+/// core-api's `error` when it refuses candidates because the daily scan is
+/// paused (409).
+const SCAN_PAUSED_REFUSAL: &str = contracts::admin_settings::refusal::SCAN_PAUSED;
 
 pub type CoreResult<T> = Result<T, CoreApiError>;
 
@@ -86,6 +98,50 @@ struct PositionRow {
     instrument_id: String,
 }
 
+/// The one field of `GET /settings/{key}`
+/// (`contracts::admin_settings::SettingView`) the scout reads: who set it,
+/// and when, are for the UI, which reads them from core-api itself.
+#[derive(Debug, Deserialize)]
+struct SettingValue {
+    value: String,
+}
+
+/// Whether the daily-scan setting reads as paused. Any other value, or no
+/// body, is an error, never a guess: a due scan then waits for the next tick.
+fn daily_scan_paused(setting: Option<SettingValue>) -> CoreResult<bool> {
+    match setting.as_ref().map(|s| s.value.as_str()) {
+        Some(idea_daily_scan::ON) => Ok(false),
+        Some(idea_daily_scan::PAUSED) => Ok(true),
+        Some(other) => Err(CoreApiError::Transport(format!(
+            "{IDEA_DAILY_SCAN}: unknown value {:?}",
+            other.chars().take(64).collect::<String>()
+        ))),
+        None => Err(CoreApiError::Transport(format!(
+            "{IDEA_DAILY_SCAN}: empty response"
+        ))),
+    }
+}
+
+/// A 4xx's body (`{"error": ...}`), as far as the scout reads it.
+#[derive(Debug, Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// core-api's refusal of candidates while the daily scan is paused, as
+/// [`CoreApiError::ScanPaused`]; any other error as it was.
+fn candidates_refusal(e: CoreApiError) -> CoreApiError {
+    match e {
+        CoreApiError::Status { status: 409, body }
+            if serde_json::from_str::<Refusal>(&body)
+                .is_ok_and(|r| r.error == SCAN_PAUSED_REFUSAL) =>
+        {
+            CoreApiError::ScanPaused
+        }
+        e => e,
+    }
+}
+
 impl CoreApi {
     pub fn new(base: &str, token: &str, timeout: Duration) -> anyhow::Result<Self> {
         Ok(Self {
@@ -128,12 +184,15 @@ impl CoreApi {
             .map_err(|e| CoreApiError::Transport(format!("decode: {e}")))
     }
 
+    /// Posts a scan's candidates. While the daily scan is paused core-api
+    /// refuses them ([`CoreApiError::ScanPaused`]) and records no scan.
     pub async fn post_candidates(&self, req: &CandidatesReq) -> CoreResult<CandidatesResp> {
         self.send(
             self.req(reqwest::Method::POST, "/ideas/candidates")
                 .json(req),
         )
-        .await?
+        .await
+        .map_err(candidates_refusal)?
         .ok_or_else(|| CoreApiError::Transport("empty candidates response".into()))
     }
 
@@ -202,6 +261,19 @@ impl CoreApi {
         Ok(r.and_then(|r| r.scan).and_then(|s| s.finished_at))
     }
 
+    /// Whether an admin has paused the daily scan (`GET
+    /// /settings/idea_daily_scan`; an unset setting reads as on). A 204, or
+    /// a value other than on or paused, is an error like a failed request.
+    pub async fn scan_paused(&self) -> CoreResult<bool> {
+        let r: Option<SettingValue> = self
+            .send(self.req(
+                reqwest::Method::GET,
+                &format!("/settings/{IDEA_DAILY_SCAN}"),
+            ))
+            .await?;
+        daily_scan_paused(r)
+    }
+
     /// Symbols the account holds (account-wide, per the broker positions).
     /// Only a pre-filter: core-api re-checks held names on insert.
     pub async fn held_symbols(&self) -> CoreResult<HashSet<String>> {
@@ -244,5 +316,73 @@ mod tests {
             contracts::registry::equity_symbol_of_id(&rows[1].instrument_id),
             Some("AAPL")
         );
+    }
+
+    /// The body core-api serves for `GET /settings/idea_daily_scan` is a
+    /// serialized `SettingView`: built from the contract type, not typed by
+    /// hand, so a field core-api adds or a rename here fails this test.
+    fn setting_body(value: &str, set_by: Option<&str>) -> String {
+        use contracts::admin_settings::{source, SettingView};
+        serde_json::to_string(&SettingView {
+            key: IDEA_DAILY_SCAN.into(),
+            value: value.into(),
+            default: idea_daily_scan::ON.into(),
+            source: if set_by.is_some() {
+                source::ADMIN
+            } else {
+                source::DEFAULT
+            }
+            .into(),
+            set_by: set_by.map(Into::into),
+            set_at: set_by.map(|_| "2026-10-24T13:05:00Z".into()),
+            changed: None,
+        })
+        .unwrap()
+    }
+
+    fn read(body: &str) -> CoreResult<bool> {
+        daily_scan_paused(Some(serde_json::from_str(body).unwrap()))
+    }
+
+    #[test]
+    fn the_daily_scan_setting_reads_on_or_paused_and_nothing_else() {
+        // Unset (the default) and set back to on both read as not paused.
+        assert!(!read(&setting_body(idea_daily_scan::ON, None)).unwrap());
+        assert!(!read(&setting_body(idea_daily_scan::ON, Some("ops"))).unwrap());
+        assert!(read(&setting_body(idea_daily_scan::PAUSED, Some("ops"))).unwrap());
+        // A value the scout does not know, or a 204, is a failed read: a due
+        // scan defers rather than guess either way.
+        assert!(matches!(
+            read(&setting_body("off", Some("ops"))),
+            Err(CoreApiError::Transport(_))
+        ));
+        assert!(matches!(
+            daily_scan_paused(None),
+            Err(CoreApiError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn only_a_409_scan_paused_refusal_of_candidates_reads_as_paused() {
+        // core-api's error body, as its `err()` builds it.
+        let body = |e: &str| serde_json::json!({ "error": e }).to_string();
+        let status = |status: u16, body: String| CoreApiError::Status { status, body };
+        assert!(matches!(
+            candidates_refusal(status(409, body(SCAN_PAUSED_REFUSAL))),
+            CoreApiError::ScanPaused
+        ));
+        // Any other refusal, status or body is a failed attempt as before.
+        for e in [
+            status(409, body("invalid: scan_date")),
+            status(409, "scan_paused".into()),
+            status(422, body(SCAN_PAUSED_REFUSAL)),
+            status(503, String::new()),
+            CoreApiError::Transport("down".into()),
+        ] {
+            assert!(
+                !matches!(candidates_refusal(e), CoreApiError::ScanPaused),
+                "not a pause"
+            );
+        }
     }
 }
