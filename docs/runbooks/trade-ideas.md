@@ -81,8 +81,12 @@ screen, an admin presses **Pause** next to "Daily idea scan" and confirms
   screen and in the pipeline strip. The committee row reads idle rather than
   stuck.
 - **Lifting it:** **Resume** starts again from the next 08:30 ET slot. It
-  never scans the same day it was paused through. Scan ideas still waiting and
-  not yet expired are graded once resumed.
+  never scans the same day it was paused through:
+  - a resume at or after 08:30 ET means no scan that day, even across a
+    deploy, because the scout reads when the setting last changed;
+  - a resume before 08:30 ET lets that morning's scan run.
+
+  Scan ideas still waiting and not yet expired are graded once resumed.
 - **Where it is stored:** in core-api's database (`admin_settings`, with
   every change in `admin_setting_history`). It survives deploys and restarts.
 - **While paused, Analyze runs get no macro snapshot**, because only a scan
@@ -171,12 +175,20 @@ these must hold over the five:
   a funnel reason.
 
 **Paused days do not count.**
-- **A day the daily scan is paused** (above) is not a scan day. It neither
-  counts toward the five nor fails the 0-candidate clause.
-- **A pause set after a day's scan has posted voids that day.** Its scan ideas
-  are held, so the 40% denominator would be wrong.
-- **The five days move later** by the number of paused and voided days.
-- **The record** lists both kinds, from `GET /settings/idea_daily_scan/history`.
+- **A day the daily scan was paused at its slot** (no scan ran; today's line
+  reads "Paused by an admin") is not a scan day. It neither counts toward the
+  five nor fails the 0-candidate clause.
+- **A scan day is void only when the pause cost it a verdict:** one of its
+  scan ideas expired without one while the scan was paused (its `expires_at`
+  falls inside a paused interval of the setting's history). The 40%
+  denominator would then count an idea the committee never saw.
+  - A pause after the scan posted does not void the day by itself. A day
+    with 0 candidates, or whose scan ideas were all graded (before the
+    pause, or after a resume within their 24 hours), stays a scan day and
+    counts.
+- **The five days move later** by the number of paused and void days.
+- **The record** lists both kinds with their rows from
+  `GET /settings/idea_daily_scan/history`, and a void day's expired ideas.
 
 The committee's spend stays inside the daily cap ($5). The record goes in
 `docs/verification/<date>-f44d-scan-live.md`. The dry run that came before
