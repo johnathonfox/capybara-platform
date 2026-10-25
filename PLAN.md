@@ -2113,8 +2113,9 @@ change what idea-scout hands the committee, as its own PR.
 
               Recorded as a section of the dry-run record.
         - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
-              live gate (a paused or voided day moves the window later; see
-              the runbook). The committee needs Anthropic credit: the 10-23
+              live gate (a day paused at its slot, or a scan day whose idea
+              expired unjudged while paused, moves the window later; see the
+              runbook). The committee needs Anthropic credit: the 10-23
               scan's four runs failed on the balance.
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.

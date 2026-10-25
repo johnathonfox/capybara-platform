@@ -98,28 +98,48 @@ struct PositionRow {
     instrument_id: String,
 }
 
-/// The one field of `GET /settings/{key}`
-/// (`contracts::admin_settings::SettingView`) the scout reads: who set it,
-/// and when, are for the UI, which reads them from core-api itself.
+/// The fields of `GET /settings/{key}`
+/// (`contracts::admin_settings::SettingView`) the scout reads: who set it is
+/// for the UI, which reads it from core-api itself.
 #[derive(Debug, Deserialize)]
 struct SettingValue {
     value: String,
+    #[serde(default)]
+    set_at: Option<DateTime<Utc>>,
 }
 
-/// Whether the daily-scan setting reads as paused. Any other value, or no
+/// The daily-scan setting as the scout reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanSwitch {
+    pub paused: bool,
+    /// When an admin last changed it; `None` while it is the default.
+    /// core-api records a change only when the value changes, so with two
+    /// values an `on` changed at `set_at` was paused until then.
+    pub set_at: Option<DateTime<Utc>>,
+}
+
+/// The daily-scan setting, read as on or paused. Any other value, or no
 /// body, is an error, never a guess: a due scan then waits for the next tick.
-fn daily_scan_paused(setting: Option<SettingValue>) -> CoreResult<bool> {
-    match setting.as_ref().map(|s| s.value.as_str()) {
-        Some(idea_daily_scan::ON) => Ok(false),
-        Some(idea_daily_scan::PAUSED) => Ok(true),
-        Some(other) => Err(CoreApiError::Transport(format!(
-            "{IDEA_DAILY_SCAN}: unknown value {:?}",
-            other.chars().take(64).collect::<String>()
-        ))),
-        None => Err(CoreApiError::Transport(format!(
+fn daily_scan_switch(setting: Option<SettingValue>) -> CoreResult<ScanSwitch> {
+    let Some(s) = setting else {
+        return Err(CoreApiError::Transport(format!(
             "{IDEA_DAILY_SCAN}: empty response"
-        ))),
-    }
+        )));
+    };
+    let paused = match s.value.as_str() {
+        idea_daily_scan::ON => false,
+        idea_daily_scan::PAUSED => true,
+        other => {
+            return Err(CoreApiError::Transport(format!(
+                "{IDEA_DAILY_SCAN}: unknown value {:?}",
+                other.chars().take(64).collect::<String>()
+            )))
+        }
+    };
+    Ok(ScanSwitch {
+        paused,
+        set_at: s.set_at,
+    })
 }
 
 /// A 4xx's body (`{"error": ...}`), as far as the scout reads it.
@@ -261,17 +281,18 @@ impl CoreApi {
         Ok(r.and_then(|r| r.scan).and_then(|s| s.finished_at))
     }
 
-    /// Whether an admin has paused the daily scan (`GET
-    /// /settings/idea_daily_scan`; an unset setting reads as on). A 204, or
-    /// a value other than on or paused, is an error like a failed request.
-    pub async fn scan_paused(&self) -> CoreResult<bool> {
+    /// Whether an admin has paused the daily scan, and when it last changed
+    /// (`GET /settings/idea_daily_scan`; an unset setting reads as on). A
+    /// 204, or a value other than on or paused, is an error like a failed
+    /// request.
+    pub async fn scan_switch(&self) -> CoreResult<ScanSwitch> {
         let r: Option<SettingValue> = self
             .send(self.req(
                 reqwest::Method::GET,
                 &format!("/settings/{IDEA_DAILY_SCAN}"),
             ))
             .await?;
-        daily_scan_paused(r)
+        daily_scan_switch(r)
     }
 
     /// Symbols the account holds (account-wide, per the broker positions).
@@ -340,24 +361,52 @@ mod tests {
         .unwrap()
     }
 
-    fn read(body: &str) -> CoreResult<bool> {
-        daily_scan_paused(Some(serde_json::from_str(body).unwrap()))
+    fn read(body: &str) -> CoreResult<ScanSwitch> {
+        daily_scan_switch(Some(serde_json::from_str(body).unwrap()))
     }
 
     #[test]
     fn the_daily_scan_setting_reads_on_or_paused_and_nothing_else() {
-        // Unset (the default) and set back to on both read as not paused.
-        assert!(!read(&setting_body(idea_daily_scan::ON, None)).unwrap());
-        assert!(!read(&setting_body(idea_daily_scan::ON, Some("ops"))).unwrap());
-        assert!(read(&setting_body(idea_daily_scan::PAUSED, Some("ops"))).unwrap());
-        // A value the scout does not know, or a 204, is a failed read: a due
-        // scan defers rather than guess either way.
+        let set_at = Some("2026-10-24T13:05:00Z".parse::<DateTime<Utc>>().unwrap());
+        let switch = |paused, set_at| ScanSwitch { paused, set_at };
+        // Unset (the default) reads as on, never changed; set back to on, as
+        // on since it changed.
+        assert_eq!(
+            read(&setting_body(idea_daily_scan::ON, None)).unwrap(),
+            switch(false, None)
+        );
+        assert_eq!(
+            read(&setting_body(idea_daily_scan::ON, Some("ops"))).unwrap(),
+            switch(false, set_at)
+        );
+        assert_eq!(
+            read(&setting_body(idea_daily_scan::PAUSED, Some("ops"))).unwrap(),
+            switch(true, set_at)
+        );
+        // core-api's own rendering of the time (`to_rfc3339`) decodes too.
+        let body = setting_body(idea_daily_scan::ON, Some("ops"))
+            .replace("2026-10-24T13:05:00Z", "2026-10-24T13:05:00.123456+00:00");
+        assert_eq!(
+            read(&body)
+                .unwrap()
+                .set_at
+                .unwrap()
+                .timestamp_subsec_micros(),
+            123_456
+        );
+        // A value the scout does not know, a time it cannot read, or a 204
+        // is a failed read: a due scan defers rather than guess either way.
         assert!(matches!(
             read(&setting_body("off", Some("ops"))),
             Err(CoreApiError::Transport(_))
         ));
+        assert!(serde_json::from_str::<SettingValue>(
+            &setting_body(idea_daily_scan::ON, Some("ops"))
+                .replace("2026-10-24T13:05:00Z", "today")
+        )
+        .is_err());
         assert!(matches!(
-            daily_scan_paused(None),
+            daily_scan_switch(None),
             Err(CoreApiError::Transport(_))
         ));
     }

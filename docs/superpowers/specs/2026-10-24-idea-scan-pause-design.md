@@ -114,21 +114,33 @@ and the web UI reads any other row there as an unreadable sweep.
 
 - **Reading the setting.** Every tick reads `GET /settings/idea_daily_scan`
   through its core-api client.
-  - `on` is false and `paused` is true. Any other value, a 204 or an error is a
-    failed read.
+  - `on` is false and `paused` is true. Any other value, a `set_at` it
+    cannot read, a 204 or an error is a failed read.
   - A successful read sets `scan_paused` and `scan_switch_read_at_ns` on the
     report. The scout logs only when the value changes.
-- **The tick, in order:**
-  1. **Read failed while a scan is due:** defer as for the existing already-ran
-     check (`CORE_API_UNREACHABLE`, `deferred_at_ns`), and do not scan.
-  2. **Read failed while no scan is due:** keep the last known value, with no
-     note. A read error must never return early from the tick, because
-     `contexts()` still has to run for Analyze ideas.
-  3. **Paused while a scan is due:** do not scan. Mark today done
-     (`scan_day = (today, 0, true)`, `day_note = PAUSED`), so no attempt is
-     used and an unpause later today does not scan.
-  4. **Paused while no scan is due:** the report's note for today is `PAUSED`,
-     unless today's scan already ran or it is a weekend.
+- **A due tick** decides from core-api's answers alone (the pure `gate`), so
+  a restart cannot change the outcome. On a due tick with no attempt made yet
+  in this process, the scout first asks whether today's scan already ran, as
+  it did before the pause existed. Then, in order:
+  1. **Today's scan already ran:** today is done with `ALREADY_RAN_TODAY`,
+     whatever the switch says. A pause set after the scan posted does not
+     read as a paused day.
+  2. **Either question unanswered** (the setting, or whether today ran):
+     defer (`CORE_API_UNREACHABLE`, `deferred_at_ns`), and do not scan.
+  3. **Paused, or paused through the slot:** do not scan. Mark today done
+     (`scan_day = (today, attempts, true)`, `day_note = PAUSED`), so no
+     attempt is used. "Through the slot" is a setting now `on` whose last
+     change (`set_at`) is today in New York at or after the slot: with two
+     values and changes recorded only when the value changes, it was paused
+     until then. This is what keeps a resume after the slot from scanning
+     that day when the scout restarts (a deploy) the same day. It errs
+     towards no scan: a pause that began after the slot while no scout was
+     running counts too.
+  4. **Otherwise:** scan.
+- **No scan due:** a failed read keeps the last known value, with no note. A
+  read error must never return early from the tick, because `contexts()`
+  still has to run for Analyze ideas. Paused, the report's note for today is
+  `PAUSED`, unless today's scan already ran or it is a weekend.
 - **A `409 scan_paused` from `POST /ideas/candidates`** (the setting changed
   mid-scan) is treated as step 3, not as a failed attempt.
 - **The report while paused:**
@@ -189,11 +201,16 @@ and the web UI reads any other row there as an unreadable sweep.
 
 ## The F-44 D live gate
 
-- A paused day is not a scan day. It neither counts toward the five nor fails
-  the zero-candidates clause.
-- A pause set after a day's scan has posted voids that day: its scan ideas are
-  held, so the 40% denominator is wrong.
-- The live record lists paused and voided days from the setting's history, and
+- A day paused at its slot is not a scan day. It neither counts toward the
+  five nor fails the zero-candidates clause.
+- A scan day is void only when the pause cost it a verdict: one of its scan
+  ideas expired unjudged while the scan was paused (its `expires_at` inside a
+  paused interval of the setting's history), so the 40% denominator would
+  count an idea the committee never saw. A pause after the scan posted does
+  not void the day by itself: a day with zero candidates, or whose scan ideas
+  were all graded (before the pause, or after a resume within their 24 h),
+  counts.
+- The live record lists paused and void days from the setting's history, and
   the five days move later by that many.
 
 ## Tests
@@ -215,8 +232,9 @@ and the web UI reads any other row there as an unreadable sweep.
     - after unpausing, the scan idea is claimable;
   - `pool()` deletes the setting first, so a failed test cannot leave the
     pause on.
-- **idea-scout units:** the pure tick gate (paused or not, read ok or failed,
-  due or not, done, weekend, the 409), the report while paused, and the
-  client's decode.
+- **idea-scout units:** the pure tick gate (already ran over a pause, either
+  question unanswered, paused, paused through the slot, a restart after a
+  resume the same day, done, weekend, the 409), the report while paused, and
+  the client's decode (`set_at` included).
 - **web-ui units:** the schedule, today and worker lines while paused, and a
   report without the pause fields.

@@ -140,6 +140,8 @@ async fn an_admin_change_records_one_row_and_the_value_in_force_records_none() {
     );
 
     // The same value again: changed false, nothing recorded, nothing moved.
+    // idea-scout depends on `set_at` not moving: it reads an `on` changed
+    // today after the slot as a day the pause covered.
     let (s, v) = call(&app, "POST", URI, set(idea_daily_scan::PAUSED), ADMIN).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["changed"], false);
