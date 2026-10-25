@@ -6,6 +6,11 @@
 //! the scout's lookahead cannot simply grow. The named symbols, an ETF's
 //! holdings with ADRs among them, show whether the calendar lists them at
 //! all. Pure: the binary's `calendar` command makes the three calls.
+//!
+//! The first run (2026-10-25) found the vendor's 1,500-row cap (BACKLOG
+//! F-47). The calls go through `context_sources::finnhub`, which now splits a
+//! full page, so a rerun shows the adapter's answer: a whole window that
+//! loses nothing to its halves is the fix working.
 
 use std::collections::{BTreeMap, BTreeSet};
 

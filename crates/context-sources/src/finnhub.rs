@@ -62,16 +62,71 @@ fn vendor_err(e: finnhub_client_rs::Error) -> SourceError {
     }
 }
 
+/// The most rows Finnhub's earnings calendar answers for one request. It
+/// lists the latest dates first and drops the rest without saying so, so a
+/// full page has lost the window's EARLIEST dates, the ones an earnings
+/// blackout needs most. A vendor fact, not configuration: ETF look-through
+/// S1 (paper-run run 40211726793, 2026-10-25) asked for 2026-10-26 to 11-24
+/// whole and in halves; all three answered exactly 1,500 rows, and the whole
+/// window lost 1,497 (symbol, date) pairs from early November that the
+/// halves listed. The 14-day lookahead was capped too.
+pub const CALENDAR_ROW_CAP: usize = 1500;
+
+/// Every row of `from..=to`, however many: a window that answers a full page
+/// (`cap` rows or more) is split in two and each half asked again, until
+/// every window answers under the cap. The windows never overlap, so no row
+/// is counted twice. A single day that still fills a page cannot be made
+/// complete, and is an error rather than a short calendar.
+async fn uncapped<T, F, Fut>(
+    from: NaiveDate,
+    to: NaiveDate,
+    cap: usize,
+    mut fetch: F,
+) -> SourceResult<Vec<T>>
+where
+    F: FnMut(NaiveDate, NaiveDate) -> Fut,
+    Fut: std::future::Future<Output = SourceResult<Vec<T>>>,
+{
+    let mut rows = Vec::new();
+    let mut todo = vec![(from, to)];
+    while let Some((a, b)) = todo.pop() {
+        let page = fetch(a, b).await?;
+        if page.len() < cap {
+            rows.extend(page);
+            continue;
+        }
+        if a >= b {
+            return Err(SourceError::new(
+                Vendor::Finnhub,
+                FailureKind::Upstream,
+                None,
+                format!(
+                    "earnings calendar: {a} alone answered {} rows, the vendor's cap",
+                    page.len()
+                ),
+            ));
+        }
+        let mid = a + chrono::Duration::days((b - a).num_days() / 2);
+        // Earlier half on top, so it is asked first.
+        todo.push((mid + chrono::Duration::days(1), b));
+        todo.push((a, mid));
+    }
+    Ok(rows)
+}
+
 impl EarningsSource for Finnhub {
     async fn earnings(&self, from: NaiveDate, to: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
-        self.pacer.slot().await;
-        let raw = self
-            .client
-            .calendar()
-            .earnings(&from.to_string(), &to.to_string())
-            .await
-            .map_err(vendor_err)?;
-        Ok(map_earnings(&raw.earnings_calendar))
+        let raw = uncapped(from, to, CALENDAR_ROW_CAP, |a, b| async move {
+            self.pacer.slot().await;
+            self.client
+                .calendar()
+                .earnings(&a.to_string(), &b.to_string())
+                .await
+                .map(|r| r.earnings_calendar)
+                .map_err(vendor_err)
+        })
+        .await?;
+        Ok(map_earnings(&raw))
     }
 }
 
@@ -192,4 +247,140 @@ pub fn map_profile(symbol: &str, p: &FhProfile) -> SourceResult<CompanyProfile> 
             .as_deref()
             .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    /// A calendar that answers as Finnhub does: the window's rows, latest
+    /// date first, cut at `cap`. `per_day[i]` is how many rows the i-th day
+    /// from `start` holds.
+    struct FakeCalendar {
+        start: NaiveDate,
+        per_day: Vec<usize>,
+        cap: usize,
+        asked: RefCell<Vec<(NaiveDate, NaiveDate)>>,
+    }
+
+    impl FakeCalendar {
+        fn all(&self) -> Vec<(NaiveDate, usize)> {
+            self.per_day
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &n)| {
+                    let day = self.start + chrono::Duration::days(i as i64);
+                    (0..n).map(move |k| (day, k))
+                })
+                .collect()
+        }
+        async fn page(&self, a: NaiveDate, b: NaiveDate) -> SourceResult<Vec<(NaiveDate, usize)>> {
+            self.asked.borrow_mut().push((a, b));
+            let mut rows: Vec<_> = self
+                .all()
+                .into_iter()
+                .filter(|(day, _)| (a..=b).contains(day))
+                .collect();
+            rows.sort_by(|x, y| y.cmp(x));
+            rows.truncate(self.cap);
+            Ok(rows)
+        }
+    }
+
+    fn vendor(per_day: Vec<usize>, cap: usize) -> FakeCalendar {
+        FakeCalendar {
+            start: d("2026-10-26"),
+            per_day,
+            cap,
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn sorted(mut rows: Vec<(NaiveDate, usize)>) -> Vec<(NaiveDate, usize)> {
+        rows.sort();
+        rows
+    }
+
+    #[tokio::test]
+    async fn a_window_under_the_cap_is_one_request() {
+        let v = vendor(vec![2, 3, 1], 10);
+        let rows = uncapped(d("2026-10-26"), d("2026-10-28"), 10, |a, b| v.page(a, b))
+            .await
+            .unwrap();
+        assert_eq!(sorted(rows), sorted(v.all()));
+        assert_eq!(v.asked.borrow().len(), 1);
+    }
+
+    /// What S1 saw: one request for a busy window keeps the latest dates
+    /// and loses the earliest, so a stock reporting tomorrow is missing.
+    /// Split until every window is under the cap, every row comes back,
+    /// once.
+    #[tokio::test]
+    async fn a_full_page_is_split_until_every_row_is_back_once() {
+        // 14 days, 4 rows a day = 56 rows against a cap of 10.
+        let v = vendor(vec![4; 14], 10);
+        let (from, to) = (d("2026-10-26"), d("2026-11-08"));
+        let one = v.page(from, to).await.unwrap();
+        assert_eq!(one.len(), 10);
+        assert!(
+            one.iter().all(|(day, _)| *day >= d("2026-11-06")),
+            "the vendor keeps the latest dates"
+        );
+        v.asked.borrow_mut().clear();
+
+        let rows = uncapped(from, to, 10, |a, b| v.page(a, b)).await.unwrap();
+        assert_eq!(rows.len(), 56);
+        assert_eq!(sorted(rows), sorted(v.all()));
+        // Every window asked lies inside the request, and no two windows
+        // that answered under the cap overlap.
+        let asked = v.asked.borrow();
+        assert!(asked.iter().all(|(a, b)| from <= *a && a <= b && *b <= to));
+        assert!(asked.len() <= 2 * 14, "{} requests", asked.len());
+    }
+
+    /// A page of exactly the cap might be complete, but the vendor cannot
+    /// say, so it is split too; the rows come back once either way.
+    #[tokio::test]
+    async fn exactly_the_cap_is_treated_as_a_full_page() {
+        let v = vendor(vec![5, 5], 10);
+        let rows = uncapped(d("2026-10-26"), d("2026-10-27"), 10, |a, b| v.page(a, b))
+            .await
+            .unwrap();
+        assert_eq!(sorted(rows), sorted(v.all()));
+        assert_eq!(v.asked.borrow().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn one_day_at_the_cap_is_an_error_not_a_short_calendar() {
+        let v = vendor(vec![1, 12, 1], 10);
+        let e = uncapped(d("2026-10-26"), d("2026-10-28"), 10, |a, b| v.page(a, b))
+            .await
+            .unwrap_err();
+        assert_eq!((e.vendor, e.kind), (Vendor::Finnhub, FailureKind::Upstream));
+        assert!(e.message.contains("2026-10-27"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_fails_the_whole_calendar() {
+        let calls = RefCell::new(0);
+        let e = uncapped::<(), _, _>(d("2026-10-26"), d("2026-11-08"), 10, |_, _| {
+            *calls.borrow_mut() += 1;
+            let n = *calls.borrow();
+            async move {
+                if n == 1 {
+                    Ok(vec![(); 10])
+                } else {
+                    Err(SourceError::from_status(Vendor::Finnhub, 429, "slow down"))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, FailureKind::RateLimited);
+    }
 }
