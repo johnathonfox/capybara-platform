@@ -1,5 +1,15 @@
 # ETF look-through S1 on the paper host, 2026-10-25: Finnhub's earnings calendar caps at 1,500 rows
 
+> **Correction (2026-10-26):**
+> - **TSEM is in the calendar** (11-02). Its only date fell among the early
+>   dates this run's capped answers lost.
+> - **The unlisted foreign holdings are six,** 9.29% of SOXX's weight, not
+>   seven and 10.33%.
+> - **The fix's rerun and the first live scan day are in**
+>   `docs/verification/2026-10-26-f47-calendar-fix.md`.
+>
+> What this run returned is unchanged below.
+
 **Question:** before holdings' earnings are built on Finnhub's market-wide
 calendar, does a long window list everything its halves list, and does the
 calendar list SOXX's holdings, the foreign ones among them? The design is

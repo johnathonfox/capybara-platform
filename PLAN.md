@@ -2115,8 +2115,15 @@ change what idea-scout hands the committee, as its own PR.
         - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
               live gate (a day the scout skipped for the pause, or a scan
               day whose idea expired unjudged after the pause held it, moves
-              the window later; see the runbook). The committee needs Anthropic credit:
-              the 10-23 scan's four runs failed on the balance.
+              the window later; see the runbook). The committee needs
+              Anthropic credit: the 10-23 scan's four runs failed on the
+              balance.
+              **Day 1 (10-26) ran on the capped calendar (F-47)**: the fix
+              deployed at 14:01Z, after the 08:30 ET scan. AMT (reports 10-27)
+              would have been dropped by the blackout, and HWM (10-29) read
+              "earnings unknown"
+              (`docs/verification/2026-10-26-f47-calendar-fix.md`). Whether
+              day 1 counts is the operator's decision.
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.
 
@@ -2148,12 +2155,13 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
       the scan's blackout and the gate's earnings flag were reading a short
       calendar. Fixed on this branch: the adapter splits a full page until
       every window is under the cap (BACKLOG F-47). A past window under the
-      cap comes back whole. TSM, ASML and five other foreign listings
-      (10.33% of SOXX) are not in the calendar; ARM is. Record:
+      cap comes back whole. TSM, ASML and four other foreign listings
+      (9.29% of SOXX) are not in the calendar; ARM and TSEM are. Record:
       `docs/verification/2026-10-25-etf-calendar-probe.md`.
-      - [ ] Rerun `etf-calendar-probe` once the split deploys: the whole
-            window lists more than 1,500 rows and loses nothing to its
-            halves.
+      - [x] Rerun `etf-calendar-probe` once the split deploys (paper-run
+            run 40335980190, 2026-10-26): the 30-day window lists 4,212
+            rows, and loses nothing to its halves. Record:
+            `docs/verification/2026-10-26-f47-calendar-fix.md`.
 - [ ] S2. Fund identity, leverage registry (`contracts/registry/funds.yaml`), decay (dark).
 - [ ] S3. Holdings (iShares and Massive adapters behind the setting) and holding earnings (dark).
 - [ ] S4. Vendor sentiment counts and breadth (dark).
