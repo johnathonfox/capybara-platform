@@ -24,6 +24,9 @@ pub struct ClaimedContext {
     pub shortable: Option<bool>,
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
+    /// Absent from core-apis and contexts that predate it.
+    #[serde(default)]
+    pub earnings_reported_days_ago: Option<i32>,
     pub payload: Value,
 }
 

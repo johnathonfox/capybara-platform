@@ -67,6 +67,11 @@ pub struct GateContext {
     pub atr14: Option<Decimal>,
     /// Trading days to the next earnings report; `None` = unknown.
     pub earnings_in_days: Option<u32>,
+    /// Trading days since a report already out, when the context found one
+    /// in its lookback (operator 2026-10-28: an issued report is a past
+    /// catalyst, not upcoming risk). Absent in contexts stored before it.
+    #[serde(default)]
+    pub earnings_reported_days_ago: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +135,11 @@ pub enum Flag {
         days: u32,
     },
     EarningsUnknown,
+    /// The last report is already out: its reaction is in the price, and
+    /// the next one is not inside the calendar's lookahead.
+    EarningsReported {
+        days_ago: u32,
+    },
     /// Stop is inside normal daily noise.
     NoiseStop {
         stop_distance: Decimal,
@@ -246,7 +256,13 @@ pub fn check_idea(idea: &TradeIdea, ctx: &GateContext, cfg: &IdeaGateConfig) -> 
         _ => violations.push(Violation::MissingLevels),
     }
 
+    if let Some(days_ago) = ctx.earnings_reported_days_ago {
+        flags.push(Flag::EarningsReported { days_ago });
+    }
     match ctx.earnings_in_days {
+        // A fresh report explains the empty lookahead: the next is a
+        // quarter away, not unknown.
+        None if ctx.earnings_reported_days_ago.is_some() => {}
         None => flags.push(Flag::EarningsUnknown),
         Some(days) if days <= u32::from(idea.horizon_days) => {
             flags.push(Flag::EarningsWithinHorizon { days })
@@ -332,6 +348,7 @@ mod tests {
             shortable: Some(true),
             atr14: Some(d("5.00")),
             earnings_in_days: Some(30),
+            earnings_reported_days_ago: None,
         }
     }
 
@@ -512,6 +529,29 @@ mod tests {
         assert!(check_idea(&long(), &c, &IdeaGateConfig::default())
             .flags
             .contains(&Flag::EarningsUnknown));
+    }
+
+    #[test]
+    fn a_report_already_out_is_a_flag_and_not_unknown() {
+        let mut c = ctx();
+        c.earnings_in_days = None;
+        c.earnings_reported_days_ago = Some(1);
+        let r = check_idea(&long(), &c, &IdeaGateConfig::default());
+        assert_eq!(r.verdict, Verdict::Pass);
+        assert!(r.flags.contains(&Flag::EarningsReported { days_ago: 1 }));
+        assert!(!r.flags.contains(&Flag::EarningsUnknown));
+        // An upcoming one inside the horizon is still flagged beside it.
+        c.earnings_in_days = Some(2);
+        let r = check_idea(&long(), &c, &IdeaGateConfig::default());
+        assert!(r.flags.contains(&Flag::EarningsWithinHorizon { days: 2 }));
+        assert!(r.flags.contains(&Flag::EarningsReported { days_ago: 1 }));
+        // A context stored before the field reads as no report.
+        let mut v = serde_json::to_value(ctx()).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("earnings_reported_days_ago");
+        let back: GateContext = serde_json::from_value(v).unwrap();
+        assert_eq!(back.earnings_reported_days_ago, None);
     }
 
     #[test]

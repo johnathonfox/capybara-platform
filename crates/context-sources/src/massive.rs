@@ -202,7 +202,10 @@ impl NewsSource for Massive {
             .try_collect()
             .await
             .map_err(vendor_err)?;
-        Ok(raw.iter().filter_map(|n| map_news(n, self.text)).collect())
+        Ok(raw
+            .iter()
+            .filter_map(|n| map_news(n, symbol, self.text))
+            .collect())
     }
 }
 
@@ -409,7 +412,11 @@ pub fn map_grouped(rows: &[GroupedDailyAgg]) -> Vec<DailyBar> {
     out
 }
 
-pub fn map_news(n: &TickerNews, limits: TextLimits) -> Option<NewsItem> {
+/// One Massive article as a `NewsItem`, with the vendor's sentiment label for
+/// `symbol` (the queried ticker) kept as a closed enum; the label's reasoning
+/// prose is dropped here. An article names many tickers, each with its own
+/// label; only the queried one's counts.
+pub fn map_news(n: &TickerNews, symbol: &str, limits: TextLimits) -> Option<NewsItem> {
     let headline = clean(n.title.as_deref()?, limits.headline_chars);
     if headline.is_empty() {
         return None;
@@ -428,5 +435,12 @@ pub fn map_news(n: &TickerNews, limits: TextLimits) -> Option<NewsItem> {
         url: n.article_url.clone().filter(|u| u.starts_with("https://")),
         published_at,
         symbols: n.tickers.clone().unwrap_or_default(),
+        sentiment: n
+            .insights
+            .iter()
+            .flatten()
+            .find(|i| i.ticker.as_deref() == Some(symbol))
+            .and_then(|i| i.sentiment.as_deref())
+            .and_then(NewsSentiment::parse),
     })
 }

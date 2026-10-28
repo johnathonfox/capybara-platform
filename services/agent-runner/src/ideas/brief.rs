@@ -31,7 +31,7 @@ pub fn header(c: &Claimed) -> String {
     };
     format!(
         "Symbol: {sym}\nSession: {session} (last completed)\nReference price: {px} ({source})\nATR(14): {atr}\n\
-         Shortable: {short}\nTrading days to next earnings: {earn}\nOrigin: {origin}{hint}\n",
+         Shortable: {short}\nTrading days to next earnings: {earn}\n{last}Origin: {origin}{hint}\n",
         sym = c.idea.symbol,
         session = ctx.as_of_session,
         px = opt(ctx.reference_px),
@@ -42,6 +42,7 @@ pub fn header(c: &Claimed) -> String {
             .earnings_in_days
             .map(|d| d.to_string())
             .unwrap_or_else(|| "none in calendar window".into()),
+        last = last_earnings(c),
         origin = c.idea.origin,
         hint = c
             .idea
@@ -49,6 +50,81 @@ pub fn header(c: &Claimed) -> String {
             .as_deref()
             .map(|h| format!(" (scan direction hint: {h})"))
             .unwrap_or_default(),
+    )
+}
+
+/// The report already out, when idea-scout found one in its lookback
+/// (operator 2026-10-28: an issued report is a past catalyst, not upcoming
+/// risk): its date, the surprise idea-scout computed from the vendor's
+/// actual and estimate, and the vendor's per-article sentiment labels since,
+/// as counts. Empty for contexts without one, so older briefs are unchanged.
+fn last_earnings(c: &Claimed) -> String {
+    let last = &c.context.payload["earnings"]["last_reported"];
+    if !last.is_object() {
+        return String::new();
+    }
+    let ev = &last["event"];
+    let when = match ev["time"].as_str() {
+        Some("before_open") => " before the open",
+        Some("after_close") => " after the close",
+        Some("during_market") => " during market hours",
+        _ => "",
+    };
+    let pct = |v: &Value| match v {
+        Value::Null => None,
+        v => Some(format!("{}%", s(v))),
+    };
+    let figure = |name: &str, actual: &Value, est: &Value, surprise: &Value| match (actual, est) {
+        (Value::Null, _) => None,
+        (a, Value::Null) => Some(format!("{name} {}", s(a))),
+        (a, e) => Some(format!(
+            "{name} {} vs {} estimated{}",
+            s(a),
+            s(e),
+            pct(surprise)
+                .map(|p| format!(" ({p} surprise)"))
+                .unwrap_or_default()
+        )),
+    };
+    let figures: Vec<String> = [
+        figure(
+            "EPS",
+            &ev["eps_actual"],
+            &ev["eps_estimate"],
+            &last["eps_surprise_pct"],
+        ),
+        figure(
+            "revenue",
+            &ev["revenue_actual"],
+            &ev["revenue_estimate"],
+            &last["revenue_surprise_pct"],
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let news = &last["news_since_report"];
+    let sentiment = if news.is_object() {
+        format!(
+            "; news since: {} articles, the vendor labels them {} positive, {} neutral, {} negative, {} unlabeled",
+            s(&news["articles"]),
+            s(&news["positive"]),
+            s(&news["neutral"]),
+            s(&news["negative"]),
+            s(&news["unlabeled"]),
+        )
+    } else {
+        "; news since: not read".to_string()
+    };
+    format!(
+        "Last earnings: reported {date}{when}, {ago} trading days ago (already out: a past catalyst, not upcoming risk); {figures}{sentiment}\n",
+        date = s(&ev["date"]),
+        ago = s(&last["trading_days_ago"]),
+        figures = if figures.is_empty() {
+            "figures not yet in the calendar".to_string()
+        } else {
+            figures.join(", ")
+        },
     )
 }
 
@@ -294,6 +370,37 @@ mod tests {
         assert!(
             m.contains("DGS10: 5.2 (as of 2026-09-04)"),
             "skips the null observation: {m}"
+        );
+    }
+
+    #[test]
+    fn a_report_already_out_is_a_line_with_its_surprise_and_labels() {
+        let mut c = claimed();
+        // No report out: no line, so older briefs are unchanged.
+        assert!(!header(&c).contains("Last earnings"));
+        c.context.payload["earnings"]["last_reported"] = json!({
+            "event": {"symbol": "NVDA", "date": "2026-10-01", "time": "before_open",
+                      "eps_estimate": "0.80", "eps_actual": "0.92",
+                      "revenue_estimate": "1000", "revenue_actual": null},
+            "trading_days_ago": 0,
+            "eps_surprise_pct": "15.0",
+            "revenue_surprise_pct": null,
+            "news_since_report": {"articles": 4, "positive": 2, "neutral": 0,
+                                  "negative": 1, "unlabeled": 1}
+        });
+        let h = header(&c);
+        assert!(h.contains(
+            "Last earnings: reported 2026-10-01 before the open, 0 trading days ago (already out: \
+             a past catalyst, not upcoming risk); EPS 0.92 vs 0.80 estimated (15.0% surprise); \
+             news since: 4 articles, the vendor labels them 2 positive, 0 neutral, 1 negative, 1 unlabeled\n"
+        ), "{h}");
+        // Report news unread and no figures yet: said, not guessed.
+        c.context.payload["earnings"]["last_reported"]["news_since_report"] = Value::Null;
+        c.context.payload["earnings"]["last_reported"]["event"]["eps_actual"] = Value::Null;
+        let h = header(&c);
+        assert!(
+            h.contains("figures not yet in the calendar; news since: not read"),
+            "{h}"
         );
     }
 

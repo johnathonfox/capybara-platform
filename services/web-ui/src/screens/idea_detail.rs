@@ -491,6 +491,7 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
         .earnings_in_days
         .map(|d| format!("in {d} trading days"))
         .unwrap_or_else(|| "Unknown".into());
+    let last = ideas::last_earnings(&ctx.last_earnings);
     rsx! {
         Section { title: "Data it was judged against",
             div { class: "grid grid-cols-2 gap-2 text-sm sm:grid-cols-4",
@@ -499,6 +500,14 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
                 Fact { label: "ATR(14)", value: ideas::money_cell(&ctx.atr14) }
                 Fact { label: "Next earnings", value: earnings }
                 Fact { label: "Shortable", value: shortable.to_string() }
+                if let Some((head, _)) = last.as_ref() {
+                    Fact { label: "Last earnings (already out)", value: head.clone() }
+                }
+            }
+            if let Some((_, Some(detail))) = last.as_ref() {
+                p { class: "mt-2 text-xs text-slate-500", title: "Surprise against the calendar's estimate; sentiment is the news vendor's label per article since the report.",
+                    "{detail}"
+                }
             }
             if !sources.is_empty() {
                 p { class: "mt-3 text-xs font-medium text-slate-500", "Sources" }

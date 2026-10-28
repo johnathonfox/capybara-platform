@@ -1232,7 +1232,7 @@ fn massive_news() {
     let items: Vec<NewsItem> = raw
         .results
         .iter()
-        .filter_map(|n| cs::massive::map_news(n, LIMITS))
+        .filter_map(|n| cs::massive::map_news(n, "NVDA", LIMITS))
         .collect();
     assert_eq!(items.len(), 8);
     let first = &items[0];
@@ -1248,6 +1248,41 @@ fn massive_news() {
     );
     assert!(first.symbols.iter().any(|s| s == "NVDA"));
     assert!(items.iter().all(|n| n.vendor == Vendor::Massive));
+    // Every captured article labels NVDA; only NVDA's label is kept.
+    assert!(items.iter().all(|n| n.sentiment.is_some()));
+}
+
+/// The queried ticker's own `insights` label, counted per article, as the
+/// S0 probe recorded them (docs/verification/2026-10-24-etf-holdings-probe.md,
+/// "Sentiment labels"): INTC 3 positive, 6 neutral, 1 negative; AMD 2, 4, 4.
+/// Each article also labels other tickers; those never count.
+#[test]
+fn massive_news_keeps_only_the_queried_tickers_label() {
+    use cs::NewsSentiment::*;
+    for (file, symbol, want) in [
+        ("massive/news_intc_2026-10-24.json", "INTC", (3, 6, 1)),
+        ("massive/news_amd_2026-10-24.json", "AMD", (2, 4, 4)),
+    ] {
+        let raw: Results<massive::models::tickers::TickerNews> = fixture(file);
+        let items: Vec<NewsItem> = raw
+            .results
+            .iter()
+            .filter_map(|n| cs::massive::map_news(n, symbol, LIMITS))
+            .collect();
+        let count = |s| items.iter().filter(|n| n.sentiment == Some(s)).count();
+        assert_eq!(
+            (count(Positive), count(Neutral), count(Negative)),
+            want,
+            "{symbol}"
+        );
+        // A ticker the articles never label gets no label at all.
+        let other: Vec<NewsItem> = raw
+            .results
+            .iter()
+            .filter_map(|n| cs::massive::map_news(n, "ZZZZ", LIMITS))
+            .collect();
+        assert!(other.iter().all(|n| n.sentiment.is_none()), "{symbol}");
+    }
 }
 
 /// One page of the reference list (`limit=6`, from `ZKPU`): each ticker's

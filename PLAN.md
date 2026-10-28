@@ -2124,8 +2124,29 @@ change what idea-scout hands the committee, as its own PR.
               "earnings unknown"
               (`docs/verification/2026-10-26-f47-calendar-fix.md`). Whether
               day 1 counts is the operator's decision.
+              **From the deploy of DECISIONS 27 (reported earnings), the
+              funnel's blackout skips reports already out**: a scan day
+              after it is not the funnel the gate started with, and the live
+              record says from which day.
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.
+
+### Reported earnings are a past catalyst, not upcoming risk (operator request 2026-10-28: "if it's issued read the sentiment and allow the trade")
+
+DECISIONS 27. A SOFI idea was flagged "earnings in 0 days" all of 10-27 for
+a report issued before that day's open.
+- [x] Code: `EarningsEvent::issued_at` and the calendar's actuals
+      (context-sources); Massive's per-ticker sentiment label on each
+      article; the blackout and `earnings_in_days` skip reports already
+      out; the context's lookback (`IDEA_EARNINGS_LOOKBACK_DAYS`, 5), the
+      report's surprise and the label counts since it
+      (`IDEA_REPORT_NEWS_LIMIT`, 20); `earnings_reported_days_ago`
+      (migration 0030); the gate's `EarningsReported` flag in place of
+      `EarningsUnknown`; the committee's "Last earnings" line; the idea
+      page's "Last earnings (already out)".
+- [ ] Paper host: after the deploy, an Analyze of a symbol that reported in
+      the last few days shows the flag, the line and the counts; recorded
+      in `docs/verification/`.
 
 ### ETF look-through: the committee reads an ETF's holdings (operator request 2026-10-24: "scan the underlying companies in the etf for earnings and sentiment")
 
@@ -2165,7 +2186,7 @@ Design: `docs/superpowers/specs/2026-10-24-etf-lookthrough-design.md`.
 - [ ] S2. Fund identity, leverage registry (`contracts/registry/funds.yaml`), decay (dark).
 - [ ] S3. Holdings (iShares and Massive adapters behind the setting) and holding earnings (dark).
 - [ ] S4. Vendor sentiment counts and breadth (dark).
-- [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status (`etf_holdings_source`, a key in the DECISIONS 26 settings store; the look-through's own migration is 0030).
+- [ ] S5. Typed gate flags, the idea page's holdings table, and the admin source setting with each source's status (`etf_holdings_source`, a key in the DECISIONS 26 settings store; the look-through's own migration is 0031; 0030 is the reported-earnings fact).
 - [ ] S6. Judged by `idea_replay` against pre-registered gates, then switched on for devbox.
 - [ ] S7. Optional: paraphrased top-holding headlines.
 

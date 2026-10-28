@@ -11,9 +11,10 @@ use serde_json::{json, Map, Value};
 
 use context_sources::{
     AssetInfo, AssetSource, CompanyProfile, DailyBar, DailyBarSource, EarningsEvent,
-    EarningsSource, FailureKind, MacroObservation, MacroSource, NewsItem, NewsSource,
-    ProfileSource, Snapshot, SnapshotSource, SourceError, SourceResult,
+    EarningsSource, FailureKind, MacroObservation, MacroSource, NewsItem, NewsSentiment,
+    NewsSource, ProfileSource, ReportTime, Snapshot, SnapshotSource, SourceError, SourceResult,
 };
+use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::config::{ContextConfig, ScanConfig};
 use crate::core_api::{ContextPut, Facts};
@@ -24,12 +25,17 @@ use crate::screener;
 pub struct Gathered {
     pub symbol: String,
     pub today: NaiveDate,
+    pub now: DateTime<Utc>,
     pub snapshot: SourceResult<Option<Snapshot>>,
     pub bars: SourceResult<Vec<DailyBar>>,
     pub asset: SourceResult<AssetInfo>,
     pub earnings: SourceResult<Vec<EarningsEvent>>,
     pub news: SourceResult<Vec<NewsItem>>,
     pub profile: SourceResult<CompanyProfile>,
+    /// News since the symbol's last issued report, read only when the
+    /// calendar has one in the lookback (`None`: no call was made). Only its
+    /// vendor sentiment labels reach the context, as counts.
+    pub report_news: Option<SourceResult<Vec<NewsItem>>>,
 }
 
 /// Why an idea gets no context. `retryable` maps to core-api's fail route.
@@ -52,20 +58,39 @@ pub async fn gather(
     assets: &impl AssetSource,
     earnings: &impl EarningsSource,
     news: &impl NewsSource,
+    report_news: &impl NewsSource,
     profile: &impl ProfileSource,
     scan: &ScanConfig,
     ctx: &ContextConfig,
 ) -> Gathered {
     let syms = [symbol.to_string()];
+    let earnings = earnings
+        .earnings(
+            today - Duration::days(ctx.earnings_lookback_days),
+            today + Duration::days(scan.earnings_lookahead_days),
+        )
+        .await;
+    let last = earnings
+        .as_ref()
+        .ok()
+        .and_then(|ev| last_reported(ev, symbol, today, now, ctx.earnings_lookback_days));
+    let report_news = match last {
+        Some(e) => Some(
+            report_news
+                .news(symbol, report_since(e), ctx.report_news_limit)
+                .await,
+        ),
+        None => None,
+    };
     Gathered {
         symbol: symbol.to_string(),
         today,
+        now,
         snapshot: snap.snapshots(&syms).await.map(|v| v.into_iter().next()),
         bars: bars.daily_bars(symbol, scan.bars_lookback).await,
         asset: assets.asset(symbol).await,
-        earnings: earnings
-            .earnings(today, today + Duration::days(scan.earnings_lookahead_days))
-            .await,
+        earnings,
+        report_news,
         news: news
             .news(
                 symbol,
@@ -84,20 +109,85 @@ fn status<T>(r: &SourceResult<T>) -> Value {
     }
 }
 
-/// The symbol's next earnings event on or after `today`, if the calendar has
-/// one.
+/// The symbol's next earnings event on or after `from` that is not yet out
+/// at `now`, if the calendar has one. An issued report is a past catalyst,
+/// not upcoming risk (operator 2026-10-28); see
+/// [`EarningsEvent::issued_at`] for `trust_actuals`.
 pub fn next_earnings<'a>(
     events: &'a [EarningsEvent],
     symbol: &str,
-    today: NaiveDate,
+    from: NaiveDate,
+    now: DateTime<Utc>,
+    trust_actuals: bool,
 ) -> Option<&'a EarningsEvent> {
     events
         .iter()
-        .filter(|e| e.symbol == symbol && e.date >= today)
+        .filter(|e| e.symbol == symbol && e.date >= from && !e.issued_at(now, trust_actuals))
         .min_by_key(|e| e.date)
 }
 
-pub fn build(g: &Gathered, scan: &ScanConfig) -> Result<ContextPut, Failure> {
+/// The symbol's latest report already out at `now`, dated no earlier than
+/// `lookback_days` calendar days before `today`.
+pub fn last_reported<'a>(
+    events: &'a [EarningsEvent],
+    symbol: &str,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+    lookback_days: i64,
+) -> Option<&'a EarningsEvent> {
+    let from = today - Duration::days(lookback_days);
+    events
+        .iter()
+        .filter(|e| e.symbol == symbol && e.date >= from && e.issued_at(now, true))
+        .max_by_key(|e| e.date)
+}
+
+/// From when news can be about the report: its New York date at the
+/// session's open for a during-market report, at the close for an
+/// after-close one, and from midnight otherwise (a before-open report's
+/// news starts pre-market; an untimed one's could start any time that day).
+pub fn report_since(e: &EarningsEvent) -> DateTime<Utc> {
+    let (h, m) = match e.time {
+        ReportTime::DuringMarket => (9, 30),
+        ReportTime::AfterClose => (16, 0),
+        ReportTime::BeforeOpen | ReportTime::Unknown => (0, 0),
+    };
+    let local = e.date.and_hms_opt(h, m, 0).expect("valid time");
+    local
+        .and_local_timezone(chrono_tz::America::New_York)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|| local.and_utc())
+}
+
+/// `(actual - estimate) / |estimate|` in percent, to one decimal; `None`
+/// without both figures or with a zero estimate.
+pub fn surprise_pct(actual: Option<Decimal>, estimate: Option<Decimal>) -> Option<Decimal> {
+    let (a, e) = (actual?, estimate?);
+    if e.is_zero() {
+        return None;
+    }
+    Some(
+        ((a - e) / e.abs() * Decimal::ONE_HUNDRED)
+            .round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero),
+    )
+}
+
+/// The vendor's per-article labels for the symbol, counted. Only labels
+/// leave here: the articles' text is third-party and is not added to the
+/// context a second time.
+fn sentiment_counts(items: &[NewsItem]) -> Value {
+    let count = |s: Option<NewsSentiment>| items.iter().filter(|n| n.sentiment == s).count();
+    json!({
+        "articles": items.len(),
+        "positive": count(Some(NewsSentiment::Positive)),
+        "neutral": count(Some(NewsSentiment::Neutral)),
+        "negative": count(Some(NewsSentiment::Negative)),
+        "unlabeled": count(None),
+    })
+}
+
+pub fn build(g: &Gathered, scan: &ScanConfig, ctx: &ContextConfig) -> Result<ContextPut, Failure> {
     let bars = match &g.bars {
         Ok(b) if b.len() >= MIN_BARS_FOR_ATR => b,
         Ok(b) => {
@@ -143,9 +233,14 @@ pub fn build(g: &Gathered, scan: &ScanConfig) -> Result<ContextPut, Failure> {
         .unwrap_or(last_bar.close);
     let atr14 = screener::atr_14(bars);
     let earnings = g.earnings.as_ref().ok();
-    let next = earnings.and_then(|ev| next_earnings(ev, &g.symbol, g.today));
+    let next = earnings.and_then(|ev| next_earnings(ev, &g.symbol, g.today, g.now, true));
     let earnings_in_days = next
         .map(|e| trading_days_until(e.date, g.today))
+        .and_then(|d| i32::try_from(d).ok());
+    let last = earnings
+        .and_then(|ev| last_reported(ev, &g.symbol, g.today, g.now, ctx.earnings_lookback_days));
+    let earnings_reported_days_ago = last
+        .map(|e| -trading_days_until(e.date, g.today))
         .and_then(|d| i32::try_from(d).ok());
 
     let facts = Facts {
@@ -153,6 +248,7 @@ pub fn build(g: &Gathered, scan: &ScanConfig) -> Result<ContextPut, Failure> {
         shortable: g.asset.as_ref().ok().and_then(|a| a.shortable),
         atr14,
         earnings_in_days,
+        earnings_reported_days_ago,
     };
     let signals = screener::compute_signals(bars);
 
@@ -172,13 +268,24 @@ pub fn build(g: &Gathered, scan: &ScanConfig) -> Result<ContextPut, Failure> {
             "next": next,
             "trading_days_until": earnings_in_days,
             "calendar_lookahead_days": scan.earnings_lookahead_days,
+            "last_reported": last.map(|e| json!({
+                "event": e,
+                "trading_days_ago": earnings_reported_days_ago,
+                "eps_surprise_pct": surprise_pct(e.eps_actual, e.eps_estimate),
+                "revenue_surprise_pct": surprise_pct(e.revenue_actual, e.revenue_estimate),
+                "news_since_report": match &g.report_news {
+                    Some(Ok(items)) => sentiment_counts(items),
+                    _ => Value::Null,
+                },
+            })),
+            "calendar_lookback_days": ctx.earnings_lookback_days,
         }),
     );
     // Third-party text: cleaned and capped, never instructions. agent-runner
     // paraphrases before any model reads it.
     payload.insert("news_untrusted".into(), json!(g.news.as_ref().ok()));
 
-    let source_status = json!({
+    let mut source_status = json!({
         "snapshot": status(&g.snapshot),
         "daily_bars": status(&g.bars),
         "asset": status(&g.asset),
@@ -186,6 +293,9 @@ pub fn build(g: &Gathered, scan: &ScanConfig) -> Result<ContextPut, Failure> {
         "news": status(&g.news),
         "profile": status(&g.profile),
     });
+    if let Some(r) = &g.report_news {
+        source_status["report_news"] = status(r);
+    }
 
     Ok(ContextPut {
         as_of_session: last_bar.session,

@@ -122,6 +122,7 @@ pub struct ContextRow {
     pub shortable: Option<bool>,
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
+    pub earnings_reported_days_ago: Option<i32>,
     pub payload: serde_json::Value,
     pub source_status: serde_json::Value,
 }
@@ -133,12 +134,13 @@ impl ContextRow {
             shortable: self.shortable,
             atr14: self.atr14,
             earnings_in_days: self.earnings_in_days,
+            earnings_reported_days_ago: self.earnings_reported_days_ago,
         }
     }
 }
 
 const CTX_COLS: &str = "context_id, idea_id, gathered_at, as_of_session, reference_px, shortable, \
-    atr14, earnings_in_days, payload, source_status";
+    atr14, earnings_in_days, earnings_reported_days_ago, payload, source_status";
 
 fn context_from(r: &PgRow) -> Result<ContextRow, sqlx::Error> {
     Ok(ContextRow {
@@ -150,6 +152,7 @@ fn context_from(r: &PgRow) -> Result<ContextRow, sqlx::Error> {
         shortable: r.try_get("shortable")?,
         atr14: r.try_get("atr14")?,
         earnings_in_days: r.try_get("earnings_in_days")?,
+        earnings_reported_days_ago: r.try_get("earnings_reported_days_ago")?,
         payload: r.try_get("payload")?,
         source_status: r.try_get("source_status")?,
     })
@@ -449,8 +452,8 @@ pub async fn store_context(
     let to = step(&row, Event::ContextStored, max_attempts)?;
     let context_id: i64 = sqlx::query_scalar(
         "INSERT INTO trade_idea_contexts (idea_id, as_of_session, reference_px, shortable, atr14,
-           earnings_in_days, payload, source_status, payload_sha256)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING context_id",
+           earnings_in_days, earnings_reported_days_ago, payload, source_status, payload_sha256)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING context_id",
     )
     .bind(id)
     .bind(c.as_of_session)
@@ -458,6 +461,7 @@ pub async fn store_context(
     .bind(c.facts.shortable)
     .bind(c.facts.atr14)
     .bind(c.facts.earnings_in_days)
+    .bind(c.facts.earnings_reported_days_ago)
     .bind(c.payload)
     .bind(c.source_status)
     .bind(c.payload_sha256)
