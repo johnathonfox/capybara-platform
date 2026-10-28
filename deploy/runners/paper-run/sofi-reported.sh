@@ -10,14 +10,12 @@ NEEDS_OPEN=0
 echo "now $(date -u +%FT%TZ)"
 core GET '/ideas?limit=200' > /dev/null
 echo "== ideas HTTP $code bytes $(wc -c < /tmp/body)"
-echo "head: $(head -c 400 /tmp/body)"
-echo "SOFI mentions: $(grep -o 'SOFI[^,]\{0,40\}' /tmp/body | head -5 | tr '\n' '|')"
-# An idea row serializes `id` then `symbol` (core-api's IdeaRow order).
-ids=$(grep -o '"id":"idea_[0-9a-f]*","symbol":"SOFI"' /tmp/body \
-  | cut -d'"' -f4 | head -3)
-[ -n "$ids" ] || echo "no SOFI idea in the newest 200"
+# core-api's JSON keys come sorted, so an idea's id and symbol are not
+# adjacent: take the newest ideas' ids and keep those whose detail is SOFI's.
+ids=$(grep -o '"id":"idea_[0-9a-f]*"' /tmp/body | cut -d'"' -f4 | head -8)
 for id in $ids; do
   core GET "/ideas/$id" > /dev/null
+  grep -q '"symbol":"SOFI"' /tmp/body || continue
   echo "DETAIL_BEGIN $id HTTP $code"
   cat /tmp/body; echo
   echo "DETAIL_END $id"
