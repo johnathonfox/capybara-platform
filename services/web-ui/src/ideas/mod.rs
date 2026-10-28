@@ -322,6 +322,10 @@ fn describe_flag((name, v): (String, Value)) -> String {
             s(&v, "days")
         ),
         "EarningsUnknown" => "Next earnings date unknown.".into(),
+        "EarningsReported" => format!(
+            "Earnings already reported, {} trading days ago: a past catalyst, not upcoming risk.",
+            s(&v, "days_ago")
+        ),
         "NoiseStop" => format!(
             "Stop is {} away, inside normal daily movement (ATR {}).",
             two_dp(&v, "stop_distance"),
@@ -329,6 +333,56 @@ fn describe_flag((name, v): (String, Value)) -> String {
         ),
         other => other.to_string(),
     }
+}
+
+/// The idea page's "Last earnings" lines: when the report came out, then its
+/// figures against the estimates and the news vendor's sentiment labels on
+/// articles since. `None` when the context found no report already out.
+pub fn last_earnings(v: &Option<Value>) -> Option<(String, Option<String>)> {
+    let last = v.as_ref().filter(|l| l.is_object())?;
+    let ev = &last["event"];
+    let when = match ev["time"].as_str() {
+        Some("before_open") => " before the open",
+        Some("after_close") => " after the close",
+        Some("during_market") => " during market hours",
+        _ => "",
+    };
+    let head = format!(
+        "{}{when}, {} trading days ago",
+        s(ev, "date"),
+        s(last, "trading_days_ago")
+    );
+    let figure = |name: &str, actual: &str, est: &str, surprise: &str| {
+        let a = ev[actual].as_str()?;
+        Some(match (ev[est].as_str(), last[surprise].as_str()) {
+            (Some(e), Some(p)) => format!("{name} {a} vs {e} est. ({p}%)"),
+            (Some(e), None) => format!("{name} {a} vs {e} est."),
+            _ => format!("{name} {a}"),
+        })
+    };
+    let mut parts: Vec<String> = [
+        figure("EPS", "eps_actual", "eps_estimate", "eps_surprise_pct"),
+        figure(
+            "Revenue",
+            "revenue_actual",
+            "revenue_estimate",
+            "revenue_surprise_pct",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let news = &last["news_since_report"];
+    if news.is_object() {
+        parts.push(format!(
+            "news since: {} positive, {} neutral, {} negative of {}",
+            s(news, "positive"),
+            s(news, "neutral"),
+            s(news, "negative"),
+            s(news, "articles")
+        ));
+    }
+    Some((head, (!parts.is_empty()).then(|| parts.join(" · "))))
 }
 
 /// How the latest scan's ideas stand, per tab, in tab order and leaving out
@@ -521,6 +575,31 @@ mod tests {
             ],
             "flags": ["EarningsUnknown", {"EarningsWithinHorizon": {"days": 3}}]
         }))
+    }
+
+    #[test]
+    fn a_report_already_out_reads_as_figures_and_labels() {
+        assert_eq!(last_earnings(&None), None);
+        assert_eq!(last_earnings(&Some(Value::Null)), None);
+        let v = Some(json!({
+            "event": {"date": "2026-10-27", "time": "before_open",
+                      "eps_actual": "0.12", "eps_estimate": "0.09",
+                      "revenue_actual": null, "revenue_estimate": "900000000"},
+            "trading_days_ago": 1,
+            "eps_surprise_pct": "33.3",
+            "news_since_report": {"articles": 6, "positive": 5, "neutral": 1, "negative": 0, "unlabeled": 0}
+        }));
+        assert_eq!(
+            last_earnings(&v),
+            Some((
+                "2026-10-27 before the open, 1 trading days ago".into(),
+                Some("EPS 0.12 vs 0.09 est. (33.3%) · news since: 5 positive, 1 neutral, 0 negative of 6".into())
+            ))
+        );
+        assert_eq!(
+            describe_flag(("EarningsReported".into(), json!({"days_ago": 1}))),
+            "Earnings already reported, 1 trading days ago: a past catalyst, not upcoming risk."
+        );
     }
 
     #[test]

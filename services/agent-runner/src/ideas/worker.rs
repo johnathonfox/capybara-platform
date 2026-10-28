@@ -131,6 +131,10 @@ pub fn runner_gate(idea: &Value, c: &Claimed) -> Option<Value> {
             .context
             .earnings_in_days
             .and_then(|d| u32::try_from(d).ok()),
+        earnings_reported_days_ago: c
+            .context
+            .earnings_reported_days_ago
+            .and_then(|d| u32::try_from(d).ok()),
     };
     serde_json::to_value(trade_idea::check_idea(
         &parsed,

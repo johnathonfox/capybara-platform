@@ -193,6 +193,8 @@ pub fn map_earnings(rows: &[FhEarnings]) -> Vec<EarningsEvent> {
                 revenue_estimate: r.revenue_estimate,
                 fiscal_quarter: r.quarter,
                 fiscal_year: r.year,
+                eps_actual: r.eps_actual,
+                revenue_actual: r.revenue_actual,
             })
         })
         .collect();
@@ -218,6 +220,7 @@ pub fn map_news(a: &NewsArticle, symbol: &str, limits: TextLimits) -> Option<New
         url: a.url.clone().filter(|u| u.starts_with("https://")),
         published_at,
         symbols,
+        sentiment: None,
     })
 }
 

@@ -411,6 +411,7 @@ mod tests {
             url: None,
             published_at: at(hour),
             symbols: vec!["X".into()],
+            sentiment: None,
         }
     }
 

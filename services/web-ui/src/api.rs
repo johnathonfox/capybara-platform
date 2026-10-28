@@ -3821,6 +3821,13 @@ pub struct IdeaContextView {
     pub atr14: Option<String>,
     #[serde(default)]
     pub earnings_in_days: Option<i64>,
+    /// Trading days since a report already out, when idea-scout found one.
+    #[serde(default)]
+    pub earnings_reported_days_ago: Option<i64>,
+    /// That report's figures, surprise and the vendor's sentiment counts
+    /// since (`ideas::last_earnings` reads it).
+    #[serde(default)]
+    pub last_earnings: Option<serde_json::Value>,
     #[serde(default)]
     pub source_status: serde_json::Value,
     /// What idea-scout gathered for the agents: signals, snapshot, daily bars

@@ -82,7 +82,7 @@ const RUNS_SQL: &str = "\
 SELECT r.run_id, r.idea_id, r.started_at, r.transcript::text AS transcript,
        i.symbol, i.origin, i.direction_hint,
        c.context_id, c.as_of_session, c.reference_px, c.shortable, c.atr14,
-       c.earnings_in_days, c.payload::text AS payload
+       c.earnings_in_days, c.earnings_reported_days_ago, c.payload::text AS payload
   FROM idea_runs r
   JOIN trade_ideas i ON i.id = r.idea_id
   JOIN trade_idea_contexts c ON c.context_id = r.context_id
@@ -130,6 +130,8 @@ async fn load_runs(since: Option<NaiveDate>) -> anyhow::Result<Vec<StoredRun>> {
                 "shortable": r.try_get::<Option<bool>, _>("shortable")?,
                 "atr14": r.try_get::<Option<Decimal>, _>("atr14")?,
                 "earnings_in_days": r.try_get::<Option<i32>, _>("earnings_in_days")?,
+                "earnings_reported_days_ago":
+                    r.try_get::<Option<i32>, _>("earnings_reported_days_ago")?,
                 "payload": serde_json::from_str::<Value>(&payload)
                     .with_context(|| format!("run {run_id}: payload"))?,
             },

@@ -240,7 +240,7 @@ pub async fn run_with_ledger(
         }
         let next = calendar
             .as_deref()
-            .and_then(|c| next_earnings(c, sym, session))
+            .and_then(|c| next_earnings(c, sym, session, now, true))
             .map(|e| e.date);
         if let Err(reason) = filters::earnings_blackout(next, session, cfg.earnings_blackout_days) {
             drops.record_drop(sym, reason);

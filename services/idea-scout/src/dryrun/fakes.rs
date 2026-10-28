@@ -356,6 +356,8 @@ pub(crate) fn market() -> Market {
             revenue_estimate: None,
             fiscal_quarter: None,
             fiscal_year: None,
+            eps_actual: None,
+            revenue_actual: None,
         }],
         news,
         earnings_down: false,
@@ -468,6 +470,7 @@ impl Market {
                 url: None,
                 published_at,
                 symbols: vec![symbol.into()],
+                sentiment: None,
             })
             .collect()
     }

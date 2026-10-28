@@ -436,6 +436,9 @@ async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Respon
             "shortable": c.shortable,
             "atr14": c.atr14,
             "earnings_in_days": c.earnings_in_days,
+            "earnings_reported_days_ago": c.earnings_reported_days_ago,
+            // Figures and vendor label counts only; no article text.
+            "last_earnings": c.payload["earnings"]["last_reported"].clone(),
             "source_status": c.source_status,
             "market": market_view(&c.payload),
         })
@@ -622,6 +625,9 @@ struct FactsIn {
     shortable: Option<bool>,
     atr14: Option<Decimal>,
     earnings_in_days: Option<i32>,
+    /// Sent by idea-scout only when a report is out inside its lookback.
+    #[serde(default)]
+    earnings_reported_days_ago: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -663,6 +669,7 @@ async fn store_context(
         shortable: req.facts.shortable,
         atr14: req.facts.atr14,
         earnings_in_days: req.facts.earnings_in_days,
+        earnings_reported_days_ago: req.facts.earnings_reported_days_ago,
     };
     let sha = hex(&Sha256::digest(bytes.as_bytes()));
     let nc = db::NewContext {
