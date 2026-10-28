@@ -84,8 +84,10 @@ pub struct Facts {
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
     /// Trading days since the symbol's last report, when one is out inside
-    /// the lookback. Left off the wire when absent, so a core-api without
-    /// the field reads the same body as before.
+    /// the lookback. Left off the wire when absent. A core-api without the
+    /// field (`FactsIn` denies unknown fields) refuses a body that carries
+    /// it, so core-api ships first: CI deploys both from one commit, and
+    /// the few seconds of a rollout only delay a context to its next claim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earnings_reported_days_ago: Option<i32>,
 }

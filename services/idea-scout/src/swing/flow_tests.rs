@@ -2016,3 +2016,25 @@ async fn the_captured_market_screens_to_a_liquid_shortlist() {
     assert_eq!(serde_json::to_vec(&again).unwrap(), bytes);
     assert_eq!(again_drops, drops);
 }
+
+/// DECISIONS 27: the live funnel's blackout looks only at reports not yet
+/// out. At the 17:00 ET scan clock, REPORTS' report on the session is out if
+/// it came before the open, and still ahead if it comes after the close.
+#[tokio::test]
+async fn the_blackout_skips_a_report_already_out() {
+    let mut sc = Scenario::new();
+    sc.earnings = vec![EarningsEvent {
+        time: ReportTime::BeforeOpen,
+        ..earnings_on(REPORTS, session())
+    }];
+    let (_, drops) = sc.posted().await;
+    assert!(
+        !drops.explain(REPORTS).contains(&dr::EARNINGS_BLACKOUT),
+        "{:?}",
+        drops.explain(REPORTS)
+    );
+    let mut sc = Scenario::new();
+    sc.earnings = vec![earnings_on(REPORTS, session())];
+    let (_, drops) = sc.posted().await;
+    assert_eq!(drops.explain(REPORTS), [dr::EARNINGS_BLACKOUT]);
+}

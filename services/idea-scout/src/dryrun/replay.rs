@@ -1599,6 +1599,47 @@ mod tests {
         assert!(memo.cached_grouped(s1()).is_some());
     }
 
+    /// DECISIONS 27: today's calendar has actuals the scan morning did not;
+    /// the view drops them, so whether a report was out is read from its
+    /// date and time at the scan's clock alone.
+    #[tokio::test]
+    async fn a_replayed_calendar_has_no_actuals() {
+        let scan_day = d(2026, 10, 20);
+        let mut m = market();
+        m.earnings = vec![EarningsEvent {
+            symbol: fakes::PULL.into(),
+            date: scan_day,
+            time: context_sources::ReportTime::BeforeOpen,
+            eps_estimate: Some(dec!(0.5)),
+            revenue_estimate: None,
+            fiscal_quarter: None,
+            fiscal_year: None,
+            eps_actual: Some(dec!(0.6)),
+            revenue_actual: Some(dec!(100)),
+        }];
+        let memo = memo(&m).await;
+        let view = View::record(&memo, at(s3(), scan_day));
+        let events = view
+            .earnings(s3(), s3() + Duration::days(14))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0].eps_actual, events[0].revenue_actual),
+            (None, None)
+        );
+        assert_eq!(events[0].eps_estimate, Some(dec!(0.5)));
+        // 08:30 ET on the scan day, before the open: still ahead then.
+        assert!(crate::context::next_earnings(
+            &events,
+            fakes::PULL,
+            s3(),
+            scan_now(scan_day),
+            true
+        )
+        .is_some());
+    }
+
     /// Decision 10: pass 2 answers from what pass 1 saw, every list
     /// reversed, a failure as a failure, and never asks the vendor; a read
     /// pass 1 did not make fails and is counted.

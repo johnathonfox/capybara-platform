@@ -925,6 +925,59 @@ impl NewsSource for ReportNews {
     }
 }
 
+/// The calendar answers only the window it is asked for, as Finnhub does.
+struct WindowedEarnings(Vec<EarningsEvent>);
+
+impl EarningsSource for WindowedEarnings {
+    async fn earnings(&self, from: NaiveDate, to: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|e| from <= e.date && e.date <= to)
+            .cloned()
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn gather_reads_the_calendar_back_over_the_lookback() {
+    // Monday 09-28 is 3 trading days before the session (Thursday 10-01),
+    // inside the 5-day lookback; 09-24 is 7 days back, outside it.
+    let reported = EarningsEvent {
+        eps_actual: Some(dec!(1)),
+        ..earnings_on("NVDA", NaiveDate::from_ymd_opt(2026, 9, 28).unwrap())
+    };
+    let stale = earnings_on("NVDA", NaiveDate::from_ymd_opt(2026, 9, 24).unwrap());
+    let news: &'static ReportNews = Box::leak(Box::new(ReportNews(Mutex::new(Vec::new()))));
+    let g = context::gather(
+        "NVDA",
+        session(),
+        context_now(),
+        &FakeAlpaca,
+        &FakeAlpaca,
+        &NvdaRest,
+        &WindowedEarnings(vec![stale, reported]),
+        &FakeNews(HashSet::new()),
+        news,
+        &NvdaRest,
+        &scan_cfg(),
+        &ctx_cfg(),
+    )
+    .await;
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert_eq!(ctx.facts.earnings_reported_days_ago, Some(3));
+    assert_eq!(ctx.facts.earnings_in_days, None);
+    assert_eq!(
+        ctx.payload["earnings"]["last_reported"]["event"]["date"],
+        "2026-09-28"
+    );
+    // After the close, from 16:00 ET (EDT) on the report's date.
+    assert_eq!(
+        *news.0.lock().unwrap(),
+        [Utc.with_ymd_and_hms(2026, 9, 28, 20, 0, 0).unwrap()]
+    );
+}
+
 #[tokio::test]
 async fn gather_reads_report_news_only_after_an_issued_report() {
     let gather = |earnings: Vec<EarningsEvent>, news: &'static ReportNews| async move {
