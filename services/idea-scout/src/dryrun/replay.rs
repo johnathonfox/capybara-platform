@@ -1196,7 +1196,14 @@ impl<V: Vendors> EarningsSource for View<'_, V> {
                 not_recorded(Vendor::Finnhub),
             )
             .await?;
-        Ok(self.ordered(&events))
+        // Today's actuals came after the replayed session: whether a report
+        // was out then is read from its date and time alone.
+        let mut events = self.ordered(&events);
+        for e in &mut events {
+            e.eps_actual = None;
+            e.revenue_actual = None;
+        }
+        Ok(events)
     }
 }
 

@@ -440,6 +440,11 @@ pub struct ContextConfig {
     pub poll: Duration,
     pub claim_limit: u32,
     pub news_limit: u32,
+    /// How far back, in calendar days, a report already out counts as the
+    /// symbol's last earnings (read with its post-report news labels).
+    pub earnings_lookback_days: i64,
+    /// Massive articles read since that report, for their sentiment labels.
+    pub report_news_limit: u32,
     pub macro_series: Vec<String>,
     pub macro_observations: u32,
 }
@@ -641,6 +646,8 @@ impl ScoutConfig {
                 poll: Duration::from_secs(parsed(get, "IDEA_CONTEXT_POLL_SECS", 30)),
                 claim_limit: parsed(get, "IDEA_CONTEXT_CLAIM_LIMIT", 5),
                 news_limit: parsed(get, "IDEA_NEWS_LIMIT", 8),
+                earnings_lookback_days: parsed(get, "IDEA_EARNINGS_LOOKBACK_DAYS", 5),
+                report_news_limit: parsed(get, "IDEA_REPORT_NEWS_LIMIT", 20),
                 macro_series: or(
                     get,
                     "IDEA_MACRO_SERIES",

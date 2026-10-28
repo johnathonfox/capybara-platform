@@ -307,6 +307,29 @@ Ideas screen shows the same line.
 - `idea_runs` records the cost, the tokens and the outcome.
 - A failed run backs off. It does not retry in a tight loop.
 
+## Earnings already reported (DECISIONS 27)
+
+A report counts as **out** once its New York date is past, once today's
+before-open report meets the 09:30 open, once today's during-market report
+meets the 16:00 close, or once Finnhub has actual figures for it. An
+after-close or untimed report dated today stays upcoming until Finnhub has
+actuals.
+- **The scan's blackout and "Next earnings"** look only at reports not yet
+  out. A stock that reported this morning is not blacked out.
+- **The context** also reads the calendar `IDEA_EARNINGS_LOOKBACK_DAYS` (5)
+  calendar days back. For the latest report out in that window it stores:
+  - how many trading days ago it came out;
+  - the EPS and revenue surprise against the calendar's estimate;
+  - the counts of Massive's sentiment labels for the symbol on up to
+    `IDEA_REPORT_NEWS_LIMIT` (20) articles since the report. Only labels are
+    kept, never the text. The source chip `report_news` says whether that
+    call worked; it is absent when no report is out.
+- **The gate** shows the flag "Earnings already reported, N trading days
+  ago" instead of "Next earnings date unknown". It is a flag: it never fails
+  an idea, and nothing gates on the sentiment.
+- **The idea page** shows "Last earnings (already out)" with the figures and
+  the label counts under "Data it was judged against".
+
 ## Use an idea
 
 Before loading it, the idea's page shows how it was reached:

@@ -142,6 +142,16 @@ fn good_idea(sym: &str) -> Value {
 
 /// Analyze -> context -> claim, returning (idea id, run id).
 async fn to_analyzing(app: &axum::Router, sym: &str) -> (String, i64) {
+    to_analyzing_with(
+        app,
+        sym,
+        json!({"reference_px": "99.50", "shortable": true, "atr14": "3.00", "earnings_in_days": 40}),
+    )
+    .await
+}
+
+/// [`to_analyzing`] with the context's facts given.
+async fn to_analyzing_with(app: &axum::Router, sym: &str, facts: Value) -> (String, i64) {
     let (s, v) = call(
         app,
         "POST",
@@ -160,7 +170,7 @@ async fn to_analyzing(app: &axum::Router, sym: &str) -> (String, i64) {
     );
     let ctx = json!({
         "as_of_session": "2026-10-01",
-        "facts": {"reference_px": "99.50", "shortable": true, "atr14": "3.00", "earnings_in_days": 40},
+        "facts": facts,
         "payload": {"bars": []}, "source_status": {"news": "ok"}
     });
     let (s, v) = call(
@@ -305,6 +315,41 @@ async fn the_full_lifecycle_and_core_api_judges_for_itself() {
     assert_eq!(s, StatusCode::CONFLICT);
     let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
     assert_eq!(v["runs"][0]["cost_usd"], "0.47");
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_report_already_out_is_stored_and_flagged_not_unknown() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+    let (id, run) = to_analyzing_with(
+        &app,
+        &sym,
+        json!({"reference_px": "99.50", "shortable": true, "atr14": "3.00",
+               "earnings_in_days": null, "earnings_reported_days_ago": 1}),
+    )
+    .await;
+    let body = json!({"run": {"run_id": run, "cost_usd": "0.1"}, "idea": good_idea(&sym)});
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["gate"]["verdict"], "Pass");
+    let flags = &v["idea"]["gate"]["flags"];
+    assert_eq!(
+        flags,
+        &json!([{"EarningsReported": {"days_ago": 1}}]),
+        "{v}"
+    );
+    let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(v["context"]["earnings_reported_days_ago"], 1);
     cleanup(&pool, &sym).await;
 }
 

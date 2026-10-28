@@ -290,3 +290,34 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       is the next setting. Design:
       `docs/superpowers/specs/2026-10-24-idea-scan-pause-design.md`.
       (2026-10-24)
+
+27. **An earnings report already out is a past catalyst, not upcoming risk.**
+    Finnhub's calendar lists a report on its date, so a stock that reported
+    before today's open read as "earnings in 0 days" all day, and the scan's
+    blackout dropped it. Now a report counts as out (`EarningsEvent::issued_at`)
+    when its New York date is past, when it is today's before-open report and
+    the session has opened, when it is today's during-market report and the
+    session has closed, or when the vendor has actual figures. An after-close
+    or untimed report dated today stays upcoming until the vendor has
+    actuals.
+    - The scan's earnings blackout and the context's `earnings_in_days` look
+      only at reports not yet out. A replay of a past session strips today's
+      actuals and reads the date and time alone.
+    - The context reads the calendar `IDEA_EARNINGS_LOOKBACK_DAYS` (5)
+      calendar days back as well. For the latest report out in that window
+      it stores `earnings_reported_days_ago` (a typed fact, migration 0030),
+      the EPS and revenue surprise idea-scout computes from the vendor's
+      actual and estimate, and the counts of Massive's per-article sentiment
+      labels for the symbol on up to `IDEA_REPORT_NEWS_LIMIT` (20) articles
+      since the report. No article text is added: only labels, counted.
+    - The gate flags it `EarningsReported { days_ago }` and drops
+      `EarningsUnknown` beside it: the next report is a quarter away, not
+      unknown. It is a flag, never a violation. The committee reads one
+      "Last earnings" line in its header; no prompt file changed.
+    - What it does not do: decide the trade from the sentiment. The labels
+      are information for the committee and the operator; nothing gates on
+      them.
+    - Rationale: the operator, on a SOFI idea flagged "earnings in 0 days"
+      for a report issued before that day's open (2026-10-28): "can we check
+      if it's issued already, i think if it's issued read the sentiment and
+      allow the trade". (2026-10-28)

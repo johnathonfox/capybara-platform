@@ -537,6 +537,7 @@ pub fn map_news(a: &am::NewsArticle, limits: TextLimits) -> Option<NewsItem> {
         url: a.url.clone().filter(|u| u.starts_with("https://")),
         published_at: a.created_at,
         symbols: a.symbols.clone(),
+        sentiment: None,
     })
 }
 

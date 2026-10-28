@@ -12,6 +12,7 @@ pub struct ContextFacts {
     pub shortable: Option<bool>,
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
+    pub earnings_reported_days_ago: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -44,6 +45,9 @@ pub fn judge(
         atr14: facts.atr14,
         // A negative day count is nonsense; treat it as unknown.
         earnings_in_days: facts.earnings_in_days.and_then(|d| u32::try_from(d).ok()),
+        earnings_reported_days_ago: facts
+            .earnings_reported_days_ago
+            .and_then(|d| u32::try_from(d).ok()),
     };
     let report = check_idea(&idea, &ctx, cfg);
     GateOutcome::Judged(Box::new(idea), report)
@@ -83,6 +87,7 @@ mod tests {
             shortable: Some(true),
             atr14: Some(Decimal::from(5)),
             earnings_in_days: Some(30),
+            earnings_reported_days_ago: None,
         }
     }
 

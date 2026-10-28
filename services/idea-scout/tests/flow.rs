@@ -8,9 +8,10 @@ use std::sync::Mutex;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use context_sources::fixtures as fx;
 use context_sources::{
-    DailyBar, DailyBarSource, EarningsEvent, EarningsSource, FailureKind, GroupedDailySource,
-    MacroObservation, MacroSource, Movers, MoversSource, NewsItem, NewsSource, ReportTime,
-    Snapshot, SnapshotSource, SourceError, SourceResult, TextLimits, Vendor,
+    AssetInfo, AssetSource, CompanyProfile, DailyBar, DailyBarSource, EarningsEvent,
+    EarningsSource, FailureKind, GroupedDailySource, MacroObservation, MacroSource, Movers,
+    MoversSource, NewsItem, NewsSentiment, NewsSource, ProfileSource, ReportTime, Snapshot,
+    SnapshotSource, SourceError, SourceResult, TextLimits, Vendor,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -56,6 +57,8 @@ fn ctx_cfg() -> ContextConfig {
         poll: std::time::Duration::from_secs(30),
         claim_limit: 5,
         news_limit: 8,
+        earnings_lookback_days: 5,
+        report_news_limit: 20,
         macro_series: vec!["DFF".into(), "DGS10".into()],
         macro_observations: 5,
     }
@@ -148,6 +151,7 @@ impl NewsSource for FakeNews {
             url: None,
             published_at: Utc::now(),
             symbols: vec![symbol.into()],
+            sentiment: None,
         }])
     }
 }
@@ -169,6 +173,8 @@ fn earnings_on(symbol: &str, date: NaiveDate) -> EarningsEvent {
         revenue_estimate: None,
         fiscal_quarter: None,
         fiscal_year: None,
+        eps_actual: None,
+        revenue_actual: None,
     }
 }
 
@@ -181,7 +187,7 @@ async fn scan_funnels_the_real_market_to_top_n() {
     // Run once with nothing filtered to learn the ranked order...
     let open = scan::run(
         session(),
-        Utc::now(),
+        pinned_now(),
         &HashSet::new(),
         &grouped,
         &FakeAlpaca,
@@ -212,7 +218,7 @@ async fn scan_funnels_the_real_market_to_top_n() {
     let monday = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap(); // 2 trading days out
     let filtered = scan::run(
         session(),
-        Utc::now(),
+        pinned_now(),
         &held,
         &grouped,
         &FakeAlpaca,
@@ -273,7 +279,7 @@ async fn no_session_means_no_scan() {
     }
     let r = scan::run(
         NaiveDate::from_ymd_opt(2026, 10, 3).unwrap(), // a Saturday
-        Utc::now(),
+        pinned_now(),
         &HashSet::new(),
         &Empty,
         &FakeAlpaca,
@@ -297,7 +303,7 @@ async fn a_premarket_run_walks_back_to_the_latest_session() {
     let sunday = NaiveDate::from_ymd_opt(2026, 10, 4).unwrap();
     let r = scan::run(
         sunday,
-        Utc::now(),
+        pinned_now(),
         &HashSet::new(),
         &grouped,
         &FakeAlpaca,
@@ -637,10 +643,17 @@ async fn run_posts_the_ledgers_counts() {
     assert_eq!(drops.explain(SHORT_HISTORY[0]), ["insufficient_history"]);
 }
 
+/// Noon New York on the session: the context loop's clock in these tests.
+fn context_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 1, 16, 0, 0).unwrap()
+}
+
 fn nvda_gathered() -> Gathered {
     Gathered {
         symbol: "NVDA".into(),
         today: session(),
+        now: context_now(),
+        report_news: None,
         snapshot: Ok(fx::snapshots().into_iter().find(|s| s.symbol == "NVDA")),
         bars: Ok(nvda_bars()),
         asset: Ok(fx::asset("NVDA")),
@@ -653,7 +666,7 @@ fn nvda_gathered() -> Gathered {
 #[test]
 fn nvda_context_from_real_responses() {
     let g = nvda_gathered();
-    let ctx = context::build(&g, &scan_cfg()).unwrap();
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
     assert_eq!(ctx.as_of_session, session());
     // Last trade from the snapshot, not the daily close.
     assert_eq!(ctx.facts.reference_px, Some(dec!(231.492)));
@@ -686,7 +699,7 @@ fn context_failure_paths() {
         NaiveDate::from_ymd_opt(2026, 10, 2).unwrap(),
     )]);
     assert_eq!(
-        context::build(&g, &scan_cfg())
+        context::build(&g, &scan_cfg(), &ctx_cfg())
             .unwrap()
             .facts
             .earnings_in_days,
@@ -707,7 +720,7 @@ fn context_failure_paths() {
         status: Some(502),
         message: "bad gateway".into(),
     });
-    let ctx = context::build(&g, &scan_cfg()).unwrap();
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
     assert_eq!(ctx.source_status["profile"]["kind"], "refused");
     // Without a snapshot the reference falls back to the last daily close.
     assert_eq!(ctx.facts.reference_px, Some(dec!(230.86)));
@@ -717,7 +730,7 @@ fn context_failure_paths() {
     if let Ok(a) = &mut g.asset {
         a.tradable = false;
     }
-    let f = context::build(&g, &scan_cfg()).unwrap_err();
+    let f = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap_err();
     assert!(!f.retryable);
 
     // Bars down: fail, retry later.
@@ -728,7 +741,271 @@ fn context_failure_paths() {
         status: None,
         message: "timeout".into(),
     });
-    assert!(context::build(&g, &scan_cfg()).unwrap_err().retryable);
+    assert!(
+        context::build(&g, &scan_cfg(), &ctx_cfg())
+            .unwrap_err()
+            .retryable
+    );
+}
+
+/// A report on the session, before the open, with actuals: SOFI's 10-27
+/// shape (operator 2026-10-28).
+fn nvda_reported_today() -> EarningsEvent {
+    EarningsEvent {
+        time: ReportTime::BeforeOpen,
+        eps_estimate: Some(dec!(0.80)),
+        eps_actual: Some(dec!(0.92)),
+        revenue_estimate: Some(dec!(1000)),
+        revenue_actual: None,
+        ..earnings_on("NVDA", session())
+    }
+}
+
+fn labeled(sentiment: Option<NewsSentiment>) -> NewsItem {
+    NewsItem {
+        vendor: Vendor::Massive,
+        publisher: None,
+        headline: "x".into(),
+        summary: None,
+        url: None,
+        published_at: context_now(),
+        symbols: vec!["NVDA".into()],
+        sentiment,
+    }
+}
+
+#[test]
+fn an_issued_report_is_a_past_catalyst_with_its_sentiment() {
+    let mut g = nvda_gathered();
+    g.earnings = Ok(vec![nvda_reported_today()]);
+    g.report_news = Some(Ok(vec![
+        labeled(Some(NewsSentiment::Positive)),
+        labeled(Some(NewsSentiment::Positive)),
+        labeled(Some(NewsSentiment::Negative)),
+        labeled(None),
+    ]));
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    // Out at noon: not upcoming, and the calendar lists no later one.
+    assert_eq!(ctx.facts.earnings_in_days, None);
+    assert_eq!(ctx.facts.earnings_reported_days_ago, Some(0));
+    let last = &ctx.payload["earnings"]["last_reported"];
+    assert_eq!(last["trading_days_ago"], 0);
+    assert_eq!(last["eps_surprise_pct"], "15.0");
+    // No revenue actual: no surprise.
+    assert!(last["revenue_surprise_pct"].is_null());
+    assert_eq!(
+        last["news_since_report"],
+        serde_json::json!({"articles": 4, "positive": 2, "neutral": 0, "negative": 1, "unlabeled": 1})
+    );
+    assert_eq!(ctx.source_status["report_news"], "ok");
+    // The fact reaches core-api; the absent one stays off the wire.
+    let wire = serde_json::to_value(&ctx.facts).unwrap();
+    assert_eq!(wire["earnings_reported_days_ago"], 0);
+    assert!(nvda_context_wire_has_no_reported_fact());
+
+    // Before the open the same report is still ahead: today, 0 days.
+    let mut g = nvda_gathered();
+    g.now = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
+    g.earnings = Ok(vec![EarningsEvent {
+        eps_actual: None,
+        ..nvda_reported_today()
+    }]);
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert_eq!(ctx.facts.earnings_in_days, Some(0));
+    assert_eq!(ctx.facts.earnings_reported_days_ago, None);
+    assert!(ctx.payload["earnings"]["last_reported"].is_null());
+    assert!(ctx.source_status.get("report_news").is_none());
+
+    // An after-close report dated today is out once the vendor has actuals.
+    let mut g = nvda_gathered();
+    g.earnings = Ok(vec![EarningsEvent {
+        time: ReportTime::AfterClose,
+        ..nvda_reported_today()
+    }]);
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert_eq!(ctx.facts.earnings_in_days, None);
+    assert_eq!(ctx.facts.earnings_reported_days_ago, Some(0));
+
+    // Older than the lookback: neither upcoming nor recent.
+    let mut g = nvda_gathered();
+    g.earnings = Ok(vec![earnings_on(
+        "NVDA",
+        NaiveDate::from_ymd_opt(2026, 9, 25).unwrap(),
+    )]);
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert_eq!(ctx.facts.earnings_in_days, None);
+    assert_eq!(ctx.facts.earnings_reported_days_ago, None);
+
+    // Report news down: the context is stored and says why.
+    let mut g = nvda_gathered();
+    g.earnings = Ok(vec![nvda_reported_today()]);
+    g.report_news = Some(Err(upstream_down()));
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert!(ctx.payload["earnings"]["last_reported"]["news_since_report"].is_null());
+    assert_eq!(ctx.source_status["report_news"]["kind"], "upstream");
+}
+
+fn nvda_context_wire_has_no_reported_fact() -> bool {
+    let ctx = context::build(&nvda_gathered(), &scan_cfg(), &ctx_cfg()).unwrap();
+    serde_json::to_value(&ctx.facts)
+        .unwrap()
+        .get("earnings_reported_days_ago")
+        .is_none()
+}
+
+#[test]
+fn surprise_is_against_the_estimates_magnitude() {
+    assert_eq!(
+        context::surprise_pct(Some(dec!(0.92)), Some(dec!(0.80))),
+        Some(dec!(15.0))
+    );
+    // A beat on a loss estimate is positive.
+    assert_eq!(
+        context::surprise_pct(Some(dec!(-0.10)), Some(dec!(-0.20))),
+        Some(dec!(50.0))
+    );
+    assert_eq!(context::surprise_pct(Some(dec!(1)), Some(dec!(0))), None);
+    assert_eq!(context::surprise_pct(None, Some(dec!(1))), None);
+}
+
+#[test]
+fn report_news_starts_when_the_report_can_land() {
+    let at = |time| {
+        context::report_since(&EarningsEvent {
+            time,
+            ..nvda_reported_today()
+        })
+    };
+    // 2026-10-01 is EDT (UTC-4).
+    assert_eq!(
+        at(ReportTime::BeforeOpen),
+        Utc.with_ymd_and_hms(2026, 10, 1, 4, 0, 0).unwrap()
+    );
+    assert_eq!(
+        at(ReportTime::Unknown),
+        Utc.with_ymd_and_hms(2026, 10, 1, 4, 0, 0).unwrap()
+    );
+    assert_eq!(
+        at(ReportTime::DuringMarket),
+        Utc.with_ymd_and_hms(2026, 10, 1, 13, 30, 0).unwrap()
+    );
+    assert_eq!(
+        at(ReportTime::AfterClose),
+        Utc.with_ymd_and_hms(2026, 10, 1, 20, 0, 0).unwrap()
+    );
+}
+
+/// The rest of NVDA's gather: asset and profile from the captures.
+struct NvdaRest;
+
+impl AssetSource for NvdaRest {
+    async fn asset(&self, symbol: &str) -> SourceResult<AssetInfo> {
+        Ok(fx::asset(symbol))
+    }
+}
+
+impl ProfileSource for NvdaRest {
+    async fn profile(&self, _symbol: &str) -> SourceResult<CompanyProfile> {
+        fx::nvda_profile()
+    }
+}
+
+/// Records each report-news call's `since` and answers labeled articles.
+struct ReportNews(Mutex<Vec<DateTime<Utc>>>);
+
+impl NewsSource for ReportNews {
+    async fn news(
+        &self,
+        _symbol: &str,
+        since: DateTime<Utc>,
+        _limit: u32,
+    ) -> SourceResult<Vec<NewsItem>> {
+        self.0.lock().unwrap().push(since);
+        Ok(vec![labeled(Some(NewsSentiment::Positive))])
+    }
+}
+
+#[tokio::test]
+async fn gather_reads_report_news_only_after_an_issued_report() {
+    let gather = |earnings: Vec<EarningsEvent>, news: &'static ReportNews| async move {
+        context::gather(
+            "NVDA",
+            session(),
+            context_now(),
+            &FakeAlpaca,
+            &FakeAlpaca,
+            &NvdaRest,
+            &FakeEarnings(earnings),
+            &FakeNews(HashSet::new()),
+            news,
+            &NvdaRest,
+            &scan_cfg(),
+            &ctx_cfg(),
+        )
+        .await
+    };
+    let news: &'static ReportNews = Box::leak(Box::new(ReportNews(Mutex::new(Vec::new()))));
+    let g = gather(vec![nvda_reported_today()], news).await;
+    assert_eq!(
+        *news.0.lock().unwrap(),
+        [Utc.with_ymd_and_hms(2026, 10, 1, 4, 0, 0).unwrap()]
+    );
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert_eq!(
+        ctx.payload["earnings"]["last_reported"]["news_since_report"]["positive"],
+        1
+    );
+
+    // Upcoming only: no call, no status key.
+    let news: &'static ReportNews = Box::leak(Box::new(ReportNews(Mutex::new(Vec::new()))));
+    let g = gather(
+        vec![earnings_on(
+            "NVDA",
+            NaiveDate::from_ymd_opt(2026, 10, 2).unwrap(),
+        )],
+        news,
+    )
+    .await;
+    assert!(news.0.lock().unwrap().is_empty());
+    assert!(g.report_news.is_none());
+}
+
+async fn scan_with(earnings: Vec<EarningsEvent>) -> CandidatesReq {
+    let grouped = FakeGrouped {
+        asked: Mutex::new(Vec::new()),
+    };
+    scan::run(
+        session(),
+        pinned_now(),
+        &HashSet::new(),
+        &grouped,
+        &FakeAlpaca,
+        &FakeAlpaca,
+        &FakeAlpaca,
+        &FakeEarnings(earnings),
+        &FakeNews(HashSet::new()),
+        &scan_cfg(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_blackout_skips_a_report_already_out() {
+    // On one scan clock (17:00 ET on the session), the second symbol reports
+    // on the session before the open (out) or after the close (still ahead).
+    let open = scan_with(vec![]).await;
+    let second = open.candidates[1].symbol.clone();
+    let out = EarningsEvent {
+        time: ReportTime::BeforeOpen,
+        ..earnings_on(&second, session())
+    };
+    let r = scan_with(vec![out]).await;
+    assert!(r.candidates.iter().any(|c| c.symbol == second));
+    assert!(!r.dropped.contains_key("earnings_blackout"));
+    let r = scan_with(vec![earnings_on(&second, session())]).await;
+    assert!(!r.candidates.iter().any(|c| c.symbol == second));
+    assert_eq!(r.dropped["earnings_blackout"], 1);
 }
 
 #[tokio::test]

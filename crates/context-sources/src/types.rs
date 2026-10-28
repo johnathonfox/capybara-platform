@@ -104,6 +104,31 @@ pub struct NewsItem {
     pub url: Option<String>,
     pub published_at: DateTime<Utc>,
     pub symbols: Vec<String>,
+    /// The vendor's own label for the queried symbol, where the vendor has
+    /// one (Massive's `insights`). A closed enum, never text: the vendor's
+    /// reasoning prose is dropped at the boundary.
+    pub sentiment: Option<NewsSentiment>,
+}
+
+/// A vendor's sentiment label for one symbol in one article.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsSentiment {
+    Positive,
+    Neutral,
+    Negative,
+}
+
+impl NewsSentiment {
+    /// `positive`, `neutral` or `negative`; anything else is no label.
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "positive" => Some(Self::Positive),
+            "neutral" => Some(Self::Neutral),
+            "negative" => Some(Self::Negative),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -289,6 +314,39 @@ pub struct EarningsEvent {
     pub revenue_estimate: Option<Decimal>,
     pub fiscal_quarter: Option<i64>,
     pub fiscal_year: Option<i64>,
+    /// The reported figures, once the vendor has them.
+    pub eps_actual: Option<Decimal>,
+    pub revenue_actual: Option<Decimal>,
+}
+
+impl EarningsEvent {
+    /// Whether this report is already out at `now` (operator 2026-10-28: "if
+    /// it's issued read the sentiment and allow the trade"). An issued report
+    /// is a past catalyst, not upcoming risk:
+    /// - the vendor has actual figures (only when `trust_actuals`: a replay of
+    ///   a past session reads today's calendar, whose actuals came later);
+    /// - its New York date is before today's;
+    /// - it is today's, before the open, and the session has opened (09:30);
+    /// - it is today's, during market hours, and the session has closed.
+    ///
+    /// An after-close or untimed report dated today stays upcoming until the
+    /// next day: nothing says when it lands.
+    pub fn issued_at(&self, now: DateTime<Utc>, trust_actuals: bool) -> bool {
+        if trust_actuals && (self.eps_actual.is_some() || self.revenue_actual.is_some()) {
+            return true;
+        }
+        let local = now.with_timezone(&chrono_tz::America::New_York);
+        let today = local.date_naive();
+        if self.date != today {
+            return self.date < today;
+        }
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        match self.time {
+            ReportTime::BeforeOpen => local.time() >= at(9, 30),
+            ReportTime::DuringMarket => local.time() >= at(16, 0),
+            ReportTime::AfterClose | ReportTime::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -359,6 +417,77 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use rust_decimal_macros::dec;
+
+    fn report(date: &str, time: ReportTime, actual: bool) -> EarningsEvent {
+        EarningsEvent {
+            symbol: "SOFI".into(),
+            date: date.parse().unwrap(),
+            time,
+            eps_estimate: Some(Decimal::new(11, 2)),
+            revenue_estimate: None,
+            fiscal_quarter: Some(3),
+            fiscal_year: Some(2026),
+            eps_actual: actual.then(|| Decimal::new(12, 2)),
+            revenue_actual: None,
+        }
+    }
+
+    /// New York wall time on 2026-10-27 (EDT, UTC-4), as UTC.
+    fn ny(h: u32, m: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 10, 27, 4, 0, 0).unwrap()
+            + chrono::Duration::hours(i64::from(h))
+            + chrono::Duration::minutes(i64::from(m))
+    }
+
+    #[test]
+    fn a_report_is_issued_once_its_time_has_passed_or_the_vendor_has_actuals() {
+        use ReportTime::*;
+        // Before the open on its own day: out from 09:30, not at 09:29.
+        let bmo = report("2026-10-27", BeforeOpen, false);
+        assert!(!bmo.issued_at(ny(9, 29), true));
+        assert!(bmo.issued_at(ny(9, 30), true));
+        // During market: out once the session closes.
+        let dmh = report("2026-10-27", DuringMarket, false);
+        assert!(!dmh.issued_at(ny(15, 59), true));
+        assert!(dmh.issued_at(ny(16, 0), true));
+        // After the close, or untimed: upcoming all day, out the next day.
+        for time in [AfterClose, Unknown] {
+            let e = report("2026-10-27", time, false);
+            assert!(!e.issued_at(ny(23, 0), true), "{time:?}");
+            let next_day = Utc.with_ymd_and_hms(2026, 10, 28, 13, 0, 0).unwrap();
+            assert!(e.issued_at(next_day, true), "{time:?}");
+        }
+        // Any earlier date is issued; any later one is not.
+        assert!(report("2026-10-26", AfterClose, false).issued_at(ny(8, 0), true));
+        assert!(!report("2026-10-28", BeforeOpen, false).issued_at(ny(23, 0), true));
+        // The vendor's actuals say so before the clock does (a 07:00 report at
+        // an 08:30 scan), unless the caller is replaying the past.
+        let reported = report("2026-10-27", BeforeOpen, true);
+        assert!(reported.issued_at(ny(8, 30), true));
+        assert!(!reported.issued_at(ny(8, 30), false));
+        // The date is New York's: 01:00Z on the 28th is still the 27th there.
+        let late = Utc.with_ymd_and_hms(2026, 10, 28, 1, 0, 0).unwrap();
+        assert!(!report("2026-10-27", AfterClose, false).issued_at(late, true));
+    }
+
+    #[test]
+    fn only_the_three_known_labels_parse() {
+        assert_eq!(
+            NewsSentiment::parse("positive"),
+            Some(NewsSentiment::Positive)
+        );
+        assert_eq!(
+            NewsSentiment::parse("neutral"),
+            Some(NewsSentiment::Neutral)
+        );
+        assert_eq!(
+            NewsSentiment::parse("negative"),
+            Some(NewsSentiment::Negative)
+        );
+        for other in ["Positive", "mixed", "", "positive "] {
+            assert_eq!(NewsSentiment::parse(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn ny_date_handles_both_offsets() {

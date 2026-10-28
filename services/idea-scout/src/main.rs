@@ -514,12 +514,13 @@ impl Scout {
                 &self.alpaca,
                 &self.finnhub,
                 &self.alpaca,
+                &self.massive,
                 &self.finnhub,
                 &self.cfg.scan,
                 &self.cfg.context,
             )
             .await;
-            match context::build(&g, &self.cfg.scan) {
+            match context::build(&g, &self.cfg.scan, &self.cfg.context) {
                 Ok(ctx) => {
                     self.core.put_context(&idea.id, &ctx).await?;
                     metrics::counter!("idea_scout_contexts_total").increment(1);

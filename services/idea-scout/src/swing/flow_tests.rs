@@ -616,6 +616,8 @@ fn earnings_on(symbol: &str, date: NaiveDate) -> EarningsEvent {
         revenue_estimate: None,
         fiscal_quarter: None,
         fiscal_year: None,
+        eps_actual: None,
+        revenue_actual: None,
     }
 }
 
@@ -759,6 +761,7 @@ impl NewsSource for Scenario {
             url: None,
             published_at: now(),
             symbols: vec![symbol.into()],
+            sentiment: None,
         }])
     }
 }

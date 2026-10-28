@@ -148,6 +148,8 @@ mod tests {
             revenue_estimate: None,
             fiscal_quarter: None,
             fiscal_year: None,
+            eps_actual: None,
+            revenue_actual: None,
         }
     }
 

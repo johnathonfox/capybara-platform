@@ -83,6 +83,11 @@ pub struct Facts {
     pub shortable: Option<bool>,
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
+    /// Trading days since the symbol's last report, when one is out inside
+    /// the lookback. Left off the wire when absent, so a core-api without
+    /// the field reads the same body as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earnings_reported_days_ago: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
