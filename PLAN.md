@@ -2144,9 +2144,11 @@ a report issued before that day's open.
       (migration 0030); the gate's `EarningsReported` flag in place of
       `EarningsUnknown`; the committee's "Last earnings" line; the idea
       page's "Last earnings (already out)".
-- [ ] Paper host: after the deploy, an Analyze of a symbol that reported in
-      the last few days shows the flag, the line and the counts; recorded
-      in `docs/verification/`.
+- [x] Paper host: the operator's Analyze of SOFI (reported 10-27 before the
+      open) carries `EarningsReported { days_ago: 1 }`, the +5.8% EPS and
+      +7.1% revenue surprise, and 3 positive, 1 neutral, 0 negative labels
+      on 4 articles since; the committee's rationale quotes the surprise
+      (`docs/verification/2026-10-28-reported-earnings.md`).
 
 ### ETF look-through: the committee reads an ETF's holdings (operator request 2026-10-24: "scan the underlying companies in the etf for earnings and sentiment")
 
