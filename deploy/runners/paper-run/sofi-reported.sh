@@ -10,8 +10,9 @@ NEEDS_OPEN=0
 echo "now $(date -u +%FT%TZ)"
 core GET '/ideas?limit=200' > /dev/null
 echo "== ideas HTTP $code bytes $(wc -c < /tmp/body)"
-ids=$(sed 's/{"id":"idea_/\n&/g' /tmp/body | grep '"symbol":"SOFI"' \
-  | grep -o '^{"id":"idea_[0-9a-f]*"' | cut -d'"' -f4 | head -3)
+# An idea row serializes `id` then `symbol` (core-api's IdeaRow order).
+ids=$(grep -o '"id":"idea_[0-9a-f]*","symbol":"SOFI"' /tmp/body \
+  | cut -d'"' -f4 | head -3)
 [ -n "$ids" ] || echo "no SOFI idea in the newest 200"
 for id in $ids; do
   core GET "/ideas/$id" > /dev/null
