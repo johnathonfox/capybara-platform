@@ -2124,6 +2124,11 @@ change what idea-scout hands the committee, as its own PR.
               "earnings unknown"
               (`docs/verification/2026-10-26-f47-calendar-fix.md`). Whether
               day 1 counts is the operator's decision.
+              **The pause held 10-27 and 10-28** (paused 10-26 14:44Z,
+              resumed 10-28 16:58Z): neither counts, and the window runs on
+              from 10-29. The week's trades from the 10-26 ideas:
+              `docs/verification/2026-10-30-week-idea-trades.md` (two fills,
+              both shorts stopped, −$73.53).
               **From the deploy of DECISIONS 27 (reported earnings), the
               funnel's blackout skips reports already out**: a scan day
               after it is not the funnel the gate started with, and the live
