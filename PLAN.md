@@ -2122,17 +2122,20 @@ change what idea-scout hands the committee, as its own PR.
               deployed at 14:01Z, after the 08:30 ET scan. AMT (reports 10-27)
               would have been dropped by the blackout, and HWM (10-29) read
               "earnings unknown"
-              (`docs/verification/2026-10-26-f47-calendar-fix.md`). Whether
-              day 1 counts is the operator's decision.
+              (`docs/verification/2026-10-26-f47-calendar-fix.md`). **Day 1
+              counts** (operator decision 2026-11-02: "count day 1"); the
+              live record notes its capped calendar.
               **The pause held 10-27 and 10-28** (paused 10-26 14:44Z,
               resumed 10-28 16:58Z): neither counts, and the window runs on
               from 10-29. The week's trades from the 10-26 ideas:
               `docs/verification/2026-10-30-week-idea-trades.md` (two fills,
               both shorts stopped, −$73.53).
               **From the deploy of DECISIONS 27 (reported earnings), the
-              funnel's blackout skips reports already out**: a scan day
-              after it is not the funnel the gate started with, and the live
-              record says from which day.
+              funnel's blackout skips reports already out**: from the 10-29
+              scan on. **The change stays in for the rest of the gate**
+              (operator decision 2026-11-02: "keep the earnings change");
+              the live record says so. Gate days so far: 10-26, then 10-29
+              on (the 10-29 scan itself not yet read back).
         - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
               then F-44's box above and a #235 comment.
 
