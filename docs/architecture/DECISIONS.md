@@ -383,3 +383,23 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       a dedicated library/crate though, not hard coded calls to apis"; "i think
       every minute is good in theory"; "have it keep a tred/timeseries data for
       the agents to analyze"). Crate layout is open in the design. (2026-11-27)
+
+31. **Price context only shrinks the desk.** An underlying risk level
+    (normal / elevated / high) built from the index constituents' extension in
+    ATRs, narrowing leadership, top-holding concentration and earnings
+    clustering multiplies the desk's position size down (starting values 1.0 /
+    0.75 / 0.5) and blocks adds at high. Drawdown-recovery statistics and a
+    time-and-volume-at-price profile inform stop width and placement.
+    - What it refuses: forcing an exit, skipping a stop, permitting an
+      unplanned add, sizing above base, and treating "near the 52-week high"
+      or "far below it" as a direction call. SOXL's history does not support
+      either: near-high days led to a median +10.9% over 60 days, and the
+      strong 80%-drawdown recoveries rest on about three episodes.
+    - Drawdown is measured on the underlying index, not SOXL's decaying price.
+    - Nothing changes live sizing until walk-forward tests show high readings
+      preceded larger drops.
+    - Rationale: the operator (2026-11-27: "it should look at pricing of all
+      underlying stocks and see if near peak and declare that high risk";
+      "i would treat it as something to highly consder position sizing
+      reducition on"). Design:
+      `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. (2026-11-27)

@@ -1,7 +1,7 @@
 # SOXL Desk — dedicated SOXL trading lane (design)
 
 Status: **design, not started.** Written 2026-11-27 with the operator. Build
-order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–30.
+order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–31.
 Anything under "Open decisions" is a **blocker** for the tasks that need it —
 stop and ask the operator; do not pick a value.
 
@@ -289,6 +289,60 @@ starting values to backtest, not settled choices.
 | Oversized multi-day holds | Not allowed unless the operator explicitly changes this rule | Operator rule 2026-10-21 (no "Hercules" holds) |
 | Inverse funds | Never trades SOXS | Operator rule |
 | Averaging down | Only when written into the spec before entry | Operator rule |
+
+## Price-context risk — sizing only (DECISIONS 31)
+
+Three price-context measures feed one rule: when the move is stretched or
+fragile, the desk trades smaller. They never force an exit, never skip a stop,
+never permit an unplanned add, and never size above the base.
+
+**Underlying risk level** (normal / elevated / high), computed each bar from
+the 30 index constituents:
+
+| Measure | What it catches | In the code today |
+| --- | --- | --- |
+| Extension in ATRs: each constituent's distance above its 20- and 50-day average, in ATRs, index-weighted | Moves that ran too far too fast | Partly: idea-scout's `move_too_extended_atr`, `run_too_extended` |
+| Narrowing leadership: index near its high while fewer constituents are near theirs | Rallies carried by a few names | No |
+| Concentration: share of the index's recent gain from its top 3 holdings | The same, weighted by index weight | No; needs holdings (ETF look-through S3) |
+| Earnings clustering: several top-10 holdings reporting inside the hold | Stacked event risk | Partly: the look-through's earnings flag |
+
+| Level | Effect |
+| --- | --- |
+| Normal | Base size |
+| Elevated | Size × 0.75 (starting value) |
+| High | Size × 0.5 (starting value); no adds |
+
+**Why not "near the peak = high risk":** SOXL daily closes since 2017 do not
+support it as a direction call. Days within 20% of the 52-week high returned a
+median +10.9% over the next 60 trading days and ended higher 60% of the time.
+What is worse near highs is the size of a drop when one comes (worst 10%:
+−52% within 60 days), so this measure shrinks size rather than calling a top.
+
+**Drawdown context** (informational; may allow a modestly wider ATR stop, never
+a skipped stop or an add). Measured on the underlying index's distance below
+its 52-week high, not SOXL's price — a 3x fund's price drifts down with
+daily-reset decay.
+
+| SOXL below 52-week high | Days | 60-day median return | Ended higher | Median further dip first |
+| --- | --- | --- | --- | --- |
+| 0–20% | 1,086 | +10.9% | 60% | −19.5% |
+| 20–40% | 539 | +20.6% | 71% | −13.9% |
+| 40–60% | 385 | −0.2% | 50% | −25.5% |
+| 60–80% | 287 | +6.4% | 54% | −24.5% |
+| 80%+ | 133 | +32.3% | 79% | −18.8% |
+
+The 80%+ group comes from about three episodes (March 2020, June 2022 – January
+2023, April – May 2025), all in a decade when semis recovered: three data
+points, not 133. (Computed 2026-11-27 from Alpaca daily bars, all adjustments,
+2016-01-04 onward.)
+
+**Time and volume at price:** a profile of minutes and volume traded per price
+band, used to place stops just beyond heavily traded bands and to sanity-check
+targets against bands that capped past rallies. Deterministic, in the
+indicator crate.
+
+**Gate:** none of these change sizing live until walk-forward tests show high
+readings came before larger drops.
 
 ## Gaps vs current code
 

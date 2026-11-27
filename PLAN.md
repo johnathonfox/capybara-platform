@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27, DECISIONS 28–30)
+## SOXL desk (decided 2026-11-27, DECISIONS 28–31)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
 started.** Tasks marked *blocked* wait on an open decision in the design's
@@ -2750,6 +2750,10 @@ task, as everywhere else.
       consumer with the five checks and one-sided authority; stale = `block`.
 - [ ] D10. *Blocked: position size, capital line, overnight holds.* The SOXL
       desk spec itself, with the 7:00am PT entry gate and 12:30pm flatten.
+- [ ] D10b. Price-context risk level (DECISIONS 31): extension, leadership,
+      concentration, earnings clustering → size multiplier and add block;
+      drawdown-recovery statistic and time/volume-at-price profile in the
+      indicator crate. Sizing reduction only; live only after D11 shows it works.
 - [ ] D11. Walk-forward backtest, parameters fixed per window; record in
       `docs/verification/`.
 - [ ] D12. Paper period on devbox (60–90 days, no mid-period changes).
