@@ -2718,6 +2718,44 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
+## SOXL desk (decided 2026-11-27, DECISIONS 28–30)
+
+Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
+started.** Tasks marked *blocked* wait on an open decision in the design's
+"Open decisions" list — ask the operator, never pick a value. One small PR per
+task, as everywhere else.
+
+- [ ] D0. *Blocked: timing.* Confirm the start date with the operator.
+- [ ] D1. *Blocked: crate layout.* Create the pure indicator crate
+      (`rust_decimal`, no I/O); move `trade_idea::levels::atr` into it with
+      trade-idea and spec-engine both depending on it (no fork). Cross-check
+      against `ta`/`yata` as dev-dependencies only.
+- [ ] D2. Strategy spec v0.3 (additive, principle 3): ATR-multiple stop,
+      target and trailing exits; input-only instruments; schema, structs,
+      golden fixtures; v0.2 specs decide identically.
+- [ ] D3. New spec signals: breadth over input instruments, VWAP, RVOL/OBV,
+      bars-since-trend-start. Property tests on the risk paths they touch.
+- [ ] D4. ETF look-through S2–S3 (fund identity, leverage registry, holdings
+      adapters) — shared with the committee; the desk's Ring 1 source.
+- [ ] D5. Target realism gate at spec registration, recomputed from history.
+- [ ] D6. Add semantics: one capped add with its own broker-held stop and a
+      60-minute / momentum-fade exit.
+- [ ] D7. *Blocked: mood data gaps, data feed.* Desk Mood Index in the
+      indicator crate; batch inputs through `context-sources`; `md.mood.v1`
+      contract; per-bar incremental compute.
+- [ ] D8. `mood_1m` hypertable, continuous aggregates and retention in
+      consolidator; mcp-server tool returning Rust-computed trend features.
+- [ ] D9. *Blocked: news source, desk LLM budget.* `desk.signals.v1` contract;
+      agent-runner two-tier sweep (prompts as data files); bot-runtime
+      consumer with the five checks and one-sided authority; stale = `block`.
+- [ ] D10. *Blocked: position size, capital line, overnight holds.* The SOXL
+      desk spec itself, with the 7:00am PT entry gate and 12:30pm flatten.
+- [ ] D11. Walk-forward backtest, parameters fixed per window; record in
+      `docs/verification/`.
+- [ ] D12. Paper period on devbox (60–90 days, no mid-period changes).
+- [ ] D13. *Blocked: human approval window; operator's written go.* Live,
+      small, by values-file promotion.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature

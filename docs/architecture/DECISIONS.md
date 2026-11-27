@@ -321,3 +321,65 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       for a report issued before that day's open (2026-10-28): "can we check
       if it's issued already, i think if it's issued read the sentiment and
       allow the trade". (2026-10-28)
+
+28. **SOXL trades through a dedicated desk lane, decided by a spec.** A
+    "SOXL desk" is a strategy spec run by bot-runtime on the one Alpaca
+    account, fed by scheduled scan jobs over SOXL and its index constituents.
+    Once it is live, SOXL trades happen through the desk or not at all.
+    - What stands: every principle. The desk is a bot like any other (one
+      order path, broker-held brackets, paper first, live by values file),
+      and it trades only the platform's account (principle 9); the
+      operator's other brokerage accounts stay outside the platform.
+    - What it adds: ATR-multiple stops and targets, trend-age, breadth and
+      VWAP/volume signals, input-only instruments and a target realism gate,
+      all as an additive strategy spec v0.3 (principle 3). Ring 1 holdings
+      come from the ETF look-through (S2–S3), not a second loader.
+    - What it refuses: an LLM deciding a desk trade, SOXS or any inverse
+      fund, and oversized multi-day holds unless the operator changes that
+      rule explicitly.
+    - Rationale: the operator, after a fall of manual SOXL losses driven by
+      position management rather than direction (2026-11-27: "a separate
+      trading agent for it that actively scans on schedules and manages the
+      position, just specializing in this stock and all companies supporting
+      it"). Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`.
+      (2026-11-27)
+
+29. **LLM desk signals are advisory and one-sided.** A sentiment sweep in
+    agent-runner scores news, price action and risk for SOXL and its index
+    names every 30 minutes and publishes `desk.signals.v1`
+    (`consider_entry` | `reduce` | `block`, with an expiry). bot-runtime reads
+    it as one input to the desk spec.
+    - `block` and `reduce` act at once: they can only make the desk more
+      cautious. `consider_entry` trades only when the spec's own price and
+      breadth conditions confirm it independently.
+    - Rust recomputes every number it acts on (size, stop, target, weighted
+      sentiment); numbers in the message are ignored. An expired or missing
+      sweep counts as `block`.
+    - What it refuses: a message that is an order, or a Rust consumer that
+      obeys rather than decides (principle 1). The legacy validator that was
+      not wired to block is the failure this prevents.
+    - Rationale: the operator (2026-11-27: "it should just fire a message and
+      tell our rust based container to trade, the agent shouldn't trade
+      directly"). (2026-11-27)
+
+30. **Indicator math lives in a pure decimal crate; the Desk Mood Index is
+    computed, not scraped.** ATR (moved out of `trade_idea::levels`), moving
+    averages, McClellan, percentile ranks and the Desk Mood Index — a 0–100
+    composite of the seven indicators CNN's Fear & Greed uses, scored by the
+    platform's own rules — live in a dedicated library crate with no network,
+    vendor client or clock. Data reaches it from batch jobs through
+    `context-sources`.
+    - `rust_decimal` throughout (principle 4). Open-source TA crates (`ta`,
+      `yata`) are allowed only as test dev-dependencies, to cross-check values.
+    - The index recomputes on every `md.bars.1m.v1` bar close, timestamped
+      from the bar, publishes `md.mood.v1` with per-component live/carried
+      flags, and is stored as a TimescaleDB series (`mood_1m` plus
+      aggregates) that agents read through an mcp-server tool returning
+      Rust-computed trend features.
+    - The desk acts on a smoothed value and never opens a trade on mood alone.
+    - What it refuses: scraping CNN's unofficial feed, and hard-coding vendor
+      API calls in the indicator crate.
+    - Rationale: the operator (2026-11-27: "we can compute our own"; "we want
+      a dedicated library/crate though, not hard coded calls to apis"; "i think
+      every minute is good in theory"; "have it keep a tred/timeseries data for
+      the agents to analyze"). Crate layout is open in the design. (2026-11-27)
