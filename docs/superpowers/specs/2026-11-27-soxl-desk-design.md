@@ -1,0 +1,353 @@
+# SOXL Desk — dedicated SOXL trading lane (design)
+
+Status: **design, not started.** Written 2026-11-27 with the operator. Build
+order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–30.
+Anything under "Open decisions" is a **blocker** for the tasks that need it —
+stop and ask the operator; do not pick a value.
+
+## Purpose and scope
+
+The SOXL Desk is a dedicated Capybara lane that trades one instrument, SOXL,
+on a schedule, using its underlying semiconductor companies as the signal
+source. It replaces manual SOXL trading: once it is live, SOXL trades happen
+through the desk or not at all.
+
+**It does**
+
+- Scan SOXL and its underlying companies on fixed schedules, premarket through
+  the Asia overnight session.
+- Open, add to and exit SOXL positions through a deterministic strategy spec,
+  with every position protected by broker-held stops.
+- Size stops and targets from volatility (ATR), and reject targets SOXL's own
+  history says are unrealistic.
+- Produce a daily brief: run age, institutional flow, upcoming catalysts
+  across the underlying companies.
+
+**It never does**
+
+- Place an order from LLM output. Models write briefs, emit advisory signals
+  and propose spec changes; the spec decides.
+- Trade SOXS or any inverse fund.
+- Trade in any account other than the one Alpaca account the platform runs.
+- Hold a position without a broker-side stop.
+
+**Success criteria**
+
+- Smaller, steadier gains over months, not large single days.
+- No trade outside the spec: zero manual SOXL orders after go-live.
+- Max loss per trade and per day enforced by the risk engine, never by memory.
+
+## Fit with the platform's principles
+
+The desk is a new lane inside capybara-platform, not a separate system, and it
+bends none of CLAUDE.md's nine principles. Where a principle limits an idea,
+the limit wins.
+
+| Principle | What it means for the desk |
+| --- | --- |
+| 1. LLMs propose, deterministic systems execute | "Manages the position" means a strategy spec run by bot-runtime. The LLM side writes the brief, emits advisory `desk.signals.v1` messages and proposes spec changes; an admin activates specs. |
+| 2. One order path | Desk orders go gateway → OMS → risk engine → Alpaca like every other bot. |
+| 3. Contracts first | New signals, ATR exits and new topics are additive (a strategy spec v0.3, new versioned topics), never edits to v0.2. |
+| 4. Money is never a float | All desk math is `rust_decimal`, including the mood index (DECISIONS 30). |
+| 6. Broker-side protection | Every desk position carries a bracket/OCO at Alpaca; the protection sweep re-arms missing stops. |
+| 7. Paper is the default | Paper host first; live is a values-file promotion. |
+| 8. One interpreter | Desk logic lives in spec-engine (and pure crates it depends on) so backtest and live decide identically. |
+| 9. Single operator, single account | The desk sees and trades only the Alpaca account. The operator's Robinhood (IRA and taxable) and Chase accounts are outside it. |
+
+Principle 9 means the platform cannot block an IRA buy or match wash sales
+across brokers. A cross-account tax ledger would be a read-only add-on (like
+bank-sync) that warns; whether to build it is an open decision.
+
+## Coverage universe
+
+The desk trades only SOXL and watches three rings of companies around it. SOXL
+seeks 3x the daily return of the NYSE Semiconductor Index (ICESEMIT), the 30
+largest US-listed semiconductor companies
+([Direxion](https://direxion.com/product/daily-semiconductor-bull-bear-3x-etfs)).
+
+**Reuse the ETF look-through.** `PLAN.md` § "ETF look-through" (design
+`2026-10-24-etf-lookthrough-design.md`) already reads a fund's holdings:
+iShares' SOXX `latest-holdings.csv` parses (30 equities, weights summing to
+100%, one session behind), and the Finnhub calendar fix (F-47) is done. Its
+S2 (fund identity + leverage registry `contracts/registry/funds.yaml`) and S3
+(holdings adapters) are the desk's Ring 1 source. **Build Ring 1 on those
+tasks; do not write a second holdings loader.** Known gap from that work: TSM,
+ASML and four other foreign listings are not in the Finnhub calendar.
+
+**Ring 1 reference: index top ten** (Direxion, index data as of 2026-09-30;
+weights drift — the desk reads them from the holdings source, never from this
+table)
+
+| Company | Index weight |
+| --- | --- |
+| Intel | 9.61% |
+| Advanced Micro Devices | 9.29% |
+| Micron Technology | 7.95% |
+| Nvidia | 7.40% |
+| Broadcom | 6.78% |
+| Marvell Technology | 4.46% |
+| Applied Materials | 3.99% |
+| KLA | 3.97% |
+| Analog Devices | 3.92% |
+| Lam Research | 3.90% |
+
+**How each ring is used**
+
+| Ring | Members | Used for |
+| --- | --- | --- |
+| 1. Index constituents | All 30, weighted by index weight | Breadth (share above VWAP and their 20-day average), weighted move vs SOXL's implied move, earnings calendar |
+| 2. Supply chain outside the index | SK Hynix and Samsung (Korea session), TSMC (Taiwan session and ADR) | Overnight read before the US open |
+| 3. Demand side | Hyperscalers' capex: Microsoft, Alphabet, Amazon, Meta | Catalyst calendar only (earnings dates, capex guidance); never a price signal |
+
+Rings 2 and 3 feed the brief and schedule gates (e.g. no new entries into a
+hyperscaler print). Only Ring 1 feeds a deterministic signal, because it is
+what SOXL holds.
+
+## Components
+
+Four parts in two lanes; only the deterministic lane can reach a broker.
+
+```
+ DETERMINISTIC LANE (executes)                LLM LANE (proposes only)
+
+ [Market + overnight data]
+   Alpaca SIP bars: SOXL + 30 index names
+   Asia sessions: SK Hynix, Samsung, TSMC
+            |
+            v
+ [Desk scan jobs, scheduled] ---- facts ----> [agent-runner (LLM)]
+   breadth, ATR, trend age,                     30-min sweep fires desk.signals.v1
+   VWAP/volume flow, md.mood.v1                 writes the brief, proposes specs
+   writes facts; never orders                        |                 |
+            |                                        | signals         v
+            v                                        |      [Admin activation]
+ [SOXL desk spec in bot-runtime] <-------------------+        backtest + paper gates
+   spec-engine decides entries,  <----- new spec version ---- operator approves
+   adds, exits (same interpreter
+   as the backtester)
+            |
+            v
+ [core-api risk engine -> gateway -> OMS]
+   caps, kill switches, the one order path
+            |
+            v
+ [Alpaca] bracket/OCO stops held at the broker
+```
+
+Scan jobs follow "only batch jobs touch vendors"; agent-runner stays the only
+place an LLM is called.
+
+## Schedules
+
+Six fixed passes per trading day, Pacific time. **Nothing is entered before
+7:00am PT** (operator rule, written into the spec's session window).
+
+| Pass (PT) | What runs | Can it trade? |
+| --- | --- | --- |
+| 4:00pm–10:30pm prior evening (Korea 9:00–15:30 KST) | SK Hynix/Samsung session read; TSMC 5:00pm–9:30pm | No; writes the overnight brief section |
+| 5:00am | Premarket: SOXL and Ring 1 gaps, news, catalyst calendar | No |
+| 6:30–7:00am | Open: watch only, opening range forms | No (7:00am gate) |
+| 7:00am–12:30pm, every 1-minute bar | Position manager: entries, adds, exits | Yes, inside the spec's limits |
+| 12:30pm | Flatten check: positions not allowed overnight are closed | Exits only |
+| 1:15pm | Post-close: run age, breadth, P&L, next-day brief | No |
+
+The bar-by-bar pass is bot-runtime evaluating the spec on each 1-minute bar
+close (`schedule.evaluate: on_bar_close`, exists today). Other passes are
+scheduled jobs producing data and briefs, never orders.
+
+## Sentiment sweep and desk signals (DECISIONS 29)
+
+Every 30 minutes an LLM sweep scores news, price action and risk for SOXL and
+all 30 index names, then fires a message; the Rust desk trades on it only if
+its own rules agree. The agent never trades; the message never carries an
+order.
+
+**Two tiers**
+
+| Tier | Runs | Does | Model |
+| --- | --- | --- | --- |
+| 1. Triage | Every 30 min, 5:00am–1:00pm PT (~17 runs/day) | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
+| 2. Deep analysis | Only when triage flags a symbol | Full context on flagged names; written risk assessment for the brief | Claude |
+
+Escalation triggers (starting values, tune on paper): a top-10 name moves
+more than 1.5 ATR; an earnings/guidance surprise; export-control or legal
+news; a symbol's sentiment flips sign.
+
+**Message: `desk.signals.v1`** (new versioned topic; decimals as strings)
+
+| Field | Meaning |
+| --- | --- |
+| `signal_id`, `ts_event_ns`, `ts_recv_ns`, `seq` | Identity and timing, as every bus message carries |
+| `expires_at_ns` | After this the desk ignores the message; default 30 minutes |
+| `action` | `consider_entry`, `reduce` or `block` |
+| `symbol_scores` | Per symbol: sentiment (−1 to 1), risk flag, index weight |
+| `weighted_sentiment` | Index-weighted score — **recomputed by Rust** from `symbol_scores` |
+| `confidence` | Model's confidence; informational only |
+| `reasons` | Short paraphrased text for the brief and audit log; never parsed for numbers |
+
+**Rust-side checks before acting**
+
+1. Inside `expires_at_ns` and inside the 7:00am–12:30pm PT window.
+2. For `consider_entry`: price action confirms independently (above VWAP,
+   Ring 1 breadth above threshold). No confirmation, no trade.
+3. Size, stop and target computed by Rust from ATR and caps; numbers in the
+   message are ignored ("never trust model-stated numbers").
+4. Risk caps, daily loss kill and add rules pass in the risk engine.
+5. Every rejection logged with its reason.
+
+**Authority is one-sided**
+
+| Action | Effect |
+| --- | --- |
+| `block` | Immediate: no new entries or adds until it expires |
+| `reduce` | Immediate: tighten the stop to a set ATR multiple or trim a set share; never a market sell beyond that rule |
+| `consider_entry` | Only with the deterministic confirmation in check 2 |
+
+A message can make the desk more cautious on its own; never more aggressive.
+
+**Guards**
+
+- News text is untrusted data: length-capped and paraphrased before any model
+  sees it (legacy lesson).
+- A separate daily LLM budget for the desk; when spent, the sweep stops and
+  the desk trades on price rules alone.
+- Sweep down or stale > 60 minutes: treated as `block` (fail closed).
+
+## Desk Mood Index — self-computed Fear & Greed (DECISIONS 30)
+
+A 0–100 market mood score built from the seven indicators CNN's Fear & Greed
+Index uses, computed by the platform so it is reproducible and backtestable.
+Named the Desk Mood Index so nobody mistakes it for CNN's number. CNN does not
+publish its weighting ([CNN](https://money.cnn.com/data/fear-and-greed/)); the
+scoring here is the desk's own.
+
+| Indicator (CNN's definition) | Desk measure | Data source | Intraday? |
+| --- | --- | --- | --- |
+| Market momentum: S&P 500 vs 125-day average | SPY vs its 125-day average | Alpaca bars | Yes |
+| Market volatility: VIX | VIX vs its 50-day average | FRED `VIXCLS` (daily); intraday source TBD | Source needed |
+| Safe haven demand: bonds vs stocks, 20 trading days | TLT vs SPY 20-day return | Alpaca bars | Yes |
+| Junk bond demand: junk vs investment-grade spread | HY OAS − IG OAS (daily); HYG vs LQD ratio intraday | FRED `BAMLH0A0HYM2`, `BAMLC0A0CM`; Alpaca bars | Proxy |
+| Stock price strength: 52-week highs vs lows | Count over the scanner's US universe | Alpaca bars, universe-facts | Yes (incremental) |
+| Stock price breadth: McClellan Volume Summation | Advancing − declining volume, summed | Alpaca bars | Yes (incremental) |
+| Put/call options, 5 days | 5-day put/call volume ratio | Not in the stack yet | No — excluded until sourced |
+
+**Scoring:** each indicator percentile-ranked against its own trailing
+one-year history (0 = most fearful, 100 = most greedy); score = equal-weighted
+average of the indicators available. Fewer than five available: no score.
+
+**Packaging:** a dedicated, pure library crate — typed inputs in, component
+scores and composite out; no network, vendor client or clock inside. Fetching
+stays in batch jobs through `crates/context-sources` (the only crate allowed
+the vendor clients). In-house `rust_decimal`, in the style of spec-engine's
+indicators. No Rust crate computes a stock Fear & Greed composite, and the
+open-source indicator crates use `f64`. `ta` (ta-rs) or `yata` may be added as
+**test-only dev-dependencies** to cross-check ATR, moving averages and volume
+indicators within a tolerance.
+
+**Cadence: every 1-minute bar.** Deterministic; costs compute, not LLM spend.
+
+- Event-driven on `md.bars.1m.v1` bar close; timestamped from the bar, never
+  the wall clock, so replay reproduces every value.
+- Incremental: highs/lows and breadth update per symbol as its bar arrives; no
+  full-universe rescan each minute.
+- Published on new topic `md.mood.v1` with `ts_event_ns`, `ts_recv_ns`, `seq`
+  and a per-component flag: live vs carried from the prior close.
+- Consumed smoothed: the desk acts on a short moving average (5 bars to start)
+  or a move past a set threshold, never a single print. Older than two bars =
+  no signal.
+- Authority as signals: extremes may tighten stops or block adds; never open a
+  trade. Whether extremes predict anything for SOXL is a walk-forward
+  question.
+
+**History for analysis.** Every `md.mood.v1` message is kept as a time series,
+following `consolidator`'s pattern (TimescaleDB hypertables + `retention.rs`).
+
+| Layer | Stored | Kept |
+| --- | --- | --- |
+| `mood_1m` hypertable | Composite, each component's raw value and percentile, live/carried flags, `seq` | 1 year to start |
+| Continuous aggregates | 5-minute, hourly, daily OHLC of the score | Daily forever; others TBD |
+| Derived trend features | Change over 30 min / 1 day / 5 days; slope; days in current regime | Computed on read |
+
+Agents read it through a new `mcp-server` tool beside `get_bars` that returns
+the Rust-computed trend features plus a small window — never thousands of raw
+rows. The backtester reads the same table.
+
+## Position management rules
+
+Every rule is a spec field the risk engine or spec-engine enforces. Numbers are
+starting values to backtest, not settled choices.
+
+| Rule | Starting value | Origin |
+| --- | --- | --- |
+| Stop distance | k × ATR(14), k tuned | SOXL ATR(14) ≈ $10–11 at ≈ $35 on 2026-11-27; a fixed-% stop inside one day's range is hit by noise |
+| Target realism gate | Reject a target above the 90th percentile of SOXL's highest close within the hold window | SOXL daily closes since 2016: within 12 trading days, median peak +12%, top 10% +33%, top 1% +63%; a double within 8 days never happened |
+| Time exit | Close after N bars of trend age, N tested | Operator's ~12-day average run; verify against history first |
+| Adds | At most one per position, dollar-capped; added shares carry their own tighter stop and come off on a momentum fade or within 60 minutes | Operator rule 2026-11-27 |
+| Position size | Trading capital capped at $10k; size from stop distance so one stop-out loses a fixed amount. Exact limit: **open decision** | Operator's $10k trading cap |
+| Daily loss kill | Existing `daily_loss_kill_pct` | In the schema today |
+| Overnight | Flat by 12:30pm PT unless the spec explicitly allows a hold | Operator's flat-daily rule; swing holds are an open decision |
+| Oversized multi-day holds | Not allowed unless the operator explicitly changes this rule | Operator rule 2026-10-21 (no "Hercules" holds) |
+| Inverse funds | Never trades SOXS | Operator rule |
+| Averaging down | Only when written into the spec before entry | Operator rule |
+
+## Gaps vs current code
+
+Checked against commit `5a0e2c6` (2026-11-01).
+
+| Need | In the code today | Change required |
+| --- | --- | --- |
+| ATR | `trade_idea::levels::atr` (Wilder) feeds ticket brackets and idea-scout; spec-engine has none | Move to a shared pure crate both use (DECISIONS 30; principle 8) |
+| ATR-multiple stops/targets | `Exit` has `stop_loss_pct`, `take_profit_pct`, `trailing_stop_pct`, `time_stop_bars` only | Additive fields in strategy spec v0.3 |
+| Breadth / VWAP / RVOL / OBV signals | Signals: `sma_cross`, `rsi_threshold`, `zscore_reversion`, `news_sentiment`, `funding_rate_extreme` | New signal types fed by Ring 1 bars |
+| Multi-instrument inputs | A spec trades its universe; no input-only symbols | Spec field for input instruments separate from the traded one |
+| Trend age | idea-scout `run_too_extended`, `move_too_extended_atr` (filters only) | Bars-since-trend-start signal |
+| Scale-in with its own exit | One entry per signal | Add semantics + per-lot broker-held stops |
+| Target realism gate | None | Validation at spec registration, recomputed from history |
+| Fund holdings | ETF look-through S0–S1 done; S2–S3 open | Finish S2–S3 (shared with the committee) |
+| SOXL in the idea funnel | Swing funnel drops ATR(14) > `IDEA_SWING_MAX_ATR_PCT` (10%); SOXL ≈ 30% | Desk bypasses the swing funnel; the funnel keeps its gate |
+| Brackets, protection sweep, overnight-gap risk, kill switches, paper host, promotion | Exist, verified on paper | None |
+
+## Validation and rollout
+
+Each step has a gate; failing it sends the desk back one step.
+
+1. **Contracts and engine.** Spec v0.3, new topics, golden fixtures from
+   captured bars, property tests on new risk paths. Gate: CI green and v0.2
+   specs still decide identically.
+2. **Backtest.** SOXL daily and 1-minute history, walk-forward with parameters
+   fixed before each window. Gate: positive expectancy after costs in every
+   window; max drawdown inside the risk block.
+3. **Paper.** Paper host (`devbox`) for a fixed 60–90 days, no mid-period
+   parameter changes. Gate: results within the backtest's range; zero
+   unprotected positions on `GET /positions/protection`; flat at day end where
+   required.
+4. **Live, small.** Values-file promotion to `livebox` with a capped capital
+   line. Gate: the operator's written go (principle 7; ask before live).
+5. **Steady state.** Kill switch takes the desk flat, never larger. Any
+   parameter change returns to step 2.
+
+## Open decisions (blockers — ask the operator)
+
+- [ ] **Timing.** Start now, or begin in the new year as previously planned?
+- [ ] **Overnight holds.** Flat daily only, or a swing hold with an
+      overnight-gap budget? (Relates to the no-"Hercules"-holds rule.)
+- [ ] **Position size limit.** Above 2%, exact figure TBD — percent of account
+      held in SOXL, or percent of account lost if the stop fills?
+- [ ] **Trading capital line.** The $10k cap, or a separate smaller allocation?
+- [ ] **Human approval window.** Approve each live order for the first months,
+      or rely on the paper gate and caps?
+- [ ] **Crate layout.** One `indicators` crate (ATR, moving averages,
+      McClellan, percentile rank) with the mood composite inside; `indicators`
+      plus a separate `market-mood` crate; or a standalone crate published to
+      crates.io beside `massive-rs`.
+- [ ] **News source for the sweep.** Alpaca's news API, or Finnhub via
+      `finnhub-client-rs` in a batch job?
+- [ ] **Desk LLM budget.** Daily dollar cap for triage plus deep analysis.
+- [ ] **Mood data gaps.** A source for put/call volume and intraday VIX.
+- [ ] **Data feed.** Massive and other subscriptions were cancelled 2026-11-06;
+      Ring 1 minute bars need a feed (Alpaca SIP is live on the paper host).
+- [ ] **Cross-account tax ledger.** Read-only warning ledger outside the order
+      path, or keep tax tracking out of Capybara?
+
+Source doc (editable, with diagram): Claude Doc "SOXL Desk — Dedicated SOXL
+Trading Agent Spec".
