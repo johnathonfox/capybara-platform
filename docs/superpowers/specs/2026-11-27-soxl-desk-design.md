@@ -358,6 +358,30 @@ indicator crate.
 **Gate:** none of these change sizing live until walk-forward tests show high
 readings came before larger drops.
 
+## Desk page (`/desk`)
+
+A dedicated, read-only web-ui page for the desk: what it recommends, what it
+decided and why, and what it traded. It places no orders and changes no
+settings; the kill switch stays on `/admin/panic`, linked from the page.
+Positions, orders and equity are shown account-wide and labelled so
+(principle 9); since the desk is the only SOXL lane (DECISIONS 28, 33), the
+account's SOXL position is the desk's.
+
+| Panel | Shows | Source |
+| --- | --- | --- |
+| Status bar | Paper or live; desk active, paused or killed; data quality state; price-context risk level; smoothed Desk Mood Index; next scheduled pass | Desk state, `md.mood.v1` |
+| Position | Account-wide SOXL position, broker-held stop and target, size vs the cap, unrealized P&L | Existing positions and protection views |
+| Recommendations | Each `desk.signals.v1` message: action, horizon, thesis, evidence for and against, invalidation conditions, expiry; the desk's verdict (acted, rejected, expired) with the rule that decided it; shadow-mode messages marked as shadow | Decision log |
+| Scores and decisions | Direction, relative value and risk with per-input contributions and horizons; each cycle's decision, including NO TRADE with its reasons and any timeframe conflict | Decision log |
+| Trade history | Desk orders and fills, newest first: side, size, fill vs decision-time mid (slippage), stop and target, realized P&L, and a link to the decision that placed it | Existing `strategy_pnl` and order views, filtered to the desk's strategy |
+| Daily brief | The latest brief: overnight Asia read, catalysts, risk notes | agent-runner brief output |
+| Charts | SOXL with entries and exits marked; Desk Mood Index history | Bars, `mood_1m` aggregates |
+
+Every row in Recommendations, Scores and Trade history links to its replay
+record, so any decision can be traced from the message that suggested it to
+the fill. The page reuses `/factory/:id`'s strategy P&L and working-orders
+views rather than writing new ones.
+
 ## Gaps vs current code
 
 Checked against commit `5a0e2c6` (2026-11-01).
