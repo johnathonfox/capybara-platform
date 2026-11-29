@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–41)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–42)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
 are built; nothing trades.** The design was reviewed against the code and
@@ -2795,6 +2795,12 @@ Nothing under 2 to 5 starts until D14 has run against its pass marks.
             SOXL returns after costs, and how closely SOXL tracked 3 × the
             composite. Reported, not a gate.
       - [ ] 1-minute against 5-minute decision bars.
+      - [ ] Where the overnight move happens (DECISIONS 42): each
+            close-to-open move split into after hours (4:00–8:00pm ET), the
+            dark stretch with no trading in the stack (8:00pm–4:00am, plus
+            weekends and holidays) and pre-market (4:00–9:30am); the share
+            of the worst moves that landed in the dark stretch; spread and
+            volume available to exit into during the tradable stretches.
       - [ ] Record in `docs/verification/`.
 - [ ] D15. Broker measurements on the paper account (AAPL or SPY, whole
       shares, regular hours, account left flat), with D2's paper check.
@@ -2945,6 +2951,17 @@ identically.
 - [ ] D13. *Blocked: human approval window; the live host and the sweep; the
       operator's written go.* Live, small, by values-file promotion. Before
       arming: the account holds no SOXL or SOXS and carries no margin debit.
+
+- [ ] D21. 24-hour risk monitoring (DECISIONS 42). Deterministic watch over
+      every tradable hour (4:00am–8:00pm ET): SOXL and the constituents'
+      bars, gaps, halts and data quality, with the Telegram bot's alerts.
+      The news sweep continues outside the trading day at a slower cadence
+      under the desk's LLM budget. What it may do: alert; set a `block` on
+      the next session's entries; and, only if overnight holds are ever
+      allowed, exit a held position with an extended-hours limit (the
+      verified F-3 path). It never enters. The dark stretch (8:00pm–4:00am
+      ET, weekends, holidays) is watched for news only; nothing can be
+      exited then. *Blocked: desk LLM budget (for the overnight sweep).*
 
 ### 4. Logged only until earned (DECISIONS 36, 39)
 
