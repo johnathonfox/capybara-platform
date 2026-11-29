@@ -1151,6 +1151,7 @@ History, not a forecast: `docs/verification/2026-11-29-soxl-overnight-intraday.m
       flips first, rebuild SOXL alone only if flips appear, Alpaca's bars for
       the inputs.
 
-The original 2026-11-27 draft, with its diagram, is the Claude Doc "SOXL Desk
-— Dedicated SOXL Trading Agent Spec". It is not kept in step with this file;
-this file is the design.
+A reading copy of this design, with a diagram, is the Claude Doc "SOXL Desk —
+Dedicated SOXL Trading Agent Spec" (brought up to this review on 2026-11-29).
+This file carries the task ids, the code references and the decision log;
+where the two differ, this file is the design.
