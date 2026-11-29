@@ -2770,6 +2770,11 @@ task, as everywhere else.
       order-path brief added (DECISIONS 33). Remaining admin step: deactivate
       the SOXL/SOXS (and any other) strategy versions still active on the
       paper host.
+- [ ] D10j. `/desk` page (read-only): status bar, account-wide position,
+      recommendations with the desk's verdicts, scores and decisions (NO
+      TRADE included), trade history with slippage, daily brief, charts;
+      every row links to its replay record. Reuses `/factory/:id`'s P&L and
+      order views. After D10g (decision log).
 - [ ] D11. Walk-forward backtest, parameters fixed per window, with ablation
       and the comparison runs (deterministic only / each LLM / both / cash);
       record in `docs/verification/`.
