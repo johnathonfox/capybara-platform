@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–40)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–41)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
 are built; nothing trades.** The design was reviewed against the code and
@@ -2767,24 +2767,33 @@ One small PR per task, as everywhere else.
 
 Nothing under 2 to 5 starts until D14 has run against its pass marks.
 
-- [ ] D14. *Blocked: pass marks and the stop rule.* The window study. Needs
-      SOXL, SOXX and QQQ 1-minute bars and the constituents' daily bars
-      loaded (`tools/backfill`). Read-only: a job on the paper host or a
-      research notebook over an export; no order path.
+- [ ] D14. *Blocked: pass marks and the stop rule.* The window study, judged
+      on the underlying stocks (DECISIONS 41). Needs 1-minute bars since
+      2021-08-25 for the index's constituents, SOXL and QQQ, and the
+      current holdings weights, loaded (`tools/backfill`). Read-only: a job
+      on the paper host or a research notebook over an export; no order
+      path. Not SOXX: the operator does not accept a backtest on SOXX.
       - [x] The daily split, overnight against intraday, 2016–2026: the
             drift has been overnight, and the intraday session's average
             cannot be told from zero
             (`docs/verification/2026-11-29-soxl-overnight-intraday.md`).
       - [ ] Pass marks and the result that stops the build, written into
             the record before the run.
-      - [ ] On SOXL 1-minute history since 2021-08-25, from the platform's
-            own store (the connector cannot pull five years of intraday
-            bars): the return, spread and tails of the window the desk would
-            trade (30 minutes after the open to 30 minutes before the close),
-            by year, with the first and last half hours beside it.
-      - [ ] For each of the five core measures (DECISIONS 34): does its
-            reading at the window's start say anything about the window's
-            return, out of sample?
+      - [ ] The composite: each constituent's return over the window the
+            desk would trade (30 minutes after the open to 30 minutes before
+            the close), weighted by index weight, by year, with the first
+            and last half hours beside it. Labelled survivorship-biased
+            (today's weights applied to the past).
+      - [ ] For each of the five core measures (DECISIONS 34, relative
+            strength now the composite against QQQ): does its reading at the
+            window's start say anything about the composite's window return,
+            out of sample? This is what passes or fails.
+      - [ ] Each passing measure also tested on each constituent alone, the
+            basket check (DECISIONS 35): an edge carried by one or two names
+            does not pass.
+      - [ ] SOXL shown beside the composite in the report: the same windows'
+            SOXL returns after costs, and how closely SOXL tracked 3 × the
+            composite. Reported, not a gate.
       - [ ] 1-minute against 5-minute decision bars.
       - [ ] Record in `docs/verification/`.
 - [ ] D15. Broker measurements on the paper account (AAPL or SPY, whole
@@ -2828,8 +2837,9 @@ identically.
 - [ ] D3. The core measures as pass/fail spec signals, math in
       `crates/indicators`: price against EMA(20) and its slope; ADX(14);
       equal- against index-weighted breadth over the input instruments; the
-      SOXX/QQQ ratio's slope; ATR(14) as a percent of price with 10-session
-      realized volatility. **Only the measures D14 supports are built into
+      slope of the constituents' weighted composite against QQQ (DECISIONS
+      41); ATR(14) as a percent of price with 10-session realized
+      volatility. **Only the measures D14 supports are built into
       the first version.** Property tests on the risk paths they touch.
       (This task's 2026-11-27 list was breadth, VWAP, RVOL/OBV and
       bars-since-trend-start. DECISIONS 34 made all but breadth research
