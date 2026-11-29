@@ -360,8 +360,11 @@ readings came before larger drops.
 
 ## Desk page (`/desk`)
 
-A dedicated, read-only web-ui page for the desk: what it recommends, what it
-decided and why, and what it traded. It places no orders and changes no
+A dedicated, read-only web-ui page for the desk, **SOXL only**: what it
+recommends, what it decided and why, and what it traded. It shows no other
+instrument's strategies, positions or P&L (the operator, 2026-11-28: "just
+for soxl"); Ring 1 constituents appear only as the inputs behind a SOXL
+decision. It places no orders and changes no
 settings; the kill switch stays on `/admin/panic`, linked from the page.
 Positions, orders and equity are shown account-wide and labelled so
 (principle 9); since the desk is the only SOXL lane (DECISIONS 28, 33), the
