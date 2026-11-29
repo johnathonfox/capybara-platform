@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/28, DECISIONS 28–33)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–35)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
 started.** Tasks marked *blocked* wait on an open decision in the design's
@@ -2764,8 +2764,8 @@ task, as everywhere else.
       look-through decay formula against recorded SOXL and index history.
 - [ ] D10g. Decision log and exact replay (snapshot refs, config hash, code
       commit, LLM message with versions, rule outcomes, fills/slippage).
-- [ ] D10h. *Blocked: depth and NAV data.* Relative-value score, shadow only,
-      built last; order-book depth analytics after a depth feed exists.
+- [ ] D10h. *Blocked: depth and NAV data.* Dislocation gate (DECISIONS 34
+      replaces the relative-value score), blocking only; order-book depth analytics after a depth feed exists.
 - [x] D10i. Factory reserved from SOXL/SOXS and its schedule emptied, SPY
       order-path brief added (DECISIONS 33). Remaining admin step: deactivate
       the SOXL/SOXS (and any other) strategy versions still active on the
@@ -2777,6 +2777,22 @@ task, as everywhere else.
       exit reason, excursions and R; revenue net of fees, slippage and the
       desk's LLM spend, with benchmarks; every row links to its replay record. Reuses `/factory/:id`'s P&L and
       order views. After D10g (decision log).
+- [ ] D10k. `MarketSnapshot` builder and the pure core's types (DECISIONS 34):
+      decimal newtypes, `DecisionArtifact`, `snapshot_id` binding.
+- [ ] D10l. Minimal orthogonal core: the five measures, scored and stored;
+      everything else waits for ablation.
+- [ ] D10m. Position lifecycle state machine with horizon time stops,
+      cooldown, trims; inverse-ATR sizing as the smallest of all caps.
+      *Blocked: lifecycle constants.*
+- [ ] D10n. Collared limit entries and exits; escalating emergency exits.
+      Live-paper verification required (order path).
+- [ ] D10o. News pre-processor: dedup, recap filter, weight-tier tagging from
+      current weights, published/ingested timestamps.
+- [ ] D10p. *Blocked: bar parity.* Prove historical bars match the F-25 live
+      filter, or rebuild them from historical trades.
+- [ ] D10q. *Blocked: basket thresholds.* Basket backtest (DECISIONS 35):
+      `--basket weights.csv` outer loop, weighted report, coverage and
+      survivorship labels, per-name table beside the SOXL result.
 - [ ] D11. Walk-forward backtest, parameters fixed per window, with ablation
       and the comparison runs (deterministic only / each LLM / both / cash);
       record in `docs/verification/`.

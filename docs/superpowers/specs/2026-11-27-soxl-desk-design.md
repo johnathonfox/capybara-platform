@@ -1,7 +1,7 @@
 # SOXL Desk — dedicated SOXL trading lane (design)
 
 Status: **design, not started.** Written 2026-11-27 with the operator. Build
-order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–33.
+order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–35.
 Anything under "Open decisions" is a **blocker** for the tasks that need it —
 stop and ask the operator; do not pick a value.
 
@@ -536,6 +536,179 @@ fair-value uncertainty exceeds the measured deviation, the deviation is
 ignored. Official NAV, indicative value and the desk's own estimate are kept
 distinct.
 
+## Revision 2 adoptions (DECISIONS 34)
+
+Adopted 2026-11-29 from the external review's Revision 2 ("SOXL / SOXS
+Deterministic Trading Intelligence Layer", rev. 2), adapted to this platform.
+Where this section and an earlier one differ, this one wins.
+
+**One frozen snapshot per cycle.** The Rust ingestion side is the only market
+data and news broker. Each cycle it freezes an immutable `MarketSnapshot`
+(`snapshot_id`, clock timestamp, filtered SIP state, the processed news
+bundle, regime labels), and both the deterministic core and the LLM analysts
+read that same snapshot. Agents never fetch prices or news themselves (already
+the platform rule: only feed handlers and batch jobs touch vendors). A
+`desk.signals.v1` message whose `snapshot_id` is not the current cycle's is
+rejected.
+
+**A pure decision core.** Signal engine, recommendation validator and risk
+and lifecycle manager are pure functions of `(&MarketSnapshot,
+&PortfolioState, TimestampUtc) -> DecisionArtifact`: no I/O, no system clock,
+no async runtime. Newtypes make unit mistakes compile errors: `Price`,
+`ShareQty`, `BasisPoints` (all `rust_decimal`, principle 4), `Score` clamped
+to −100..+100 and `Confidence` in 0..1 (also decimal, so replay is
+bit-for-bit across hosts), `TimestampUtc`, `DataQualityState`.
+
+**A minimal orthogonal core first.** Phases 1–2 score only five measures, one
+per market dimension: price vs 20-period EMA plus its slope (trend); ADX(14)
+(trend strength); equal- vs index-weighted constituent breadth
+(participation); SOXX/QQQ ratio slope (relative strength, labelled as a SOXX
+proxy for ICESEMIT); ATR(14) as % of price plus 10-session realized
+volatility (volatility). Every other indicator in this spec is a research
+candidate that joins only after an ablation test shows it adds value out of
+sample.
+
+**Volatility sizes, it does not predict.** Volatility is out of the direction
+score. Size is inverse-volatility: a fixed dollar risk per 1 × ATR(14) move,
+so when realized volatility doubles, size halves. The final size is the
+smallest of: the volatility-targeted size, the price-context multiplier
+(DECISIONS 31), the data-quality cut, the position-size limit (open decision)
+and the desk's cash line. Computed in spec-engine; the risk engine only
+refuses (F-11).
+
+**Relative value becomes a dislocation gate.** At the desk's cadence, fair
+value arbitrage belongs to authorized participants and market makers, so the
+module only blocks entries: when the spread blows out, when SOXL deviates
+abnormally from 3 × the index's daily return or from SOXX, or in illiquid
+extended hours. It never generates an entry.
+
+**Position lifecycle.** An explicit state machine:
+
+| State | Leaves when |
+| --- | --- |
+| FLAT | An entry passes every gate → PENDING_ENTRY |
+| PENDING_ENTRY | Filled → OPEN; not filled within its window → FLAT |
+| OPEN | Add allowed → SCALING; trim, time stop, stop, target, `reduce`, flatten or kill → TRIMMING or EXITING |
+| SCALING / TRIMMING | Fill done → OPEN |
+| EXITING | Flat → COOLDOWN |
+| COOLDOWN | Cooldown elapsed → FLAT |
+
+Every entry inherits its signal's horizon as a time stop: at the deadline the
+position is flattened or explicitly re-underwritten, never left to drift.
+ATR trailing stops and partial profit-taking at set R multiples are allowed;
+an automatic trim fires if volatility expands sharply against the position.
+Intraday-horizon positions are flat by 12:30pm PT (the operator's rule, earlier
+than the review's 3:55pm ET). Multi-day holds, if ever allowed (open
+decision), size down or flatten ahead of top-weight constituent earnings and
+tier-1 macro releases (CPI, FOMC, payrolls); hard stops do not protect
+against overnight gaps. There is no SOXL↔SOXS flip: the only opposite of long
+is flat.
+
+**Order tactics.** Entries and planned exits use marketable limits collared at
+a set distance from the NBBO. Hard risk and kill-switch exits use an
+escalating limit: collared limit, re-price after N seconds, then market if
+still unfilled, so an emergency exit never hangs in a fast selloff. The
+broker-held bracket (principle 6) stays the protection while a position is
+open.
+
+**News pre-processor (deterministic, in the ingestion layer).** Before any
+model sees news: deduplicate syndicated and reworded stories within a rolling
+window; drop automated price-recap articles ("why X is moving today"); tag
+each item with the constituent's weight tier, **derived from current index
+weights**, not a fixed list (the review's list omits Intel, the largest
+holding); store `published_at` and `ingested_at` so late headlines are flagged
+as likely priced in. Text stays untrusted data: length-capped and paraphrased
+(legacy lesson).
+
+**What the models see.** The processed news bundle, the event calendar and the
+deterministic regime labels ("Daily trend: BULLISH", "Vol regime:
+ELEVATED"), never raw intraday bars, which invite after-the-fact stories about
+recent candles. The directional thesis is generated **blind to open
+positions**, so the model cannot defend a losing trade; a separate, structured
+invalidation check asks only whether new catalysts break an open position's
+written thesis.
+
+**Data quality, added checks:** WebSocket heartbeat age, crossed or zero-size
+quotes, abnormal spread spikes, outlier prints, trade-condition filter
+anomalies, news ingestion lag. UNRELIABLE or UNAVAILABLE allows no new risk;
+existing positions keep their broker-held stops, and the configured response
+(hold with closer monitoring, or flatten) depends on the fault's severity.
+
+**Bar parity: one trade filter, live and historical.** Live bars already come
+from one filter: the consolidator builds minute bars from SIP trades using
+`marketdata::eligibility::minute_bar` (F-25), which decides each print's
+eligibility from its sale conditions and tape. Historical history does not:
+`tools/backfill` loads Alpaca's own pre-aggregated `/v2/stocks/bars`, whose
+condition rules may differ. Before any backtest result counts as evidence,
+either rebuild historical bars from historical SIP trades through the same
+filter, or measure the difference on overlapping days and show it is
+immaterial.
+
+**Unchanged from earlier decisions:** no SOXS (DECISIONS 28); comparison runs
+live in the backtester and shadow simulator, not in parallel accounts, and
+there is no GPT in the router (principle 9, DECISIONS 32); `block` and
+`reduce` act immediately (DECISIONS 29).
+
+## Basket backtest (DECISIONS 35)
+
+A robustness test for any strategy spec: run it on each constituent of the
+index the desk trades, then combine the results by index weight. It answers
+whether a strategy's logic holds across the companies SOXL is made of, or only
+fits one price series. Asked for by the operator on 2026-11-28; specified
+here, not built.
+
+**What it does.** The backtester today runs exactly one symbol per spec
+(`run::resolve_single_symbol` refuses more). Basket mode is an outer loop: for
+each constituent in a weights file, substitute the symbol, run the same
+single-symbol backtest with the same costs and fill model, and keep each
+`Report`. Nothing inside the engine changes, so it stays the one interpreter
+(principle 8).
+
+```
+backtester --spec desk.json --basket weights.csv --from 2021-08-25 --to ...
+weights.csv: instrument_id, weight, as_of   (from the ETF look-through's SOXX holdings)
+```
+
+**What it reports.**
+
+| Output | Meaning |
+| --- | --- |
+| Weighted averages | Net return, expectancy, win rate, profit factor, average max drawdown, each weighted by index weight |
+| Worst case | Worst single-name drawdown; weighted drawdown of the bottom quartile |
+| Breadth of the edge | Count of profitable names, and the share of index weight they make up |
+| Concentration | Share of the weighted result coming from the top 3 names |
+| Coverage | Per name: bars available vs the window; weights renormalized over names with history |
+| Per-name table | Each constituent's full report |
+| Comparison | The same spec's SOXL backtest over the same window, beside the basket |
+
+**Rules.**
+
+- **A check, never a substitute.** A weighted average of 30 independent
+  strategy runs is not what SOXL does: trades are path-dependent and SOXL is
+  3 × the index's daily return. The SOXL backtest remains the primary result;
+  the basket test can only veto (a strategy whose edge exists in one or two
+  names, or in little index weight, fails robustness).
+- **Exits must scale with volatility.** Fixed-percent stops mean different
+  things on a calm and a volatile name. Specs using only fixed-percent exits
+  are marked "not comparable across names"; ATR-multiple exits (v0.3) make the
+  comparison fair.
+- **Weights are today's.** The weights file is the current SOXX holdings, the
+  best available proxy for ICESEMIT; applying it to past years is
+  survivorship-biased and the report says so. Names without history for part
+  of the window are reweighted over the years they exist. Windows before
+  2021-08-25 are on SOXL's old index and labelled.
+- **History has to be loaded.** All constituents need bars for the window.
+  `tools/backfill --load-followed` already loads history for followed
+  equities; the basket either follows the constituents or loads them by an
+  explicit list. Bar-parity rules above apply.
+- **Costs per name.** Each run uses the same fee and slippage settings; names
+  with wider spreads are not given SOXL's costs.
+
+**Gate use.** In the desk's rollout (step 2), a strategy passes robustness when
+its basket result is positive after costs, its edge is not concentrated (top
+3 names below a set share), and profitable names carry at least a set share of
+index weight. Thresholds are set before the first run, not after.
+
 ## Validation and rollout
 
 Each step has a gate; failing it sends the desk back one step.
@@ -556,7 +729,8 @@ Each step has a gate; failing it sends the desk back one step.
    revised-data leakage; pre-2021-08-25 windows labelled as the old index.
    Gate: positive expectancy after costs in every window; max drawdown inside
    the risk block; LLM inputs kept only where they improve risk-adjusted
-   results rather than just turnover.
+   results rather than just turnover; the basket backtest passes its
+   robustness thresholds (DECISIONS 35); bar parity shown (DECISIONS 34).
 3. **Paper.** Paper host (`devbox`) for a fixed 60–90 days, no mid-period
    parameter changes; LLM signals in shadow for the first part of the period,
    then live on paper only if shadow results support it. Gate: results within the backtest's range; zero
@@ -601,6 +775,13 @@ Each step has a gate; failing it sends the desk back one step.
       another source or is dropped.
 - [ ] **Depth and NAV data.** Order-book depth and intraday indicative value
       are not in the stack; buy them, or keep those items out.
+- [ ] **Basket thresholds.** Maximum share of the weighted result from the top
+      3 names, and minimum share of index weight in profitable names.
+- [ ] **Bar parity.** Rebuild historical bars from historical SIP trades
+      through the F-25 filter, or measure Alpaca's pre-built bars against
+      consolidator bars on overlapping days?
+- [ ] **Lifecycle constants.** Cooldown length after an exit; seconds before
+      an emergency exit escalates to market.
 - [ ] **Cross-account tax ledger.** Read-only warning ledger outside the order
       path, or keep tax tracking out of Capybara?
 

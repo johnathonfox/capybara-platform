@@ -456,3 +456,55 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       work with soxl/soxs for requesting a new strategy"; chose "all factory
       strategies" removed and "add a SPY paper bot"; then "table the strategy
       engine for now and focus on this feature"). (2026-11-28)
+
+34. **The desk's core is pure, fed by one frozen snapshot per cycle.**
+    Adopted 2026-11-29 from the external review's Revision 2, adapted
+    (`docs/superpowers/specs/2026-11-27-soxl-desk-design.md` § "Revision 2
+    adoptions"; that section wins over earlier ones where they differ).
+    - The ingestion side freezes an immutable `MarketSnapshot` per cycle;
+      the deterministic core and the LLM analysts read the same one, and a
+      `desk.signals.v1` message on any other `snapshot_id` is rejected.
+    - The signal engine, recommendation validator and risk/lifecycle manager
+      are pure functions of snapshot, portfolio state and an explicit
+      timestamp; decimal newtypes (`Price`, `ShareQty`, `BasisPoints`,
+      `Score`, `Confidence`) keep replay bit-for-bit.
+    - Scoring starts from five orthogonal measures; everything else joins by
+      ablation. Volatility sizes (inverse-ATR) and never votes on direction;
+      the final size is the smallest of every cap. Relative value is only a
+      dislocation gate that can block, never enter.
+    - Positions follow an explicit lifecycle (FLAT, PENDING_ENTRY, OPEN,
+      SCALING/TRIMMING, EXITING, COOLDOWN) with horizon time stops; there is
+      no SOXL↔SOXS flip. Planned orders are collared limits; emergency exits
+      escalate to market rather than hang.
+    - News is deduplicated, stripped of price recaps, tagged by weight tier
+      from current index weights, and timestamped published vs ingested
+      before any model sees it. Models get news, the calendar and regime
+      labels, never raw bars; the thesis is written blind to open positions,
+      with a separate invalidation check for those.
+    - Historical bars must match live bars' trade filter (F-25) before a
+      backtest counts: `tools/backfill` loads Alpaca's pre-built bars today.
+    - What it refuses: SOXS and flips (DECISIONS 28), parallel accounts and
+      GPT comparisons (principle 9, DECISIONS 32), an advisory-only veto
+      (DECISIONS 29), a fixed tier list, float scores.
+    - Rationale: the operator (2026-11-28: "see if you agree with this review
+      or modifications"; 2026-11-29: "spec it now, no building yet").
+      (2026-11-29)
+
+35. **Strategies are also tested on every index constituent, weighted by
+    index weight.** A basket mode in the backtester runs one spec on each
+    constituent from a weights file (the SOXX holdings) with the same costs
+    and fill model, and reports weighted averages, worst case, breadth and
+    concentration of the edge, coverage and a per-name table beside the
+    spec's SOXL result.
+    - It is an outer loop over the existing single-symbol engine (principle
+      8); nothing inside the engine changes.
+    - It can only veto: the SOXL backtest stays the primary result, because a
+      weighted average of separate runs is not SOXL's path-dependent 3x
+      daily return.
+    - Fixed-percent-only specs are marked not comparable across names;
+      today's weights applied to the past are labelled survivorship-biased;
+      thresholds are fixed before the first run.
+    - Rationale: the operator (2026-11-28: "backtest strategies against all
+      the components of the index and average it by weight"). Specified, not
+      built: the operator is holding code changes until the docs are done
+      (2026-11-29). (2026-11-29)
