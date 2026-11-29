@@ -265,7 +265,7 @@ desk did, and none acts.
 
 | Tier | Runs | Does | Model |
 | --- | --- | --- | --- |
-| 1. Triage | Every 30 min, 5:00am–1:00pm PT (~17 runs/day); slower outside the trading day for 24-hour monitoring (DECISIONS 42), cadence set with the budget | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
+| 1. Triage | Every 30 min, around the clock (48 runs/day; DECISIONS 42) | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
 | 2. Deep analysis | Only when triage flags a symbol | Full context on flagged names; written risk assessment for the brief | Claude |
 
 Escalation triggers (starting values, tune on paper): a top-10 name moves

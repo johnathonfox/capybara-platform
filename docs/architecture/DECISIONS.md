@@ -716,8 +716,10 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Deterministic monitoring covers every hour the stack can trade
       (4:00am–8:00pm ET): SOXL and the constituents' bars, gaps, halts and
       data quality, alerting through the Telegram bot.
-    - The news sweep continues outside the trading day, at a slower cadence
-      under the desk's LLM budget.
+    - The news sweep runs every 30 minutes around the clock, weekends
+      included (48 runs a day, against 17 for the trading day alone), under
+      the desk's LLM budget. The operator set the cadence (2026-11-29: "do
+      the fucking checks ever half hour").
     - Authority stays one-sided (29, 39): it may alert, `block` the next
       session's entries and, if overnight holds are ever allowed, exit a
       held position with an extended-hours limit (the F-3 path, verified
