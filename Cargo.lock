@@ -6125,6 +6125,7 @@ name = "spec-engine"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "indicators",
  "proptest",
  "rust_decimal",
  "serde",

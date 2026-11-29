@@ -162,6 +162,34 @@ pub struct Exit {
     pub trailing_stop_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_stop_bars: Option<u32>,
+    /// ATR-multiple exits (SOXL desk D2, additive to v0.2 like `side`). Each
+    /// multiple measures its leg as `multiple × ATR` from the decision close,
+    /// and its percent twin stays the hard outer bound: the leg used is the
+    /// NEARER of the two. Absent → every leg is its percent, as before. The
+    /// v0.1 schema has no such field, so a v0.1 spec can never carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr: Option<AtrExit>,
+}
+
+/// The ATR block of [`Exit`]. Every multiple is optional; each one set needs
+/// its percent twin set too (`stop_loss_pct` always is), which
+/// `spec_engine::Interpreter::new` enforces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtrExit {
+    /// Wilder ATR period, in the spec's own timeframe bars.
+    #[serde(default = "default_atr_period")]
+    pub period: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_mult: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit_mult: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_stop_mult: Option<f64>,
+}
+
+fn default_atr_period() -> u32 {
+    14
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,6 +661,93 @@ mod v2_tests {
             }
             Kind::Dca(_) => panic!("expected SignalBased"),
         }
+    }
+
+    const ATR_EXITS_EXAMPLE: &str =
+        include_str!("../../../contracts/schemas/examples/v0.2/atr-exits-aapl-trend.json");
+
+    fn atr_example_exit() -> Exit {
+        match parse_any(ATR_EXITS_EXAMPLE).expect("ATR example is valid") {
+            AnySpec::V2(StrategySpecV2 {
+                kind: Kind::SignalBased(body),
+                ..
+            }) => body.exit,
+            other => panic!("expected a signal_based v0.2 spec, got {other:?}"),
+        }
+    }
+
+    /// D2: ATR-multiple exits are an additive v0.2 field, like `side`.
+    #[test]
+    fn atr_exits_example_validates_and_parses() {
+        let exit = atr_example_exit();
+        assert_eq!(
+            exit.atr,
+            Some(AtrExit {
+                period: 14,
+                stop_loss_mult: Some(1.5),
+                take_profit_mult: Some(3.0),
+                trailing_stop_mult: Some(2.0),
+            })
+        );
+        assert_eq!(exit.stop_loss_pct, 4.0);
+    }
+
+    #[test]
+    fn atr_period_defaults_to_14() {
+        let json = ATR_EXITS_EXAMPLE.replacen("\"period\": 14,", "", 1);
+        assert_ne!(json, ATR_EXITS_EXAMPLE, "the example names its period");
+        match parse_any(&json).expect("period is optional") {
+            AnySpec::V2(StrategySpecV2 {
+                kind: Kind::SignalBased(body),
+                ..
+            }) => assert_eq!(body.exit.atr.map(|a| a.period), Some(14)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A spec without `exit.atr` serializes exactly as before: no `atr` key.
+    #[test]
+    fn an_exit_without_atr_serializes_without_the_key() {
+        let mut exit = atr_example_exit();
+        exit.atr = None;
+        let json = serde_json::to_value(&exit).unwrap();
+        assert!(json.get("atr").is_none(), "{json}");
+    }
+
+    #[test]
+    fn an_atr_target_without_its_percent_bound_is_rejected() {
+        let bad = ATR_EXITS_EXAMPLE.replacen("\"take_profit_pct\": 10,", "", 1);
+        assert_ne!(bad, ATR_EXITS_EXAMPLE);
+        assert!(parse_any(&bad).is_err());
+    }
+
+    #[test]
+    fn an_atr_trailing_stop_without_its_percent_bound_is_rejected() {
+        let bad = ATR_EXITS_EXAMPLE.replacen("\"trailing_stop_pct\": 6,", "", 1);
+        assert_ne!(bad, ATR_EXITS_EXAMPLE);
+        assert!(parse_any(&bad).is_err());
+    }
+
+    #[test]
+    fn an_empty_or_unknown_atr_block_is_rejected() {
+        let mut v: serde_json::Value = serde_json::from_str(ATR_EXITS_EXAMPLE).unwrap();
+        v["exit"]["atr"] = serde_json::json!({ "period": 14 });
+        assert!(parse_any(&v.to_string()).is_err(), "no multiple set");
+        v["exit"]["atr"] = serde_json::json!({ "stop_loss_mult": 1.5, "rogue": 1 });
+        assert!(parse_any(&v.to_string()).is_err(), "unknown key");
+        v["exit"]["atr"] = serde_json::json!({ "stop_loss_mult": 0 });
+        assert!(parse_any(&v.to_string()).is_err(), "zero multiple");
+    }
+
+    /// v0.1 is frozen: its schema has no `atr`, and validation runs before the
+    /// shared `Exit` struct ever sees the field.
+    #[test]
+    fn a_v1_spec_cannot_carry_atr_exits() {
+        const V1_EXAMPLE: &str =
+            include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+        let mut v: serde_json::Value = serde_json::from_str(V1_EXAMPLE).unwrap();
+        v["exit"]["atr"] = serde_json::json!({ "stop_loss_mult": 1.5 });
+        assert!(parse_any(&v.to_string()).is_err());
     }
 
     #[test]

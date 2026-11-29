@@ -5,6 +5,9 @@ edition.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts" }
+# The shared, WASM-safe indicator math (D1). Referred to as `::indicators` —
+# this crate has its own private `indicators` module.
+indicators = { path = "../indicators" }
 rust_decimal = { workspace = true, features = ["maths"] }
 serde = { workspace = true }
 thiserror = { workspace = true }

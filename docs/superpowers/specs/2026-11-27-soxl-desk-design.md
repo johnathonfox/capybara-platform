@@ -47,7 +47,7 @@ the limit wins.
 | --- | --- |
 | 1. LLMs propose, deterministic systems execute | "Manages the position" means a strategy spec run by bot-runtime. The LLM side writes the brief, emits advisory `desk.signals.v1` messages and proposes spec changes; an admin activates specs. |
 | 2. One order path | Desk orders go gateway → OMS → risk engine → Alpaca like every other bot. |
-| 3. Contracts first | New signals, ATR exits and new topics are additive (a strategy spec v0.3, new versioned topics), never edits to v0.2. |
+| 3. Contracts first | New signals, ATR exits and new topics are additive: optional fields added in place on the v0.2 spec (as `side` was; shipped for ATR exits in D2) and new versioned topics. Nothing existing changes meaning, and v0.2 specs decide identically. |
 | 4. Money is never a float | All desk math is `rust_decimal`, including the mood index (DECISIONS 30). |
 | 6. Broker-side protection | Every desk position carries a bracket/OCO at Alpaca; the protection sweep re-arms missing stops. |
 | 7. Paper is the default | Paper host first; live is a values-file promotion. |
@@ -432,7 +432,7 @@ Checked against commit `5a0e2c6` (2026-11-01).
 | Need | In the code today | Change required |
 | --- | --- | --- |
 | ATR | `trade_idea::levels::atr` (Wilder) feeds ticket brackets and idea-scout; spec-engine has none | Move to a shared pure crate both use (DECISIONS 30; principle 8) |
-| ATR-multiple stops/targets | `Exit` has `stop_loss_pct`, `take_profit_pct`, `trailing_stop_pct`, `time_stop_bars` only | Additive fields in strategy spec v0.3 |
+| ATR-multiple stops/targets | `Exit` has `stop_loss_pct`, `take_profit_pct`, `trailing_stop_pct`, `time_stop_bars` only | Done in D2: optional `exit.atr` on v0.2 (see "ATR exits as built") |
 | Breadth / VWAP / RVOL / OBV signals | Signals: `sma_cross`, `rsi_threshold`, `zscore_reversion`, `news_sentiment`, `funding_rate_extreme` | New signal types fed by Ring 1 bars |
 | Multi-instrument inputs | A spec trades its universe; no input-only symbols | Spec field for input instruments separate from the traded one |
 | Trend age | idea-scout `run_too_extended`, `move_too_extended_atr` (filters only) | Bars-since-trend-start signal |
@@ -441,6 +441,46 @@ Checked against commit `5a0e2c6` (2026-11-01).
 | Fund holdings | ETF look-through S0–S1 done; S2–S3 open | Finish S2–S3 (shared with the committee) |
 | SOXL in the idea funnel | Swing funnel drops ATR(14) > `IDEA_SWING_MAX_ATR_PCT` (10%); SOXL ≈ 30% | Desk bypasses the swing funnel; the funnel keeps its gate |
 | Brackets, protection sweep, overnight-gap risk, kill switches, paper host, promotion | Exist, verified on paper | None |
+
+### ATR exits as built (D2, 2026-11-29)
+
+An optional `exit.atr` block on the v0.2 spec, added in place like `side`
+rather than a v0.3: a new version would have touched every `AnySpec::V2`
+match (41 sites in 11 files) to carry one optional field.
+
+```json
+"exit": {
+  "stop_loss_pct": 4, "take_profit_pct": 10, "trailing_stop_pct": 6,
+  "atr": { "period": 14, "stop_loss_mult": 1.5, "take_profit_mult": 3, "trailing_stop_mult": 2 }
+}
+```
+
+- **Each leg is the nearer of two.** `multiple × ATR(period)` from the
+  decision close, or the leg's percent, whichever is closer. The percent stays
+  the outer bound, so a multiple needs its percent twin (the schema and
+  `Interpreter::new` refuse one without it), and `stop_loss_pct` is still the
+  worst-case loss the promotion gate reads.
+- **Resolved once, at entry.** spec-engine computes the legs on the deciding
+  bar and carries them in `Intent::Enter::exit_override`. bot-runtime prices
+  the broker-held bracket from them and the backtester its fills, so the stop
+  at Alpaca is the stop the interpreter evaluates.
+- **A bounded window.** The ATR is Wilder's over the last `4 × period + 1`
+  bars only, so a backtest that started years ago and a runner warmed with 600
+  bars compute the same number.
+- **No ATR, no entry.** Until the window fills (or if it never moved), an ATR
+  spec does not enter: it was written for ATR geometry. A position first seen
+  in the broker's context after a restart falls back to the percents, which
+  are never nearer than the ATR legs, so the bracket placed at entry still
+  fires first.
+- **Promotion gate.** `risk_reward` becomes the lowest ratio any ATR can
+  produce: both legs ATR → the smaller of `take_profit_mult / stop_loss_mult`
+  and `take_profit_pct / stop_loss_pct`; ATR stop only → the percent ratio;
+  ATR target over a percent stop → 0, which fails the 1.5 floor (a quiet tape
+  shrinks that target toward nothing). The history-based target realism gate
+  (D5) judges what the ATR actually was.
+- **Without `exit.atr`, nothing changes:** the override is empty, every
+  consumer uses the spec's percents through the same conversions as before,
+  and no serialized intent or report gains a key.
 
 ## Decision model, data quality and audit (DECISIONS 32)
 
@@ -690,8 +730,8 @@ weights.csv: instrument_id, weight, as_of   (from the ETF look-through's SOXX ho
   names, or in little index weight, fails robustness).
 - **Exits must scale with volatility.** Fixed-percent stops mean different
   things on a calm and a volatile name. Specs using only fixed-percent exits
-  are marked "not comparable across names"; ATR-multiple exits (v0.3) make the
-  comparison fair.
+  are marked "not comparable across names"; ATR-multiple exits (`exit.atr`,
+  D2) make the comparison fair.
 - **Weights are today's.** The weights file is the current SOXX holdings, the
   best available proxy for ICESEMIT; applying it to past years is
   survivorship-biased and the report says so. Names without history for part
@@ -716,7 +756,8 @@ Each step has a gate; failing it sends the desk back one step.
 0. **Observe only.** Data quality, raw indicators and the three scores
    computed and stored, with no orders, so their values can be checked
    against independent sources.
-1. **Contracts and engine.** Spec v0.3, new topics, golden fixtures from
+1. **Contracts and engine.** Additive v0.2 spec fields (ATR exits done in
+   D2; input instruments and new signals next), new topics, golden fixtures from
    captured bars, property tests on new risk paths, leverage-arithmetic
    tests. Gate: CI green and v0.2 specs still decide identically.
 2. **Backtest.** SOXL daily and 1-minute history, walk-forward with parameters
@@ -760,6 +801,11 @@ Each step has a gate; failing it sends the desk back one step.
       crates.io beside `massive-rs`.
 - [x] **News source for the sweep.** Decided 2026-11-29: the Alpaca news API. Alpaca's news API, or Finnhub via
       `finnhub-client-rs` in a batch job?
+      - During paper, count Alpaca articles per constituent per day, so a
+        name the feed covers thinly is visible before the desk relies on it.
+      - Finnhub company news (already in the stack) is the fallback for a
+        constituent Alpaca covers poorly, fetched by the same batch job; no
+        new vendor.
 - [ ] **Desk LLM budget.** Daily dollar cap for triage plus deep analysis.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX.
 - [ ] **Data feed.** Massive and other subscriptions were cancelled 2026-11-06;

@@ -3,17 +3,19 @@
 //! exit/risk -> `Intent`s. See the design doc's "Interpretation logic"
 //! section for the exact per-bar flow this implements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use contracts::spec::StrategySpec;
 use rust_decimal::Decimal;
 
-use crate::exit::{evaluate_exit, ExitParams, PositionTrack};
+use crate::exit::{
+    atr_window, evaluate_exit, resolve_overrides, AtrParams, ExitParams, PositionTrack,
+};
 use crate::indicators::RealizedVol;
 use crate::risk::{can_open_position, check_kill_switches, existing_gross_exposure, RiskParams};
 use crate::signals::{combine, Reading, Signal, SignalConfig, SignalState};
 use crate::sizing::{target_fraction, SizingParams};
-use crate::{Bar, EngineError, EvalCtx, Intent, OrderSide, Side};
+use crate::{Bar, EngineError, EvalCtx, ExitOverride, Intent, OrderSide, Side};
 
 /// `Sizing::VolTarget` in `contracts::spec` carries no lookback field (plan
 /// assumption #2) — this is spec-engine's own fixed choice for
@@ -73,10 +75,16 @@ struct SymbolState {
     /// the working orders (#154): a fill the positions read has not caught up
     /// with looks exactly like "flat, nothing working".
     entry_pending: bool,
+    /// The last [`atr_window`] bars, kept only for a spec with `exit.atr`.
+    atr_bars: Option<VecDeque<::indicators::Ohlc>>,
 }
 
 impl SymbolState {
-    fn new(signal_configs: &[SignalConfig], uses_vol_target: bool) -> Self {
+    fn new(
+        signal_configs: &[SignalConfig],
+        uses_vol_target: bool,
+        atr: Option<&AtrParams>,
+    ) -> Self {
         Self {
             signals: signal_configs.iter().map(SignalConfig::build).collect(),
             last_states: Vec::new(),
@@ -87,7 +95,33 @@ impl SymbolState {
             },
             position_track: None,
             entry_pending: false,
+            atr_bars: atr.map(|a| VecDeque::with_capacity(atr_window(a.period))),
         }
+    }
+
+    /// Advance the ATR window with a closed bar (no-op without `exit.atr`).
+    fn push_atr_bar(&mut self, bar: &Bar, period: usize) {
+        if let Some(window) = self.atr_bars.as_mut() {
+            if window.len() == atr_window(period) {
+                window.pop_front();
+            }
+            window.push_back(::indicators::Ohlc {
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+            });
+        }
+    }
+
+    /// The ATR over the window, once it is full; `None` before then, so the
+    /// value depends only on the last `atr_window` bars (see [`atr_window`]).
+    fn atr(&self, period: usize) -> Option<Decimal> {
+        let window = self.atr_bars.as_ref()?;
+        if window.len() < atr_window(period) {
+            return None;
+        }
+        let bars: Vec<::indicators::Ohlc> = window.iter().copied().collect();
+        ::indicators::atr(&bars, period)
     }
 }
 
@@ -180,6 +214,7 @@ impl Interpreter {
                 .map(|v| crate::f64_to_decimal("exit.trailing_stop_pct", v))
                 .transpose()?,
             time_stop_bars: spec.exit.time_stop_bars,
+            atr: spec.exit.atr.as_ref().map(atr_params).transpose()?,
         };
         let hundred = Decimal::from(100);
         match side {
@@ -239,6 +274,23 @@ impl Interpreter {
             }
         }
 
+        if let Some(atr) = exit_params.atr.as_ref() {
+            // Each ATR leg is bounded by its percent twin, so the twin must
+            // exist: that bound is what keeps every level valid for its side
+            // (the checks above) and keeps `stop_loss_pct` the spec's
+            // worst-case loss.
+            if atr.take_profit_mult.is_some() && exit_params.take_profit_pct.is_none() {
+                return Err(EngineError::InvalidSpec(
+                    "exit.atr.take_profit_mult needs exit.take_profit_pct as its bound".into(),
+                ));
+            }
+            if atr.trailing_stop_mult.is_some() && exit_params.trailing_stop_pct.is_none() {
+                return Err(EngineError::InvalidSpec(
+                    "exit.atr.trailing_stop_mult needs exit.trailing_stop_pct as its bound".into(),
+                ));
+            }
+        }
+
         let sizing = SizingParams::from_spec(&spec.sizing)?;
 
         if spec.risk.max_positions == 0 {
@@ -290,12 +342,16 @@ impl Interpreter {
     pub fn warm(&mut self, symbol: &str, bar: &Bar) {
         let uses_vol_target = self.uses_vol_target;
         let signal_configs = &self.signal_configs;
+        let atr = self.exit_params.atr;
         let state = self
             .symbols
             .entry(symbol.to_string())
-            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target));
+            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target, atr.as_ref()));
         if let Some(rv) = state.realized_vol.as_mut() {
             rv.update(bar.close, bar.ts_ns);
+        }
+        if let Some(a) = atr {
+            state.push_atr_bar(bar, a.period);
         }
         // Signals read only `news`/`funding` from the context; a replayed bar
         // has neither, exactly as warm-up never supplied them.
@@ -373,10 +429,11 @@ impl Interpreter {
 
         let uses_vol_target = self.uses_vol_target;
         let signal_configs = &self.signal_configs;
+        let atr = self.exit_params.atr;
         let state = self
             .symbols
             .entry(symbol.to_string())
-            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target));
+            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target, atr.as_ref()));
 
         // Reconciliation is bidirectional: a ctx position that vanished
         // drops our tracking (closed elsewhere / broker-side stop filled);
@@ -460,6 +517,9 @@ impl Interpreter {
                         Side::Long => pos.avg_price.max(bar.close),
                         Side::Short => pos.avg_price.min(bar.close),
                     },
+                    // Its entry ATR is unknown: the spec's percents, which are
+                    // never nearer than its ATR legs (see `PositionTrack`).
+                    overrides: ExitOverride::default(),
                 });
                 just_appeared_from_ctx = true;
             }
@@ -469,6 +529,11 @@ impl Interpreter {
             Some(rv) => rv.update(bar.close, bar.ts_ns),
             None => None,
         };
+        // Like the signals, the ATR window takes this bar before any decision
+        // reads it: an entry on this close is sized off an ATR that includes it.
+        if let Some(a) = atr {
+            state.push_atr_bar(bar, a.period);
+        }
 
         let mut entry_flags = Vec::with_capacity(state.signals.len());
         let mut exit_flags = Vec::with_capacity(state.signals.len());
@@ -523,7 +588,15 @@ impl Interpreter {
                 }
             }
             None => {
-                if combined_entry {
+                // `None` = an ATR spec whose ATR is not computable yet: no entry
+                // without the geometry the spec was written for.
+                let overrides = match atr {
+                    None => Some(ExitOverride::default()),
+                    Some(a) => {
+                        resolve_overrides(&self.exit_params, &a, state.atr(a.period), bar.close)
+                    }
+                };
+                if let (true, Some(overrides)) = (combined_entry, overrides) {
                     if let Some(fraction) = target_fraction(&self.sizing, realized_vol_pct) {
                         let exposure = existing_gross_exposure(ctx.positions, ctx.equity);
                         let open_count = open_position_count(ctx, entry_side, &pending_elsewhere);
@@ -532,11 +605,13 @@ impl Interpreter {
                                 symbol: symbol.to_string(),
                                 side: self.side,
                                 target_fraction: fraction,
+                                exit_override: overrides,
                             });
                             state.position_track = Some(PositionTrack {
                                 entry_price: bar.close,
                                 bars_held: 0,
                                 trailing_extreme: bar.close,
+                                overrides,
                             });
                             state.entry_pending = true;
                         }
@@ -547,6 +622,42 @@ impl Interpreter {
 
         intents
     }
+}
+
+/// Validate and convert `exit.atr`. Bounds mirror the v0.2 schema, which a
+/// spec built in code (not parsed) never passed through.
+fn atr_params(a: &contracts::spec::AtrExit) -> Result<AtrParams, EngineError> {
+    if !(2..=100).contains(&a.period) {
+        return Err(EngineError::InvalidSpec(format!(
+            "exit.atr.period must be in [2, 100], got {}",
+            a.period
+        )));
+    }
+    let mult = |field: &str, v: Option<f64>| -> Result<Option<Decimal>, EngineError> {
+        let Some(v) = v else { return Ok(None) };
+        let d = crate::f64_to_decimal(field, v)?;
+        if d <= Decimal::ZERO {
+            return Err(EngineError::InvalidSpec(format!(
+                "{field} must be positive, got {v}"
+            )));
+        }
+        Ok(Some(d))
+    };
+    let params = AtrParams {
+        period: a.period as usize,
+        stop_loss_mult: mult("exit.atr.stop_loss_mult", a.stop_loss_mult)?,
+        take_profit_mult: mult("exit.atr.take_profit_mult", a.take_profit_mult)?,
+        trailing_stop_mult: mult("exit.atr.trailing_stop_mult", a.trailing_stop_mult)?,
+    };
+    if params.stop_loss_mult.is_none()
+        && params.take_profit_mult.is_none()
+        && params.trailing_stop_mult.is_none()
+    {
+        return Err(EngineError::InvalidSpec(
+            "exit.atr sets no multiple; remove it or set one".into(),
+        ));
+    }
+    Ok(params)
 }
 
 /// The spec's id for a signal.
@@ -619,6 +730,7 @@ mod tests {
                 take_profit_pct: None,
                 trailing_stop_pct: None,
                 time_stop_bars: None,
+                atr: None,
             },
             sizing: Sizing::FixedFraction { position_pct: 25.0 },
             risk: Risk {
@@ -748,6 +860,194 @@ mod tests {
         assert!(Interpreter::new(&spec, Side::Long).is_err());
     }
 
+    // --- ATR-multiple exits (D2) ---
+
+    /// A bar whose high and low sit `range` either side of its close.
+    fn ranged(close: i64, ts_ns: i64) -> Bar {
+        let c = Decimal::from(close);
+        Bar {
+            high: c + Decimal::ONE,
+            low: c - Decimal::ONE,
+            ..bar(close, ts_ns)
+        }
+    }
+
+    fn ranged_dec(close: Decimal, ts_ns: i64) -> Bar {
+        Bar {
+            open: close,
+            high: close + Decimal::ONE,
+            low: close - Decimal::ONE,
+            close,
+            volume: Decimal::ONE,
+            ts_ns,
+        }
+    }
+
+    /// `sample_spec` with ATR(2) legs: a window of 9 bars. Multiples are exact
+    /// binary fractions so the expected levels can be written exactly.
+    fn atr_spec() -> StrategySpec {
+        let mut spec = sample_spec();
+        spec.exit.take_profit_pct = Some(5.0);
+        spec.exit.atr = Some(contracts::spec::AtrExit {
+            period: 2,
+            stop_loss_mult: Some(0.125),
+            take_profit_mult: Some(0.5),
+            trailing_stop_mult: None,
+        });
+        spec
+    }
+
+    /// Eight flat bars at 10 (true range 2) then a 12 that fires the
+    /// SmaCross(1,2) entry with true range 3. ATR(2) over the nine bars:
+    /// seeded at 2, then (2 + 3) / 2 = 2.5 on the last — 2.5 / 12 of the close.
+    const ATR_BARS: usize = 9;
+
+    fn atr_run_bar(i: usize) -> Bar {
+        ranged(if i == ATR_BARS - 1 { 12 } else { 10 }, i as i64 * DAY)
+    }
+
+    /// The legs the entry on bar 9 resolves to: the stop is 0.125 x 2.5 / 12
+    /// of the close (inside the 5% bound); the 0.5x target would be 10.4%, so
+    /// the 5% bound is the target.
+    fn expected_atr_override() -> ExitOverride {
+        let atr_pct = Decimal::from(250) / Decimal::from(12);
+        ExitOverride {
+            stop_loss_pct: Some(Decimal::new(125, 3) * atr_pct),
+            take_profit_pct: Some(Decimal::from(5)),
+            trailing_stop_pct: None,
+        }
+    }
+
+    #[test]
+    fn an_atr_entry_carries_the_legs_it_resolved() {
+        let mut interp = Interpreter::new(&atr_spec(), Side::Long).unwrap();
+        let none: Vec<Position> = vec![];
+        let mut last = Vec::new();
+        for i in 0..ATR_BARS {
+            last = interp.on_bar("AAPL.US", &atr_run_bar(i), &healthy_ctx(&none));
+        }
+        match last.as_slice() {
+            [Intent::Enter { exit_override, .. }] => {
+                assert_eq!(*exit_override, expected_atr_override());
+            }
+            other => panic!("expected one Enter, got {other:?}"),
+        }
+    }
+
+    /// The same cross on a window too short for the ATR: no entry, because
+    /// the spec was written for ATR geometry and there is none yet.
+    #[test]
+    fn an_atr_spec_does_not_enter_before_its_atr_is_computable() {
+        let mut interp = Interpreter::new(&atr_spec(), Side::Long).unwrap();
+        let none: Vec<Position> = vec![];
+        for (i, close) in [10, 10, 12].into_iter().enumerate() {
+            let out = interp.on_bar(
+                "AAPL.US",
+                &ranged(close, i as i64 * DAY),
+                &healthy_ctx(&none),
+            );
+            assert!(out.is_empty(), "bar {i}: {out:?}");
+        }
+        // The percent-only spec enters on exactly that cross.
+        let mut plain = Interpreter::new(&sample_spec(), Side::Long).unwrap();
+        let mut last = Vec::new();
+        for (i, close) in [10, 10, 12].into_iter().enumerate() {
+            last = plain.on_bar(
+                "AAPL.US",
+                &ranged(close, i as i64 * DAY),
+                &healthy_ctx(&none),
+            );
+        }
+        assert!(
+            matches!(last.as_slice(), [Intent::Enter { exit_override, .. }] if exit_override.is_empty()),
+            "{last:?}"
+        );
+    }
+
+    /// Warm-up fills the ATR window, so a live runner seeded with history
+    /// decides the first live bar exactly as the backtest does.
+    #[test]
+    fn warming_fills_the_atr_window() {
+        let mut interp = Interpreter::new(&atr_spec(), Side::Long).unwrap();
+        for i in 0..ATR_BARS - 1 {
+            interp.warm("AAPL.US", &atr_run_bar(i));
+        }
+        let none: Vec<Position> = vec![];
+        let out = interp.on_bar("AAPL.US", &atr_run_bar(ATR_BARS - 1), &healthy_ctx(&none));
+        assert!(
+            matches!(out.as_slice(), [Intent::Enter { exit_override, .. }] if *exit_override == expected_atr_override()),
+            "{out:?}"
+        );
+    }
+
+    /// The position exits on the stop its entry resolved: 12 x (1 - 2.6041..%)
+    /// = 11.6875. Any fall also crosses SmaCross(1,2) down, so every bar below
+    /// exits; the REASON says which leg fired. Stop outranks signal, so a
+    /// close of 11.6 (inside the spec's own 5% stop of 11.4) is a `StopLoss`
+    /// only for the ATR spec, and 11.7 is above the ATR stop.
+    #[test]
+    fn an_atr_position_stops_at_its_resolved_level() {
+        let first_exit = |spec: &StrategySpec, close: Decimal| {
+            let mut interp = Interpreter::new(spec, Side::Long).unwrap();
+            let none: Vec<Position> = vec![];
+            for i in 0..ATR_BARS {
+                interp.on_bar("AAPL.US", &atr_run_bar(i), &healthy_ctx(&none));
+            }
+            let held = pos(12);
+            let ts = ATR_BARS as i64 * DAY;
+            match interp
+                .on_bar("AAPL.US", &ranged_dec(close, ts), &healthy_ctx(&held))
+                .as_slice()
+            {
+                [Intent::Exit { reason, .. }] => *reason,
+                other => panic!("expected one Exit, got {other:?}"),
+            }
+        };
+        let mut plain = sample_spec();
+        plain.exit.take_profit_pct = Some(5.0);
+        let (c117, c116) = (Decimal::new(117, 1), Decimal::new(116, 1));
+        assert_eq!(first_exit(&atr_spec(), c116), ExitReason::StopLoss);
+        assert_eq!(first_exit(&atr_spec(), c117), ExitReason::Signal);
+        assert_eq!(first_exit(&plain, c116), ExitReason::Signal);
+    }
+
+    #[test]
+    fn new_rejects_an_atr_leg_without_its_percent_bound() {
+        let mut spec = atr_spec();
+        spec.exit.take_profit_pct = None;
+        assert!(Interpreter::new(&spec, Side::Long).is_err());
+
+        let mut spec = atr_spec();
+        spec.exit.atr.as_mut().unwrap().trailing_stop_mult = Some(1.0);
+        assert!(
+            Interpreter::new(&spec, Side::Long).is_err(),
+            "no trailing_stop_pct"
+        );
+        spec.exit.trailing_stop_pct = Some(6.0);
+        assert!(Interpreter::new(&spec, Side::Long).is_ok());
+    }
+
+    #[test]
+    fn new_rejects_a_malformed_atr_block() {
+        let mut spec = atr_spec();
+        spec.exit.atr.as_mut().unwrap().period = 1;
+        assert!(Interpreter::new(&spec, Side::Long).is_err(), "period 1");
+        let mut spec = atr_spec();
+        spec.exit.atr.as_mut().unwrap().period = 101;
+        assert!(Interpreter::new(&spec, Side::Long).is_err(), "period 101");
+        let mut spec = atr_spec();
+        let a = spec.exit.atr.as_mut().unwrap();
+        a.stop_loss_mult = None;
+        a.take_profit_mult = None;
+        assert!(Interpreter::new(&spec, Side::Long).is_err(), "no multiple");
+        let mut spec = atr_spec();
+        spec.exit.atr.as_mut().unwrap().stop_loss_mult = Some(-1.0);
+        assert!(
+            Interpreter::new(&spec, Side::Long).is_err(),
+            "negative multiple"
+        );
+    }
+
     #[test]
     fn new_rejects_an_out_of_range_stop_loss_pct() {
         let mut spec = sample_spec();
@@ -811,6 +1111,7 @@ mod tests {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Long,
                 target_fraction: Decimal::new(25, 2),
+                exit_override: Default::default(),
             }]
         );
 
@@ -861,6 +1162,7 @@ mod tests {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Short,
                 target_fraction: Decimal::new(25, 2),
+                exit_override: Default::default(),
             }]
         );
     }
@@ -883,6 +1185,7 @@ mod tests {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Short,
                 target_fraction: Decimal::new(25, 2),
+                exit_override: Default::default(),
             }]
         );
 
@@ -923,6 +1226,7 @@ mod tests {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Short,
                 target_fraction: Decimal::new(25, 2),
+                exit_override: Default::default(),
             }]
         );
 
@@ -1046,6 +1350,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side,
             target_fraction: Decimal::new(25, 2),
+            exit_override: Default::default(),
         }
     }
 
@@ -1555,6 +1860,7 @@ mod tests {
                     symbol: "AAPL.US".to_string(),
                     side: Side::Long,
                     target_fraction: Decimal::new(25, 2),
+                    exit_override: Default::default(),
                 }],
                 vec![Intent::Exit {
                     symbol: "AAPL.US".to_string(),
@@ -1564,6 +1870,7 @@ mod tests {
                     symbol: "AAPL.US".to_string(),
                     side: Side::Long,
                     target_fraction: Decimal::new(25, 2),
+                    exit_override: Default::default(),
                 }],
                 vec![],
             ]
