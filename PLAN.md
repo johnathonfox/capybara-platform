@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27, DECISIONS 28–31)
+## SOXL desk (decided 2026-11-27/28, DECISIONS 28–32)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
 started.** Tasks marked *blocked* wait on an open decision in the design's
@@ -2754,9 +2754,25 @@ task, as everywhere else.
       concentration, earnings clustering → size multiplier and add block;
       drawdown-recovery statistic and time/volume-at-price profile in the
       indicator crate. Sizing reduction only; live only after D11 shows it works.
-- [ ] D11. Walk-forward backtest, parameters fixed per window; record in
-      `docs/verification/`.
-- [ ] D12. Paper period on devbox (60–90 days, no mid-period changes).
+- [ ] D10c. Data-quality subsystem (DECISIONS 32): per-input states, no
+      zero-fill, UNRELIABLE/UNAVAILABLE = no new risk. Before D10.
+- [ ] D10d. Three scores with contributions and horizons; NO TRADE logged;
+      timeframe-conflict check; hysteresis that never delays exits.
+- [ ] D10e. Desk cash-only check (no margin) and spread/liquidity gate;
+      slippage and partial-fill recording.
+- [ ] D10f. Leverage-arithmetic tests: daily-reset compounding and the
+      look-through decay formula against recorded SOXL and index history.
+- [ ] D10g. Decision log and exact replay (snapshot refs, config hash, code
+      commit, LLM message with versions, rule outcomes, fills/slippage).
+- [ ] D10h. *Blocked: depth and NAV data.* Relative-value score, shadow only,
+      built last; order-book depth analytics after a depth feed exists.
+- [ ] D10i. *Blocked: existing factory bots.* Decide `soxl-long-only` and
+      `soxs-intraday-mean-reversion` (paper-only fixtures or retired) before D13.
+- [ ] D11. Walk-forward backtest, parameters fixed per window, with ablation
+      and the comparison runs (deterministic only / each LLM / both / cash);
+      record in `docs/verification/`.
+- [ ] D12. Paper period on devbox (60–90 days, no mid-period changes); LLM
+      signals in shadow first.
 - [ ] D13. *Blocked: human approval window; operator's written go.* Live,
       small, by values-file promotion.
 
