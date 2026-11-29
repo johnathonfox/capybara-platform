@@ -2735,9 +2735,25 @@ task, as everywhere else.
       a separate `market-mood` crate (created with D7). No `ta`/`yata`
       dev-dependency yet: their ATRs are `f64`, and the existing tests check
       Wilder's arithmetic by hand.
-- [ ] D2. Strategy spec v0.3 (additive, principle 3): ATR-multiple stop,
-      target and trailing exits; input-only instruments; schema, structs,
-      golden fixtures; v0.2 specs decide identically.
+- [ ] D2. ATR-multiple stop, target and trailing exits, additive to the v0.2
+      spec as an optional `exit.atr` block (in place like `side`, not a v0.3:
+      one optional field did not justify a new version across 41 match
+      sites). Each leg is the nearer of `multiple × ATR` and its percent twin;
+      resolved once at entry and carried in `Intent::Enter::exit_override`, so
+      bot-runtime's bracket and the backtester's fills use the levels the
+      interpreter evaluates; ATR over a bounded `4 × period + 1` window; no
+      entry until it is computable; promotion `risk_reward` is the worst case
+      over any ATR. Schema, structs, example
+      `examples/v0.2/atr-exits-aapl-trend.json`, tests in contracts,
+      spec-engine, bot-runtime, backtester, promotion and web-ui. Specs
+      without `exit.atr` decide and fill exactly as before. Design: the desk
+      spec's "ATR exits as built". Code in; **not done until paper-verified**
+      (it changes the bracket bot-runtime sends): an ATR spec's entry on the
+      paper host must show its broker-held legs at the resolved levels, then
+      the account left flat. The authoring session had no Alpaca credentials.
+- [ ] D2b. Input-only instruments: a spec field for symbols the signals read
+      but the spec never trades (Ring 1 constituents for D3's breadth), same
+      additive-in-place rule. Split from D2 2026-11-29.
 - [ ] D3. New spec signals: breadth over input instruments, VWAP, RVOL/OBV,
       bars-since-trend-start. Property tests on the risk paths they touch.
 - [ ] D4. ETF look-through S2–S3 (fund identity, leverage registry, holdings

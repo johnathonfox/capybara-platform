@@ -4,7 +4,7 @@
 
 use rust_decimal::Decimal;
 
-use crate::{checked_pct_level, Bar, ExitReason, Side};
+use crate::{checked_pct_level, Bar, ExitOverride, ExitReason, Side};
 
 /// Per-position state the interpreter tracks, reconciled against
 /// `ctx.positions` every bar (a position that disappears from `ctx` resets
@@ -18,6 +18,12 @@ pub struct PositionTrack {
     /// from. Which direction it tracks is the caller's (`Interpreter`)
     /// responsibility; this struct just stores the value.
     pub trailing_extreme: Decimal,
+    /// The legs this position's ATR resolved to at entry; empty for a spec
+    /// without `exit.atr`, and for a position first seen in the context
+    /// (restart), whose entry ATR is not known — that one falls back to the
+    /// spec's percents, which are never nearer than the ATR legs, so the
+    /// broker-held bracket placed at entry still fires first.
+    pub overrides: ExitOverride,
 }
 
 /// Validated, `Decimal`-converted exit config, built once by
@@ -28,6 +34,61 @@ pub struct ExitParams {
     pub take_profit_pct: Option<Decimal>,
     pub trailing_stop_pct: Option<Decimal>,
     pub time_stop_bars: Option<u32>,
+    pub atr: Option<AtrParams>,
+}
+
+/// `exit.atr`, validated and `Decimal`-converted.
+#[derive(Debug, Clone, Copy)]
+pub struct AtrParams {
+    pub period: usize,
+    pub stop_loss_mult: Option<Decimal>,
+    pub take_profit_mult: Option<Decimal>,
+    pub trailing_stop_mult: Option<Decimal>,
+}
+
+/// How many bars the interpreter keeps for an ATR of `period`.
+///
+/// Wilder's ATR depends on every bar it has seen, so an unbounded one would
+/// differ between a backtest started years ago and a live runner warmed with
+/// a few hundred bars. A fixed window makes the value a function of the last
+/// `window` bars alone, which both paths have — bot-runtime seeds 600.
+pub fn atr_window(period: usize) -> usize {
+    period * 4 + 1
+}
+
+/// Resolve the ATR legs for an entry decided at `close`. `None` while the ATR
+/// cannot be computed (too few bars, a zero close, overflow) or is zero (a
+/// window of bars that never moved would put a stop AT the entry): an ATR
+/// spec does not enter without the geometry it was written for.
+pub fn resolve_overrides(
+    params: &ExitParams,
+    atr: &AtrParams,
+    atr_value: Option<Decimal>,
+    close: Decimal,
+) -> Option<ExitOverride> {
+    let atr_value = atr_value?;
+    if close <= Decimal::ZERO || atr_value <= Decimal::ZERO {
+        return None;
+    }
+    let atr_pct = atr_value
+        .checked_mul(Decimal::from(100))?
+        .checked_div(close)?;
+    // `Some(mult)` with no spec twin cannot reach here (`Interpreter::new`
+    // refuses it); `?` keeps this total anyway.
+    let leg = |mult: Option<Decimal>, bound: Option<Decimal>| -> Option<Option<Decimal>> {
+        match mult {
+            None => Some(None),
+            Some(m) => {
+                let pct = m.checked_mul(atr_pct)?;
+                Some(Some(pct.min(bound?)))
+            }
+        }
+    };
+    Some(ExitOverride {
+        stop_loss_pct: leg(atr.stop_loss_mult, Some(params.stop_loss_pct))?,
+        take_profit_pct: leg(atr.take_profit_mult, params.take_profit_pct)?,
+        trailing_stop_pct: leg(atr.trailing_stop_mult, params.trailing_stop_pct)?,
+    })
 }
 
 /// First-match-wins exit priority. `exit_signal` is the bar's combined
@@ -48,8 +109,8 @@ pub fn evaluate_exit(
     side: Side,
 ) -> Option<ExitReason> {
     let stop_adds = side == Side::Short;
-    if let Some(stop_level) = checked_pct_level(track.entry_price, params.stop_loss_pct, stop_adds)
-    {
+    let stop_loss_pct = track.overrides.stop_loss_or(params.stop_loss_pct);
+    if let Some(stop_level) = checked_pct_level(track.entry_price, stop_loss_pct, stop_adds) {
         let triggered = if stop_adds {
             bar.close >= stop_level
         } else {
@@ -60,7 +121,7 @@ pub fn evaluate_exit(
         }
     }
 
-    if let Some(trailing_pct) = params.trailing_stop_pct {
+    if let Some(trailing_pct) = track.overrides.trailing_stop_or(params.trailing_stop_pct) {
         if let Some(trailing_level) =
             checked_pct_level(track.trailing_extreme, trailing_pct, stop_adds)
         {
@@ -76,7 +137,7 @@ pub fn evaluate_exit(
     }
 
     let target_adds = side == Side::Long;
-    if let Some(take_profit_pct) = params.take_profit_pct {
+    if let Some(take_profit_pct) = track.overrides.take_profit_or(params.take_profit_pct) {
         if let Some(take_profit_level) =
             checked_pct_level(track.entry_price, take_profit_pct, target_adds)
         {
@@ -126,6 +187,7 @@ mod tests {
             entry_price: Decimal::from(100),
             bars_held: 0,
             trailing_extreme: Decimal::from(100),
+            overrides: ExitOverride::default(),
         }
     }
 
@@ -135,6 +197,7 @@ mod tests {
             take_profit_pct: None,
             trailing_stop_pct: None,
             time_stop_bars: None,
+            atr: None,
         }
     }
 
@@ -291,5 +354,151 @@ mod tests {
             evaluate_exit(&params, &track(), &bar(50), false, Side::Short),
             None
         );
+    }
+
+    // --- ATR legs (D2) ---
+
+    fn atr(stop: Option<i64>, target: Option<i64>, trailing: Option<i64>) -> AtrParams {
+        AtrParams {
+            period: 14,
+            stop_loss_mult: stop.map(Decimal::from),
+            take_profit_mult: target.map(Decimal::from),
+            trailing_stop_mult: trailing.map(Decimal::from),
+        }
+    }
+
+    fn bounded() -> ExitParams {
+        ExitParams {
+            stop_loss_pct: Decimal::from(5),
+            take_profit_pct: Some(Decimal::from(10)),
+            trailing_stop_pct: Some(Decimal::from(8)),
+            ..no_thresholds()
+        }
+    }
+
+    /// ATR 1 on a close of 100 is 1%: a 2x stop is 2% (inside the 5% bound),
+    /// a 15x target is 15% (outside the 10% bound, so the bound is used).
+    #[test]
+    fn each_atr_leg_is_the_nearer_of_its_multiple_and_its_percent() {
+        let o = resolve_overrides(
+            &bounded(),
+            &atr(Some(2), Some(15), Some(3)),
+            Some(Decimal::ONE),
+            Decimal::from(100),
+        )
+        .unwrap();
+        assert_eq!(o.stop_loss_pct, Some(Decimal::from(2)));
+        assert_eq!(o.take_profit_pct, Some(Decimal::from(10)));
+        assert_eq!(o.trailing_stop_pct, Some(Decimal::from(3)));
+    }
+
+    #[test]
+    fn a_leg_without_a_multiple_keeps_the_spec_percent() {
+        let o = resolve_overrides(
+            &bounded(),
+            &atr(Some(2), None, None),
+            Some(Decimal::ONE),
+            Decimal::from(100),
+        )
+        .unwrap();
+        assert_eq!(o.take_profit_pct, None);
+        assert_eq!(o.trailing_stop_pct, None);
+        assert_eq!(
+            o.take_profit_or(Some(Decimal::from(10))),
+            Some(Decimal::from(10))
+        );
+    }
+
+    #[test]
+    fn no_legs_without_a_usable_atr() {
+        let p = bounded();
+        let a = atr(Some(2), None, None);
+        let close = Decimal::from(100);
+        assert_eq!(resolve_overrides(&p, &a, None, close), None, "not warm");
+        assert_eq!(
+            resolve_overrides(&p, &a, Some(Decimal::ZERO), close),
+            None,
+            "a zero ATR would put the stop at the entry"
+        );
+        assert_eq!(
+            resolve_overrides(&p, &a, Some(Decimal::ONE), Decimal::ZERO),
+            None,
+            "a zero close"
+        );
+    }
+
+    #[test]
+    fn evaluate_exit_uses_the_position_s_resolved_stop() {
+        let params = ExitParams {
+            stop_loss_pct: Decimal::from(5),
+            ..no_thresholds()
+        };
+        let mut t = track();
+        // Without an override, 97 is above the 5% stop of 95.
+        assert_eq!(
+            evaluate_exit(&params, &t, &bar(97), false, Side::Long),
+            None
+        );
+        t.overrides.stop_loss_pct = Some(Decimal::from(3));
+        assert_eq!(
+            evaluate_exit(&params, &t, &bar(97), false, Side::Long),
+            Some(ExitReason::StopLoss)
+        );
+        // A short's resolved stop sits above the entry.
+        assert_eq!(
+            evaluate_exit(&params, &t, &bar(103), false, Side::Short),
+            Some(ExitReason::StopLoss)
+        );
+    }
+
+    #[test]
+    fn evaluate_exit_uses_the_position_s_resolved_target_and_trailing_stop() {
+        let mut t = track();
+        t.overrides.take_profit_pct = Some(Decimal::from(4));
+        let params = ExitParams {
+            take_profit_pct: Some(Decimal::from(10)),
+            ..no_thresholds()
+        };
+        assert_eq!(
+            evaluate_exit(&params, &t, &bar(104), false, Side::Long),
+            Some(ExitReason::TakeProfit)
+        );
+
+        let mut t = track();
+        t.trailing_extreme = Decimal::from(120);
+        t.overrides.trailing_stop_pct = Some(Decimal::from(5));
+        let params = ExitParams {
+            trailing_stop_pct: Some(Decimal::from(10)),
+            ..no_thresholds()
+        };
+        // 120 * 0.95 = 114: the resolved trailing stop, not the spec's 108.
+        assert_eq!(
+            evaluate_exit(&params, &t, &bar(114), false, Side::Long),
+            Some(ExitReason::TrailingStop)
+        );
+    }
+
+    proptest::proptest! {
+        /// Whatever the ATR, a resolved leg is never farther than the spec's
+        /// percent: `stop_loss_pct` stays the worst case.
+        #[test]
+        fn a_resolved_leg_never_exceeds_its_percent_bound(
+            atr_cents in 1i64..1_000_000,
+            close_cents in 1i64..10_000_000,
+            k in 1i64..20,
+        ) {
+            let p = bounded();
+            let o = resolve_overrides(
+                &p,
+                &atr(Some(k), Some(k), Some(k)),
+                Some(Decimal::new(atr_cents, 2)),
+                Decimal::new(close_cents, 2),
+            )
+            .unwrap();
+            proptest::prop_assert!(o.stop_loss_pct.unwrap() <= p.stop_loss_pct);
+            proptest::prop_assert!(o.take_profit_pct.unwrap() <= p.take_profit_pct.unwrap());
+            proptest::prop_assert!(o.trailing_stop_pct.unwrap() <= p.trailing_stop_pct.unwrap());
+            proptest::prop_assert!(o.stop_loss_pct.unwrap() > Decimal::ZERO);
+        }
     }
 }

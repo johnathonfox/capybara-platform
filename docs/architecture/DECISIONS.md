@@ -332,7 +332,9 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       operator's other brokerage accounts stay outside the platform.
     - What it adds: ATR-multiple stops and targets, trend-age, breadth and
       VWAP/volume signals, input-only instruments and a target realism gate,
-      all as an additive strategy spec v0.3 (principle 3). Ring 1 holdings
+      all additive to the strategy spec (principle 3) — optional fields on
+      v0.2, as `side` was, not a v0.3 (ATR exits shipped that way in D2,
+      2026-11-29). Ring 1 holdings
       come from the ETF look-through (S2–S3), not a second loader.
     - What it refuses: an LLM deciding a desk trade, SOXS or any inverse
       fund, and oversized multi-day holds unless the operator changes that

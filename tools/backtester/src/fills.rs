@@ -13,7 +13,7 @@
 
 use contracts::spec::Exit as ExitSpec;
 use rust_decimal::Decimal;
-use spec_engine::{Bar, ExitReason, Side};
+use spec_engine::{Bar, ExitOverride, ExitReason, Side};
 
 use crate::portfolio::{Fill, SimPosition};
 
@@ -98,7 +98,28 @@ fn level_below(base: Decimal, pct: f64) -> Decimal {
 
 fn level_above(base: Decimal, pct: f64) -> Decimal {
     let pct_dec = Decimal::from_f64_retain(pct).unwrap_or(Decimal::ZERO);
-    base * (Decimal::ONE + pct_dec / Decimal::from(100))
+    level_above_dec(base, pct_dec)
+}
+
+fn level_below_dec(base: Decimal, pct: Decimal) -> Decimal {
+    base * (Decimal::ONE - pct / Decimal::from(100))
+}
+
+fn level_above_dec(base: Decimal, pct: Decimal) -> Decimal {
+    base * (Decimal::ONE + pct / Decimal::from(100))
+}
+
+/// One exit leg's level from `base`: the position's ATR-resolved percent when
+/// it has one (D2, already `Decimal`, from spec-engine), else the spec's own
+/// percent through the same `f64` conversion as always — so a spec without
+/// `exit.atr` fills at exactly the prices it did before.
+fn leg_level(base: Decimal, resolved: Option<Decimal>, spec: f64, above: bool) -> Decimal {
+    match (resolved, above) {
+        (Some(pct), true) => level_above_dec(base, pct),
+        (Some(pct), false) => level_below_dec(base, pct),
+        (None, true) => level_above(base, spec),
+        (None, false) => level_below(base, spec),
+    }
 }
 
 /// A sell-side protective level (stop-loss/trailing-stop): gapped through if
@@ -365,6 +386,29 @@ pub fn resolve_exit(
     fill_bar: &Bar,
     config: &FillConfig,
 ) -> Option<Fill> {
+    resolve_exit_with(
+        symbol,
+        reason,
+        position,
+        exit_spec,
+        &ExitOverride::default(),
+        fill_bar,
+        config,
+    )
+}
+
+/// [`resolve_exit`] for a position whose entry resolved ATR legs
+/// (`Intent::Enter::exit_override`, D2): each overridden leg fills at its
+/// resolved level, every other leg at the spec's percent.
+pub fn resolve_exit_with(
+    symbol: &str,
+    reason: ExitReason,
+    position: &SimPosition,
+    exit_spec: &ExitSpec,
+    overrides: &ExitOverride,
+    fill_bar: &Bar,
+    config: &FillConfig,
+) -> Option<Fill> {
     if defers_to_the_regular_session(reason, fill_bar.ts_ns, config) {
         return None;
     }
@@ -372,11 +416,12 @@ pub fn resolve_exit(
     let raw_price = match reason {
         ExitReason::Signal | ExitReason::TimeStop => fill_bar.open,
         ExitReason::StopLoss => {
-            let level = if is_short {
-                level_above(position.avg_price, exit_spec.stop_loss_pct)
-            } else {
-                level_below(position.avg_price, exit_spec.stop_loss_pct)
-            };
+            let level = leg_level(
+                position.avg_price,
+                overrides.stop_loss_pct,
+                exit_spec.stop_loss_pct,
+                is_short,
+            );
             if is_short {
                 resolve_buy_stop_level(fill_bar, level)
             } else {
@@ -387,11 +432,12 @@ pub fn resolve_exit(
             let pct = exit_spec
                 .trailing_stop_pct
                 .unwrap_or(exit_spec.stop_loss_pct);
-            let level = if is_short {
-                level_above(position.trailing_high, pct)
-            } else {
-                level_below(position.trailing_high, pct)
-            };
+            let level = leg_level(
+                position.trailing_high,
+                overrides.trailing_stop_pct,
+                pct,
+                is_short,
+            );
             if is_short {
                 resolve_buy_stop_level(fill_bar, level)
             } else {
@@ -400,11 +446,12 @@ pub fn resolve_exit(
         }
         ExitReason::TakeProfit => {
             let pct = exit_spec.take_profit_pct.unwrap_or(0.0);
-            let level = if is_short {
-                level_below(position.avg_price, pct)
-            } else {
-                level_above(position.avg_price, pct)
-            };
+            let level = leg_level(
+                position.avg_price,
+                overrides.take_profit_pct,
+                pct,
+                !is_short,
+            );
             if is_short {
                 resolve_buy_take_profit_level(fill_bar, level)
             } else {
@@ -726,6 +773,7 @@ mod tests {
             take_profit_pct: take_profit,
             trailing_stop_pct: trailing,
             time_stop_bars: None,
+            atr: None,
         }
     }
 
@@ -1021,6 +1069,90 @@ mod tests {
                 ts_ns: 0,
             }
         );
+    }
+
+    fn exit_price(fill: Option<Fill>) -> Decimal {
+        match fill {
+            Some(Fill::Exit { price, .. }) => price,
+            other => panic!("expected an exit fill, got {other:?}"),
+        }
+    }
+
+    /// D2: a position whose entry resolved ATR legs fills each leg at its own
+    /// level — here a 3% stop (97) where the spec's 5% would be 95, a 4%
+    /// target (104) and a 2% trailing stop off a high of 110 (107.8).
+    #[test]
+    fn resolve_exit_with_fills_each_resolved_leg_at_its_own_level() {
+        let overrides = ExitOverride {
+            stop_loss_pct: Some(Decimal::from(3)),
+            take_profit_pct: Some(Decimal::from(4)),
+            trailing_stop_pct: Some(Decimal::from(2)),
+        };
+        let spec = exit_spec(5.0, Some(10.0), Some(8.0));
+        let fill = |reason, pos: &SimPosition, bar: &Bar| {
+            exit_price(resolve_exit_with(
+                "AAPL.US",
+                reason,
+                pos,
+                &spec,
+                &overrides,
+                bar,
+                &frictionless(),
+            ))
+        };
+        let wide = flat_bar(0, 100, 120, 80, 100);
+        assert_eq!(
+            fill(ExitReason::StopLoss, &position(100, 100), &wide),
+            Decimal::from(97)
+        );
+        assert_eq!(
+            fill(ExitReason::TakeProfit, &position(100, 100), &wide),
+            Decimal::from(104)
+        );
+        assert_eq!(
+            // Opens above the trailing level and trades down through it.
+            fill(
+                ExitReason::TrailingStop,
+                &position(100, 110),
+                &flat_bar(0, 109, 110, 100, 101)
+            ),
+            Decimal::new(1078, 1)
+        );
+        // A short's resolved stop sits above its entry.
+        assert_eq!(
+            fill(ExitReason::StopLoss, &short_position(100, 100), &wide),
+            Decimal::from(103)
+        );
+    }
+
+    /// No override: `resolve_exit_with` is `resolve_exit` exactly, so a spec
+    /// without `exit.atr` fills where it always did.
+    #[test]
+    fn resolve_exit_with_no_override_is_resolve_exit() {
+        let spec = exit_spec(5.0, Some(10.0), Some(8.0));
+        let bar = flat_bar(0, 100, 120, 80, 100);
+        for reason in [
+            ExitReason::StopLoss,
+            ExitReason::TakeProfit,
+            ExitReason::TrailingStop,
+            ExitReason::Signal,
+            ExitReason::TimeStop,
+        ] {
+            let pos = position(100, 110);
+            assert_eq!(
+                resolve_exit_with(
+                    "AAPL.US",
+                    reason,
+                    &pos,
+                    &spec,
+                    &ExitOverride::default(),
+                    &bar,
+                    &frictionless()
+                ),
+                resolve_exit("AAPL.US", reason, &pos, &spec, &bar, &frictionless()),
+                "{reason:?}"
+            );
+        }
     }
 
     #[test]

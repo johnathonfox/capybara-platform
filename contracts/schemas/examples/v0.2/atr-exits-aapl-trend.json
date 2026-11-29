@@ -1,0 +1,36 @@
+{
+  "spec_version": "0.2",
+  "id": "atr-exits-aapl-trend",
+  "name": "AAPL trend-follow with ATR-multiple exits, hourly",
+  "notes": "Example of exit.atr (SOXL desk D2): each leg is multiple x ATR(14) from the decision close, bounded by its percent twin, and the nearer of the two is used. The percents stay the worst case the promotion gate judges.",
+  "kind": "signal_based",
+  "universe": {
+    "asset_class": "us_equity",
+    "symbols": ["AAPL.US"]
+  },
+  "data": ["bars_1m"],
+  "signals": [
+    { "id": "trend_up", "type": "sma_cross", "fast": 10, "slow": 50 }
+  ],
+  "entry": { "rule": "all_signals", "order_type": "market" },
+  "exit": {
+    "stop_loss_pct": 4,
+    "take_profit_pct": 10,
+    "trailing_stop_pct": 6,
+    "time_stop_bars": 390,
+    "atr": {
+      "period": 14,
+      "stop_loss_mult": 1.5,
+      "take_profit_mult": 3,
+      "trailing_stop_mult": 2
+    }
+  },
+  "sizing": { "method": "fixed_fraction", "position_pct": 5 },
+  "risk": {
+    "max_positions": 1,
+    "max_gross_exposure": 0.05,
+    "daily_loss_kill_pct": 2,
+    "max_drawdown_kill_pct": 8
+  },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1h" }
+}

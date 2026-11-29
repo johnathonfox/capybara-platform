@@ -162,6 +162,13 @@ pub enum Intent {
         /// Fraction of equity (0..=1) the runtime multiplies by portfolio
         /// value to size the position.
         target_fraction: Decimal,
+        /// The exit legs this entry's ATR resolved to (SOXL desk D2). Empty
+        /// for every spec without an `exit.atr` block, which keeps each leg at
+        /// the spec's own percent exactly as before. The runtime prices the
+        /// broker-held bracket from these, and the backtester its fills, so
+        /// the stop the broker holds is the stop the interpreter evaluates.
+        #[serde(default, skip_serializing_if = "ExitOverride::is_empty")]
+        exit_override: ExitOverride,
     },
     Exit {
         symbol: String,
@@ -188,6 +195,50 @@ pub enum Intent {
         symbol: String,
         side: Side,
     },
+}
+
+/// Percent exit legs resolved for ONE position at its entry, replacing the
+/// spec's own percent for each leg that is `Some` (SOXL desk D2).
+///
+/// Each is a percent of the DECISION close, like the spec's own percents, so
+/// every consumer keeps measuring it from the reference it already uses (the
+/// interpreter and backtester from entry, bot-runtime from the mark). A leg is
+/// `Some` only when the spec gave it an ATR multiple; it is then
+/// `min(multiple × ATR / close × 100, the leg's spec percent)` — the spec
+/// percent is always the outer bound, so a spec's worst-case loss is still its
+/// `stop_loss_pct`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_stop_pct: Option<Decimal>,
+}
+
+impl ExitOverride {
+    /// No leg overridden: the spec's percents apply unchanged.
+    pub fn is_empty(&self) -> bool {
+        self.stop_loss_pct.is_none()
+            && self.take_profit_pct.is_none()
+            && self.trailing_stop_pct.is_none()
+    }
+
+    /// The stop this position uses, given the spec's own `stop_loss_pct`.
+    pub fn stop_loss_or(&self, spec: Decimal) -> Decimal {
+        self.stop_loss_pct.unwrap_or(spec)
+    }
+
+    /// The target this position uses, given the spec's own `take_profit_pct`.
+    pub fn take_profit_or(&self, spec: Option<Decimal>) -> Option<Decimal> {
+        self.take_profit_pct.or(spec)
+    }
+
+    /// The trailing distance this position uses, given the spec's own.
+    pub fn trailing_stop_or(&self, spec: Option<Decimal>) -> Option<Decimal> {
+        self.trailing_stop_pct.or(spec)
+    }
 }
 
 /// `Interpreter::new()` is the single validation gate for cross-field spec

@@ -185,7 +185,14 @@ pub fn intent_to_action(
             symbol,
             side,
             target_fraction,
+            exit_override,
         } => {
+            // An ATR spec's legs were resolved by the interpreter on this very
+            // close (D2); the broker must hold the same stop and target the
+            // interpreter evaluates. Empty for every other spec, which keeps
+            // the spec's own percents exactly as before.
+            let stop_loss_pct = stop_loss_pct.map(|spec| exit_override.stop_loss_or(spec));
+            let take_profit_pct = exit_override.take_profit_or(take_profit_pct);
             debug_assert!(
                 stop_loss_pct.is_some(),
                 "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
@@ -702,6 +709,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -728,6 +736,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -767,6 +776,7 @@ mod tests {
             symbol: "SOXS.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         // 46.454 * 1.06 = 49.24124, the shape Alpaca rejected.
         let action = intent_to_action(
@@ -790,6 +800,77 @@ mod tests {
         assert_eq!(stop_price, d("45.06"));
     }
 
+    /// D2: an ATR spec's entry carries the legs the interpreter resolved on
+    /// this close, and the bracket the broker holds is priced from them — not
+    /// from the spec's percents, which are only their outer bound. Otherwise
+    /// the interpreter would evaluate one stop and the broker hold another.
+    #[tokio::test]
+    async fn an_atr_entry_prices_its_bracket_from_the_resolved_legs() {
+        let intent = Intent::Enter {
+            symbol: "SOXL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+            exit_override: spec_engine::ExitOverride {
+                stop_loss_pct: Some(d("2")),
+                take_profit_pct: Some(d("4")),
+                trailing_stop_pct: None,
+            },
+        };
+        let action = intent_to_action(
+            &intent,
+            d("50"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("10")),
+            Protection::Attached,
+            REGULAR_TEST_BAR_NS,
+        );
+        let OrderAction::Enter {
+            stop_price,
+            take_profit_price,
+            ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(stop_price, d("49.00"));
+        assert_eq!(take_profit_price, Some(d("52.00")));
+    }
+
+    /// A short's resolved legs keep the short geometry: stop above, target
+    /// below. A leg the entry did not resolve stays at the spec's percent.
+    #[tokio::test]
+    async fn an_atr_short_entry_keeps_the_short_geometry() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Short,
+            target_fraction: d("0.25"),
+            exit_override: spec_engine::ExitOverride {
+                stop_loss_pct: Some(d("2")),
+                ..Default::default()
+            },
+        };
+        let action = intent_to_action(
+            &intent,
+            d("50"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("10")),
+            Protection::Attached,
+            REGULAR_TEST_BAR_NS,
+        );
+        let OrderAction::Enter {
+            stop_price,
+            take_profit_price,
+            ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(stop_price, d("51.00"));
+        assert_eq!(take_profit_price, Some(d("45.00")));
+    }
+
     /// Crypto is NOT rounded to the penny. Alpaca accepts fine precision on
     /// crypto and a sub-dollar pair would lose real resolution — the tick rule
     /// being fixed here is an equity rule, so it applies to the equity shape
@@ -800,6 +881,7 @@ mod tests {
             symbol: "BTC-USD.X".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -822,6 +904,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -851,6 +934,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Short,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -888,6 +972,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Short,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -922,6 +1007,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -1133,6 +1219,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.25"),
+            exit_override: Default::default(),
         };
         // 0.25 * 100_000 = 25_000 dollars; at 12 a share that is 2083.33 shares.
         let action = intent_to_action(
@@ -1211,6 +1298,7 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.01"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -1533,6 +1621,7 @@ mod crypto_tests {
             symbol: "BTC-USD.X".to_string(),
             side: Side::Long,
             target_fraction: d("0.1"),
+            exit_override: Default::default(),
         };
         // 100_000 * 0.1 / 60_000 = 0.1666...
         let action = intent_to_action(
@@ -1563,6 +1652,7 @@ mod crypto_tests {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
             target_fraction: d("0.1"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,
@@ -1665,6 +1755,7 @@ mod crypto_tests {
             symbol: "BTC-USD.X".to_string(),
             side: Side::Short,
             target_fraction: d("0.1"),
+            exit_override: Default::default(),
         };
         let action = intent_to_action(
             &intent,

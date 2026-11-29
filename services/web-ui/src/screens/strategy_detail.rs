@@ -251,6 +251,25 @@ pub(crate) fn spec_detail_lines(spec: &Value) -> Vec<(&'static str, String)> {
         if let Some(bars) = exit.get("time_stop_bars").and_then(Value::as_u64) {
             parts.push(format!("time stop {bars} bars"));
         }
+        // D2: each ATR multiple narrows its leg; the percent above is its bound.
+        if let Some(atr) = exit.get("atr") {
+            let period = atr.get("period").and_then(Value::as_u64).unwrap_or(14);
+            let legs: Vec<String> = [
+                ("stop_loss_mult", "stop"),
+                ("take_profit_mult", "target"),
+                ("trailing_stop_mult", "trailing"),
+            ]
+            .iter()
+            .filter_map(|(key, label)| {
+                atr.get(*key)
+                    .and_then(Value::as_f64)
+                    .map(|m| format!("{label} {m}×"))
+            })
+            .collect();
+            if !legs.is_empty() {
+                parts.push(format!("ATR({period}) {} (nearer wins)", legs.join(", ")));
+            }
+        }
         if !parts.is_empty() {
             out.push(("Exits", parts.join(" · ")));
         }
@@ -1845,6 +1864,26 @@ mod tests {
         assert_eq!(get("Notes").as_deref(), Some("Fade the gap."));
         assert!(is_extended_session(&spec));
         assert!(!is_extended_session(&serde_json::json!({"schedule": {}})));
+    }
+
+    #[test]
+    fn atr_exits_read_beside_their_percent_bounds() {
+        let spec = serde_json::json!({
+            "exit": {
+                "stop_loss_pct": 4.0,
+                "take_profit_pct": 10.0,
+                "atr": {"period": 14, "stop_loss_mult": 1.5, "take_profit_mult": 3.0}
+            }
+        });
+        let lines = spec_detail_lines(&spec);
+        let exits = lines
+            .iter()
+            .find(|(l, _)| *l == "Exits")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            exits,
+            Some("stop 4% · target 10% · ATR(14) stop 1.5×, target 3× (nearer wins)")
+        );
     }
 
     #[test]

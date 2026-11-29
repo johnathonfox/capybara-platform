@@ -1273,6 +1273,7 @@ mod tests {
                 take_profit_pct: None,
                 trailing_stop_pct: None,
                 time_stop_bars: None,
+                atr: None,
             },
             sizing: Sizing::FixedFraction { position_pct: 25.0 },
             risk: Risk {
@@ -1851,6 +1852,7 @@ mod tests {
             symbol: "SOXL.US".to_string(),
             side: spec_engine::Side::Long,
             target_fraction: "0.05".parse().unwrap(),
+            exit_override: Default::default(),
         }];
         assert_eq!(
             decision_log("SOXL.US", &[], &[], &enter).decision,
