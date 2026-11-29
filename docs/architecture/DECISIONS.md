@@ -709,3 +709,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       soxx valid"; "you can validate against soxl and display in a report,
       but i don't trust soxl it's too volatile and the underlying stocks are
       really what we need to focus on to understand it"). (2026-11-29)
+
+42. **The desk's risk monitoring runs around the clock.** Broker stops only
+    trigger in the regular session (measured 2026-08-21), so the desk watches
+    for itself outside it.
+    - Deterministic monitoring covers every hour the stack can trade
+      (4:00am–8:00pm ET): SOXL and the constituents' bars, gaps, halts and
+      data quality, alerting through the Telegram bot.
+    - The news sweep continues outside the trading day, at a slower cadence
+      under the desk's LLM budget.
+    - Authority stays one-sided (29, 39): it may alert, `block` the next
+      session's entries and, if overnight holds are ever allowed, exit a
+      held position with an extended-hours limit (the F-3 path, verified
+      2026-10-16). It never enters.
+    - What it cannot do: exit during the dark stretch (8:00pm–4:00am ET,
+      weekends, holidays), when nothing trades in the stack. A move there
+      arrives as a gap at 4:00am, and only position size limits it. D14
+      measures how much of the worst overnight moves landed there.
+    - What it does not decide: whether the desk holds overnight. That stays
+      open.
+    - Rationale: the operator (2026-11-29: "no stops don't protect us that is
+      the whole point of monitoring it 24h"; "i want the risk desk
+      monitoring 24h"). (2026-11-29)

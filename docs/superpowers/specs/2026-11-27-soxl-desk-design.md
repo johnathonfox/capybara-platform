@@ -4,7 +4,7 @@ Status: **design; D1 and D2 built, nothing trades.** Written 2026-11-27 with
 the operator. Reviewed against the code and SOXL's price history on
 2026-11-29; that review reordered the build and corrected several sections
 (DECISIONS 36–40, marked where they apply). Build order and tasks: `PLAN.md`
-§ "SOXL desk". Binding decisions: DECISIONS 28–41. Anything under "Open
+§ "SOXL desk". Binding decisions: DECISIONS 28–42. Anything under "Open
 decisions" is a **blocker** for the tasks that need it — stop and ask the
 operator; do not pick a value.
 
@@ -241,6 +241,7 @@ daylight-saving arithmetic:
 | 7:00am–12:30pm, each decision bar | Position manager: entries and exits (adds are deferred, DECISIONS 40) | Yes, inside the spec's limits |
 | 12:30pm (30 minutes before the close) | Flatten check: positions not allowed overnight are closed | Exits only |
 | 1:15pm | Post-close: run age, breadth, P&L, next-day brief | No |
+| Around the clock | Risk monitoring (DECISIONS 42): bars, gaps, halts and data quality in every tradable hour (4:00am–8:00pm ET); news, including the dark stretch | Never enters. Alerts and `block`s the next session; exits a held position only if overnight holds are allowed |
 
 The bar-by-bar pass is bot-runtime evaluating the spec on each bar close
 (`schedule.evaluate: on_bar_close`, exists today). Other passes are scheduled
@@ -264,7 +265,7 @@ desk did, and none acts.
 
 | Tier | Runs | Does | Model |
 | --- | --- | --- | --- |
-| 1. Triage | Every 30 min, 5:00am–1:00pm PT (~17 runs/day) | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
+| 1. Triage | Every 30 min, 5:00am–1:00pm PT (~17 runs/day); slower outside the trading day for 24-hour monitoring (DECISIONS 42), cadence set with the budget | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
 | 2. Deep analysis | Only when triage flags a symbol | Full context on flagged names; written risk assessment for the brief | Claude |
 
 Escalation triggers (starting values, tune on paper): a top-10 name moves
