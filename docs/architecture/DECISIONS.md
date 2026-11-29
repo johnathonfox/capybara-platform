@@ -687,3 +687,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Trading halts and limit bands on SOXL are read from the feed; a halted
       or band-limited SOXL allows no new risk.
     - Rationale: as 36. (2026-11-29)
+
+41. **The desk's evidence is judged on the underlying stocks, not SOXX or
+    SOXL.** The window study (D14), and the signals it tests, measure the
+    index's constituents: each one's return over the desk's window, combined
+    by index weight. SOXL is shown beside that in every report, after costs,
+    with how closely it tracked 3 × the composite, and is not what a study
+    passes or fails on.
+    - SOXX is not used as a stand-in for the index in any backtest. The
+      relative-strength measure (34's SOXX/QQQ ratio) becomes the
+      constituents' weighted composite against QQQ.
+    - Each signal that passes on the composite is also tested on each
+      constituent alone (35's basket check), so an edge carried by a few
+      names does not pass.
+    - What stands: the desk trades SOXL, so the money is made or lost in
+      SOXL's fills and costs. The walk-forward backtest (D11) still trades
+      SOXL; this decision is about where a signal is found and judged.
+    - Caveat, stated in every record: the weights are today's holdings
+      applied to the past, which favours the names that grew.
+    - Rationale: the operator (2026-11-29: "i don't consider backtests on
+      soxx valid"; "you can validate against soxl and display in a report,
+      but i don't trust soxl it's too volatile and the underlying stocks are
+      really what we need to focus on to understand it"). (2026-11-29)

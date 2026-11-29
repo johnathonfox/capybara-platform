@@ -4,7 +4,7 @@ Status: **design; D1 and D2 built, nothing trades.** Written 2026-11-27 with
 the operator. Reviewed against the code and SOXL's price history on
 2026-11-29; that review reordered the build and corrected several sections
 (DECISIONS 36–40, marked where they apply). Build order and tasks: `PLAN.md`
-§ "SOXL desk". Binding decisions: DECISIONS 28–40. Anything under "Open
+§ "SOXL desk". Binding decisions: DECISIONS 28–41. Anything under "Open
 decisions" is a **blocker** for the tasks that need it — stop and ask the
 operator; do not pick a value.
 
@@ -70,7 +70,7 @@ method and bars: `docs/verification/2026-11-29-soxl-overnight-intraday.md`.
 
 | Step | What | Tasks |
 | --- | --- | --- |
-| 1. Evidence | The window study: the 7:00am–12:30pm PT window's own returns on 1-minute history, and whether each of the five core measures says anything about them. Three broker measurements on paper. Pass marks, and the result that stops the build, are written down before the study runs | D14, D15 |
+| 1. Evidence | The window study, judged on the underlying stocks: their index-weighted return over the 7:00am–12:30pm PT window on 1-minute history, and whether each of the five core measures says anything about it, with SOXL reported beside it (DECISIONS 41). Three broker measurements on paper. Pass marks, and the result that stops the build, are written down before the study runs | D14, D15 |
 | 2. First version | The smallest desk that enforces the operator's rules, on today's interpreter (table below) | D2–D5, D10, D10c, D10e, D10g, D10j, D10k, D10m, D16–D19 |
 | 3. Validate it | Walk-forward backtest with pre-set pass marks, the basket check, the decision-flip count, then the paper period ("Validation and rollout") | D10f, D10p, D10q, D11, D12, then D13 |
 | 4. Logged only | The three scores, the sweep, the Desk Mood Index and the price-context level are computed and stored and decide nothing. Each earns authority only by beating the first version in a forward comparison | D10l, D10d, D9, D10o, D7, D8, D10b, D10h |
@@ -800,9 +800,10 @@ already has no I/O, clock or randomness.
 **A minimal orthogonal core first.** Phases 1–2 score only five measures, one
 per market dimension: price vs 20-period EMA plus its slope (trend); ADX(14)
 (trend strength); equal- vs index-weighted constituent breadth
-(participation); SOXX/QQQ ratio slope (relative strength, labelled as a SOXX
-proxy for ICESEMIT); ATR(14) as % of price plus 10-session realized
-volatility (volatility). Every other indicator in this spec is a research
+(participation); the slope of the constituents' index-weighted composite
+against QQQ (relative strength; first written as the SOXX/QQQ ratio, replaced
+by DECISIONS 41); ATR(14) as % of price plus 10-session realized volatility
+(volatility). Every other indicator in this spec is a research
 candidate that joins only after an ablation test shows it adds value out of
 sample. In the first version these five are pass/fail signals, and only the
 ones the window study supports are used (DECISIONS 36).
