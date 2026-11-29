@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/28, DECISIONS 28–32)
+## SOXL desk (decided 2026-11-27/28, DECISIONS 28–33)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
 started.** Tasks marked *blocked* wait on an open decision in the design's
@@ -2766,8 +2766,10 @@ task, as everywhere else.
       commit, LLM message with versions, rule outcomes, fills/slippage).
 - [ ] D10h. *Blocked: depth and NAV data.* Relative-value score, shadow only,
       built last; order-book depth analytics after a depth feed exists.
-- [ ] D10i. *Blocked: existing factory bots.* Decide `soxl-long-only` and
-      `soxs-intraday-mean-reversion` (paper-only fixtures or retired) before D13.
+- [x] D10i. Factory reserved from SOXL/SOXS and its schedule emptied, SPY
+      order-path brief added (DECISIONS 33). Remaining admin step: deactivate
+      the SOXL/SOXS (and any other) strategy versions still active on the
+      paper host.
 - [ ] D11. Walk-forward backtest, parameters fixed per window, with ablation
       and the comparison runs (deterministic only / each LLM / both / cash);
       record in `docs/verification/`.

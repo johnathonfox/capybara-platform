@@ -63,12 +63,14 @@ fn app_capped(pool: &sqlx::PgPool, c: BriefsConfig, cap: u32) -> axum::Router {
         pool: pool.clone(),
         cfg: Arc::new(c),
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
-        // The broker's answers today: SOXL is not shortable, AAPL is (SB-2).
+        // The broker's answers: MSFT stands in for an equity the broker will
+        // not short (SOXL is the real one, but DECISIONS 33 keeps SOXL out of
+        // the factory), AAPL is shortable (SB-2).
         // NVDA and AMD are stocks outside the registry a brief may follow;
         // DEAD is listed but not tradable, GONE is not listed, and anything
         // else is a listing the broker could not answer for.
         assets: AssetLookup::Fixed(Arc::new(std::collections::HashMap::from([
-            ("SOXL".to_string(), tradable(false)),
+            ("MSFT".to_string(), tradable(false)),
             ("AAPL".to_string(), tradable(true)),
             ("NVDA".to_string(), tradable(true)),
             ("AMD".to_string(), tradable(true)),
@@ -400,6 +402,24 @@ async fn a_derived_lineage_held_by_versions_no_brief_registered_is_refused() {
     );
 }
 
+/// DECISIONS 33: the registry reserves SOXL and SOXS from the factory, so a
+/// brief on either is refused before anything is written.
+#[tokio::test]
+#[ignore]
+async fn a_brief_on_an_instrument_reserved_from_the_factory_is_refused() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    for id in ["SOXL.US", "soxs"] {
+        let (s, v) = create(
+            &app,
+            json!({"instrument_id": id, "objective": objective("desk-owned")}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert_eq!(v["error"], json!("factory_excluded"), "{v}");
+    }
+}
+
 /// SB-2: shorts on an equity the broker will not short could never trade, so
 /// the brief is made long-only at create, and says why. A shortable equity
 /// keeps the operator's choice.
@@ -410,7 +430,7 @@ async fn a_brief_asking_for_shorts_the_broker_will_not_allow_is_long_only() {
     let app = app(&pool, cfg());
     let (s, v) = create(
         &app,
-        json!({"instrument_id": "SOXL.US", "objective": objective("soxl-short"), "long_only": false}),
+        json!({"instrument_id": "MSFT.US", "objective": objective("msft-short"), "long_only": false}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");

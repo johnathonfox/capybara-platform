@@ -434,3 +434,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       an LLM veto that only "requests review" (DECISIONS 29 stands).
     - Rationale: the operator (2026-11-28: "can you adopt all the elemens").
       (2026-11-28)
+
+33. **SOXL and SOXS are reserved from the strategy factory; the factory's
+    schedule is emptied.** The SOXL desk is built beside the factory, not
+    through it.
+    - `contracts/registry/instruments.yaml` gains an optional `factory` key
+      (default `true`); SOXL.US and SOXS.US carry `factory: false`.
+      `contracts::brief_ops::factory_allows` is the one check: core-api
+      refuses a brief on a reserved instrument (`factory_excluded`, however
+      the instrument is named), web-ui shows the same refusal before sending,
+      and agent-runner drops a scheduled brief on one at load with an error
+      log.
+    - `services/agent-runner/factory_schedule.yaml` keeps one brief, a SPY
+      paper order-path exercise (`spy-order-path-exercise`, long-only),
+      replacing the SOXL/SOXS paper bots as the order path's regular traffic.
+      The BTC, ETH, MSFT, SOXL and SOXS briefs are removed.
+    - What this does not do: deactivate strategy versions already active on
+      the paper host. That stays an admin's step (principle 1).
+    - Rationale: the operator (2026-11-28: "build this next to the existing
+      factory and remove existing strategies and set the factory layer not to
+      work with soxl/soxs for requesting a new strategy"; chose "all factory
+      strategies" removed and "add a SPY paper bot"; then "table the strategy
+      engine for now and focus on this feature"). (2026-11-28)

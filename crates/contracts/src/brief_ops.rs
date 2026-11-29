@@ -121,6 +121,8 @@ pub mod refusal {
     /// id) to versions no brief registered (BACKLOG `SB-1`).
     pub const LINEAGE_COLLISION: &str = "lineage_collision";
     pub const LINEAGE_INSTRUMENT_MISMATCH: &str = "lineage_instrument_mismatch";
+    /// The registry reserves the instrument from the factory (DECISIONS 33).
+    pub const FACTORY_EXCLUDED: &str = "factory_excluded";
 }
 
 /// Why a brief is long-only.
@@ -276,6 +278,8 @@ pub fn strategy_id_shape(id: &str) -> Result<(), Refusal> {
 ///   operator's own words, so it is bounded, never trusted to be short.
 /// - Crypto is long-only whatever is asked; otherwise the operator's choice,
 ///   defaulting to long-only.
+/// - An instrument the registry marks `factory: false` is refused, however
+///   it is named (DECISIONS 33).
 pub fn check_new_brief(
     registry: &Registry,
     brief: &NewBrief,
@@ -283,6 +287,14 @@ pub fn check_new_brief(
 ) -> Result<CheckedBrief, Refusal> {
     let (instrument_id, asset_class, in_registry) =
         resolve_instrument(registry, &brief.instrument_id)?;
+    if !factory_allows(registry, &instrument_id) {
+        return Err(refuse(
+            refusal::FACTORY_EXCLUDED,
+            format!(
+                "{instrument_id} is reserved from the strategy factory; it is traded by its own desk, or not at all."
+            ),
+        ));
+    }
     let objective = brief.objective.replace("\r\n", "\n").replace('\r', "\n");
     let objective = objective.trim().to_string();
     if objective
@@ -332,6 +344,13 @@ pub fn check_new_brief(
         long_only_reason,
         strategy_id,
     })
+}
+
+/// Whether the strategy factory may author for `instrument_id`: false only
+/// for a registry instrument marked `factory: false` (DECISIONS 33). The
+/// scheduled factory and the on-request briefs both ask this one function.
+pub fn factory_allows(registry: &Registry, instrument_id: &str) -> bool {
+    registry.get(instrument_id).is_none_or(|i| i.factory)
 }
 
 /// The instrument a brief names: `(id, asset class, in the registry)`.
@@ -618,9 +637,29 @@ mod tests {
         assert_eq!(c.objective, "Fade 3-day overreactions\nafter earnings");
         assert!(c.long_only);
         assert_eq!(c.long_only_reason, long_only_reason::OPERATOR);
-        let mut b = brief("SOXL.US", "a trend-following idea");
+        let mut b = brief("SPY.US", "a trend-following idea");
         b.long_only = Some(false);
         assert!(!check(&b).unwrap().long_only);
+    }
+
+    /// DECISIONS 33: the registry reserves SOXL and SOXS from the factory,
+    /// however the instrument is named.
+    #[test]
+    fn an_instrument_reserved_from_the_factory_is_refused() {
+        for raw in ["SOXL.US", "soxl", " SOXL ", "soxl.us", "SOXS.US", "soxs"] {
+            let r = check(&brief(raw, "a trend-following idea")).unwrap_err();
+            assert_eq!(r.code, refusal::FACTORY_EXCLUDED, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn factory_allows_every_other_instrument() {
+        let reg = Registry::load_default().unwrap();
+        assert!(!factory_allows(&reg, "SOXL.US"));
+        assert!(!factory_allows(&reg, "SOXS.US"));
+        for id in ["SPY.US", "MSFT.US", "BTC-USD.X", "NVDA.US"] {
+            assert!(factory_allows(&reg, id), "{id}");
+        }
     }
 
     #[test]
