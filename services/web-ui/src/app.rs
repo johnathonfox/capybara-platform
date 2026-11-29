@@ -15,77 +15,90 @@ use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea, TradingScan};
 
-#[derive(Clone, Debug, PartialEq, Routable)]
-#[rustfmt::skip]
-pub enum Route {
-    #[route("/login")]
-    Login {},
-    // First-run wizard: public like /login. Offers setup only while core-api
-    // reports zero accounts (`GET /auth/setup-status`).
-    #[route("/setup")]
-    Setup {},
-    #[layout(RequireAuth)]
-        #[route("/")]
-        Leaderboard {},
-        #[route("/dashboard")]
-        Dashboard {},
-        #[route("/trading")]
-        Trading {},
-        // B9: the trading screen with one trade idea ready to load into the
-        // ticket. The idea id lives in the URL, so a reload keeps the link.
-        #[route("/trading/idea/:id")]
-        TradingIdea { id: String },
-        // #230: the trading screen with the ticket filled from a scanner
-        // row. Everything is in the URL, so a reload keeps it; the screen
-        // checks it before filling anything, and nothing is sent until the
-        // operator submits.
-        #[route("/trading/scan/:symbol/:side/:limit")]
-        TradingScan { symbol: String, side: String, limit: String },
-        // Read-only, behind `RequireAuth` like every other screen here — not
-        // capability-gated the way `AdminPanic` below is: `GET /strategies`
-        // and friends carry no write capability to gate.
-        #[route("/factory")]
-        StrategyFactory {},
-        // Read-only like `/factory`: the board is display data built from
-        // VENDOR symbols, not registry instruments, so it carries no write
-        // capability to gate. The order path rejects every symbol on it
-        // (`risk::validate`'s `UnknownInstrument`), which is what keeps a
-        // discovery screen unable to place a trade.
-        #[route("/scanner")]
-        Scanner {},
-        // Trade ideas (DECISIONS 21). Behind `RequireAuth` like the rest.
-        // Analyze and Dismiss change an IDEA, never the account; core-api
-        // admits them from human sessions only and is the real gate.
-        #[route("/ideas")]
-        Ideas {},
-        // Read-only net worth (DECISIONS 18). core-api admits human
-        // sessions only and is the real gate.
-        #[route("/net-worth")]
-        NetWorth {},
-        // Platform health (gap #46): core-api's fan-out of every service's
-        // /readyz; human sessions only at core-api.
-        #[route("/system")]
-        SystemHealth {},
-        #[route("/ideas/:id")]
-        IdeaDetail { id: String },
-        // Detail screen for one strategy id — Task 4. Must be declared
-        // after the static `/factory` route above: dioxus-router segments
-        // by matching a whole path, and `/factory` itself never matches
-        // `/factory/:id` (an extra segment), so ordering between the two
-        // is not load-bearing here, but keeping the static route first
-        // mirrors the React reference's own route table order
-        // (`web/src/App.tsx` — `web/` was deleted in SP5; last state at
-        // commit `be6220a`).
-        #[route("/factory/:id")]
-        StrategyDetail { id: String },
-        // Admin-only: `AdminPanic` itself fails closed on `admin_available`
-        // from `GET /capabilities` (absent or errored -> no access), the
-        // same posture `NavHeader` uses to decide whether to show the nav
-        // entry below. `RequireAuth` only proves a session exists; it says
-        // nothing about role, so the route-level check inside `AdminPanic`
-        // is load-bearing, not a redundant belt-and-suspenders check.
-        #[route("/admin/panic")]
-        AdminPanic {},
+pub use route::Route;
+
+/// `Route` lives in its own module so one lint allowance can cover the code
+/// dioxus's `Routable` derive generates beside it. From Rust 1.100 that
+/// generated code trips `unreachable_code` (an "unreachable call" at the
+/// derive), which `-D warnings` turns into a build error; none of our own code
+/// is involved, and the allowance reaches nothing else in this file.
+mod route {
+    #![allow(unreachable_code)]
+
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    #[rustfmt::skip]
+    pub enum Route {
+        #[route("/login")]
+        Login {},
+        // First-run wizard: public like /login. Offers setup only while core-api
+        // reports zero accounts (`GET /auth/setup-status`).
+        #[route("/setup")]
+        Setup {},
+        #[layout(RequireAuth)]
+            #[route("/")]
+            Leaderboard {},
+            #[route("/dashboard")]
+            Dashboard {},
+            #[route("/trading")]
+            Trading {},
+            // B9: the trading screen with one trade idea ready to load into the
+            // ticket. The idea id lives in the URL, so a reload keeps the link.
+            #[route("/trading/idea/:id")]
+            TradingIdea { id: String },
+            // #230: the trading screen with the ticket filled from a scanner
+            // row. Everything is in the URL, so a reload keeps it; the screen
+            // checks it before filling anything, and nothing is sent until the
+            // operator submits.
+            #[route("/trading/scan/:symbol/:side/:limit")]
+            TradingScan { symbol: String, side: String, limit: String },
+            // Read-only, behind `RequireAuth` like every other screen here — not
+            // capability-gated the way `AdminPanic` below is: `GET /strategies`
+            // and friends carry no write capability to gate.
+            #[route("/factory")]
+            StrategyFactory {},
+            // Read-only like `/factory`: the board is display data built from
+            // VENDOR symbols, not registry instruments, so it carries no write
+            // capability to gate. The order path rejects every symbol on it
+            // (`risk::validate`'s `UnknownInstrument`), which is what keeps a
+            // discovery screen unable to place a trade.
+            #[route("/scanner")]
+            Scanner {},
+            // Trade ideas (DECISIONS 21). Behind `RequireAuth` like the rest.
+            // Analyze and Dismiss change an IDEA, never the account; core-api
+            // admits them from human sessions only and is the real gate.
+            #[route("/ideas")]
+            Ideas {},
+            // Read-only net worth (DECISIONS 18). core-api admits human
+            // sessions only and is the real gate.
+            #[route("/net-worth")]
+            NetWorth {},
+            // Platform health (gap #46): core-api's fan-out of every service's
+            // /readyz; human sessions only at core-api.
+            #[route("/system")]
+            SystemHealth {},
+            #[route("/ideas/:id")]
+            IdeaDetail { id: String },
+            // Detail screen for one strategy id — Task 4. Must be declared
+            // after the static `/factory` route above: dioxus-router segments
+            // by matching a whole path, and `/factory` itself never matches
+            // `/factory/:id` (an extra segment), so ordering between the two
+            // is not load-bearing here, but keeping the static route first
+            // mirrors the React reference's own route table order
+            // (`web/src/App.tsx` — `web/` was deleted in SP5; last state at
+            // commit `be6220a`).
+            #[route("/factory/:id")]
+            StrategyDetail { id: String },
+            // Admin-only: `AdminPanic` itself fails closed on `admin_available`
+            // from `GET /capabilities` (absent or errored -> no access), the
+            // same posture `NavHeader` uses to decide whether to show the nav
+            // entry below. `RequireAuth` only proves a session exists; it says
+            // nothing about role, so the route-level check inside `AdminPanic`
+            // is load-bearing, not a redundant belt-and-suspenders check.
+            #[route("/admin/panic")]
+            AdminPanic {},
+    }
 }
 
 /// IBM Plex, served by web-ui itself (latin subset, OFL; licence beside the
