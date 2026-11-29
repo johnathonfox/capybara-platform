@@ -2718,12 +2718,18 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–35)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–40)
 
-Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **Not
-started.** Tasks marked *blocked* wait on an open decision in the design's
-"Open decisions" list — ask the operator, never pick a value. One small PR per
-task, as everywhere else.
+Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
+are built; nothing trades.** The design was reviewed against the code and
+SOXL's price history on 2026-11-29 (DECISIONS 36–40), and the order below is
+that review's: evidence, then a small first version, then everything else.
+Task ids are labels, not an order: tasks added on 2026-11-29 took the next
+free numbers (D2c, D14–D20). Tasks marked *blocked* wait on an open decision
+in the design's "Open decisions" list — ask the operator, never pick a value.
+One small PR per task, as everywhere else.
+
+### Built
 
 - [x] D0. Start confirmed by the operator 2026-11-29 ("go ahead and start
       coding it").
@@ -2751,78 +2757,237 @@ task, as everywhere else.
       (it changes the bracket bot-runtime sends): an ATR spec's entry on the
       paper host must show its broker-held legs at the resolved levels, then
       the account left flat. The authoring session had no Alpaca credentials.
-- [ ] D2b. Input-only instruments: a spec field for symbols the signals read
-      but the spec never trades (Ring 1 constituents for D3's breadth), same
-      additive-in-place rule. Split from D2 2026-11-29.
-- [ ] D3. New spec signals: breadth over input instruments, VWAP, RVOL/OBV,
-      bars-since-trend-start. Property tests on the risk paths they touch.
-- [ ] D4. ETF look-through S2–S3 (fund identity, leverage registry, holdings
-      adapters) — shared with the committee; the desk's Ring 1 source.
-- [ ] D5. Target realism gate at spec registration, recomputed from history.
-- [ ] D6. Add semantics: one capped add with its own broker-held stop and a
-      60-minute / momentum-fade exit.
-- [ ] D7. *Blocked: mood data gaps, data feed.* Desk Mood Index in the
-      indicator crate; batch inputs through `context-sources`; `md.mood.v1`
-      contract; per-bar incremental compute.
-- [ ] D8. `mood_1m` hypertable, continuous aggregates and retention in
-      consolidator; mcp-server tool returning Rust-computed trend features.
-- [ ] D9. *Blocked: desk LLM budget.* (News source decided 2026-11-29: the
-      Alpaca news API.) `desk.signals.v1` contract;
-      agent-runner two-tier sweep (prompts as data files); bot-runtime
-      consumer with the five checks and one-sided authority; stale = `block`.
-- [ ] D10. *Blocked: size percent, capital line, overnight holds.* (Size basis
-      decided 2026-11-29: loss at the stop.) The SOXL
-      desk spec itself, with the 7:00am PT entry gate and 12:30pm flatten.
-- [ ] D10b. Price-context risk level (DECISIONS 31): extension, leadership,
-      concentration, earnings clustering → size multiplier and add block;
-      drawdown-recovery statistic and time/volume-at-price profile in the
-      indicator crate. Sizing reduction only; live only after D11 shows it works.
-- [ ] D10c. Data-quality subsystem (DECISIONS 32): per-input states, no
-      zero-fill, UNRELIABLE/UNAVAILABLE = no new risk. Before D10.
-- [ ] D10d. Three scores with contributions and horizons; NO TRADE logged;
-      timeframe-conflict check; hysteresis that never delays exits.
-- [ ] D10e. Desk cash-only check (no margin) and spread/liquidity gate;
-      slippage and partial-fill recording.
-- [ ] D10f. Leverage-arithmetic tests: daily-reset compounding and the
-      look-through decay formula against recorded SOXL and index history.
-- [ ] D10g. Decision log and exact replay (snapshot refs, config hash, code
-      commit, LLM message with versions, rule outcomes, fills/slippage).
-- [ ] D10h. *Blocked: depth and NAV data.* Dislocation gate (DECISIONS 34
-      replaces the relative-value score), blocking only; order-book depth analytics after a depth feed exists.
+      The paper check runs with D15.
 - [x] D10i. Factory reserved from SOXL/SOXS and its schedule emptied, SPY
       order-path brief added (DECISIONS 33). Remaining admin step: deactivate
       the SOXL/SOXS (and any other) strategy versions still active on the
       paper host.
+
+### 1. Evidence first (DECISIONS 36)
+
+Nothing under 2 to 5 starts until D14 has run against its pass marks.
+
+- [ ] D14. *Blocked: pass marks and the stop rule.* The window study. Needs
+      SOXL, SOXX and QQQ 1-minute bars and the constituents' daily bars
+      loaded (`tools/backfill`). Read-only: a job on the paper host or a
+      research notebook over an export; no order path.
+      - [x] The daily split, overnight against intraday, 2016–2026: the
+            drift has been overnight, and the intraday session's average
+            cannot be told from zero
+            (`docs/verification/2026-11-29-soxl-overnight-intraday.md`).
+      - [ ] Pass marks and the result that stops the build, written into
+            the record before the run.
+      - [ ] On SOXL 1-minute history since 2021-08-25, from the platform's
+            own store (the connector cannot pull five years of intraday
+            bars): the return, spread and tails of the window the desk would
+            trade (30 minutes after the open to 30 minutes before the close),
+            by year, with the first and last half hours beside it.
+      - [ ] For each of the five core measures (DECISIONS 34): does its
+            reading at the window's start say anything about the window's
+            return, out of sample?
+      - [ ] 1-minute against 5-minute decision bars.
+      - [ ] Record in `docs/verification/`.
+- [ ] D15. Broker measurements on the paper account (AAPL or SPY, whole
+      shares, regular hours, account left flat), with D2's paper check.
+      Frames kept as fixtures; one record in `docs/verification/`.
+      1. A second bracket BUY while the first bracket's legs rest: with a
+         market parent, then a limit parent under the take-profit. Accepted,
+         or refused as a wash trade (403 `40310000`)? Measured both ways
+         before (2026-08-04 refused, 2026-10-14 accepted).
+      2. Changing a resting bracket stop leg's price through Alpaca's order
+         replace. Accepted? Does the leg keep its pairing with the target,
+         and is the position ever without a stop in between?
+      3. Selling part of a bracketed position. Refused for `qty_available` 0,
+         as measured 2026-08-20? And after the legs are cancelled and
+         re-placed for the remainder?
+      4. D2: an `exit.atr` spec's entry shows its broker-held legs at the
+         resolved levels.
+
+### 2. The first version (DECISIONS 36–38, 40)
+
+The existing `signal_based` spec with additive fields. One bracket in, the
+whole position out. Each field is optional, and specs without it decide
+identically.
+
+- [ ] D2c. `exit.atr.timeframe` (default: the spec's own bars): ATR on a
+      named higher timeframe. The interpreter is fed that timeframe's bars
+      (or rolls them); warm-up reaches `4 × period + 1` of them (57 daily
+      bars for ATR(14), against a 600-bar seed at the spec's timeframe); the
+      backtester does the same. Paper check, as D2.
+- [ ] D2b. Input-only instruments: a spec field for symbols the signals read
+      but the spec never trades (Ring 1 constituents for breadth), same
+      additive-in-place rule. The backtester merges the input streams in
+      timestamp order (it takes one symbol today). Split from D2 2026-11-29.
+- [ ] D17. Input data path (DECISIONS 38): registry entries marked
+      input-only, generated from the holdings file (D4), never tradable and
+      outside the followed list; feed-handlers subscribes them on Alpaca's
+      minute-bar channel (trades stay for SOXL and the other traded
+      equities); the consolidator stores those bars with their provenance.
+- [ ] D4. ETF look-through S2–S3 (fund identity, leverage registry, holdings
+      adapters) — shared with the committee; the desk's Ring 1 source.
+- [ ] D3. The core measures as pass/fail spec signals, math in
+      `crates/indicators`: price against EMA(20) and its slope; ADX(14);
+      equal- against index-weighted breadth over the input instruments; the
+      SOXX/QQQ ratio's slope; ATR(14) as a percent of price with 10-session
+      realized volatility. **Only the measures D14 supports are built into
+      the first version.** Property tests on the risk paths they touch.
+      (This task's 2026-11-27 list was breadth, VWAP, RVOL/OBV and
+      bars-since-trend-start. DECISIONS 34 made all but breadth research
+      candidates; they are computed and stored under D10l and decide
+      nothing.)
+- [ ] D16. Market calendar and session gates (DECISIONS 38): a calendar file
+      under `contracts/registry/` (holidays, early closes), written from
+      Alpaca's `/v2/calendar` by a batch job and validated in CI; additive
+      spec fields for an entry window (minutes after the regular open) and a
+      flatten (minutes before the session's close); spec-engine reads the
+      session's open and close for a bar's date from the calendar, never a
+      fixed clock. Backtester and bot-runtime load the same file; a date
+      missing from it allows no entry. Tests include an early close.
+- [ ] D18. Desk limits in the spec (DECISIONS 37), additive: sizing by a
+      fixed dollar loss at the resolved stop against a dollar capital line,
+      floored to whole shares, the smallest of every cap; exposure and loss
+      measured on the instrument's own position and P&L (core-api's fills
+      ledger), not account equity; a daily stop (close, no new entries that
+      session, reset at the next open) and a drawdown kill (flatten, halt
+      until a person re-arms, no new version). Property tests. The mechanism
+      is not blocked; its amounts are (D10).
+- [ ] D10e. The same limits in the order path, keyed on the instrument
+      (DECISIONS 37): the SOXL position cap (the cash line: no margin), the
+      day's realized SOXL loss, the session window; refuse, never resize
+      (F-11). Reservation while the desk is armed: an operator's opening
+      order on SOXL is refused, and a service order on SOXL must carry the
+      desk's strategy id; an opening order on SOXS is refused from everyone;
+      a closing order always passes. Spread and liquidity gate; slippage and
+      partial-fill recording. Rules sit in `submit::http`; the validator
+      stays blind to the caller. Live-paper verification required.
+- [ ] D19. The backtester simulates broker-held legs (DECISIONS 38, BACKLOG
+      F-48): after an entry fills, its stop and target rest; each later
+      bar's low and high are tested before the interpreter's own close-based
+      exits; stop first when one bar holds both; a fill is at the level, or
+      at the open if the bar gapped through. The entry intent carries the
+      two prices fixed at entry instead of percents. Every existing spec's
+      backtest changes: re-run the promotion gate's goldens and record the
+      difference before it merges.
+- [ ] D10k. The snapshot builder, shared by live and the backtester
+      (DECISIONS 34, 38): a cycle decides when every input's bar for the
+      minute has arrived or a deadline has passed; a name that missed is
+      marked missing, never carried forward silently; the as-decided bars
+      are stored and the nightly repair (F-36) never rewrites them. The pure
+      core's decimal newtypes and `DecisionArtifact` wait for D20.
+- [ ] D10c. Data-quality gate, first-version size (DECISIONS 32, 40): stale
+      or missing bars, missing input names, and a trading halt or limit band
+      on SOXL (feed-handlers subscribes Alpaca's status and limit-band
+      channels for SOXL) allow no new risk. No zero-fill. The full per-input
+      state model follows with the scores. Before D10.
+- [ ] D10m. First-version lifecycle (DECISIONS 40): FLAT → PENDING_ENTRY →
+      OPEN → EXITING → COOLDOWN, with the state (entry time, the levels
+      resolved at entry, the cooldown's end) stored in core-api and re-read
+      at boot, so a restart resets nothing. SCALING, TRIMMING and trims wait
+      for D15 and D6. *Blocked: cooldown length.*
+- [ ] D10g. Decision log and exact replay, first-version size: the
+      as-decided snapshot reference, config hash and code commit, each rule's
+      outcome, the intent, its fills and slippage. The LLM message and its
+      versions join when the sweep does (D9).
+- [ ] D5. Target realism gate at spec registration, recomputed from history
+      over the hold the spec allows: hours, from 1-minute bars, for a
+      flat-daily desk. The design's multi-day figures apply only if
+      overnight holds are allowed.
 - [ ] D10j. `/desk` page (read-only): status bar, account-wide position,
       recommendations with the desk's verdicts, scores and decisions (NO
       TRADE included), trade history with slippage, daily brief, charts;
       a deterministic "why" panel with every rule outcome; per-trade entry,
       exit reason, excursions and R; revenue net of fees, slippage and the
-      desk's LLM spend, with benchmarks; every row links to its replay record. Reuses `/factory/:id`'s P&L and
-      order views. After D10g (decision log).
-- [ ] D10k. `MarketSnapshot` builder and the pure core's types (DECISIONS 34):
-      decimal newtypes, `DecisionArtifact`, `snapshot_id` binding.
-- [ ] D10l. Minimal orthogonal core: the five measures, scored and stored;
-      everything else waits for ablation.
-- [ ] D10m. Position lifecycle state machine with horizon time stops,
-      cooldown, trims; inverse-ATR sizing as the smallest of all caps.
-      *Blocked: lifecycle constants.*
-- [ ] D10n. Collared limit entries and exits; escalating emergency exits.
-      Live-paper verification required (order path).
-- [ ] D10o. News pre-processor: dedup, recap filter, weight-tier tagging from
-      current weights, published/ingested timestamps.
-- [ ] D10p. Rebuild historical bars from historical SIP trades through the
-      F-25 filter (decided 2026-11-29), so backtests and live see the same bars.
+      desk's LLM spend, with benchmarks; every row links to its replay
+      record. Reuses `/factory/:id`'s P&L and order views. Panels for lanes
+      that are logged only show stored values and say they decided nothing.
+      After D10g.
+- [ ] D10. *Blocked: pass marks (D14), size amount, capital line, daily stop
+      and drawdown amounts, overnight holds.* (Size basis decided 2026-11-29:
+      loss at the stop, in dollars.) The SOXL desk spec itself: a
+      `signal_based` spec using the fields above, with the entry window 30
+      minutes after the open and the flatten 30 minutes before the session's
+      close.
+
+### 3. Validate the first version (DECISIONS 35, 36, 38)
+
+- [ ] D10f. Leverage-arithmetic tests: daily-reset compounding and the
+      look-through decay formula against recorded SOXL and index history.
+- [ ] D11. Walk-forward backtest of the first version on SOXL 1-minute
+      history: parameters fixed per window; pass marks set before the first
+      run; every run logged (spec hash, window, result); the most recent six
+      months held back and run once at the end; ablation per measure; the
+      broker's legs simulated (D19). No model runs: a model has read this
+      history (DECISIONS 39). Record in `docs/verification/`.
 - [ ] D10q. *Blocked: basket thresholds.* Basket backtest (DECISIONS 35):
       `--basket weights.csv` outer loop, weighted report, coverage and
       survivorship labels, per-name table beside the SOXL result.
-- [ ] D11. Walk-forward backtest, parameters fixed per window, with ablation
-      and the comparison runs (deterministic only / each LLM / both / cash);
-      record in `docs/verification/`.
-- [ ] D12. Paper period on devbox (60–90 days, no mid-period changes); LLM
-      signals in shadow first.
-- [ ] D13. *Blocked: human approval window; operator's written go.* Live,
-      small, by values-file promotion.
+- [ ] D12. Paper period on devbox (60–90 days, no mid-period changes). An
+      operations gate: no unprotected position, flat when required (early
+      closes included), slippage inside the model, every decision replays,
+      the daily stop and the order path's limits each seen to act. Results
+      inside the backtest's range. The logged lanes (section 4) are compared
+      forward here.
+- [ ] D10p. Decision-flip count (DECISIONS 38, replacing "rebuild from
+      trades"): replay the first version's rules over the paper period on the
+      bars as seen live and on the repaired bars, and count the decisions
+      that differ. Rebuild SOXL alone from historical SIP trades through the
+      F-25 filter only if flips appear. The 30 inputs use Alpaca's bars.
+- [ ] D13. *Blocked: human approval window; the live host and the sweep; the
+      operator's written go.* Live, small, by values-file promotion. Before
+      arming: the account holds no SOXL or SOXS and carries no margin debit.
+
+### 4. Logged only until earned (DECISIONS 36, 39)
+
+Computed and stored beside the first version; none decides anything. A lane
+earns authority only by beating the first version in the forward comparison,
+and its clock restarts when its model or prompt changes.
+
+- [ ] D10l. The five core measures and the research candidates (VWAP, RVOL,
+      OBV, bars-since-trend-start), scored and stored; a candidate joins the
+      spec only after ablation.
+- [ ] D10d. Three scores with contributions and horizons; NO TRADE logged;
+      timeframe-conflict check; hysteresis that never delays exits. They
+      decide nothing until they beat the first version's rules.
+- [ ] D9. *Blocked: desk LLM budget.* (News source decided 2026-11-29: the
+      Alpaca news API.) `desk.signals.v1` contract with a status field
+      (`running`; `off` by `config` or `budget`); agent-runner two-tier
+      sweep (prompts as data files) on its own 30-minute snapshot;
+      bot-runtime consumer that stores every message beside the desk's own
+      verdict. Shadow first. When it earns authority: `block`, and `reduce`
+      as `block` until the order path can move a stop; `consider_entry`
+      stays logged only; off on purpose = the desk's own rules; configured
+      on and silent for 60 minutes = `block` (DECISIONS 39).
+- [ ] D10o. News pre-processor: dedup, recap filter, weight-tier tagging from
+      current weights, published/ingested timestamps.
+- [ ] D7. *Blocked: mood data gaps.* Desk Mood Index in the `market-mood`
+      crate; batch inputs through `context-sources`; `md.mood.v1` contract;
+      per-bar incremental compute.
+- [ ] D8. `mood_1m` hypertable, continuous aggregates and retention in
+      consolidator; mcp-server tool returning Rust-computed trend features.
+- [ ] D10b. Price-context risk level (DECISIONS 31): extension, leadership,
+      concentration, earnings clustering → size multiplier and add block;
+      drawdown-recovery statistic and time/volume-at-price profile in the
+      indicator crate. Sizing reduction only; live only after D11 shows it
+      works.
+- [ ] D10h. *Blocked: depth and NAV data.* Dislocation gate (DECISIONS 34
+      replaces the relative-value score), blocking only; order-book depth
+      analytics after a depth feed exists.
+
+### 5. Deferred (DECISIONS 40)
+
+- [ ] D6. Adds: one capped add in its own bracket, with a 60-minute /
+      momentum-fade exit. After D15's measurements and the first version's
+      paper period.
+- [ ] D10n. Collared limit entries and exits; escalating emergency exits.
+      Needs a rule in `risk::validate::marketability`, which refuses a plain
+      marketable limit today, and limit entries in bot-runtime's sink, which
+      sends only market orders. Live-paper verification required (order
+      path). *Blocked: seconds before an emergency exit escalates.*
+- [ ] D20. A `desk` spec kind with the pure core, the decimal newtypes and
+      the scores deciding (DECISIONS 32, 34). Only if D10d's scores beat the
+      first version forward.
+- [ ] Partial exits and trims as separate brackets placed at entry, and
+      moving the broker's stop (tighten only). After D15.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
