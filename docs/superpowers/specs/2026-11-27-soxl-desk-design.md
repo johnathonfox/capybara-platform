@@ -369,13 +369,53 @@ account's SOXL position is the desk's.
 
 | Panel | Shows | Source |
 | --- | --- | --- |
-| Status bar | Paper or live; desk active, paused or killed; data quality state; price-context risk level; smoothed Desk Mood Index; next scheduled pass | Desk state, `md.mood.v1` |
+| Status bar | Paper or live; desk active, paused or killed; net revenue today and since start; data quality state; price-context risk level; smoothed Desk Mood Index; next scheduled pass | Desk state, `md.mood.v1` |
 | Position | Account-wide SOXL position, broker-held stop and target, size vs the cap, unrealized P&L | Existing positions and protection views |
 | Recommendations | Each `desk.signals.v1` message: action, horizon, thesis, evidence for and against, invalidation conditions, expiry; the desk's verdict (acted, rejected, expired) with the rule that decided it; shadow-mode messages marked as shadow | Decision log |
 | Scores and decisions | Direction, relative value and risk with per-input contributions and horizons; each cycle's decision, including NO TRADE with its reasons and any timeframe conflict | Decision log |
 | Trade history | Desk orders and fills, newest first: side, size, fill vs decision-time mid (slippage), stop and target, realized P&L, and a link to the decision that placed it | Existing `strategy_pnl` and order views, filtered to the desk's strategy |
 | Daily brief | The latest brief: overnight Asia read, catalysts, risk notes | agent-runner brief output |
 | Charts | SOXL with entries and exits marked; Desk Mood Index history | Bars, `mood_1m` aggregates |
+
+The operator asked for a very detailed status: why, trading and revenue
+(2026-11-28). Three panels carry that in depth.
+
+**Why: the desk's current stance, in plain words.** One block at the top:
+"Flat: direction +12 (1-5d) but risk ELEVATED from narrowing leadership; adds
+blocked until 11:30am PT; last sweep `block` on export-control news, expires
+11:05am." It is rendered by deterministic templates from the decision log's
+rule outcomes and score contributions, never written by a model; any LLM
+thesis it quotes is shown as quoted and labelled as the model's view. Below
+it, every rule evaluated in the latest cycle with pass or fail and the value
+it saw (window open, data quality, spread, cash line, caps, daily loss,
+risk level, signal expiry, confirmation checks), so "why not" is as visible
+as "why".
+
+**Trading: each trade in full.**
+
+| Field | Meaning |
+| --- | --- |
+| Entry | Time, price, size, decision-time mid, slippage; the scores, risk level and signal (if any) behind it |
+| Adds | Each add with its own stop and how it came off |
+| Exit | Time, price, slippage, and the reason: stop, target, time exit, `reduce`/`block`, 12:30pm flatten, kill switch |
+| Hold | Duration; maximum adverse and favourable excursion while open |
+| Result | Realized P&L in dollars, percent and R (multiples of the planned risk) |
+| Audit | Link to the decision and replay record |
+
+**Revenue: what the desk earns, net of what it costs.**
+
+| Measure | Windows |
+| --- | --- |
+| Realized and unrealized P&L; equity curve | Today, week, month, year to date, since start |
+| Costs: commissions and fees, slippage cost, and the desk's LLM spend (triage, deep analysis, briefs) | Same windows |
+| **Net revenue** = P&L − all costs above | Same windows |
+| Win rate, average win and loss, expectancy, profit factor, max drawdown, time in market | Since start and rolling 30 days |
+| Benchmarks: SOXL buy-and-hold, cash, and the deterministic-only shadow run over the same period | Since start |
+
+LLM spend is counted as a cost of the desk, so the page answers directly
+whether the sentiment sweep pays for itself. Tax lots and wash-sale effects
+are out of scope here: the desk sees only the platform's account (principle
+9).
 
 Every row in Recommendations, Scores and Trade history links to its replay
 record, so any decision can be traced from the message that suggested it to
