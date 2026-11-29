@@ -2,30 +2,41 @@
 //! Parsing is the only thing that reads message text; everything else is a
 //! typed command.
 
-use teloxide::utils::command::BotCommands;
+pub use cmd::Cmd;
 
-#[derive(BotCommands, Clone, Debug, PartialEq)]
-#[command(
-    rename_rule = "lowercase",
-    description = "Read-only. This bot places no orders."
-)]
-pub enum Cmd {
-    #[command(description = "mode, arming, risk checks, order path, what is firing")]
-    Status,
-    #[command(description = "broker positions with ledger and stop coverage")]
-    Positions,
-    #[command(description = "the newest orders")]
-    Orders(String),
-    #[command(description = "equity, cash, buying power")]
-    Account,
-    #[command(description = "ideas ready to act on")]
-    Ideas,
-    #[command(description = "today's LLM spend against the caps")]
-    Budget,
-    #[command(description = "the command list")]
-    Help,
-    #[command(description = "the command list")]
-    Start,
+/// `Cmd` lives in its own module so one lint allowance can cover the code
+/// teloxide's `BotCommands` derive generates beside it. From Rust 1.100 that
+/// generated code trips `unreachable_code` (an "unreachable call" at the
+/// derive), which `-D warnings` turns into a build error; none of our own code
+/// is involved, and the allowance reaches nothing else in this file.
+mod cmd {
+    #![allow(unreachable_code)]
+
+    use teloxide::utils::command::BotCommands;
+
+    #[derive(BotCommands, Clone, Debug, PartialEq)]
+    #[command(
+        rename_rule = "lowercase",
+        description = "Read-only. This bot places no orders."
+    )]
+    pub enum Cmd {
+        #[command(description = "mode, arming, risk checks, order path, what is firing")]
+        Status,
+        #[command(description = "broker positions with ledger and stop coverage")]
+        Positions,
+        #[command(description = "the newest orders")]
+        Orders(String),
+        #[command(description = "equity, cash, buying power")]
+        Account,
+        #[command(description = "ideas ready to act on")]
+        Ideas,
+        #[command(description = "today's LLM spend against the caps")]
+        Budget,
+        #[command(description = "the command list")]
+        Help,
+        #[command(description = "the command list")]
+        Start,
+    }
 }
 
 /// `/orders 25` -> 25; anything else, or nothing, is the default. Capped at
@@ -106,6 +117,7 @@ pub fn resolve_symbol(registry: &contracts::registry::Registry, typed: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teloxide::utils::command::BotCommands;
 
     #[test]
     fn the_orders_argument_is_a_bounded_count_with_a_default() {
