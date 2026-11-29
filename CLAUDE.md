@@ -120,6 +120,7 @@ contracts/            proto/, schemas/, registry/ — language-neutral truth
 crates/
   contracts/          prost-generated types, spec structs, registry loader
   spec-engine/        THE strategy interpreter (bots + backtester share it)
+  indicators/         pure decimal indicator math (ATR, …), shared, WASM-safe
   bus/                topic constants, typed producers/consumers
   marketdata/         normalizers, decimal helpers
   common/             config, ids, telemetry

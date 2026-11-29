@@ -2725,11 +2725,16 @@ started.** Tasks marked *blocked* wait on an open decision in the design's
 "Open decisions" list — ask the operator, never pick a value. One small PR per
 task, as everywhere else.
 
-- [ ] D0. *Blocked: timing.* Confirm the start date with the operator.
-- [ ] D1. *Blocked: crate layout.* Create the pure indicator crate
-      (`rust_decimal`, no I/O); move `trade_idea::levels::atr` into it with
-      trade-idea and spec-engine both depending on it (no fork). Cross-check
-      against `ta`/`yata` as dev-dependencies only.
+- [x] D0. Start confirmed by the operator 2026-11-29 ("go ahead and start
+      coding it").
+- [x] D1. Pure indicator crate `crates/indicators` (`rust_decimal`, no I/O,
+      WASM-safe); `trade_idea::levels::atr` and `Ohlc` moved into it and
+      re-exported at the old path, so trade-idea, core-api and idea-scout
+      share one implementation; spec-engine takes the dependency in D2, when
+      ATR exits arrive. Layout decided 2026-11-29: `indicators` plus
+      a separate `market-mood` crate (created with D7). No `ta`/`yata`
+      dev-dependency yet: their ATRs are `f64`, and the existing tests check
+      Wilder's arithmetic by hand.
 - [ ] D2. Strategy spec v0.3 (additive, principle 3): ATR-multiple stop,
       target and trailing exits; input-only instruments; schema, structs,
       golden fixtures; v0.2 specs decide identically.
@@ -2745,10 +2750,12 @@ task, as everywhere else.
       contract; per-bar incremental compute.
 - [ ] D8. `mood_1m` hypertable, continuous aggregates and retention in
       consolidator; mcp-server tool returning Rust-computed trend features.
-- [ ] D9. *Blocked: news source, desk LLM budget.* `desk.signals.v1` contract;
+- [ ] D9. *Blocked: desk LLM budget.* (News source decided 2026-11-29: the
+      Alpaca news API.) `desk.signals.v1` contract;
       agent-runner two-tier sweep (prompts as data files); bot-runtime
       consumer with the five checks and one-sided authority; stale = `block`.
-- [ ] D10. *Blocked: position size, capital line, overnight holds.* The SOXL
+- [ ] D10. *Blocked: size percent, capital line, overnight holds.* (Size basis
+      decided 2026-11-29: loss at the stop.) The SOXL
       desk spec itself, with the 7:00am PT entry gate and 12:30pm flatten.
 - [ ] D10b. Price-context risk level (DECISIONS 31): extension, leadership,
       concentration, earnings clustering → size multiplier and add block;
@@ -2788,8 +2795,8 @@ task, as everywhere else.
       Live-paper verification required (order path).
 - [ ] D10o. News pre-processor: dedup, recap filter, weight-tier tagging from
       current weights, published/ingested timestamps.
-- [ ] D10p. *Blocked: bar parity.* Prove historical bars match the F-25 live
-      filter, or rebuild them from historical trades.
+- [ ] D10p. Rebuild historical bars from historical SIP trades through the
+      F-25 filter (decided 2026-11-29), so backtests and live see the same bars.
 - [ ] D10q. *Blocked: basket thresholds.* Basket backtest (DECISIONS 35):
       `--basket weights.csv` outer loop, weighted report, coverage and
       survivorship labels, per-name table beside the SOXL result.

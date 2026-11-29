@@ -1,0 +1,10 @@
+[package]
+name = "indicators"
+version.workspace = true
+edition.workspace = true
+
+# Pure indicator arithmetic shared by spec-engine, trade-idea and the SOXL
+# desk (DECISIONS 30): rust_decimal only, no I/O, no clock, WASM-safe so
+# web-ui can keep depending on trade-idea.
+[dependencies]
+rust_decimal = { workspace = true }

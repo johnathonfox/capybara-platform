@@ -744,19 +744,21 @@ Each step has a gate; failing it sends the desk back one step.
 
 ## Open decisions (blockers — ask the operator)
 
-- [ ] **Timing.** Start now, or begin in the new year as previously planned?
+- [x] **Timing.** Started 2026-11-29.
 - [ ] **Overnight holds.** Flat daily only, or a swing hold with an
       overnight-gap budget? (Relates to the no-"Hercules"-holds rule.)
-- [ ] **Position size limit.** Above 2%, exact figure TBD — percent of account
+- [ ] **Position size limit.** Basis decided 2026-11-29: loss at the stop.
+      Still open: the percent. Above 2%, exact figure TBD — percent of account
       held in SOXL, or percent of account lost if the stop fills?
 - [ ] **Trading capital line.** The $10k cap, or a separate smaller allocation?
 - [ ] **Human approval window.** Approve each live order for the first months,
       or rely on the paper gate and caps?
-- [ ] **Crate layout.** One `indicators` crate (ATR, moving averages,
+- [x] **Crate layout.** Decided 2026-11-29: `indicators` plus a separate
+      `market-mood` crate. The options were: One `indicators` crate (ATR, moving averages,
       McClellan, percentile rank) with the mood composite inside; `indicators`
       plus a separate `market-mood` crate; or a standalone crate published to
       crates.io beside `massive-rs`.
-- [ ] **News source for the sweep.** Alpaca's news API, or Finnhub via
+- [x] **News source for the sweep.** Decided 2026-11-29: the Alpaca news API. Alpaca's news API, or Finnhub via
       `finnhub-client-rs` in a batch job?
 - [ ] **Desk LLM budget.** Daily dollar cap for triage plus deep analysis.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX.
@@ -777,7 +779,9 @@ Each step has a gate; failing it sends the desk back one step.
       are not in the stack; buy them, or keep those items out.
 - [ ] **Basket thresholds.** Maximum share of the weighted result from the top
       3 names, and minimum share of index weight in profitable names.
-- [ ] **Bar parity.** Rebuild historical bars from historical SIP trades
+- [x] **Bar parity.** Decided 2026-11-29: rebuild historical bars from
+      historical SIP trades through the F-25 filter. The question was:
+      rebuild historical bars from historical SIP trades
       through the F-25 filter, or measure Alpaca's pre-built bars against
       consolidator bars on overlapping days?
 - [ ] **Lifecycle constants.** Cooldown length after an exit; seconds before
