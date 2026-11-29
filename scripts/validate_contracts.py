@@ -57,6 +57,10 @@ if len(ids) != len(set(ids)):
 for inst in reg["instruments"]:
     assert inst["asset_class"] in ("us_equity", "crypto"), inst["id"]
     assert inst.get("venues"), f"{inst['id']} has no venues"
+    # DECISIONS 33: optional, boolean; absent means the factory may use it.
+    if "factory" in inst and not isinstance(inst["factory"], bool):
+        print(f"FAIL: {inst['id']} factory must be true or false")
+        fail = 1
     # DECISIONS 20: a static equity's id must be what the synthetic SYM.US
     # rule would give its alpaca symbol (mirrors RegistryError::EquityIdMismatch).
     alpaca = inst["venues"].get("alpaca")

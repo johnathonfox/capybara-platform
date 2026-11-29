@@ -45,6 +45,16 @@ pub struct Instrument {
     #[serde(default)]
     pub quote_ccy: Option<String>,
     pub venues: HashMap<String, Venue>,
+    /// Whether the strategy factory may author strategies for this
+    /// instrument, on a schedule or on request. `false` reserves it for a
+    /// dedicated desk (DECISIONS 33: SOXL.US, SOXS.US). Defaults `true`, so
+    /// every entry without the key, and every synthetic `SYM.US`, is open.
+    #[serde(default = "factory_default")]
+    pub factory: bool,
+}
+
+fn factory_default() -> bool {
+    true
 }
 
 /// The Alpaca venue key, as written in `instruments.yaml`.
@@ -220,6 +230,7 @@ impl Registry {
             asset_class: AssetClass::UsEquity,
             quote_ccy: None,
             venues,
+            factory: true,
         }))
     }
 

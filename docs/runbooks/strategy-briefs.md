@@ -17,6 +17,12 @@ What a brief never does:
 - **Author twice.** Once a run has registered a version, the brief is never
   authored again, whatever happens to that run.
 
+What it refuses: an instrument the registry reserves from the factory
+(`factory: false` in `contracts/registry/instruments.yaml`; today SOXL.US and
+SOXS.US, DECISIONS 33). The create returns 422 `factory_excluded` and the form
+shows the same message before sending. SOXL is traded by the SOXL desk
+(DECISIONS 28), and SOXS not at all.
+
 What it does spend is **LLM money**.
 
 | Limit | Where | devbox |

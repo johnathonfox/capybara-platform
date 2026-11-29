@@ -1,7 +1,7 @@
 # SOXL Desk — dedicated SOXL trading lane (design)
 
 Status: **design, not started.** Written 2026-11-27 with the operator. Build
-order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–32.
+order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–33.
 Anything under "Open decisions" is a **blocker** for the tasks that need it —
 stop and ask the operator; do not pick a value.
 
@@ -521,7 +521,10 @@ Each step has a gate; failing it sends the desk back one step.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX.
 - [ ] **Data feed.** Massive and other subscriptions were cancelled 2026-11-06;
       Ring 1 minute bars need a feed (Alpaca SIP is live on the paper host).
-- [ ] **Existing SOXL/SOXS factory bots.** `services/agent-runner/factory_schedule.yaml`
+- [x] **Existing SOXL/SOXS factory bots.** Decided 2026-11-28 (DECISIONS 33):
+      SOXL and SOXS are reserved from the factory, the factory's schedule is
+      emptied, and a SPY paper brief carries the order-path traffic. The
+      question as first asked: `services/agent-runner/factory_schedule.yaml`
       still briefs `soxl-long-only` (SOXL.US) and `soxs-intraday-mean-reversion`
       (SOXS.US), the paper host's long-running order-path exercises. Keep them
       as paper-only test fixtures, or retire them, before the desk goes live?

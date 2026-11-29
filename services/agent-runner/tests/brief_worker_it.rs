@@ -36,8 +36,9 @@ use common::{
 
 /// Not `AAPL.US` or `MSFT.US`: the other suites own those symbols' bars.
 const SYMBOL: &str = "SPY.US";
-/// No bars are seeded for this one.
-const BARE_SYMBOL: &str = "SOXS.US";
+/// No bars are seeded for this one, and no other suite seeds any. (It was
+/// SOXS.US until DECISIONS 33 reserved SOXS from the factory.)
+const BARE_SYMBOL: &str = "ETH-USD.X";
 const OBJECTIVE: &str = "Trend continuation on daily bars: buy a fast/slow cross";
 const CLOSES: &[&str] = &[
     "12.0", "10.0", "10.0", "12.0", "11.4", "13.0", "12.0", "10.0", "10.0", "12.0", "11.4", "13.0",
