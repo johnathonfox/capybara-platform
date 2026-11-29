@@ -403,3 +403,34 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       "i would treat it as something to highly consder position sizing
       reducition on"). Design:
       `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. (2026-11-27)
+
+32. **The desk decides on three separate scores, under a data-quality gate,
+    and every decision replays.** Adopted 2026-11-28 from an external design
+    review, adapted to this platform
+    (`docs/superpowers/specs/2026-11-27-soxl-desk-design.md` § "Decision
+    model, data quality and audit").
+    - Direction, relative value and risk are scored separately (−100..+100,
+      confidence, per-input contributions, a declared horizon) and never
+      blended; NO TRADE is a first-class, logged outcome. A signal never
+      controls a horizon other than its own.
+    - Data quality is a subsystem (GOOD / DEGRADED / UNRELIABLE /
+      UNAVAILABLE); UNRELIABLE or UNAVAILABLE allows no new risk. Missing data
+      is never zero-filled.
+    - The desk trades cash only. Size cuts (DECISIONS 31, data quality) are
+      computed in spec-engine before an order exists; the risk engine keeps
+      F-11's refuse-never-resize rule.
+    - Every cycle persists inputs, scores, rule outcomes and the LLM message
+      with model and prompt versions, so a decision replays exactly. The LLM
+      message gains horizon, thesis, evidence for and against, invalidation
+      conditions and snapshot/version fields.
+    - LLM signals start in shadow. Comparison runs (deterministic only, each
+      model, both, cash) live in the backtester and a shadow simulator, not
+      in extra broker accounts (principle 9).
+    - Relative value (premium/discount to estimated NAV) is built last and in
+      shadow; order-book depth waits for a depth feed; macro context folds
+      into the Desk Mood Index.
+    - What it refuses: SOXS entries on a bearish read (DECISIONS 28: shrink,
+      flat or `block` instead), a second broker account for comparisons, and
+      an LLM veto that only "requests review" (DECISIONS 29 stands).
+    - Rationale: the operator (2026-11-28: "can you adopt all the elemens").
+      (2026-11-28)

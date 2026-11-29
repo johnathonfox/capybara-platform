@@ -178,7 +178,13 @@ data-platform freshness contract. Known v0.2 evolution: a strategy `kind`
 discriminator (signal_based | grid | dca | rebalance).
 
 Agents are scheduled batch jobs (run after US market close — full day's
-data, and DeepSeek's calm/discount window) or event-triggered. LLM access
+data, and DeepSeek's calm/discount window) or event-triggered. **Planned
+2026-11-27 (DECISIONS 28–32, not built):** the SOXL desk adds the first
+intraday LLM work, a 30-minute sentiment sweep during US hours that
+publishes advisory `desk.signals.v1` messages bot-runtime may only use to
+be more cautious or, with independent deterministic confirmation, to
+enter; it runs under its own daily LLM budget, outside the after-close
+discount window. LLM access
 goes through an internal router: providers are config. Current stance:
 Anthropic API (Claude) + DeepSeek V4 on a US host (Fireworks or Bedrock) as
 primaries — US hosting chosen over DeepSeek first-party for uptime and data

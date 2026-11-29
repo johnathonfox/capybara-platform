@@ -1,7 +1,7 @@
 # SOXL Desk — dedicated SOXL trading lane (design)
 
 Status: **design, not started.** Written 2026-11-27 with the operator. Build
-order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–31.
+order and tasks: `PLAN.md` § "SOXL desk". Binding decisions: DECISIONS 28–32.
 Anything under "Open decisions" is a **blocker** for the tasks that need it —
 stop and ask the operator; do not pick a value.
 
@@ -64,6 +64,16 @@ The desk trades only SOXL and watches three rings of companies around it. SOXL
 seeks 3x the daily return of the NYSE Semiconductor Index (ICESEMIT), the 30
 largest US-listed semiconductor companies
 ([Direxion](https://direxion.com/product/daily-semiconductor-bull-bear-3x-etfs)).
+
+**Benchmark history.** SOXL and SOXS switched from the PHLX Semiconductor
+Sector Index to the ICE (now NYSE) Semiconductor Index on 2021-08-25
+([NYSE Arca bulletin](https://www.nyse.com/publicdocs/nyse/markets/nyse-arca/rule-interpretations/2021/NYSE%20Arca%20Equities%20RB-21-075.pdf));
+SOXX switched on 2021-06-21. Any backtest or statistic reaching before
+2021-08-25 mixes two different indexes and must say so; between 2021-06-21 and
+2021-08-25 SOXX and SOXL tracked different indexes. Exact historical
+constituents and weights of ICESEMIT are licensed ICE data and are not in the
+stack: until they are, historical breadth uses today's SOXX holdings and is
+labelled survivorship-biased.
 
 **Reuse the ETF look-through.** `PLAN.md` § "ETF look-through" (design
 `2026-10-24-etf-lookthrough-design.md`) already reads a fund's holdings:
@@ -184,6 +194,10 @@ news; a symbol's sentiment flips sign.
 | `weighted_sentiment` | Index-weighted score — **recomputed by Rust** from `symbol_scores` |
 | `confidence` | Model's confidence; informational only |
 | `reasons` | Short paraphrased text for the brief and audit log; never parsed for numbers |
+| `horizon` | `intraday`, `1-5d`, `2-4w` or `1-3m`; a signal never controls another horizon |
+| `thesis`, `supporting_evidence[]`, `contrary_evidence[]` | Named indicators with an observation each; evidence is checked against the desk's own values, never trusted |
+| `invalidation_conditions[]` | What would make the thesis wrong; logged, and the desk may test them deterministically |
+| `model`, `model_version`, `prompt_version`, `input_snapshot_id`, `raw_response_ref` | Audit and replay; a message missing any of them is rejected |
 
 **Rust-side checks before acting**
 
@@ -334,7 +348,7 @@ daily-reset decay.
 The 80%+ group comes from about three episodes (March 2020, June 2022 – January
 2023, April – May 2025), all in a decade when semis recovered: three data
 points, not 133. (Computed 2026-11-27 from Alpaca daily bars, all adjustments,
-2016-01-04 onward.)
+2016-01-04 onward; everything before 2021-08-25 is SOXL on its old index.)
 
 **Time and volume at price:** a profile of minutes and volume traded per price
 band, used to place stops just beyond heavily traded bands and to sanity-check
@@ -361,24 +375,131 @@ Checked against commit `5a0e2c6` (2026-11-01).
 | SOXL in the idea funnel | Swing funnel drops ATR(14) > `IDEA_SWING_MAX_ATR_PCT` (10%); SOXL ≈ 30% | Desk bypasses the swing funnel; the funnel keeps its gate |
 | Brackets, protection sweep, overnight-gap risk, kill switches, paper host, promotion | Exist, verified on paper | None |
 
+## Decision model, data quality and audit (DECISIONS 32)
+
+Adopted 2026-11-28 from an external design review ("SOXL / SOXS Deterministic
+Trading Intelligence Layer"), adapted to this platform. Three of its elements
+conflict with binding rules and are adopted in changed form, listed last.
+
+**Three separate scores, never blended.** Each is −100 to +100 with its own
+confidence and data-quality measure, a per-input contribution breakdown, and a
+declared horizon. None is a probability unless calibrated and validated as one.
+
+| Score | Question | Inputs |
+| --- | --- | --- |
+| Direction | Will the underlying semiconductor index rise or fall over the horizon? | Trend (EMA 5/10/20/50, slope, ROC, ADX, MACD, structure, VWAP) on 5-minute, 30-minute and daily bars; breadth (equal- and index-weighted, % above 20/50-day, advance/decline, 20-day highs/lows, top-5 contribution, dispersion); relative strength vs QQQ and SPY |
+| Relative value | Is SOXL cheap or rich against an estimate of its fair value? | Premium/discount to estimated NAV and its change; tracking deviation vs 3x the index's **daily** return; spread; fair-value uncertainty. **Built last, shadow only** (see below) |
+| Risk | Is the position acceptable now? | Volatility regime (LOW / NORMAL / ELEVATED / EXTREME from ATR, realized vol, gaps, VIX); event risk; liquidity and spread; exposure; daily loss and drawdown; data quality; broker health; the price-context level (DECISIONS 31) |
+
+A bullish direction score never by itself makes SOXL a buy at today's price,
+and **NO TRADE is a first-class outcome** logged with its reasons. Starting
+weights inside the direction score are research hypotheses: selected on
+training windows only, validated out of sample. Volatility enters as risk, not
+direction. Macro context (QQQ/SPY trend, 2- and 10-year yields, DXY, VIX,
+MOVE, the economic calendar) is folded into the Desk Mood Index and the event
+calendar rather than built as a separate score; any input (oil included) joins
+only if an ablation test shows it adds value.
+
+**Decision policy (intent, not unconditional rules):**
+
+| Direction | Relative value | Risk | Decision |
+| --- | --- | --- | --- |
+| Strong bullish | Fair or cheap | Acceptable | Consider a SOXL entry, sized by DECISIONS 31 |
+| Strong bullish | Rich | Acceptable | Wait; do not chase |
+| Any | Any | ELEVATED / EXTREME | Shrink or no new entries |
+| Bearish | Any | Any | Shrink, go flat, or `block`; **never SOXS** |
+| Neutral or conflicting horizons | Any | Any | No trade |
+| Any | Any | Data UNRELIABLE / UNAVAILABLE | No new risk |
+
+A timeframe conflict (daily trend down, intraday up) is flagged and blocks
+entries on the longer horizon's thesis. Hysteresis, persistence and cooldowns
+damp flip-flopping but never delay a stop, a hard risk exit or the kill switch.
+
+**Data quality is a subsystem.** States: GOOD (normal), DEGRADED (lower
+confidence, smaller allowed size), UNRELIABLE and UNAVAILABLE (no new risk;
+existing positions keep broker-held stops). Tracked per input: source and
+ingest timestamps, quote age, missing or stale constituents, crossed quotes,
+outlier returns, corporate actions (fund and constituent splits), constituent
+and weight validity, cross-instrument time sync, session status, vendor
+outages. Missing data is never filled with zero; any imputation is explicit,
+timestamped and lowers confidence.
+
+**Execution quality.** A maximum-spread and minimum-liquidity gate per order;
+slippage recorded against decision-time mid, arrival price and fill;
+partial fills tracked. Order-book depth, imbalance and cancellation rates are a
+later item: they need a depth feed the stack does not have, and SOXL's
+liquidity makes spread plus slippage the first-order measure. Nothing infers a
+buyer's identity or intent from the book.
+
+**No margin.** The desk trades cash only. The Alpaca accounts are margin
+accounts (the paper account's multiplier is 4); a desk order whose cost exceeds
+the desk's cash line is refused, and enabling margin for the desk would be its own decision.
+
+**Sizing never happens in the risk engine.** Price-context and data-quality
+size cuts are computed by the desk spec's sizing in spec-engine before the
+order exists. The risk engine keeps F-11's rule: it refuses orders, it never
+resizes them.
+
+**Leverage arithmetic is tested.** Multi-day SOXL returns are never 3x the
+index's cumulative return. Tests prove the daily-reset compounding, the
+look-through design's decay formula (drag ≈ (L² − L)/2 × variance × n), and
+fees/financing where data allows, against recorded SOXL and index history.
+
+**Audit and replay.** Every cycle persists: the input snapshot reference, data
+quality states, raw and normalized indicator values, score contributions,
+config hash and code commit, the LLM message (model, prompt version, raw
+output, parsed form) with its validation result and disagreement reasons, every
+risk rule outcome, and intended order, fills, rejects and slippage. Any past
+decision replays exactly from stored inputs. LLM agreement between models is
+not treated as independent evidence; disagreements are recorded.
+
+**Adopted in changed form**
+
+| External design said | Conflict | Adopted as |
+| --- | --- | --- |
+| SOXS entries on a bearish read | DECISIONS 28, operator's standing rule | Bearish = shrink, flat or `block` |
+| Parallel paper portfolios on equal capital | Principle 9: one broker account | Comparison runs in the backtester and a shadow simulator: deterministic only; plus the triage model; plus Claude; plus both; cash baseline |
+| LLM `VETO` only requests review | Weaker than DECISIONS 29 | `block` and `reduce` act at once; nothing an LLM sends can loosen a limit |
+
+**Relative value, built last.** Large ETFs like this one usually trade very
+close to NAV, and the stack has no intraday indicative value. The score is
+built after everything else, runs in shadow, and earns any authority only if
+backtests show SOXL premiums or discounts mattered at the desk's horizon. When
+fair-value uncertainty exceeds the measured deviation, the deviation is
+ignored. Official NAV, indicative value and the desk's own estimate are kept
+distinct.
+
 ## Validation and rollout
 
 Each step has a gate; failing it sends the desk back one step.
 
+0. **Observe only.** Data quality, raw indicators and the three scores
+   computed and stored, with no orders, so their values can be checked
+   against independent sources.
 1. **Contracts and engine.** Spec v0.3, new topics, golden fixtures from
-   captured bars, property tests on new risk paths. Gate: CI green and v0.2
-   specs still decide identically.
+   captured bars, property tests on new risk paths, leverage-arithmetic
+   tests. Gate: CI green and v0.2 specs still decide identically.
 2. **Backtest.** SOXL daily and 1-minute history, walk-forward with parameters
-   fixed before each window. Gate: positive expectancy after costs in every
-   window; max drawdown inside the risk block.
+   fixed before each window, realistic spread/slippage/partial fills,
+   sensitivity and ablation per indicator, and the comparison runs
+   (deterministic only vs each LLM vs both vs cash). Measured: net return,
+   max drawdown, downside deviation, Sharpe/Sortino with caveats, expectancy,
+   profit factor, turnover, time in market, gap and tail losses, results by
+   volatility regime, horizon and score. No look-ahead, survivorship or
+   revised-data leakage; pre-2021-08-25 windows labelled as the old index.
+   Gate: positive expectancy after costs in every window; max drawdown inside
+   the risk block; LLM inputs kept only where they improve risk-adjusted
+   results rather than just turnover.
 3. **Paper.** Paper host (`devbox`) for a fixed 60–90 days, no mid-period
-   parameter changes. Gate: results within the backtest's range; zero
+   parameter changes; LLM signals in shadow for the first part of the period,
+   then live on paper only if shadow results support it. Gate: results within the backtest's range; zero
    unprotected positions on `GET /positions/protection`; flat at day end where
    required.
 4. **Live, small.** Values-file promotion to `livebox` with a capped capital
    line. Gate: the operator's written go (principle 7; ask before live).
 5. **Steady state.** Kill switch takes the desk flat, never larger. Any
-   parameter change returns to step 2.
+   parameter change returns to step 2. Live-vs-paper divergence is
+   monitored; critical faults disable new entries automatically.
 
 ## Open decisions (blockers — ask the operator)
 
@@ -400,6 +521,16 @@ Each step has a gate; failing it sends the desk back one step.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX.
 - [ ] **Data feed.** Massive and other subscriptions were cancelled 2026-11-06;
       Ring 1 minute bars need a feed (Alpaca SIP is live on the paper host).
+- [ ] **Existing SOXL/SOXS factory bots.** `services/agent-runner/factory_schedule.yaml`
+      still briefs `soxl-long-only` (SOXL.US) and `soxs-intraday-mean-reversion`
+      (SOXS.US), the paper host's long-running order-path exercises. Keep them
+      as paper-only test fixtures, or retire them, before the desk goes live?
+      (DECISIONS 28 makes the desk the only SOXL lane and bans SOXS.)
+- [ ] **Look-through news source.** The ETF look-through counts Massive's
+      per-article sentiment labels; with Massive cancelled, that slice needs
+      another source or is dropped.
+- [ ] **Depth and NAV data.** Order-book depth and intraday indicative value
+      are not in the stack; buy them, or keep those items out.
 - [ ] **Cross-account tax ledger.** Read-only warning ledger outside the order
       path, or keep tax tracking out of Capybara?
 
