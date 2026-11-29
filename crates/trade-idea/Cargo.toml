@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 # WASM-safe: types only, no jsonschema. The gate is pure arithmetic.
 contracts = { path = "../contracts", default-features = false }
+indicators = { path = "../indicators" }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 

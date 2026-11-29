@@ -15,36 +15,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 /// The three prices of one session that a true range needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ohlc {
-    pub high: Decimal,
-    pub low: Decimal,
-    pub close: Decimal,
-}
-
-/// Average true range over `period` sessions, Wilder smoothing, in price
-/// units. `bars` are oldest first; every bar after the first contributes one
-/// true range, so at least `period + 1` bars are needed (`None` below that,
-/// or for a zero period). The result depends on how many bars are given:
-/// Wilder's smoothing runs over all of them after the first `period`.
-pub fn atr(bars: &[Ohlc], period: usize) -> Option<Decimal> {
-    if period == 0 || bars.len() < period + 1 {
-        return None;
-    }
-    let tr: Vec<Decimal> = bars
-        .windows(2)
-        .map(|w| {
-            let (h, l, pc) = (w[1].high, w[1].low, w[0].close);
-            (h - l).max((h - pc).abs()).max((l - pc).abs())
-        })
-        .collect();
-    let p = Decimal::from(period);
-    let mut atr = tr[..period].iter().copied().sum::<Decimal>() / p;
-    for t in &tr[period..] {
-        atr = (atr * (p - Decimal::ONE) + *t) / p;
-    }
-    Some(atr)
-}
+/// ATR and its bar type live in the shared `indicators` crate (DECISIONS 30);
+/// they are re-exported here so every existing `trade_idea::levels::atr`
+/// caller keeps working with the one implementation.
+pub use indicators::{atr, Ohlc};
 
 /// Suggested levels, every number recomputed from the rounded prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,37 +253,6 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
-    }
-
-    fn bar(h: &str, l: &str, c: &str) -> Ohlc {
-        Ohlc {
-            high: d(h),
-            low: d(l),
-            close: d(c),
-        }
-    }
-
-    #[test]
-    fn atr_needs_one_more_bar_than_its_period() {
-        let flat = vec![bar("10", "10", "10"); 14];
-        assert_eq!(atr(&flat, 14), None);
-        let flat = vec![bar("10", "10", "10"); 15];
-        assert_eq!(atr(&flat, 14), Some(Decimal::ZERO));
-        assert_eq!(atr(&flat, 0), None);
-    }
-
-    #[test]
-    fn atr_takes_the_widest_of_the_three_ranges_and_smooths_wilder_style() {
-        // Period 2. True ranges: 2 (h-l), 3 (gap up: h - prev close),
-        // 4 (gap down: prev close - l).
-        let bars = [
-            bar("11", "9", "10"),
-            bar("11", "9", "10"),
-            bar("13", "12", "12.5"),
-            bar("10", "8.5", "9"),
-        ];
-        // Seed: mean(2, 3) = 2.5; then (2.5 * 1 + 4) / 2 = 3.25.
-        assert_eq!(atr(&bars, 2), Some(d("3.25")));
     }
 
     #[test]
