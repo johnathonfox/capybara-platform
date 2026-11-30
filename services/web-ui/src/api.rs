@@ -4803,6 +4803,26 @@ pub struct WatchSweepsView {
     pub enabled: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchMorningView {
+    pub briefs: Vec<contracts::watch::MorningBrief>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub hour_pt: u32,
+}
+
+#[server]
+pub async fn watch_morning() -> Result<WatchMorningView, ServerFnError> {
+    forward_get_json(
+        "/watch/morning?limit=7",
+        "/watch/morning",
+        "daily brief",
+        None,
+    )
+    .await
+}
+
 #[server]
 pub async fn watch_sweeps() -> Result<WatchSweepsView, ServerFnError> {
     forward_get_json(

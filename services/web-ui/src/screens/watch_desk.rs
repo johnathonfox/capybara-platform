@@ -7,7 +7,7 @@
 use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
-use contracts::watch::{DeskScores, Grade, Recommendation, RecordRow, Sweep};
+use contracts::watch::{DeskScores, Grade, MorningBrief, Recommendation, RecordRow, Sweep};
 
 use crate::components::ui::{chip_class, format_et_day_hm, Tone};
 
@@ -90,9 +90,24 @@ pub fn DeskSection(
     recs: Option<Result<crate::api::WatchRecommendationsView, ServerFnError>>,
     record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
     sweeps: Option<Result<crate::api::WatchSweepsView, ServerFnError>>,
+    morning: Option<Result<crate::api::WatchMorningView, ServerFnError>>,
     now: i64,
 ) -> Element {
     rsx! {
+        section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
+            div { class: "mb-1 flex items-center gap-2",
+                h2 { class: "text-sm font-semibold text-slate-800", "Daily brief" }
+                span { class: "text-xs text-slate-500", "A report on what the desk saw, written before the open. It makes no call of its own." }
+            }
+            match morning {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the brief." } },
+                Some(Ok(v)) if !v.enabled && v.briefs.is_empty() => rsx! {
+                    p { class: "text-sm text-slate-500", "Off (WATCH_MORNING_ENABLED)." }
+                },
+                Some(Ok(v)) => rsx! { MorningView { briefs: v.briefs, hour_pt: v.hour_pt, now } },
+            }
+        }
         section { class: "mb-6 grid gap-4 lg:grid-cols-3",
             div { class: "rounded-xl border border-slate-200 bg-white p-4 lg:col-span-2",
                 div { class: "mb-2 flex items-center gap-2",
@@ -210,6 +225,62 @@ fn ScoresView(scores: DeskScores, now: i64) -> Element {
                 }
                 "{s.mood.positive} positive, {s.mood.neutral} neutral, {s.mood.negative} negative, {s.mood.major} major"
             }
+        }
+    }
+}
+
+/// The newest written brief and, when the newest attempt did not finish
+/// with one, what happened to it.
+pub fn latest_brief(briefs: &[MorningBrief]) -> (Option<&MorningBrief>, Option<String>) {
+    let brief = briefs
+        .iter()
+        .find(|b| b.state == "done" && b.output.is_some());
+    let note = briefs.first().and_then(|b| match b.state.as_str() {
+        "claimed" => Some("Today's brief is being written.".to_string()),
+        "failed" => Some(format!(
+            "The last attempt failed ({}); it retries up to three times a day.",
+            b.error.as_deref().unwrap_or("unknown")
+        )),
+        _ => None,
+    });
+    (brief, note)
+}
+
+#[component]
+fn MorningView(briefs: Vec<MorningBrief>, hour_pt: u32, now: i64) -> Element {
+    let (brief, note) = latest_brief(&briefs);
+    let section = |title: &'static str, items: Vec<String>| {
+        rsx! {
+            if !items.is_empty() {
+                div {
+                    p { class: "font-semibold text-slate-700", "{title}" }
+                    ul { class: "list-disc pl-4", for i in items { li { "{i}" } } }
+                }
+            }
+        }
+    };
+    rsx! {
+        if let Some(n) = note {
+            p { class: "mb-1 text-xs text-slate-500", "{n}" }
+        }
+        match brief.and_then(|b| b.output.clone().map(|o| (b.clone(), o))) {
+            None => rsx! { p { class: "text-sm text-slate-500", "No brief yet. The next is written from {hour_pt}:00 Pacific." } },
+            Some((b, o)) => rsx! {
+                div { class: "flex flex-wrap items-center gap-2",
+                    span { class: chip_class(risk_tone(&o.risk_level)), "Risk {o.risk_level}" }
+                    span { class: "text-sm font-semibold text-slate-900", "{o.headline}" }
+                    span { class: "ml-auto text-xs text-slate-500", "{b.day}" }
+                }
+                p { class: "mt-1 text-sm text-slate-800", "{o.summary}" }
+                div { class: "mt-2 grid gap-3 text-xs text-slate-600 md:grid-cols-3",
+                    {section("Overnight", o.overnight.clone())}
+                    {section("Watch today", o.watch_today.clone())}
+                    {section("Risks", o.risks.clone())}
+                }
+                p { class: "mt-2 text-xs text-slate-500",
+                    "{format_et_day_hm(b.created_at_ns, now)} · {b.model.clone().unwrap_or_default()} · ${b.cost_usd.round_dp(4)}"
+                }
+            },
         }
     }
 }
@@ -435,5 +506,31 @@ mod tests {
         assert!(read.is_none());
         assert_eq!(note.as_deref(), Some("A sweep is running."));
         assert_eq!(latest_read(&[sw(5, "done", true)]).1, None);
+    }
+
+    #[test]
+    fn the_latest_brief_skips_a_failed_attempt_and_says_so() {
+        let b = |id: i64, state: &str, done: bool| MorningBrief {
+            id,
+            day: "2026-12-01".into(),
+            created_at_ns: 0,
+            state: state.into(),
+            output: done.then(|| contracts::watch::MorningOutput {
+                headline: "h".into(),
+                summary: "s".into(),
+                risk_level: "extreme".into(),
+                overnight: vec![],
+                watch_today: vec![],
+                risks: vec![],
+            }),
+            cost_usd: Decimal::ZERO,
+            model: None,
+            error: (state == "failed").then(|| "unparseable".into()),
+        };
+        let list = vec![b(2, "failed", false), b(1, "done", true)];
+        let (brief, note) = latest_brief(&list);
+        assert_eq!(brief.map(|x| x.id), Some(1));
+        assert!(note.unwrap().contains("unparseable"));
+        assert_eq!(latest_brief(&[b(3, "done", true)]).1, None);
     }
 }

@@ -93,6 +93,9 @@ MUST_EQUAL = {
     # DECISIONS 45 (W5): the 30-minute sweep, paper host only.
     "WATCH_SWEEP_ENABLED": ("false", {"devbox"}),
     "SWEEP_WORKER_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 45 (W6): the daily brief, paper host only.
+    "WATCH_MORNING_ENABLED": ("false", {"devbox"}),
+    "MORNING_WORKER_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -206,6 +209,39 @@ def sweep_failures(configs):
             unset = [k for k in SWEEP_ARMED_NEEDS if not c.get(k)]
             if unset:
                 failures.append(f"{o}: SWEEP_WORKER_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
+
+# Wherever the morning worker is armed, its cap and frontier prices must be
+# set: it writes on the frontier tier.
+MORNING_ARMED_NEEDS = [
+    "MORNING_RUN_CAP_USD",
+    "WATCH_TRIAGE_DAILY_COST_CAP_USD",
+    "MORNING_LLM_PROVIDER",
+    "MORNING_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "MORNING_LLM_PRICE_FRONTIER_OUT_PER_1K",
+]
+
+
+def morning_failures(configs):
+    """DECISIONS 45 (W6): core-api schedules the daily brief and
+    agent-runner writes it, both or neither; it reads the desk's scores, so
+    the desk must be armed too. Armed, the worker needs its cap and prices."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        schedules = c.get("WATCH_MORNING_ENABLED") == "true"
+        writes = c.get("MORNING_WORKER_ENABLED") == "true"
+        if schedules != writes:
+            failures.append(
+                f"{o}: WATCH_MORNING_ENABLED and MORNING_WORKER_ENABLED must be armed together"
+            )
+        if schedules and c.get("WATCH_DESK_ENABLED") != "true":
+            failures.append(f"{o}: WATCH_MORNING_ENABLED=true needs WATCH_DESK_ENABLED=true")
+        if writes:
+            unset = [k for k in MORNING_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: MORNING_WORKER_ENABLED=true needs {', '.join(unset)}")
     return failures
 
 
@@ -344,6 +380,7 @@ def main() -> int:
     failures.extend(levels_failures(configs))
     failures.extend(triage_failures(configs))
     failures.extend(sweep_failures(configs))
+    failures.extend(morning_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":

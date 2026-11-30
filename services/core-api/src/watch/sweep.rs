@@ -64,7 +64,7 @@ pub enum Claim {
     Work(Box<SweepClaim>),
 }
 
-fn ts_ns(t: DateTime<Utc>) -> i64 {
+pub(crate) fn ts_ns(t: DateTime<Utc>) -> i64 {
     t.timestamp_nanos_opt().unwrap_or(i64::MAX)
 }
 
@@ -108,7 +108,7 @@ pub fn due(
 /// The board as the model reads it: the composite and the constituents, no
 /// closes. SOXL's own row is left out: every read comes from the index's
 /// stocks, never the fund's price (operator 2026-11-30).
-fn board_rows(board: &WatchBoard) -> Vec<Value> {
+pub(crate) fn board_rows(board: &WatchBoard) -> Vec<Value> {
     board
         .rows
         .iter()
@@ -128,7 +128,7 @@ fn board_rows(board: &WatchBoard) -> Vec<Value> {
         .collect()
 }
 
-fn iso(t: DateTime<Utc>) -> String {
+pub(crate) fn iso(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 

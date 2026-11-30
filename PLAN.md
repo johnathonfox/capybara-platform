@@ -2810,6 +2810,11 @@ recommendations to a notification area only, each graded against SOXL.
       the source (SOXL's row out of the snapshot; for/against relative to
       the action) followed the same day.
 - [ ] W6. The daily brief at 5:00am PT on `/watch`.
+      Built 2026-11-30 (DECISIONS 45, W6 note; migration 0035; core-api
+      `watch/morning.rs`, agent-runner `watch/morning.rs`,
+      `prompts/watch_morning.md`; the Daily brief panel on `/watch`). A
+      report with no call of its own. Done when the paper host shows a
+      written brief.
 - [ ] W7. Recommendations to Telegram (needs W2).
 
 ### 1. Evidence first (DECISIONS 36)

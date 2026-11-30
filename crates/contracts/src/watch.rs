@@ -742,6 +742,104 @@ pub struct Sweep {
     pub recommendation_id: Option<i64>,
 }
 
+/// The most items in a morning brief's list, and the longest item.
+pub const MORNING_LIST_MAX: usize = 6;
+pub const MORNING_ITEM_CHARS: usize = 240;
+/// The longest headline and summary kept.
+pub const MORNING_HEADLINE_CHARS: usize = 140;
+pub const MORNING_SUMMARY_CHARS: usize = 900;
+
+/// The daily brief (DECISIONS 45, W6): a report on what the watch, the
+/// rules and the sweep already said, written once a day before the open.
+/// It makes no call of its own (no action, nothing graded); its risk level
+/// is the model's summary and decides nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MorningOutput {
+    pub headline: String,
+    pub summary: String,
+    pub risk_level: String,
+    /// What happened since the last close.
+    #[serde(default)]
+    pub overnight: Vec<String>,
+    /// What to watch today: scheduled events, levels the snapshot names,
+    /// names in focus.
+    #[serde(default)]
+    pub watch_today: Vec<String>,
+    /// What could go wrong.
+    #[serde(default)]
+    pub risks: Vec<String>,
+}
+
+impl MorningOutput {
+    pub fn check(&self) -> Result<(), String> {
+        if risk_level::rank(&self.risk_level).is_none() {
+            return Err(format!("unknown risk_level {:?}", self.risk_level));
+        }
+        if self.headline.trim().is_empty() {
+            return Err("headline is empty".into());
+        }
+        if self.summary.trim().is_empty() {
+            return Err("summary is empty".into());
+        }
+        Ok(())
+    }
+}
+
+/// What a morning brief is claimed with, all from core-api's own store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorningInput {
+    pub as_of_ns: i64,
+    /// The Pacific date the brief is for.
+    pub day: String,
+    #[serde(default)]
+    pub scores: Option<serde_json::Value>,
+    #[serde(default)]
+    pub board: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub events: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub news: Vec<serde_json::Value>,
+    /// The last day's sweep reads.
+    #[serde(default)]
+    pub sweeps: Vec<serde_json::Value>,
+    /// The last day's recommendations, with their grades on the composite.
+    #[serde(default)]
+    pub recommendations: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorningClaim {
+    pub id: i64,
+    pub day: String,
+    pub input: MorningInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MorningReport {
+    pub output: MorningOutput,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// A stored morning brief, for the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorningBrief {
+    pub id: i64,
+    pub day: String,
+    pub created_at_ns: i64,
+    pub state: String,
+    #[serde(default)]
+    pub output: Option<MorningOutput>,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// SOXL's percent move from `from` to `to`, to two places.
 pub fn return_pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {
