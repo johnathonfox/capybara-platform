@@ -753,3 +753,38 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Rationale: the operator, choosing it over a fixed 15-minute cadence
       (2026-11-29: "lets do option 3, we could always wake up the lllms on
       siginficant events from that"). (2026-11-29)
+
+44. **The desk is paused; phase 1 of its monitoring is an index watch that
+    only notifies.** The window study (D14) stopped the desk's design, so
+    nothing trades. What runs instead is the monitoring of 42 and 43, cut to
+    its alerting half, as three pieces:
+    - `index-watch`, a new batch job (vendor access, never a model): every
+      2 minutes, around the clock, one Alpaca snapshot call for the 29
+      constituents with bars on Alpaca (DECISIONS 41; SKHY has none) and
+      SOXL, one news call for the whole set, and once a New York day their
+      daily bars. It detects, against each name's own 14-session ATR: a move
+      inside a 30-minute window (1.5 ATR for a constituent, 1.0 for SOXL), a
+      gap at the first pre-market trade and at the open (1.5 ATR), and
+      volume running 3 times its pace. Falls and gaps down notify (twice the
+      threshold pages); rises and volume go on the board only. The board of
+      trends (day, 5- and 20-session change, the window's move in ATRs, ATR,
+      relative volume, 20 closes) is replaced every tick.
+    - agent-runner's triage worker labels each fresh news item: the
+      guardrail's paraphrase, then one cheap-tier call that returns two
+      closed labels (sentiment, impact) and a one-line note. core-api decides
+      from the labels alone what is sent (negative and major pages, negative
+      and minor warns, major otherwise informs); the model's words are shown,
+      never acted on. Capped per item and at the desk's $10 a New York day
+      (operator 2026-11-29).
+    - telegram-bot sends each notifying event once, and warns when the watch
+      stops ticking. web-ui's `/watch` page shows the board, the events and
+      the news for one name or all.
+    - Alerts only: none of it can place, block or change an order, and 42's
+      `block` and extended-hours exit are not built. No frontier model is
+      called in this phase; escalation of a major item to one is phase 2.
+    - Paper host only (`check_overlay_policy.py`).
+    - Rationale: the operator (2026-11-29: "lets pause the desk and do 24 h
+      monitoring, it can watch for negative sentiment or events and notify
+      me as phase 1, notifications via telegram"; "build the event watch and
+      news watches, and a dedicated dashboard showing news, trends and events
+      for the underlying stocks in the index"). (2026-11-29)
