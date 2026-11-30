@@ -109,3 +109,4 @@ its data is complete is not a run of the study: no analysis read it.
 | --- | --- | --- | --- |
 | 1 | 2026-11-30 00:12 | `cede35d` | Refused by the harness before anything ran: the commit had no scenario file (a branch mistake) |
 | 2 | 2026-11-30 00:12–00:33 | `ff615f9` | Data pull only. Daily bars complete (5 pages, 43,017 rows); 30-minute page 1,389 timed out after 60 s, so the pull failed with nothing printed. Alpaca returned far fewer bars per page than estimated (about 1,400 pages, not 120). Fixed: up to four tries per page, and the pull split into two date ranges |
+| 3 | 2026-11-30 00:36–00:46 | `4a30b24` | `d14-bars-1`: complete (765 pages, 126,888 rows; every symbol but SKHY), but the data block printed empty: 60,000-character lines exceed the container log's 16 KB line limit. Re-wrapped at 4,000 characters |
