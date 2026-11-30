@@ -1090,9 +1090,10 @@ down before a run, never after.
 
 **Open**
 
-- [ ] **Pass marks and the stop rule.** The numbers the window study (D14)
-      and the walk-forward (D11) must reach, and the result that stops the
-      build. Set before either runs.
+- [ ] **Pass marks and the stop rule.** For the window study (D14):
+      decided 2026-11-29, the moderate set (t ≥ 1.5), pre-registered in
+      `docs/verification/2026-11-29-d14-window-study.md`. Still open: the
+      walk-forward's (D11), set before it runs.
 - [ ] **Overnight holds.** Flat daily only, or a hold with an overnight-gap
       budget? The candidates and what history says about each are in the
       table below. (Relates to the no-"Hercules"-holds rule.)
@@ -1110,11 +1111,10 @@ down before a run, never after.
 - [ ] **The live host and the sweep.** Arm the sweep on the live host under
       its own cap, or run live on the desk's own rules only? Every LLM worker
       is paper-host-only today (DECISIONS 39).
-- [ ] **Desk LLM budget.** Daily dollar cap for triage plus deep analysis.
-      Estimate at the configured prices (2026-11-29): about $1 a quiet day,
-      $4 a busy one, $8 if every check escalated. Proposed: a reserve inside
-      the cap for triage, so deep analysis cannot spend the overnight
-      checks.
+- [x] **Desk LLM budget.** Decided 2026-11-29: $10 a day, of which $0.50
+      is reserved for triage, so deep analysis cannot spend the overnight
+      checks. Estimate at the configured prices: about $1 a quiet day, $4 a
+      busy one, $8 if every check escalated.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX. The
       two market-wide components (52-week highs against lows, advancing
       against declining volume) also need every listed stock each minute,
