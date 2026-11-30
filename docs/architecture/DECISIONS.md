@@ -800,7 +800,7 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       `1-5d`: the share of constituents above their 20- and 50-day averages,
       advancers vs decliners, the equal-weight 5-day change, SOXL against its
       20/50-day averages, 20-day highs vs lows; equal weights) and a **risk**
-      level (the highest of SOXL's ATR against its last 40 sessions', SOXL's
+      level (the highest of SOXL's ATR against its last 40 sessions' and against fixed bands of ATR as a share of price (6/10/15%), SOXL's
       move today in ATRs, the watch's pages and warnings in 24 hours, and
       regular-hours data freshness). Equal weights because the holdings
       loader (D4) is not built; every input and weight is a starting

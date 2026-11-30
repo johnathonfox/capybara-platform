@@ -45,7 +45,7 @@ With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
   change, SOXL against its 20/50-day averages, 20-day highs vs lows. Equal
   weights; a starting guess.
 - **Risk** (LOW / NORMAL / ELEVATED / EXTREME, the highest input): SOXL's
-  ATR against its last 40 sessions', SOXL's move today in ATRs, the watch's
+  ATR against its last 40 sessions' and against fixed bands of ATR as a share of price (6/10/15%), SOXL's move today in ATRs, the watch's
   pages and warnings in 24 hours, data freshness in regular hours.
 - **News mood**: the last 24 hours' triage labels, positive minus negative
   over all labelled.
