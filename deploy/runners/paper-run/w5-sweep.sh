@@ -13,3 +13,6 @@ core GET "/watch/budget"
 echo "== budget HTTP $code"; head -c 800 /tmp/body; echo
 core GET "/watch/recommendations?limit=5"
 echo "== recommendations HTTP $code"; head -c 4000 /tmp/body; echo
+# Version 2 (PR #328): the newest finished read names no SOXL figure.
+core GET "/watch/sweeps?limit=1"
+if grep -q '"state":"done"' /tmp/body && ! grep -q 'SOXL' /tmp/body; then pass "newest sweep reads the constituents only"; else fail "newest sweep reads the constituents only"; fi
