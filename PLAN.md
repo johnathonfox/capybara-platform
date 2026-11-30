@@ -2765,9 +2765,13 @@ One small PR per task, as everywhere else.
 
 ### 1. Evidence first (DECISIONS 36)
 
-Nothing under 2 to 5 starts until D14 has run against its pass marks.
+Nothing under 2 to 5 starts until D14 has run against its pass marks. **D14
+ran on 2026-11-30 and hit its stop rule: sections 2 to 5 wait for the
+operator's call on the design.**
 
-- [ ] D14. The window study, judged
+- [x] D14. **Run 2026-11-30: STOP. No measure passed; the build goes back to
+      the operator** (`docs/verification/2026-11-29-d14-window-study.md`).
+      The window study, judged
       on the underlying stocks (DECISIONS 41). Needs 1-minute bars since
       2021-08-25 for the index's constituents, SOXL and QQQ, and the
       current holdings weights, loaded (`tools/backfill`). Read-only: a job
