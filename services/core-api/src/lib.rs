@@ -29,3 +29,4 @@ pub mod settings;
 pub mod strategy_registry;
 pub mod submit;
 pub mod system;
+pub mod watch;

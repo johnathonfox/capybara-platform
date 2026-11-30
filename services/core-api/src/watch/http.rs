@@ -1,0 +1,331 @@
+//! The index watch's routes (DECISIONS 44).
+//!
+//! Service (index-watch and agent-runner, `BOT_SERVICE_TOKEN`):
+//! - `POST /watch/events`, `POST /watch/news`, `PUT /watch/board`;
+//! - `POST /watch/news/claim`, `POST /watch/news/{id}/triage`,
+//!   `POST /watch/news/{id}/fail`.
+//!
+//! Reads (any authenticated caller: the web UI, telegram-bot):
+//! - `GET /watch/board`, `GET /watch/events`, `GET /watch/events/latest`,
+//!   `GET /watch/news`, `GET /watch/budget`.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use contracts::watch::{
+    NewWatchEvent, NewWatchNews, TriageBudget, TriageFailure, TriageReport, WatchBoard,
+    WatchHeartbeat, MAX_BATCH,
+};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::db::{self, Claim, EventQuery, WatchDbError};
+use super::WatchConfig;
+use crate::ideas::{guard, state::et_day_start};
+
+#[derive(Clone)]
+pub struct WatchState {
+    pub pool: sqlx::PgPool,
+    pub cfg: Arc<WatchConfig>,
+}
+
+pub fn router(st: WatchState) -> Router {
+    let service = Router::new()
+        .route("/watch/events", post(post_events))
+        .route("/watch/news", post(post_news))
+        .route("/watch/board", put(put_board))
+        .route("/watch/news/claim", post(claim))
+        .route("/watch/news/{id}/triage", post(triage))
+        .route("/watch/news/{id}/fail", post(fail))
+        .layer(axum::middleware::from_fn(guard::require_service))
+        .with_state(st.clone());
+    let reads = Router::new()
+        .route("/watch/board", get(get_board))
+        .route("/watch/events", get(list_events))
+        .route("/watch/events/latest", get(latest_event))
+        .route("/watch/news", get(list_news))
+        .route("/watch/budget", get(budget))
+        .with_state(st);
+    service.merge(reads)
+}
+
+fn err(code: StatusCode, error: &str, message: impl Into<String>) -> Response {
+    (
+        code,
+        Json(json!({ "error": error, "message": message.into() })),
+    )
+        .into_response()
+}
+
+fn internal(e: impl std::fmt::Display, what: &str) -> Response {
+    tracing::error!(error = %e, "watch: {what} failed");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsReq {
+    events: Vec<NewWatchEvent>,
+}
+
+async fn post_events(State(st): State<WatchState>, Json(req): Json<EventsReq>) -> Response {
+    if req.events.len() > MAX_BATCH {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "too_many",
+            format!("at most {MAX_BATCH}"),
+        );
+    }
+    for e in &req.events {
+        if let Err(why) = db::check_event(e) {
+            return err(StatusCode::BAD_REQUEST, "bad_event", why);
+        }
+    }
+    match db::insert_events(&st.pool, &req.events).await {
+        Ok(n) => {
+            metrics::counter!("watch_events_inserted_total").increment(n);
+            Json(json!({ "inserted": n })).into_response()
+        }
+        Err(e) => internal(e, "insert events"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewsReq {
+    items: Vec<NewWatchNews>,
+}
+
+async fn post_news(State(st): State<WatchState>, Json(req): Json<NewsReq>) -> Response {
+    if req.items.len() > MAX_BATCH {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "too_many",
+            format!("at most {MAX_BATCH}"),
+        );
+    }
+    for n in &req.items {
+        if let Err(why) = db::check_news(n) {
+            return err(StatusCode::BAD_REQUEST, "bad_news", why);
+        }
+    }
+    match db::insert_news(
+        &st.pool,
+        &req.items,
+        st.cfg.triage_enabled,
+        st.cfg.horizon_secs,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(n) => {
+            metrics::counter!("watch_news_inserted_total").increment(n);
+            Json(json!({ "inserted": n })).into_response()
+        }
+        Err(e) => internal(e, "insert news"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardReq {
+    board: WatchBoard,
+    heartbeat: WatchHeartbeat,
+}
+
+async fn put_board(State(st): State<WatchState>, Json(req): Json<BoardReq>) -> Response {
+    let (Ok(board), Ok(hb)) = (
+        serde_json::to_value(&req.board),
+        serde_json::to_value(&req.heartbeat),
+    ) else {
+        return err(StatusCode::BAD_REQUEST, "bad_board", "unserialisable");
+    };
+    match db::put_board(&st.pool, &board, &hb).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => internal(e, "put board"),
+    }
+}
+
+async fn get_board(State(st): State<WatchState>) -> Response {
+    match db::get_board(&st.pool).await {
+        Ok(None) => {
+            Json(json!({ "board": null, "heartbeat": null, "updated_at_ns": null })).into_response()
+        }
+        Ok(Some((board, hb, at))) => Json(json!({
+            "board": board,
+            "heartbeat": hb,
+            "updated_at_ns": at.timestamp_nanos_opt(),
+        }))
+        .into_response(),
+        Err(e) => internal(e, "get board"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsParams {
+    after_id: Option<i64>,
+    symbol: Option<String>,
+    #[serde(default)]
+    notify: bool,
+    limit: Option<i64>,
+}
+
+async fn list_events(State(st): State<WatchState>, Query(p): Query<EventsParams>) -> Response {
+    let q = EventQuery {
+        after_id: p.after_id,
+        symbol: p.symbol.filter(|s| !s.is_empty()),
+        notify_only: p.notify,
+        limit: p.limit.unwrap_or(100),
+    };
+    match db::list_events(&st.pool, &q).await {
+        Ok(events) => Json(json!({ "events": events })).into_response(),
+        Err(e) => internal(e, "list events"),
+    }
+}
+
+async fn latest_event(State(st): State<WatchState>) -> Response {
+    match db::latest_event_id(&st.pool).await {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => internal(e, "latest event"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NewsParams {
+    symbol: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_news(State(st): State<WatchState>, Query(p): Query<NewsParams>) -> Response {
+    let symbol = p.symbol.filter(|s| !s.is_empty());
+    match db::list_news(&st.pool, symbol.as_deref(), p.limit.unwrap_or(100)).await {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => internal(e, "list news"),
+    }
+}
+
+async fn budget(State(st): State<WatchState>) -> Response {
+    let now = Utc::now();
+    let day = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
+        .to_string();
+    match db::budget(&st.pool, et_day_start(now)).await {
+        Ok((spent, reserved, pending)) => Json(json!({
+            "budget": TriageBudget {
+                day,
+                spent_usd: spent,
+                reserved_usd: reserved,
+                cap_usd: st.cfg.daily_cost_cap_usd,
+                pending,
+            },
+            "triage_enabled": st.cfg.triage_enabled,
+        }))
+        .into_response(),
+        Err(e) => internal(e, "budget"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimReq {
+    run_cap_usd: Decimal,
+}
+
+async fn claim(State(st): State<WatchState>, Json(req): Json<ClaimReq>) -> Response {
+    if !st.cfg.triage_enabled {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if req.run_cap_usd <= Decimal::ZERO {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_run_cap",
+            "run_cap_usd must be positive",
+        );
+    }
+    match db::claim(
+        &st.pool,
+        req.run_cap_usd,
+        st.cfg.daily_cost_cap_usd,
+        et_day_start(Utc::now()),
+        st.cfg.lease_secs,
+    )
+    .await
+    {
+        Ok(Claim::Nothing) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Claim::BudgetExhausted {
+            spent,
+            reserved,
+            cap,
+        }) => {
+            metrics::counter!("watch_triage_claim_refused_budget_total").increment(1);
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "budget_exhausted",
+                    "spent_usd": spent,
+                    "reserved_usd": reserved,
+                    "cap_usd": cap,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Claim::Work { item, remaining }) => {
+            Json(json!({ "item": item, "remaining_usd": remaining })).into_response()
+        }
+        Err(e) => internal(e, "claim"),
+    }
+}
+
+fn db_err(e: WatchDbError, what: &str) -> Response {
+    match e {
+        WatchDbError::NotFound => err(StatusCode::NOT_FOUND, "not_found", "no such item"),
+        WatchDbError::NotClaimed(s) => err(
+            StatusCode::CONFLICT,
+            "not_claimed",
+            format!("item is {s}, not claimed"),
+        ),
+        WatchDbError::Sql(e) => internal(e, what),
+    }
+}
+
+async fn triage(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(rep): Json<TriageReport>,
+) -> Response {
+    if let Err(why) = rep.triage.check_labels() {
+        // A label outside the closed set is the worker's bug: fail the item
+        // at what it cost rather than store a label nothing can read.
+        let _ = db::fail(&st.pool, id, rep.cost_usd, "bad_labels").await;
+        return err(StatusCode::BAD_REQUEST, "bad_labels", why);
+    }
+    match db::report(&st.pool, id, &rep).await {
+        Ok((item, event)) => {
+            metrics::counter!("watch_triage_total", "outcome" => if event.is_some() { "event" } else { "quiet" })
+                .increment(1);
+            Json(json!({ "item": item, "event": event })).into_response()
+        }
+        Err(e) => db_err(e, "triage"),
+    }
+}
+
+async fn fail(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(f): Json<TriageFailure>,
+) -> Response {
+    match db::fail(&st.pool, id, f.cost_usd, &f.error).await {
+        Ok(()) => {
+            metrics::counter!("watch_triage_total", "outcome" => "failed").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => db_err(e, "fail"),
+    }
+}
