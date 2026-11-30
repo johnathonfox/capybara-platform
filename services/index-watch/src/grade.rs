@@ -10,15 +10,15 @@
 //!   day when issued before 16:00 ET), at its close.
 //! - `1d` and `5d`: the closes one and five completed sessions after that.
 
+use std::collections::BTreeMap;
+
 use chrono::{NaiveDate, TimeZone};
 use chrono_tz::America::New_York;
-use context_sources::DailyBar;
 use contracts::watch::{grade_horizon as h, NewGrade};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::board::ny;
-use crate::detect::Tick;
 
 /// A recommendation still owed a grade, as core-api lists it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -44,47 +44,71 @@ fn close_ns(d: NaiveDate) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn due(
-    open: &OpenGrades,
-    soxl_done: &[&DailyBar],
-    soxl: Option<&Tick>,
-    now_ns: i64,
-) -> Vec<NewGrade> {
+/// What the grader knows this tick: each symbol's completed closes by
+/// session, and each symbol's last trade (time, price).
+pub struct Prices<'a> {
+    /// Completed sessions, oldest first (the constituents' calendar).
+    pub sessions: &'a [NaiveDate],
+    pub closes: &'a BTreeMap<String, BTreeMap<NaiveDate, Decimal>>,
+    pub live: &'a BTreeMap<String, (i64, Decimal)>,
+    pub constituents: &'a [String],
+    /// SOXL, priced beside the composite for reference.
+    pub fund: &'a str,
+}
+
+pub fn due(open: &OpenGrades, p: &Prices, now_ns: i64) -> Vec<NewGrade> {
     let mut out = Vec::new();
     let has = |x: &str| open.graded.iter().any(|g| g == x);
     let (day, minute) = ny(chrono::DateTime::from_timestamp_nanos(open.issued_at_ns));
 
     if !has(h::H1) && (OPEN..CLOSE).contains(&minute) && minute + 60 < CLOSE {
         let at = open.issued_at_ns + HOUR_NS;
-        if let Some(t) = soxl {
-            if now_ns >= at && now_ns - at <= LATE_NS && t.at_ns >= at - LATE_NS {
+        if now_ns >= at && now_ns - at <= LATE_NS {
+            let fresh = |sym: &str| {
+                p.live
+                    .get(sym)
+                    .filter(|(t, _)| *t >= at - LATE_NS)
+                    .map(|(_, px)| *px)
+            };
+            if let Some(fund) = fresh(p.fund) {
                 out.push(NewGrade {
                     horizon: h::H1.into(),
                     at_ns: now_ns,
-                    price: t.price,
+                    price: fund,
+                    constituent_prices: p
+                        .constituents
+                        .iter()
+                        .filter_map(|s| fresh(s).map(|px| (s.clone(), px)))
+                        .collect(),
                 });
             }
         }
     }
 
     // The first completed session at or after the issue.
-    let first = soxl_done.iter().position(|b| {
-        if minute < CLOSE {
-            b.session >= day
-        } else {
-            b.session > day
-        }
-    });
+    let first = p
+        .sessions
+        .iter()
+        .position(|d| if minute < CLOSE { *d >= day } else { *d > day });
     if let Some(i) = first {
         for (name, k) in [(h::CLOSE, 0usize), (h::D1, 1), (h::D5, 5)] {
             if has(name) {
                 continue;
             }
-            if let Some(b) = soxl_done.get(i + k) {
+            let Some(session) = p.sessions.get(i + k) else {
+                continue;
+            };
+            let close = |sym: &str| p.closes.get(sym).and_then(|m| m.get(session)).copied();
+            if let Some(fund) = close(p.fund) {
                 out.push(NewGrade {
                     horizon: name.into(),
-                    at_ns: close_ns(b.session),
-                    price: b.close,
+                    at_ns: close_ns(*session),
+                    price: fund,
+                    constituent_prices: p
+                        .constituents
+                        .iter()
+                        .filter_map(|s| close(s).map(|px| (s.clone(), px)))
+                        .collect(),
                 });
             }
         }
@@ -96,20 +120,6 @@ pub fn due(
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-
-    fn bar(d: NaiveDate, close: Decimal) -> DailyBar {
-        DailyBar {
-            symbol: "SOXL".into(),
-            session: d,
-            open: close,
-            high: close,
-            low: close,
-            close,
-            volume: dec!(1),
-            vwap: None,
-            trades: None,
-        }
-    }
 
     fn ns(y: i32, m: u32, d: u32, hh: u32, mm: u32) -> i64 {
         New_York
@@ -134,57 +144,104 @@ mod tests {
         }
     }
 
-    fn tick(at: i64, price: Decimal) -> Tick {
-        Tick {
-            symbol: "SOXL".into(),
-            price,
-            at_ns: at,
-            at_date: date(1),
-            at_minute: 0,
-            day_volume: None,
+    struct World {
+        sessions: Vec<NaiveDate>,
+        closes: BTreeMap<String, BTreeMap<NaiveDate, Decimal>>,
+        live: BTreeMap<String, (i64, Decimal)>,
+        constituents: Vec<String>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let sessions: Vec<NaiveDate> = (1..=10).map(date).collect();
+            let mut closes = BTreeMap::new();
+            for (sym, base) in [("SOXL", 40), ("NVDA", 100), ("AMD", 50)] {
+                closes.insert(
+                    sym.to_string(),
+                    sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| (*d, Decimal::from(base + i as i64 + 1)))
+                        .collect(),
+                );
+            }
+            World {
+                sessions,
+                closes,
+                live: BTreeMap::new(),
+                constituents: vec!["NVDA".into(), "AMD".into()],
+            }
+        }
+
+        fn prices(&self) -> Prices<'_> {
+            Prices {
+                sessions: &self.sessions,
+                closes: &self.closes,
+                live: &self.live,
+                constituents: &self.constituents,
+                fund: "SOXL",
+            }
         }
     }
 
     #[test]
-    fn the_hour_is_graded_on_time_or_never() {
+    fn the_hour_is_graded_on_time_or_never_with_the_constituents_prices() {
+        let mut w = World::new();
         let issued = ns(2026, 12, 1, 10, 0);
         let o = open(issued, &[]);
         let at = ns(2026, 12, 1, 11, 2);
-        let g = due(&o, &[], Some(&tick(at, dec!(41))), at);
+        w.live.insert("SOXL".into(), (at, dec!(41)));
+        w.live.insert("NVDA".into(), (at, dec!(102)));
+        w.live
+            .insert("AMD".into(), (at - 3_600_000_000_000, dec!(49)));
+        w.sessions.clear();
+        let g = due(&o, &w.prices(), at);
         assert_eq!(g.len(), 1);
         assert_eq!((g[0].horizon.as_str(), g[0].price), ("1h", dec!(41)));
-        // Too early, then too late.
+        // AMD's last trade is from before the hour: not a price for it.
+        assert_eq!(g[0].constituent_prices.len(), 1);
+        assert_eq!(g[0].constituent_prices.get("NVDA"), Some(&dec!(102)));
         let early = ns(2026, 12, 1, 10, 50);
-        assert!(due(&o, &[], Some(&tick(early, dec!(41))), early).is_empty());
+        assert!(due(&o, &w.prices(), early).is_empty());
         let late = ns(2026, 12, 1, 11, 30);
-        assert!(due(&o, &[], Some(&tick(late, dec!(41))), late).is_empty());
-        // Issued at 15:30: the hour would end after the close.
+        assert!(due(&o, &w.prices(), late).is_empty());
         let o = open(ns(2026, 12, 1, 15, 30), &[]);
-        let at = ns(2026, 12, 1, 16, 31);
-        assert!(due(&o, &[], Some(&tick(at, dec!(41))), at).is_empty());
+        assert!(due(&o, &w.prices(), ns(2026, 12, 1, 16, 31)).is_empty());
     }
 
     #[test]
     fn the_closes_are_the_issue_days_then_one_and_five_sessions_on() {
-        let bars: Vec<DailyBar> = (1..=10)
-            .map(|d| bar(date(d), Decimal::from(40 + d)))
-            .collect();
-        let refs: Vec<&DailyBar> = bars.iter().collect();
+        let w = World::new();
         let o = open(ns(2026, 12, 1, 10, 0), &["1h"]);
-        let g = due(&o, &refs, None, ns(2026, 12, 11, 1, 0));
-        let got: Vec<(&str, Decimal)> = g.iter().map(|g| (g.horizon.as_str(), g.price)).collect();
+        let g = due(&o, &w.prices(), ns(2026, 12, 11, 1, 0));
+        let got: Vec<(&str, Decimal, Option<&Decimal>)> = g
+            .iter()
+            .map(|g| {
+                (
+                    g.horizon.as_str(),
+                    g.price,
+                    g.constituent_prices.get("NVDA"),
+                )
+            })
+            .collect();
         assert_eq!(
             got,
-            vec![("close", dec!(41)), ("1d", dec!(42)), ("5d", dec!(46))]
+            vec![
+                ("close", dec!(41), Some(&dec!(101))),
+                ("1d", dec!(42), Some(&dec!(102))),
+                ("5d", dec!(46), Some(&dec!(106)))
+            ]
         );
         assert_eq!(g[0].at_ns, ns(2026, 12, 1, 16, 0));
-        // Issued after the close: the next session's close.
         let o = open(ns(2026, 12, 1, 18, 0), &[]);
-        let g = due(&o, &refs, None, ns(2026, 12, 11, 1, 0));
-        assert_eq!(g[0].price, dec!(42));
-        // Only what is completed so far, and nothing already graded.
+        assert_eq!(
+            due(&o, &w.prices(), ns(2026, 12, 11, 1, 0))[0].price,
+            dec!(42)
+        );
+        let mut short = World::new();
+        short.sessions.truncate(3);
         let o = open(ns(2026, 12, 1, 10, 0), &["1h", "close"]);
-        let g = due(&o, &refs[..3], None, ns(2026, 12, 4, 1, 0));
+        let g = due(&o, &short.prices(), ns(2026, 12, 4, 1, 0));
         assert_eq!(
             g.iter().map(|g| g.horizon.as_str()).collect::<Vec<_>>(),
             vec!["1d"]

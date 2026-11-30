@@ -325,6 +325,14 @@ fn new_rec(key: &str, action: &str) -> contracts::watch::NewRecommendation {
         soxl_price: d("40"),
         scores: Some(serde_json::json!({"direction": 45})),
         model: None,
+        constituent_prices: [("NVDA", "100"), ("AMD", "50")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), d(v)))
+            .collect(),
+        constituent_weights: [("NVDA", "60"), ("AMD", "40")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), d(v)))
+            .collect(),
     }
 }
 
@@ -350,16 +358,32 @@ async fn recommendations_are_graded_by_core_api_and_add_up_to_a_record() {
         .unwrap()
         .unwrap();
     let now = Utc::now().timestamp_nanos_opt().unwrap();
+    // NVDA +2%, AMD -1%: 0.6*2 - 0.4*1 = +0.8% on the index weights. SOXL
+    // falls, and does not decide the call.
+    let prices =
+        |nvda: &str, amd: &str| -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
+            [("NVDA", nvda), ("AMD", amd)]
+                .iter()
+                .map(|(k, v)| (k.to_string(), d(v)))
+                .collect()
+        };
     let g = |h: &str, p: &str| NewGrade {
         horizon: h.into(),
         at_ns: now,
         price: d(p),
+        constituent_prices: prices("102", "49.5"),
     };
-    let ga = desk::insert_grade(&pool, a, &g("1h", "41"))
+    let ga = desk::insert_grade(&pool, a, &g("1h", "39"))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((ga.return_pct, ga.hit), (d("2.50"), Some(true)));
+    assert_eq!(ga.composite_return_pct, Some(d("0.80")));
+    assert_eq!(ga.constituents_used, Some(2));
+    assert_eq!(
+        (ga.return_pct, ga.hit),
+        (d("-2.50"), Some(true)),
+        "judged on the composite"
+    );
     assert!(
         desk::insert_grade(&pool, a, &g("1h", "30"))
             .await
@@ -367,19 +391,31 @@ async fn recommendations_are_graded_by_core_api_and_add_up_to_a_record() {
             .is_none(),
         "written once"
     );
-    let gb = desk::insert_grade(&pool, b, &g("1h", "41"))
+    let gb = desk::insert_grade(&pool, b, &g("1h", "39"))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(gb.hit, Some(false), "stay flat, and SOXL rose");
+    assert_eq!(gb.hit, Some(false), "stay flat, and the constituents rose");
     assert!(matches!(
         desk::insert_grade(&pool, b, &g("2h", "41")).await,
+        Err(desk::GradeError::Bad(_))
+    ));
+    // Pricing only AMD (40% of the weight) is not enough.
+    let thin = NewGrade {
+        horizon: "close".into(),
+        at_ns: now,
+        price: d("39"),
+        constituent_prices: [("AMD".to_string(), d("49"))].into_iter().collect(),
+    };
+    assert!(matches!(
+        desk::insert_grade(&pool, a, &thin).await,
         Err(desk::GradeError::Bad(_))
     ));
     let early = NewGrade {
         horizon: "close".into(),
         at_ns: 0,
         price: d("41"),
+        constituent_prices: prices("1", "1"),
     };
     assert!(matches!(
         desk::insert_grade(&pool, a, &early).await,
@@ -407,7 +443,8 @@ async fn recommendations_are_graded_by_core_api_and_add_up_to_a_record() {
         (row.graded, row.hits, row.hit_rate_pct),
         (1, 1, Some(d("100.0")))
     );
-    assert_eq!(row.mean_return_pct, Some(d("2.50")));
+    assert_eq!(row.mean_return_pct, Some(d("-2.50")));
+    assert_eq!(row.mean_composite_return_pct, Some(d("0.80")));
 }
 
 #[tokio::test]

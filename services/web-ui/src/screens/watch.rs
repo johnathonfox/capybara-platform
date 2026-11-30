@@ -17,14 +17,19 @@ use crate::components::idea_status::ago;
 use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone};
 use crate::screens::net_worth::chart_points;
 
-/// Rows in board order: the fund first, then the constituents worst day
-/// first (a name with no change yet last), ties by symbol.
+/// Rows in board order: the index composite, then the fund (reference
+/// only), then the constituents worst day first (a name with no change yet
+/// last), ties by symbol.
 pub fn sort_rows(rows: &[BoardRow]) -> Vec<BoardRow> {
     let mut v = rows.to_vec();
     v.sort_by(|a, b| {
-        let fund = |r: &BoardRow| r.role != "fund";
-        fund(a)
-            .cmp(&fund(b))
+        let rank = |r: &BoardRow| match r.role.as_str() {
+            "composite" => 0,
+            "fund" => 1,
+            _ => 2,
+        };
+        rank(a)
+            .cmp(&rank(b))
             .then_with(|| match (a.change_pct, b.change_pct) {
                 (Some(x), Some(y)) => x.cmp(&y),
                 (Some(_), None) => std::cmp::Ordering::Less,
@@ -320,7 +325,11 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                     for r in rows {
                         tr {
                             key: "{r.symbol}",
-                            class: if r.role == "fund" { "bg-brand-dim/40" } else { "" },
+                            class: match r.role.as_str() {
+                                "composite" => "bg-brand-dim/40",
+                                "fund" => "text-slate-400",
+                                _ => "",
+                            },
                             td { class: "px-3 py-1.5",
                                 button {
                                     class: "font-semibold text-slate-900 hover:underline",
@@ -332,7 +341,10 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                     "{r.symbol}"
                                 }
                                 if r.role == "fund" {
-                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", "fund" }
+                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "Shown for reference only: no score, alert or grade uses SOXL's own price", "reference only" }
+                                }
+                                if r.role == "composite" {
+                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "The constituents at the index weights (SOXX holdings), chained from 100", "index composite" }
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right",
@@ -459,9 +471,10 @@ mod tests {
             row("SOXL", "fund", Some(dec!(-6))),
             row("ARM", "constituent", None),
             row("MU", "constituent", Some(dec!(-0.5))),
+            row("INDEX", "composite", Some(dec!(-2))),
         ];
         let order: Vec<String> = sort_rows(&rows).into_iter().map(|r| r.symbol).collect();
-        assert_eq!(order, vec!["SOXL", "AMD", "MU", "NVDA", "ARM"]);
+        assert_eq!(order, vec!["INDEX", "SOXL", "AMD", "MU", "NVDA", "ARM"]);
     }
 
     #[test]

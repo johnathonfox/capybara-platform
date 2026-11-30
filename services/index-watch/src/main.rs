@@ -27,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
                 constituents = cfg.constituents.len(),
                 funds = ?cfg.funds,
                 tick_secs = cfg.tick.as_secs(),
+                weights_as_of = %cfg.weights_as_of,
                 "index-watch: armed"
             );
             tokio::spawn(Watch::new(cfg, core, alpaca).run());

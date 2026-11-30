@@ -145,7 +145,7 @@ impl Detector {
         &mut self,
         tick: &Tick,
         reference: Option<&Reference>,
-        is_fund: bool,
+        is_index: bool,
         clock: &Clock,
         th: &Thresholds,
     ) -> Observed {
@@ -180,8 +180,8 @@ impl Detector {
             if today_trade {
                 let moved = ((tick.price - oldest) / r.atr).round_dp(2);
                 out.move_window_atr = Some(moved);
-                let thr = if is_fund {
-                    th.fund_move_atr
+                let thr = if is_index {
+                    th.index_move_atr
                 } else {
                     th.move_atr
                 };
@@ -329,7 +329,7 @@ mod tests {
     fn th() -> Thresholds {
         Thresholds {
             move_atr: dec!(1.5),
-            fund_move_atr: dec!(1.0),
+            index_move_atr: dec!(1.0),
             window_ns: 30 * MIN,
             gap_atr: dec!(1.5),
             severe_mult: dec!(2),
@@ -434,15 +434,15 @@ mod tests {
     }
 
     #[test]
-    fn the_fund_has_its_own_threshold() {
+    fn the_index_has_its_own_threshold() {
         let mut d = Detector::new();
         let (mut t, c) = at(NOON, dec!(100), Phase::Regular);
-        t.symbol = "SOXL".into();
+        t.symbol = "INDEX".into();
         d.observe(&t, Some(&r()), true, &c, &th());
         let (mut t, c) = at(NOON + 5, dec!(98), Phase::Regular);
-        t.symbol = "SOXL".into();
+        t.symbol = "INDEX".into();
         let o = d.observe(&t, Some(&r()), true, &c, &th());
-        assert_eq!(o.events.len(), 1, "1.0 ATR is the fund's threshold");
+        assert_eq!(o.events.len(), 1, "1.0 ATR is the index's threshold");
     }
 
     #[test]

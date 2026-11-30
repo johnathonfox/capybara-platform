@@ -4,7 +4,7 @@
 //! network, no clock, no model.
 //!
 //! Every input and weight here is a starting hypothesis, not a tested model:
-//! the page says so, and every recommendation is graded against what SOXL
+//! the page says so, and every recommendation is graded against what the index composite
 //! did afterwards so the record, not this file, decides whether they mean
 //! anything.
 
@@ -17,6 +17,7 @@ use indicators::Ohlc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
+use crate::composite;
 use crate::detect::Phase;
 
 /// Direction's horizon: daily inputs, so days, not minutes.
@@ -30,6 +31,28 @@ pub struct NameFacts<'a> {
     pub row: &'a BoardRow,
     /// Completed daily bars, oldest first.
     pub done: &'a [&'a DailyBar],
+    /// Its index weight, percent.
+    pub weight: Decimal,
+}
+
+/// The index composite's facts (crate::composite): built from the
+/// constituents, never from SOXL.
+pub struct IndexFacts<'a> {
+    /// The live composite level, and its percent change on the day.
+    pub last: Option<Decimal>,
+    pub change_pct: Option<Decimal>,
+    /// Completed sessions, oldest first.
+    pub series: &'a [composite::Session],
+}
+
+impl IndexFacts<'_> {
+    fn closes(&self) -> Vec<Decimal> {
+        self.series.iter().map(|s| s.bar.close).collect()
+    }
+
+    fn ohlc(&self) -> Vec<Ohlc> {
+        self.series.iter().map(|s| s.bar).collect()
+    }
 }
 
 fn clamp100(d: Decimal) -> Decimal {
@@ -61,76 +84,89 @@ fn input(name: &str, value: Decimal, observed: String) -> (Decimal, Contribution
     )
 }
 
-/// The share of names whose last price is above their `n`-session average,
-/// as (above, counted).
-fn above_average(names: &[NameFacts], n: usize) -> (usize, usize) {
-    let mut above = 0;
-    let mut counted = 0;
+/// A weight share as a whole percent.
+fn share(part: Decimal, of: Decimal) -> Decimal {
+    if of.is_zero() {
+        Decimal::ZERO
+    } else {
+        (part * dec!(100) / of).round_dp(0)
+    }
+}
+
+/// The index weight above its `n`-session average, and the weight counted.
+fn above_average(names: &[NameFacts], n: usize) -> (Decimal, Decimal) {
+    let (mut above, mut counted) = (Decimal::ZERO, Decimal::ZERO);
     for f in names {
         let closes: Vec<Decimal> = f.done.iter().map(|b| b.close).collect();
         if let (Some(last), Some(avg)) = (f.row.last, sma(&closes, n)) {
-            counted += 1;
+            counted += f.weight;
             if last > avg {
-                above += 1;
+                above += f.weight;
             }
         }
     }
     (above, counted)
 }
 
-/// The direction score from the constituents and SOXL; `None` with fewer
-/// than four inputs computable.
-pub fn direction(names: &[NameFacts], soxl: Option<&NameFacts>) -> Option<DirectionScore> {
+/// The direction score, every input index-weighted or from the composite;
+/// `None` with fewer than four inputs computable. An input counts only
+/// when the names it reads hold half the index weight or more.
+pub fn direction(names: &[NameFacts], index: Option<&IndexFacts>) -> Option<DirectionScore> {
+    let total: Decimal = names.iter().map(|f| f.weight).sum();
+    let enough = |w: Decimal| total > Decimal::ZERO && w * dec!(2) >= total;
     let mut parts: Vec<(Decimal, Contribution)> = Vec::new();
     for n in [20usize, 50] {
         let (above, counted) = above_average(names, n);
-        if counted >= 10 {
-            let share = Decimal::from(above) / Decimal::from(counted);
+        if enough(counted) {
             parts.push(input(
                 &format!("Above {n}-day average"),
-                (share - dec!(0.5)) * dec!(200),
-                format!("{above} of {counted} names above their {n}-day average"),
+                (above / counted - dec!(0.5)) * dec!(200),
+                format!(
+                    "{}% of the index weight above its {n}-day average",
+                    share(above, counted)
+                ),
             ));
         }
     }
-    let (mut up, mut down) = (0i64, 0i64);
+    let (mut up, mut down) = (Decimal::ZERO, Decimal::ZERO);
     for f in names {
         match f.row.change_pct {
-            Some(c) if c > Decimal::ZERO => up += 1,
-            Some(c) if c < Decimal::ZERO => down += 1,
+            Some(c) if c > Decimal::ZERO => up += f.weight,
+            Some(c) if c < Decimal::ZERO => down += f.weight,
             _ => {}
         }
     }
-    if up + down >= 10 {
+    if enough(up + down) {
         parts.push(input(
             "Advancers vs decliners",
-            Decimal::from(up - down) * dec!(100) / Decimal::from(up + down),
-            format!("{up} up, {down} down on the day"),
-        ));
-    }
-    let fives: Vec<Decimal> = names.iter().filter_map(|f| f.row.change_5d_pct).collect();
-    if fives.len() >= 10 {
-        let mean = (fives.iter().sum::<Decimal>() / Decimal::from(fives.len())).round_dp(2);
-        parts.push(input(
-            "Equal-weight 5-day change",
-            mean * dec!(10),
+            (up - down) * dec!(100) / (up + down),
             format!(
-                "{}% on average over 5 sessions (±10% scores ±100)",
-                signed(mean)
+                "{}% of the weight up, {}% down on the day",
+                share(up, up + down),
+                share(down, up + down)
             ),
         ));
     }
-    if let Some(s) = soxl {
-        let closes: Vec<Decimal> = s.done.iter().map(|b| b.close).collect();
-        if let (Some(last), Some(a20), Some(a50)) = (s.row.last, sma(&closes, 20), sma(&closes, 50))
+    if let Some(ix) = index {
+        let closes = ix.closes();
+        if let (Some(last), Some(back)) = (ix.last, closes.len().checked_sub(5).map(|i| closes[i]))
         {
+            let chg = ((last - back) / back * dec!(100)).round_dp(2);
+            parts.push(input(
+                "Index 5-day change",
+                chg * dec!(10),
+                format!("{}% over 5 sessions (±10% scores ±100)", signed(chg)),
+            ));
+        }
+        if let (Some(last), Some(a20), Some(a50)) = (ix.last, sma(&closes, 20), sma(&closes, 50)) {
             let side = |avg: Decimal| if last > avg { dec!(50) } else { dec!(-50) };
             let word = |avg: Decimal| if last > avg { "above" } else { "below" };
             parts.push(input(
-                "SOXL trend",
+                "Index trend",
                 side(a20) + side(a50),
                 format!(
-                    "{last} is {} its 20-day average {} and {} its 50-day {}",
+                    "the composite {} is {} its 20-day average {} and {} its 50-day {}",
+                    last.round_dp(2),
                     word(a20),
                     a20.round_dp(2),
                     word(a50),
@@ -139,23 +175,27 @@ pub fn direction(names: &[NameFacts], soxl: Option<&NameFacts>) -> Option<Direct
             ));
         }
     }
-    let (mut highs, mut lows, mut counted) = (0i64, 0i64, 0i64);
+    let (mut highs, mut lows, mut counted) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
     for f in names {
         let window: Vec<Decimal> = f.done.iter().rev().take(20).map(|b| b.close).collect();
         if let (Some(last), true) = (f.row.last, window.len() == 20) {
-            counted += 1;
+            counted += f.weight;
             if window.iter().all(|c| last >= *c) {
-                highs += 1;
+                highs += f.weight;
             } else if window.iter().all(|c| last <= *c) {
-                lows += 1;
+                lows += f.weight;
             }
         }
     }
-    if counted >= 10 {
+    if enough(counted) {
         parts.push(input(
             "20-day highs vs lows",
-            Decimal::from(highs - lows) * dec!(200) / Decimal::from(counted),
-            format!("{highs} at a 20-day high, {lows} at a 20-day low"),
+            (highs - lows) * dec!(200) / counted,
+            format!(
+                "{}% of the weight at a 20-day high, {}% at a 20-day low",
+                share(highs, counted),
+                share(lows, counted)
+            ),
         ));
     }
     if parts.len() < MIN_INPUTS {
@@ -181,18 +221,10 @@ fn level(name: &str, rank: u8, observed: String) -> (u8, Contribution) {
     )
 }
 
-/// SOXL's ATR(14) now, against its ATR(14) at each of the previous 40
-/// sessions: the share of those it is above.
-fn atr_percentile(done: &[&DailyBar]) -> Option<(Decimal, Decimal)> {
-    let ohlc: Vec<Ohlc> = done
-        .iter()
-        .map(|b| Ohlc {
-            high: b.high,
-            low: b.low,
-            close: b.close,
-        })
-        .collect();
-    let now = indicators::atr(&ohlc, 14)?;
+/// The composite's ATR(14) now, against its ATR(14) at each of the previous
+/// 40 sessions: the share of those it is above.
+fn atr_percentile(ohlc: &[Ohlc]) -> Option<(Decimal, Decimal)> {
+    let now = indicators::atr(ohlc, 14)?;
     let past: Vec<Decimal> = (1..=40)
         .filter_map(|k| {
             ohlc.len()
@@ -210,9 +242,10 @@ fn atr_percentile(done: &[&DailyBar]) -> Option<(Decimal, Decimal)> {
     ))
 }
 
-/// The risk level: the highest any input reaches.
+/// The risk level: the highest any input reaches. Every input reads the
+/// constituents or the composite built from them.
 pub fn risk(
-    soxl: Option<&NameFacts>,
+    index: Option<&IndexFacts>,
     names: &[NameFacts],
     events: &[WatchEvent],
     phase: Phase,
@@ -220,8 +253,10 @@ pub fn risk(
     now_ns: i64,
 ) -> RiskScore {
     let mut parts: Vec<(u8, Contribution)> = Vec::new();
-    if let Some(s) = soxl {
-        if let Some((atr, pct)) = atr_percentile(s.done) {
+    if let Some(ix) = index {
+        let ohlc = ix.ohlc();
+        let last_close = ix.series.last().map(|s| s.bar.close);
+        if let (Some((atr, pct)), Some(close)) = (atr_percentile(&ohlc), last_close) {
             let relative = if pct < dec!(25) {
                 0
             } else if pct < dec!(75) {
@@ -232,17 +267,16 @@ pub fn risk(
                 3
             };
             // Against its own recent past alone, a calmer week after a crash
-            // reads LOW while SOXL still swings a quarter of its price a day
-            // (2026-11-30: ATR 28% of price, "above 10% of its last 40
-            // sessions"). So the level is also judged against fixed bands of
-            // ATR as a share of the last close: SOXL's ordinary range is
-            // about 5–8%. The higher of the two counts.
-            let atr_pct = s.row.atr_pct.unwrap_or_default();
-            let absolute = if atr_pct < dec!(6) {
+            // reads LOW while the group still swings hard (2026-11-30). So the
+            // level is also judged against fixed bands of ATR as a share of
+            // the last close: the index's ordinary range is about 1.5-2.5%
+            // (a third of SOXL's). The higher of the two counts.
+            let atr_pct = (atr / close * dec!(100)).round_dp(2);
+            let absolute = if atr_pct < dec!(2) {
                 0
-            } else if atr_pct < dec!(10) {
+            } else if atr_pct < dec!(3.5) {
                 1
-            } else if atr_pct < dec!(15) {
+            } else if atr_pct < dec!(5) {
                 2
             } else {
                 3
@@ -251,28 +285,27 @@ pub fn risk(
                 "Volatility regime",
                 relative.max(absolute),
                 format!(
-                    "SOXL's ATR {} is {atr_pct}% of its price, and above {pct}% of its last 40 sessions' ATRs",
-                    atr.round_dp(2)
+                    "the composite's ATR is {atr_pct}% of its level, and above {pct}% of its last 40 sessions' ATRs"
                 ),
             ));
-        }
-        if let (Some(chg), Some(atr_pct)) = (s.row.change_pct, s.row.atr_pct) {
-            if atr_pct > Decimal::ZERO {
-                let atrs = (chg.abs() / atr_pct).round_dp(1);
-                let rank = if atrs < Decimal::ONE {
-                    0
-                } else if atrs < dec!(1.5) {
-                    1
-                } else if atrs < dec!(2.5) {
-                    2
-                } else {
-                    3
-                };
-                parts.push(level(
-                    "SOXL's move today",
-                    rank,
-                    format!("{}% on the day, {atrs} ATR", signed(chg)),
-                ));
+            if let Some(chg) = ix.change_pct {
+                if atr_pct > Decimal::ZERO {
+                    let atrs = (chg.abs() / atr_pct).round_dp(1);
+                    let rank = if atrs < Decimal::ONE {
+                        0
+                    } else if atrs < dec!(1.5) {
+                        1
+                    } else if atrs < dec!(2.5) {
+                        2
+                    } else {
+                        3
+                    };
+                    parts.push(level(
+                        "Index move today",
+                        rank,
+                        format!("{}% on the day, {atrs} ATR", signed(chg.round_dp(2))),
+                    ));
+                }
             }
         }
     }
@@ -297,31 +330,28 @@ pub fn risk(
         format!("{pages} pages and {warns} warnings sent in the last 24 hours"),
     ));
     if phase != Phase::Closed {
-        let traded = names
+        let total: Decimal = names.iter().map(|f| f.weight).sum();
+        let stale: Decimal = names
             .iter()
             .filter(|f| {
-                f.row.last_trade_ns.is_some_and(|t| {
+                !f.row.last_trade_ns.is_some_and(|t| {
                     crate::board::ny(chrono::DateTime::from_timestamp_nanos(t)).0 == today
                 })
             })
-            .count();
-        let stale = names.len().saturating_sub(traded);
-        let share = if names.is_empty() {
-            Decimal::ZERO
-        } else {
-            Decimal::from(stale) * dec!(100) / Decimal::from(names.len())
-        };
+            .map(|f| f.weight)
+            .sum();
+        let stale_pct = share(stale, total);
         // Before the open most names have not traded yet; only regular hours
         // judge staleness.
         let rank = match phase {
-            Phase::Regular if share > dec!(50) => 3,
-            Phase::Regular if share > dec!(20) => 2,
+            Phase::Regular if stale_pct > dec!(50) => 3,
+            Phase::Regular if stale_pct > dec!(20) => 2,
             _ => 0,
         };
         parts.push(level(
             "Data freshness",
             rank,
-            format!("{stale} of {} names have no trade today", names.len()),
+            format!("{stale_pct}% of the index weight has no trade today"),
         ));
     }
     let top = parts.iter().map(|(r, _)| *r).max().unwrap_or(1);
@@ -556,8 +586,24 @@ mod tests {
         (0..60).map(|d| bar(d, Decimal::from(100 + d))).collect()
     }
 
+    /// A composite series from closes, with a fixed range around each.
+    fn series(closes: &[Decimal], range: Decimal) -> Vec<composite::Session> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| composite::Session {
+                session: NaiveDate::from_ymd_opt(2026, 9, 1).unwrap() + chrono::Days::new(i as u64),
+                bar: Ohlc {
+                    high: *c + range / dec!(2),
+                    low: *c - range / dec!(2),
+                    close: *c,
+                },
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_rising_group_scores_bullish_from_every_input() {
+    fn a_rising_group_scores_bullish_from_every_input_at_the_index_weights() {
         let bars = rising();
         let refs: Vec<&DailyBar> = bars.iter().collect();
         let rows: Vec<BoardRow> = (0..12).map(|_| row(dec!(165), dec!(1), dec!(4))).collect();
@@ -566,47 +612,71 @@ mod tests {
             .map(|r| NameFacts {
                 row: r,
                 done: &refs,
+                weight: dec!(5),
             })
             .collect();
-        let soxl_row = row(dec!(165), dec!(3), dec!(12));
-        let soxl = NameFacts {
-            row: &soxl_row,
-            done: &refs,
+        let closes: Vec<Decimal> = (0..60).map(|d| Decimal::from(100 + d)).collect();
+        let s = series(&closes, dec!(2));
+        let ix = IndexFacts {
+            last: Some(dec!(165)),
+            change_pct: Some(dec!(1)),
+            series: &s,
         };
-        let d = direction(&names, Some(&soxl)).unwrap();
+        let d = direction(&names, Some(&ix)).unwrap();
         let by: Vec<(&str, &str)> = d
             .contributions
             .iter()
             .map(|c| (c.name.as_str(), c.value.as_str()))
             .collect();
+        // 5-day: 165 against the close five back, 155: +6.45% scores +64.5,
+        // rounded half to even.
         assert_eq!(
             by,
             vec![
                 ("Above 20-day average", "+100"),
                 ("Above 50-day average", "+100"),
                 ("Advancers vs decliners", "+100"),
-                ("Equal-weight 5-day change", "+40"),
-                ("SOXL trend", "+100"),
+                ("Index 5-day change", "+64"),
+                ("Index trend", "+100"),
                 ("20-day highs vs lows", "+100"),
             ]
         );
-        assert_eq!(d.value, dec!(90));
-        assert_eq!(d.horizon, "1-5d");
+        assert_eq!(d.value, dec!(94));
+        assert!(d.contributions[0]
+            .observed
+            .starts_with("100% of the index weight"));
     }
 
     #[test]
-    fn too_few_names_is_no_direction() {
+    fn heavier_names_count_for_more() {
         let bars = rising();
         let refs: Vec<&DailyBar> = bars.iter().collect();
-        let rows: Vec<BoardRow> = (0..3).map(|_| row(dec!(165), dec!(1), dec!(4))).collect();
-        let names: Vec<NameFacts> = rows
-            .iter()
-            .map(|r| NameFacts {
-                row: r,
+        let up = row(dec!(165), dec!(1), dec!(0));
+        let down = row(dec!(100), dec!(-1), dec!(0));
+        let names = vec![
+            NameFacts {
+                row: &up,
                 done: &refs,
-            })
-            .collect();
-        assert!(direction(&names, None).is_none());
+                weight: dec!(30),
+            },
+            NameFacts {
+                row: &down,
+                done: &refs,
+                weight: dec!(10),
+            },
+        ];
+        let d = direction(&names, None).unwrap();
+        // Advancers vs decliners at the weights: (30 - 10) / 40 = +50, not
+        // the +0 a head count gives.
+        let ad = d
+            .contributions
+            .iter()
+            .find(|c| c.name == "Advancers vs decliners")
+            .unwrap();
+        assert_eq!(ad.value, "+50");
+        assert_eq!(ad.observed, "75% of the weight up, 25% down on the day");
+        let (above, counted) = above_average(&names, 20);
+        assert_eq!((above, counted), (dec!(30), dec!(40)));
     }
 
     fn ev(sev: &str, age_h: i64, now: i64) -> WatchEvent {
@@ -626,29 +696,28 @@ mod tests {
     }
 
     #[test]
-    fn risk_is_the_highest_input_and_old_events_do_not_count() {
-        let bars = rising();
-        let refs: Vec<&DailyBar> = bars.iter().collect();
-        let soxl_row = row(dec!(150), dec!(-1), dec!(0));
-        let soxl = NameFacts {
-            row: &soxl_row,
-            done: &refs,
-        };
+    fn risk_reads_the_composite_and_takes_the_highest_input() {
         let now = 100 * DAY_NS;
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        // A level near 100 with a 1-point range: ATR 1% of the level.
+        let closes: Vec<Decimal> = (0..60).map(|_| dec!(100)).collect();
+        let calm = series(&closes, dec!(1));
+        let ix = IndexFacts {
+            last: Some(dec!(100)),
+            change_pct: Some(dec!(0.5)),
+            series: &calm,
+        };
         let quiet = risk(
-            Some(&soxl),
+            Some(&ix),
             &[],
             &[ev("page", 30, now)],
             Phase::Closed,
             today,
             now,
         );
-        // Constant ATR: not above any past ATR, so LOW; the move is half an
-        // ATR, LOW; the page is 30 hours old.
         assert_eq!(quiet.level, "low");
         let loud = risk(
-            Some(&soxl),
+            Some(&ix),
             &[],
             &[ev("page", 2, now), ev("page", 3, now)],
             Phase::Closed,
@@ -656,15 +725,29 @@ mod tests {
             now,
         );
         assert_eq!(loud.level, "extreme");
-        let big_row = row(dec!(150), dec!(-6), dec!(0));
-        let big = NameFacts {
-            row: &big_row,
-            done: &refs,
+        // The same calm history, but swinging 6% of its level a day.
+        let wild_s = series(&closes, dec!(6));
+        let wild = IndexFacts {
+            last: Some(dec!(100)),
+            change_pct: Some(dec!(1)),
+            series: &wild_s,
         };
-        assert_eq!(
-            risk(Some(&big), &[], &[], Phase::Closed, today, now).level,
-            "extreme"
+        let r = risk(Some(&wild), &[], &[], Phase::Closed, today, now);
+        assert_eq!(r.level, "extreme");
+        assert!(
+            r.contributions[0].observed.contains("6.00% of its level"),
+            "{:?}",
+            r.contributions[0]
         );
+        // A 3% day on a 1% ATR: EXTREME from the day's move.
+        let big = IndexFacts {
+            last: Some(dec!(97)),
+            change_pct: Some(dec!(-3)),
+            series: &calm,
+        };
+        let r = risk(Some(&big), &[], &[], Phase::Closed, today, now);
+        assert_eq!(r.level, "extreme");
+        assert_eq!(r.contributions[1].name, "Index move today");
     }
 
     #[test]
@@ -703,7 +786,7 @@ mod tests {
                     observed: "6 of 29 names above their 20-day average".into(),
                 },
                 Contribution {
-                    name: "SOXL trend".into(),
+                    name: "Index trend".into(),
                     value: "-10".into(),
                     observed: "x".into(),
                 },
@@ -718,15 +801,15 @@ mod tests {
                     observed: "a".into(),
                 },
                 Contribution {
-                    name: "SOXL's move today".into(),
+                    name: "Index move today".into(),
                     value: "elevated".into(),
-                    observed: "-6.1% on the day, 2.3 ATR".into(),
+                    observed: "-2.1% on the day, 2.3 ATR".into(),
                 },
             ],
         };
         assert_eq!(
             why("no_new_entries", Some(&d), &r),
-            "No new entries: direction -35 (1-5d), led by above 20-day average: 6 of 29 names above their 20-day average; risk ELEVATED from soxl's move today: -6.1% on the day, 2.3 ATR."
+            "No new entries: direction -35 (1-5d), led by above 20-day average: 6 of 29 names above their 20-day average; risk ELEVATED from index move today: -2.1% on the day, 2.3 ATR."
         );
         let (pro, con) = evidence("stay_flat", Some(&d), &r);
         assert_eq!(pro.len(), 3);

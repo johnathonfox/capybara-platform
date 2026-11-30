@@ -1,6 +1,7 @@
 //! Every knob, from env. Off unless `INDEX_WATCH_ENABLED=true`, which only
 //! the paper host's overlay sets (`scripts/check_overlay_policy.py`).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -15,9 +16,10 @@ pub struct Thresholds {
     /// A constituent moving this many ATRs inside the window is an event
     /// (`WATCH_MOVE_ATR`, 1.5).
     pub move_atr: Decimal,
-    /// The same for the fund (`WATCH_FUND_MOVE_ATR`, 1.0): SOXL's ATR is
-    /// already about three times the index's.
-    pub fund_move_atr: Decimal,
+    /// The same for the index composite (`WATCH_INDEX_MOVE_ATR`, 1.0): the
+    /// whole group moving together. SOXL itself is never judged (operator
+    /// 2026-11-30: everything about SOXL comes from the constituents).
+    pub index_move_atr: Decimal,
     /// The window a move is measured over (`WATCH_MOVE_WINDOW_MINS`, 30).
     pub window_ns: i64,
     /// A first price of the day this many ATRs from the last close is a gap
@@ -38,8 +40,15 @@ pub struct Thresholds {
 pub struct WatchConfig {
     /// The index's constituents (`WATCH_SYMBOLS`, comma-separated).
     pub constituents: Vec<String>,
-    /// The funds watched beside them (`WATCH_FUND_SYMBOLS`, `SOXL`).
+    /// The funds shown beside them for reference (`WATCH_FUND_SYMBOLS`,
+    /// `SOXL`): on the board, never judged, never an input.
     pub funds: Vec<String>,
+    /// Each constituent's index weight, percent (`WATCH_WEIGHTS`,
+    /// `SYM:weight,…`): SOXX's holdings, the stand-in for the index's own
+    /// (DECISIONS 41), dated by `WATCH_WEIGHTS_AS_OF`. Every constituent
+    /// needs one.
+    pub weights: BTreeMap<String, Decimal>,
+    pub weights_as_of: String,
     pub thresholds: Thresholds,
     /// One tick: snapshots, detection, the board, a news poll
     /// (`WATCH_TICK_SECS`, 120).
@@ -97,9 +106,17 @@ impl WatchConfig {
             bail!("INDEX_WATCH_ENABLED=true requires WATCH_SYMBOLS");
         }
         let funds = symbols(Some(get("WATCH_FUND_SYMBOLS").as_deref().unwrap_or("SOXL")));
+        let weights = weights(get("WATCH_WEIGHTS").as_deref().unwrap_or(""))?;
+        let unweighted: Vec<&String> = constituents
+            .iter()
+            .filter(|c| !weights.contains_key(*c))
+            .collect();
+        if !unweighted.is_empty() {
+            bail!("WATCH_WEIGHTS has no weight for {unweighted:?}");
+        }
         let thresholds = Thresholds {
             move_atr: dec(get, "WATCH_MOVE_ATR", "1.5")?,
-            fund_move_atr: dec(get, "WATCH_FUND_MOVE_ATR", "1.0")?,
+            index_move_atr: dec(get, "WATCH_INDEX_MOVE_ATR", "1.0")?,
             window_ns: parsed::<i64>(get, "WATCH_MOVE_WINDOW_MINS", 30)? * 60_000_000_000,
             gap_atr: dec(get, "WATCH_GAP_ATR", "1.5")?,
             severe_mult: dec(get, "WATCH_SEVERE_MULT", "2")?,
@@ -139,8 +156,10 @@ impl WatchConfig {
             },
         };
         Ok(Some(Self {
+            weights_as_of: get("WATCH_WEIGHTS_AS_OF").unwrap_or_else(|| "unknown".into()),
             constituents,
             funds,
+            weights,
             thresholds,
             tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
             news_backfill_mins: parsed(get, "WATCH_NEWS_BACKFILL_MINS", 120)?,
@@ -163,6 +182,24 @@ impl WatchConfig {
             },
         }))
     }
+}
+
+/// `SYM:weight,…`, upper-cased; every weight a positive decimal.
+fn weights(raw: &str) -> anyhow::Result<BTreeMap<String, Decimal>> {
+    let mut out = BTreeMap::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (sym, w) = part
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("WATCH_WEIGHTS entry {part:?} is not SYM:weight"))?;
+        let w: Decimal = w
+            .trim()
+            .parse()
+            .ok()
+            .filter(|w: &Decimal| *w > Decimal::ZERO)
+            .ok_or_else(|| anyhow::anyhow!("WATCH_WEIGHTS weight for {sym} is not positive"))?;
+        out.insert(sym.trim().to_ascii_uppercase(), w);
+    }
+    Ok(out)
 }
 
 /// Upper-cased, trimmed, de-duplicated, order kept.
@@ -227,6 +264,7 @@ mod tests {
     const ARMED: &[(&str, &str)] = &[
         ("INDEX_WATCH_ENABLED", "true"),
         ("WATCH_SYMBOLS", " nvda, AMD,NVDA ,,"),
+        ("WATCH_WEIGHTS", "NVDA:8.21, amd:9.22"),
         ("BOT_SERVICE_TOKEN", "t"),
         ("ALPACA_KEY_ID", "k"),
         ("ALPACA_SECRET_KEY", "s"),
@@ -248,7 +286,8 @@ mod tests {
         assert_eq!(c.all_symbols(), vec!["NVDA", "AMD", "SOXL"]);
         assert!(c.is_fund("SOXL") && !c.is_fund("NVDA"));
         assert_eq!(c.thresholds.move_atr, dec!(1.5));
-        assert_eq!(c.thresholds.fund_move_atr, dec!(1.0));
+        assert_eq!(c.thresholds.index_move_atr, dec!(1.0));
+        assert_eq!(c.weights.get("AMD"), Some(&dec!(9.22)));
         assert_eq!(c.thresholds.window_ns, 30 * 60_000_000_000);
         assert_eq!(c.tick, Duration::from_secs(120));
         assert_eq!(c.desk, None, "the desk is off unless armed");
@@ -275,5 +314,13 @@ mod tests {
         let mut bad = ARMED.to_vec();
         bad.push(("WATCH_MOVE_ATR", "-1"));
         assert!(WatchConfig::resolve(env(&bad)).is_err());
+        let mut short: Vec<(&str, &str)> = ARMED
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "WATCH_WEIGHTS")
+            .collect();
+        short.push(("WATCH_WEIGHTS", "NVDA:8.21"));
+        let e = WatchConfig::resolve(env(&short)).unwrap_err();
+        assert!(e.to_string().contains("AMD"), "{e}");
     }
 }
