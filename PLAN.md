@@ -2767,7 +2767,7 @@ One small PR per task, as everywhere else.
 
 Nothing under 2 to 5 starts until D14 has run against its pass marks.
 
-- [ ] D14. *Blocked: pass marks and the stop rule.* The window study, judged
+- [ ] D14. The window study, judged
       on the underlying stocks (DECISIONS 41). Needs 1-minute bars since
       2021-08-25 for the index's constituents, SOXL and QQQ, and the
       current holdings weights, loaded (`tools/backfill`). Read-only: a job
@@ -2777,8 +2777,11 @@ Nothing under 2 to 5 starts until D14 has run against its pass marks.
             drift has been overnight, and the intraday session's average
             cannot be told from zero
             (`docs/verification/2026-11-29-soxl-overnight-intraday.md`).
-      - [ ] Pass marks and the result that stops the build, written into
-            the record before the run.
+      - [x] Pass marks and the result that stops the build, written into
+            the record before the run: the moderate set (operator,
+            2026-11-29), `docs/verification/2026-11-29-d14-window-study.md`.
+            The data pull is paper-run scenario `d14-bars` (30-minute and
+            daily bars; 1-minute against 5-minute moves to D11).
       - [ ] The composite: each constituent's return over the window the
             desk would trade (30 minutes after the open to 30 minutes before
             the close), weighted by index weight, by year, with the first
@@ -2794,7 +2797,8 @@ Nothing under 2 to 5 starts until D14 has run against its pass marks.
       - [ ] SOXL shown beside the composite in the report: the same windows'
             SOXL returns after costs, and how closely SOXL tracked 3 × the
             composite. Reported, not a gate.
-      - [ ] 1-minute against 5-minute decision bars.
+      - [ ] 1-minute against 5-minute decision bars: moved to D11 (30-minute
+            data cannot show it).
       - [ ] Where the overnight move happens (DECISIONS 42): each
             close-to-open move split into after hours (4:00–8:00pm ET), the
             dark stretch with no trading in the stack (8:00pm–4:00am, plus
@@ -2962,7 +2966,8 @@ identically.
       allowed, exit a held position with an extended-hours limit (the
       verified F-3 path). It never enters. The dark stretch (8:00pm–4:00am
       ET, weekends, holidays) is watched for news only; nothing can be
-      exited then. *Blocked: desk LLM budget (for the overnight sweep).*
+      exited then. LLM budget decided 2026-11-29: $10 a day, $0.50 of it
+      reserved for triage.
 
 ### 4. Logged only until earned (DECISIONS 36, 39)
 
@@ -2976,8 +2981,9 @@ and its clock restarts when its model or prompt changes.
 - [ ] D10d. Three scores with contributions and horizons; NO TRADE logged;
       timeframe-conflict check; hysteresis that never delays exits. They
       decide nothing until they beat the first version's rules.
-- [ ] D9. *Blocked: desk LLM budget.* (News source decided 2026-11-29: the
-      Alpaca news API.) `desk.signals.v1` contract with a status field
+- [ ] D9. (News source decided 2026-11-29: the Alpaca news API. Budget
+      decided 2026-11-29: $10 a day, $0.50 reserved for triage; both caps
+      set in the overlay, as the brief worker's are.) `desk.signals.v1` contract with a status field
       (`running`; `off` by `config` or `budget`); agent-runner two-tier
       sweep (prompts as data files) on its own 30-minute snapshot;
       bot-runtime consumer that stores every message beside the desk's own
