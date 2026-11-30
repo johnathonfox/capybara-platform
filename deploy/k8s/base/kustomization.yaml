@@ -163,6 +163,14 @@ configMapGenerator:
       - WATCH_SWEEP_ENABLED=false
       - SWEEP_WORKER_ENABLED=false
       - WATCH_SWEEP_DAILY_COST_CAP_USD=5
+      # DECISIONS 45 (W6): the daily brief. core-api makes it due once a
+      # Pacific day from WATCH_MORNING_HOUR_PT (up to three attempts) and
+      # freezes the snapshot; agent-runner's morning worker writes it. A
+      # report, never a call. Both or neither; OFF here. Its spend counts
+      # against the $10 above.
+      - WATCH_MORNING_ENABLED=false
+      - MORNING_WORKER_ENABLED=false
+      - WATCH_MORNING_HOUR_PT=5
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the

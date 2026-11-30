@@ -176,6 +176,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // DECISIONS 45 (W6): the index watch's daily brief, off unless
+    // MORNING_WORKER_ENABLED=true.
+    match agent_runner::watch::morning::MorningWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::watch::morning::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: morning worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: morning worker spawned (MORNING_WORKER_ENABLED=true)");
+        }
+        None => {
+            tracing::info!("agent-runner: morning worker disabled (MORNING_WORKER_ENABLED unset)");
+        }
+    }
+
     common::run_service("agent-runner", extra).await
 }
 

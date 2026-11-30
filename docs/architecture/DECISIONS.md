@@ -853,3 +853,14 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       at their weights and graded like the rules' (DECISIONS 45 above), its
       record kept apart. It reaches nothing that can trade. Paper host only.
       (2026-11-30)
+    - **The daily brief (W6).** Once a Pacific day from
+      `WATCH_MORNING_HOUR_PT` (5:00, before the 6:30 open), core-api freezes
+      a snapshot of the last day (scores, board figures, event titles,
+      triage labels and notes, sweep reads, recommendations with their
+      grades on the composite; no vendor headline, no SOXL price) and
+      agent-runner writes it up on the frontier tier under $0.50, counted in
+      the desk's $10. Up to three attempts a day, ten minutes apart. It is a
+      report, not a call: its answer holds no action, so nothing is
+      recommended or graded from it, and it needs no pre-registration. It
+      runs every day, weekends included, and says so when the snapshot is
+      thin. Paper host only. (2026-11-30)

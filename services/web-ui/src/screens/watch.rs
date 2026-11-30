@@ -186,6 +186,7 @@ pub fn Watch() -> Element {
     let mut recs = use_resource(crate::api::watch_recommendations);
     let mut record = use_resource(crate::api::watch_record);
     let mut sweeps = use_resource(crate::api::watch_sweeps);
+    let mut morning = use_resource(crate::api::watch_morning);
     let tick = use_tick(30_000);
     let mut first = use_signal(|| true);
     use_effect(move || {
@@ -202,6 +203,7 @@ pub fn Watch() -> Element {
         recs.restart();
         record.restart();
         sweeps.restart();
+        morning.restart();
     });
     let now = now_ns();
 
@@ -217,6 +219,7 @@ pub fn Watch() -> Element {
                     recs: recs(),
                     record: record(),
                     sweeps: sweeps(),
+                    morning: morning(),
                     now,
                 }
                 match board() {

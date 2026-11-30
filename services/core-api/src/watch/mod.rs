@@ -17,6 +17,7 @@
 pub mod db;
 pub mod desk;
 pub mod http;
+pub mod morning;
 pub mod sweep;
 
 use rust_decimal::Decimal;
@@ -47,6 +48,11 @@ pub struct WatchConfig {
     /// (300). Its spend counts against the same daily cap as triage, and
     /// within it against `WATCH_SWEEP_DAILY_COST_CAP_USD` ($5).
     pub sweep: sweep::SweepConfig,
+    /// The daily brief (DECISIONS 45, W6): `WATCH_MORNING_ENABLED`, due
+    /// from `WATCH_MORNING_HOUR_PT` (5) each Pacific day,
+    /// `WATCH_MORNING_LEASE_SECS` (300). Its spend counts against the same
+    /// daily cap as triage and the sweep.
+    pub morning: morning::MorningConfig,
 }
 
 impl WatchConfig {
@@ -65,6 +71,12 @@ impl WatchConfig {
                 lease_secs: common::config::env_parse::<i64>("WATCH_SWEEP_LEASE_SECS", 300)
                     .clamp(30, 1800),
                 daily_cap_usd: dec_env("WATCH_SWEEP_DAILY_COST_CAP_USD", Decimal::new(5, 0)),
+            },
+            morning: morning::MorningConfig {
+                enabled: common::config::env_parse("WATCH_MORNING_ENABLED", false),
+                hour_pt: common::config::env_parse::<u32>("WATCH_MORNING_HOUR_PT", 5).min(23),
+                lease_secs: common::config::env_parse::<i64>("WATCH_MORNING_LEASE_SECS", 300)
+                    .clamp(30, 1800),
             },
         }
     }
