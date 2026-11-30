@@ -10,7 +10,7 @@
 #   start, 19:00/20:00Z for the bar that closes at 15:30 ET), the first and
 #   last bar of each session, and that session's extended-hours volume.
 # All feed=sip, adjustment=all. The filtered rows are printed gzip+base64
-# between D14_DATA markers, wrapped at 60,000 characters a line, with their
+# between D14_DATA markers, wrapped at 4,000 characters a line (a container log line over 16 KB was lost on the first try), with their
 # sha256, so the analysis reads exactly what was received.
 # paper-run-deadline: 1500
 NEEDS_OPEN=0
@@ -107,7 +107,7 @@ echo "symbols seen: $(cut -d, -f2 /tmp/out | sort -u | tr '\n' ' ')"
 gzip -9cn /tmp/out > /tmp/out.gz
 echo "D14_DATA part $PART sha256(raw) $(sha256sum < /tmp/out | cut -c1-64) sha256(gz) $(sha256sum < /tmp/out.gz | cut -c1-64) gz_bytes $(wc -c < /tmp/out.gz)"
 echo "D14_DATA_BEGIN"
-base64 /tmp/out.gz | tr -d '\n' | fold -w 60000
+base64 /tmp/out.gz | tr -d '\n' | fold -w 4000
 echo
 echo "D14_DATA_END"
 echo "RESULT read-only; nothing was sent; failures=$failures"
