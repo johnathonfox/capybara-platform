@@ -117,8 +117,9 @@ pub async fn insert_recommendation(
     sqlx::query_scalar(
         "INSERT INTO watch_recommendations \
            (dedupe_key, source, action, horizon, why, evidence_for, evidence_against, \
-            invalidation, issued_at, expires_at, soxl_price, scores, model) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+            invalidation, issued_at, expires_at, soxl_price, scores, model, \
+            constituent_prices, constituent_weights) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          ON CONFLICT (dedupe_key) DO NOTHING RETURNING id",
     )
     .bind(&r.dedupe_key)
@@ -134,6 +135,8 @@ pub async fn insert_recommendation(
     .bind(r.soxl_price)
     .bind(&r.scores)
     .bind(r.model.as_deref().map(|m| clip(m, 80)))
+    .bind(serde_json::to_value(&r.constituent_prices).unwrap_or_default())
+    .bind(serde_json::to_value(&r.constituent_weights).unwrap_or_default())
     .fetch_optional(pool)
     .await
 }
@@ -168,7 +171,8 @@ pub async fn list_recommendations(
         .map(|r| r.try_get("id"))
         .collect::<Result<_, _>>()?;
     let grades = sqlx::query(
-        "SELECT rec_id, horizon, at, price, return_pct, hit FROM watch_grades \
+        "SELECT rec_id, horizon, at, price, return_pct, hit, composite_return_pct, \
+                constituents_used FROM watch_grades \
           WHERE rec_id = ANY($1)",
     )
     .bind(&ids)
@@ -186,6 +190,10 @@ pub async fn list_recommendations(
                     price: g.try_get("price")?,
                     return_pct: g.try_get("return_pct")?,
                     hit: g.try_get("hit")?,
+                    composite_return_pct: g.try_get("composite_return_pct")?,
+                    constituents_used: g
+                        .try_get::<Option<i32>, _>("constituents_used")?
+                        .map(i64::from),
                 });
             }
         }
@@ -274,7 +282,8 @@ pub async fn insert_grade(
         return Err(GradeError::Bad("price must be positive".into()));
     }
     let row = sqlx::query(
-        "SELECT action, soxl_price, issued_at FROM watch_recommendations WHERE id = $1",
+        "SELECT action, soxl_price, issued_at, constituent_prices, constituent_weights \
+           FROM watch_recommendations WHERE id = $1",
     )
     .bind(rec_id)
     .fetch_optional(pool)
@@ -287,11 +296,26 @@ pub async fn insert_grade(
     if at < issued {
         return Err(GradeError::Bad("a grade cannot be before its issue".into()));
     }
+    let map = |v: serde_json::Value| -> std::collections::BTreeMap<String, Decimal> {
+        serde_json::from_value(v).unwrap_or_default()
+    };
+    let issue_prices = map(row.try_get("constituent_prices")?);
+    let weights = map(row.try_get("constituent_weights")?);
     let ret = w::return_pct(from, g.price);
-    let hit = w::grade_hit(&action, ret);
+    // The call is judged on the constituents alone; SOXL's move is kept as
+    // a reference. A recommendation from before the composite has none.
+    let composite = w::composite_return(&weights, &issue_prices, &g.constituent_prices);
+    if composite.is_none() && !issue_prices.is_empty() {
+        return Err(GradeError::Bad(format!(
+            "the grade prices under {}% of the index weight priced at issue",
+            w::MIN_COMPOSITE_COVERAGE_PCT
+        )));
+    }
+    let hit = composite.and_then(|(c, _)| w::grade_hit(&action, c));
     let n = sqlx::query(
-        "INSERT INTO watch_grades (rec_id, horizon, at, price, return_pct, hit) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (rec_id, horizon) DO NOTHING",
+        "INSERT INTO watch_grades (rec_id, horizon, at, price, return_pct, hit, \
+                                   composite_return_pct, constituents_used) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (rec_id, horizon) DO NOTHING",
     )
     .bind(rec_id)
     .bind(&g.horizon)
@@ -299,6 +323,8 @@ pub async fn insert_grade(
     .bind(g.price)
     .bind(ret)
     .bind(hit)
+    .bind(composite.map(|(c, _)| c))
+    .bind(composite.map(|(_, n)| n as i32))
     .execute(pool)
     .await?
     .rows_affected();
@@ -308,6 +334,8 @@ pub async fn insert_grade(
         price: g.price,
         return_pct: ret,
         hit,
+        composite_return_pct: composite.map(|(c, _)| c),
+        constituents_used: composite.map(|(_, n)| n),
     }))
 }
 
@@ -317,7 +345,8 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT r.source, r.action, g.horizon, COUNT(*) AS graded, \
                 COUNT(*) FILTER (WHERE g.hit) AS hits, \
-                COUNT(g.hit) AS calls, AVG(g.return_pct) AS mean_ret \
+                COUNT(g.hit) AS calls, AVG(g.return_pct) AS mean_ret, \
+                AVG(g.composite_return_pct) AS mean_comp \
            FROM watch_grades g JOIN watch_recommendations r ON r.id = g.rec_id \
           GROUP BY r.source, r.action, g.horizon ORDER BY r.source, r.action, g.horizon",
     )
@@ -330,6 +359,7 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
             let hits: i64 = r.try_get("hits")?;
             let calls: i64 = r.try_get("calls")?;
             let mean: Option<Decimal> = r.try_get("mean_ret")?;
+            let mean_comp: Option<Decimal> = r.try_get("mean_comp")?;
             Ok(RecordRow {
                 source: r.try_get("source")?,
                 action: r.try_get("action")?,
@@ -340,6 +370,7 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
                     (Decimal::from(hits) * Decimal::ONE_HUNDRED / Decimal::from(calls)).round_dp(1)
                 }),
                 mean_return_pct: mean.map(|m| m.round_dp(2)),
+                mean_composite_return_pct: mean_comp.map(|m| m.round_dp(2)),
             })
         })
         .collect::<Result<_, sqlx::Error>>()?;
@@ -376,6 +407,8 @@ mod tests {
             soxl_price: dec!(40),
             scores: None,
             model: None,
+            constituent_prices: Default::default(),
+            constituent_weights: Default::default(),
         }
     }
 

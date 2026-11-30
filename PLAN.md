@@ -2770,14 +2770,15 @@ runs meanwhile: alerts only, nothing trades. It is the alerting half of D21
 and of 43's news poll; D21's `block` and extended-hours exit, and D9's deep
 analysis, stay where they are.
 
-- [ ] W1. `index-watch` (new batch job), core-api's `watch_*` tables and
+- [x] W1. `index-watch` (new batch job), core-api's `watch_*` tables and
       routes (migration 0031), agent-runner's triage worker, telegram-bot's
       watch feed and staleness alert, and web-ui's `/watch` page. Armed on
       the paper host only. Runbook: `docs/runbooks/index-watch.md`. Code in;
-      **not done until verified on the paper host**: the watch ticking
-      (heartbeat on `/watch` under 3 minutes old), a news item triaged with
-      its cost on the budget line, and one event through to the phone. It
-      touches no account state, so the account stays as it is.
+      Verified on the paper host 2026-11-30
+      (`docs/verification/2026-11-30-index-watch-w1.md`): ticking, news
+      triaged with its cost, an event on the board. The phone is W2. Found
+      and fixed on the way: the triage worker stopped at boot on a prompt
+      the deploy synced a minute later (#323).
 - [ ] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
       the devbox overlay). *Blocked on the operator:* a BotFather token and
       the operator's numeric user id in the capybara-paper environment

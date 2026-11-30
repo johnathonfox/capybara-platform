@@ -138,6 +138,16 @@ configMapGenerator:
       - TRIAGE_WORKER_ENABLED=false
       - WATCH_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
       - WATCH_FUND_SYMBOLS=SOXL
+      #   WATCH_WEIGHTS: each constituent's index weight, percent, from
+      #   iShares' SOXX holdings file (the stand-in for the index's own
+      #   weights, DECISIONS 41; the file is
+      #   crates/context-sources/tests/fixtures/ishares/soxx_holdings_2026-10-24.csv).
+      #   SKHY's 2.62% is left out with SKHY; the composite renormalizes.
+      #   Every score, alert and grade reads the constituents at these
+      #   weights, never SOXL's own price (operator 2026-11-30). Update by
+      #   hand until D4's holdings loader reads them live.
+      - WATCH_WEIGHTS=AMD:9.22,NVDA:8.21,INTC:8.16,MU:7.63,AVGO:7.46,TXN:4.58,ADI:4.55,MRVL:4.51,QCOM:4.33,KLAC:3.60,NXPI:3.54,AMAT:3.50,MPWR:3.27,LRCX:3.26,TSM:3.25,TER:2.83,MCHP:2.35,ALAB:2.17,ON:1.67,CRDO:1.62,ASML:1.50,ENTG:1.15,TSEM:1.04,MTSI:0.97,ASX:0.90,CBRS:0.62,UMC:0.61,ARM:0.43,STM:0.41
+      - WATCH_WEIGHTS_AS_OF=2026-10-22
       # DECISIONS 45: the desk on the watch. Scores, the stance, and its
       # recommendations to the notification area (never an order), graded
       # against SOXL. OFF in base; devbox arms it (check_overlay_policy.py).

@@ -21,7 +21,7 @@ bars (today's partial bar never counts):
 
 | Event | Rule (defaults) | Sent to the phone |
 |---|---|---|
-| `move` | last price vs the oldest price in the last `WATCH_MOVE_WINDOW_MINS` (30): `WATCH_MOVE_ATR` (1.5) for a constituent, `WATCH_FUND_MOVE_ATR` (1.0) for SOXL. Once per name and direction per `WATCH_COOLDOWN_MINS` (60). | Down: WARN, PAGE at `WATCH_SEVERE_MULT` (2×) the threshold. Up: board only. |
+| `move` | last price vs the oldest price in the last `WATCH_MOVE_WINDOW_MINS` (30): `WATCH_MOVE_ATR` (1.5) for a constituent, `WATCH_INDEX_MOVE_ATR` (1.0) for the index composite. SOXL itself is never judged. Once per name and direction per `WATCH_COOLDOWN_MINS` (60). | Down: WARN, PAGE at `WATCH_SEVERE_MULT` (2×) the threshold. Up: board only. |
 | `gap` | The day's first pre-market trade, and the first regular trade before 10:00 ET, vs the last close: `WATCH_GAP_ATR` (1.5). Each judged once a day. | Down: WARN, PAGE at 2×. Up: board only. |
 | `volume` | Regular hours, at least 10% of the session gone: today's volume ≥ `WATCH_VOLUME_X` (3) times the 20-session average, paced. Once a day. | Board only. |
 | `news` | A triaged item, by core-api's rule: negative + major → PAGE, negative + minor → WARN, major otherwise → INFO. | Yes (INFO is silent). |
@@ -36,17 +36,32 @@ or sent. The first poll after a start reads `WATCH_NEWS_BACKFILL_MINS` (120);
 later polls overlap the last by `WATCH_NEWS_OVERLAP_MINS` (15), and core-api
 deduplicates.
 
+## The index composite
+
+Everything about SOXL comes from its constituents (operator 2026-11-30),
+never from SOXL's own price. The **index composite** (`INDEX` on the board)
+is the constituents at their index weights (`WATCH_WEIGHTS`, from SOXX's
+holdings dated `WATCH_WEIGHTS_AS_OF`; SKHY left out and the rest
+renormalized), chained from 100 over completed sessions; live, it is the
+last close times the weighted mean of the constituents' moves today. A
+session priced on under 80% of the weight is skipped. It gets the move and
+gap alerts SOXL used to. SOXL stays on the board, greyed and marked
+"reference only".
+
 ## The desk on the watch (DECISIONS 45)
 
 With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
 
-- **Direction** (−100 to +100, `1-5d`): share of constituents above their
-  20- and 50-day averages, advancers vs decliners, the equal-weight 5-day
-  change, SOXL against its 20/50-day averages, 20-day highs vs lows. Equal
-  weights; a starting guess.
-- **Risk** (LOW / NORMAL / ELEVATED / EXTREME, the highest input): SOXL's
-  ATR against its last 40 sessions', SOXL's move today in ATRs, the watch's
-  pages and warnings in 24 hours, data freshness in regular hours.
+- **Direction** (−100 to +100, `1-5d`), every input at the index weights:
+  the weight above its 20- and 50-day averages, the weight advancing vs
+  declining, the composite's 5-day change, the composite against its
+  20/50-day averages, the weight at 20-day highs vs lows. Inputs equally
+  averaged; a starting guess.
+- **Risk** (LOW / NORMAL / ELEVATED / EXTREME, the highest input): the
+  composite's ATR against its last 40 sessions' and against fixed bands of
+  ATR as a share of its level (2/3.5/5%), the composite's move today in
+  ATRs, the watch's pages and warnings in 24 hours, the weight with no trade
+  today in regular hours.
 - **News mood**: the last 24 hours' triage labels, positive minus negative
   over all labelled.
 - **Stance** by the design's table: risk ELEVATED+ → no new entries;
@@ -54,8 +69,11 @@ With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
   stay flat; else wait. A new stance that holds `WATCH_STANCE_PERSIST_TICKS`
   (2) ticks becomes a **recommendation** in the Notifications panel.
 
-Every recommendation is graded by core-api against SOXL at `1h`, `close`,
-`1d` and `5d`; the Track record panel shows the hit rate and mean move. The
+Every recommendation is graded by core-api on the index composite at `1h`,
+`close`, `1d` and `5d`, from the constituents' prices at issue and at each
+horizon (at least 80% of the weight priced at both ends); SOXL's move is
+stored beside it for reference. The Track record panel shows the hit rate
+and the composite's mean move, with SOXL's greyed beside it. The
 pass marks are pre-registered in
 `docs/verification/2026-11-30-recommendation-grading-preregistration.md`.
 Recommendations are unvalidated until a source passes; none reaches an order.

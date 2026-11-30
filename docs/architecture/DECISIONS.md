@@ -800,7 +800,7 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       `1-5d`: the share of constituents above their 20- and 50-day averages,
       advancers vs decliners, the equal-weight 5-day change, SOXL against its
       20/50-day averages, 20-day highs vs lows; equal weights) and a **risk**
-      level (the highest of SOXL's ATR against its last 40 sessions', SOXL's
+      level (the highest of SOXL's ATR against its last 40 sessions' and against fixed bands of ATR as a share of price (6/10/15%), SOXL's
       move today in ATRs, the watch's pages and warnings in 24 hours, and
       regular-hours data freshness). Equal weights because the holdings
       loader (D4) is not built; every input and weight is a starting
@@ -825,3 +825,14 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       from, not only logged. It changes nothing that can trade: no
       recommendation reaches an order, a spec or a limit, and the desk stays
       paused. Paper host only. (2026-11-30)
+    - **Amended the same day: everything comes from the constituents**
+      (operator 2026-11-30: "all data about soxl should come from the
+      underlying constituent stocks, not derived from soxl itself"; "the
+      weights should equal the sox index"). An index composite, the
+      constituents at SOXX's holding weights (the stand-in for the index's,
+      as in 41) chained from 100, replaces SOXL in every input: direction's
+      trend and 5-day change, risk's volatility (bands 2/3.5/5% of the
+      composite's level) and day's move, and every share at the index
+      weights. The watch's move and gap alerts on SOXL move to the composite.
+      Grades are the composite's move from the constituents' prices; SOXL's
+      is kept beside them as a reference and decides nothing.
