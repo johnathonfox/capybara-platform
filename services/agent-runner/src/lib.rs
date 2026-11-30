@@ -24,6 +24,8 @@
 //! gated OFF by default (`IDEA_WORKER_ENABLED`).
 //! `levels` — the ticket's "Ask the analyst" worker (DECISIONS 24), gated OFF
 //! by default (`LEVELS_WORKER_ENABLED`).
+//! `watch` — the index watch's news triage worker (DECISIONS 44), gated OFF
+//! by default (`TRIAGE_WORKER_ENABLED`).
 
 pub mod briefs;
 pub mod factory;
@@ -36,3 +38,4 @@ pub mod promote;
 pub mod prompts;
 pub mod router_boot;
 pub mod run_record;
+pub mod watch;
