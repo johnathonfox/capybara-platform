@@ -86,7 +86,12 @@ WORKDIR /app/services/web-ui
 # The remedy is a fresh mount, so bump the number, and reclaim the orphaned
 # one on the host (docs/runbooks/devbox-deploy.md, "Images built on the
 # host"). The first build on a new mount is cold: about 10-15 min.
-RUN --mount=type=cache,id=capybara-cargo-registry-trixie,target=/usr/local/cargo/registry,sharing=locked \
+#
+# The registry cache carries a generation too (`-v2`). From 2026-11-27 its
+# copy of jni 0.21.1 had lost its src/ (the services' registry cache lost
+# bytecheck_derive's the same week, fixed in #320), and cargo trusts an
+# unpacked crate it finds. Bump it again if a cached crate is found broken.
+RUN --mount=type=cache,id=capybara-cargo-registry-trixie-v2,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=capybara-cargo-git-trixie,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=capybara-target-web-ui-2,target=/app/target,sharing=locked \
     dx bundle --web --release \
