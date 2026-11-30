@@ -289,6 +289,27 @@ pub fn drift(v: &Value) -> Vec<Observation> {
         .unwrap_or_default()
 }
 
+/// `GET /watch/board`: the index watch (DECISIONS 44) has gone quiet. No
+/// board at all is a watch that never ran on this host: not a row.
+pub fn watch_board(v: &Value, now_ns: i64, stale_mins: i64) -> Vec<Observation> {
+    let Some(last) = v["heartbeat"]["last_tick_ns"].as_i64() else {
+        return Vec::new();
+    };
+    let age_mins = (now_ns - last) / 60_000_000_000;
+    vec![obs(
+        "watch:stale",
+        "INDEX WATCH NOT TICKING",
+        Severity::Warn,
+        if age_mins >= stale_mins {
+            Verdict::Firing(format!(
+                "last tick {age_mins} min ago: no price events or news are being watched"
+            ))
+        } else {
+            Verdict::Clear
+        },
+    )]
+}
+
 /// `GET /ideas/budget` and `GET /briefs/budget`: the day's cap reached.
 pub fn budget(which: &str, v: &Value) -> Observation {
     let remaining = v["remaining_usd"]

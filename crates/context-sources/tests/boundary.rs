@@ -6,8 +6,9 @@
 //!    (`alpaca-rs-client` predates this crate and is used by core-api and the
 //!    feed handlers, so it is not policed here.)
 //! 2. Only the batch jobs `services/idea-scout` (idea context),
-//!    `tools/universe-facts` (nightly reference data, #226) and
-//!    `services/scanner` (Massive's whole-market snapshot, #228) may depend
+//!    `tools/universe-facts` (nightly reference data, #226),
+//!    `services/scanner` (Massive's whole-market snapshot, #228) and
+//!    `services/index-watch` (the index watch, DECISIONS 44) may depend
 //!    on `context-sources`. agent-runner in particular must not: it reads
 //!    context from core-api, never from a vendor.
 //!
@@ -23,6 +24,8 @@ const SOURCES_ALLOWED: &[&str] = &[
     "services/idea-scout",
     "tools/universe-facts",
     "services/scanner",
+    // DECISIONS 44: the index watch, a batch job like idea-scout.
+    "services/index-watch",
 ];
 
 fn workspace_root() -> std::path::PathBuf {

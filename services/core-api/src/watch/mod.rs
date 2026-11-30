@@ -1,0 +1,66 @@
+//! The index watch (DECISIONS 44): storage and routes for phase 1 of 24-hour
+//! monitoring of the SOXL desk's underlying stocks, with the desk paused.
+//!
+//! Who does what:
+//! - **index-watch** (service token; a batch job, the only one of these that
+//!   touches a vendor) posts price events, polled news and the board.
+//! - **agent-runner's triage worker** (service token) claims one untriaged
+//!   item at a time behind its own spend cap, and reports the model's closed
+//!   labels and what it cost. core-api decides from those labels alone
+//!   whether the item becomes an event ([`contracts::watch::news_event_rule`]);
+//!   the model's prose is a note on the board, never a decision.
+//! - **telegram-bot** reads the notifying events after its cursor and sends
+//!   each once; **web-ui**'s `/watch` page reads all of it.
+//!
+//! Alerts only. Nothing here reads or writes an order, a position or a
+//! setting the order path uses.
+pub mod db;
+pub mod http;
+
+use rust_decimal::Decimal;
+
+pub use http::{router, WatchState};
+
+/// Every knob, read from env with defaults.
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    /// `WATCH_TRIAGE_ENABLED`: whether news is queued for triage at all. Off,
+    /// news arrives as `skipped`: on the board, never triaged.
+    pub triage_enabled: bool,
+    /// LLM spend on triage per New York day (`WATCH_TRIAGE_DAILY_COST_CAP_USD`,
+    /// $10, the desk budget the operator set). A claim is refused when the
+    /// day's spend, plus every claimed item's cap, plus this one's would
+    /// pass it.
+    pub daily_cost_cap_usd: Decimal,
+    /// A claim's lease; a claimed item not reported by then fails, counted
+    /// at its cap.
+    pub lease_secs: i64,
+    /// News published longer ago than this when it arrives is `skipped`: a
+    /// first poll after an outage backfills the board without paging the
+    /// phone about yesterday.
+    pub horizon_secs: i64,
+}
+
+impl WatchConfig {
+    pub fn from_env() -> Self {
+        Self {
+            triage_enabled: common::config::env_parse("WATCH_TRIAGE_ENABLED", false),
+            daily_cost_cap_usd: dec_env("WATCH_TRIAGE_DAILY_COST_CAP_USD", Decimal::TEN),
+            lease_secs: common::config::env_parse("WATCH_TRIAGE_LEASE_SECS", 120),
+            horizon_secs: common::config::env_parse("WATCH_TRIAGE_HORIZON_SECS", 6 * 3600),
+        }
+    }
+}
+
+fn dec_env(key: &str, default: Decimal) -> Decimal {
+    match std::env::var(key) {
+        Err(_) => default,
+        Ok(raw) => raw.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!(
+                env_var = key,
+                "failed to parse {key} as Decimal; using default"
+            );
+            default
+        }),
+    }
+}

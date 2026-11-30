@@ -488,6 +488,20 @@ async fn build_routes(d: BuildRoutes) -> Router {
     tracing::info!(configured = banking_state.configured(), "banking proxy");
     let banking_router = core_api::banking::router(banking_state);
 
+    // The index watch (DECISIONS 44): always mounted, pool-only. It takes
+    // what index-watch and the triage worker post; with neither armed it is
+    // an empty board.
+    let watch_cfg = core_api::watch::WatchConfig::from_env();
+    tracing::info!(
+        triage = watch_cfg.triage_enabled,
+        daily_cap_usd = %watch_cfg.daily_cost_cap_usd,
+        "index watch"
+    );
+    let watch_router = core_api::watch::router(core_api::watch::WatchState {
+        pool: pool.clone(),
+        cfg: std::sync::Arc::new(watch_cfg),
+    });
+
     let scanner_router = core_api::scanner::router(core_api::scanner::ScannerState {
         redis: connect_scan_cache().await,
     });
@@ -576,6 +590,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
             ),
         ))
         .merge(banking_router)
+        .merge(watch_router)
         .merge(capabilities_router)
         // Gap #23: always mounted; the schedule answers when there is no
         // broker client.

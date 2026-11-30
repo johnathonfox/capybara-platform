@@ -161,6 +161,29 @@ configMapGenerator:
       # id, one); the deploy's "Telegram credentials" step refuses to arm it
       # without both. Actions stay off: slice 2.
       - TELEGRAM_ENABLED=false
+      # THE INDEX WATCH (DECISIONS 44, operator decision 2026-11-29: "pause
+      # the desk and do 24 h monitoring ... notifications via telegram"):
+      # index-watch ticks every two minutes around the clock, and core-api
+      # queues fresh news for the triage worker under the base's $10/day
+      # cap. Alerts only. The phone gets them once TELEGRAM_ENABLED is true
+      # above; until then they are on /watch. To stop: both false.
+      - INDEX_WATCH_ENABLED=true
+      - WATCH_TRIAGE_ENABLED=true
+      # The triage worker labels each fresh item: a guardrail paraphrase and
+      # one labelling call, both on the cheap tier (Haiku 5.5 here, at the
+      # committee's cheap prices), under TRIAGE_RUN_CAP_USD an item and the
+      # base's $10 a New York day. About a tenth of a cent an item; a few
+      # hundred items is well under a dollar a day.
+      - TRIAGE_WORKER_ENABLED=true
+      - TRIAGE_RUN_CAP_USD=0.05
+      - TRIAGE_LLM_PROVIDER=anthropic
+      - TRIAGE_LLM_LIVE_ENABLED=true
+      - TRIAGE_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - TRIAGE_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - TRIAGE_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - TRIAGE_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      # Room for adaptive thinking before the short JSON, as the committee.
+      - TRIAGE_LLM_TOKEN_FLOOR_CHEAP=2048
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

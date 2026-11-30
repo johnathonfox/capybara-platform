@@ -52,6 +52,14 @@ pub struct TelegramConfig {
     /// the human-visible sign that the bot is alive (every day: crypto trades
     /// weekends). Empty disables it. Default 08:15.
     pub digest_at_et: Option<(u32, u32)>,
+    /// `TELEGRAM_WATCH_CATCHUP_MINS`: on start, index-watch events
+    /// (DECISIONS 44) created this recently are sent, so a restart does not
+    /// swallow a page that landed while the bot was down. A restart inside
+    /// this window can send one twice; that is the safer failure. Default 10.
+    pub watch_catchup_mins: i64,
+    /// `TELEGRAM_WATCH_STALE_MINS`: the index watch's heartbeat older than
+    /// this is an alert (it ticks every two minutes). Default 10.
+    pub watch_stale_mins: i64,
 }
 
 /// Redacting `Debug`: whether each secret is present, never its value.
@@ -164,6 +172,8 @@ impl TelegramConfig {
             readyz_targets: readyz_targets.clone().unwrap_or_default(),
             readyz_targets_error: readyz_targets.err(),
             digest_at_et: parse_hhmm(&env_or("TELEGRAM_DIGEST_AT_ET", "08:15")),
+            watch_catchup_mins: env_parse("TELEGRAM_WATCH_CATCHUP_MINS", 10i64).max(0),
+            watch_stale_mins: env_parse("TELEGRAM_WATCH_STALE_MINS", 10i64).max(3),
         }
     }
 
@@ -211,6 +221,8 @@ mod tests {
             readyz_targets: vec![],
             readyz_targets_error: None,
             digest_at_et: Some((8, 15)),
+            watch_catchup_mins: 10,
+            watch_stale_mins: 10,
         }
     }
 

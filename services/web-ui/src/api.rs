@@ -4675,3 +4675,83 @@ mod attribution_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The index watch (DECISIONS 44): read-only. core-api holds the board, the
+// events and the news; nothing on `/watch` changes the account or an order.
+
+/// `GET /watch/board`: the board and the watch's heartbeat, both absent on a
+/// host where the watch has never run.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchBoardView {
+    #[serde(default)]
+    pub board: Option<contracts::watch::WatchBoard>,
+    #[serde(default)]
+    pub heartbeat: Option<contracts::watch::WatchHeartbeat>,
+    #[serde(default)]
+    pub updated_at_ns: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchEventsView {
+    pub events: Vec<contracts::watch::WatchEvent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchNewsView {
+    pub items: Vec<contracts::watch::WatchNews>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchBudgetView {
+    pub budget: contracts::watch::TriageBudget,
+    #[serde(default)]
+    pub triage_enabled: bool,
+}
+
+/// A symbol filter is a vendor ticker or nothing: never anything that could
+/// change the path it is put into.
+pub fn watch_symbol_param(symbol: &Option<String>) -> String {
+    match symbol.as_deref() {
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= 16
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') =>
+        {
+            format!("&symbol={s}")
+        }
+        _ => String::new(),
+    }
+}
+
+#[server]
+pub async fn watch_board() -> Result<WatchBoardView, ServerFnError> {
+    forward_get_json("/watch/board", "/watch/board", "index watch board", None).await
+}
+
+#[server]
+pub async fn watch_events(symbol: Option<String>) -> Result<WatchEventsView, ServerFnError> {
+    forward_get_json(
+        &format!("/watch/events?limit=100{}", watch_symbol_param(&symbol)),
+        "/watch/events",
+        "index watch events",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn watch_news(symbol: Option<String>) -> Result<WatchNewsView, ServerFnError> {
+    forward_get_json(
+        &format!("/watch/news?limit=100{}", watch_symbol_param(&symbol)),
+        "/watch/news",
+        "index watch news",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn watch_budget() -> Result<WatchBudgetView, ServerFnError> {
+    forward_get_json("/watch/budget", "/watch/budget", "index watch budget", None).await
+}

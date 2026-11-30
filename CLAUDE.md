@@ -17,10 +17,12 @@ them that is evidence rather than a summary.
 
 **Current state (2026-10-01): phases 0–4 have all shipped** and run on paper —
 see `PLAN.md`'s "Post-Phase-4 delivered" for what exists and what is next.
-Thirteen services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
+Fourteen services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
 2026-10-04 for read-only net worth, see `docs/runbooks/net-worth.md`;
 `telegram-bot` 2026-10-23, alerts and read-only commands on the operator's
-phone, health-only until armed, see `docs/runbooks/telegram-bot.md`; trade ideas
+phone, health-only until armed, see `docs/runbooks/telegram-bot.md`;
+`index-watch` 2026-11-29, 24-hour alerts on the SOXL desk's underlying
+stocks with the desk paused, DECISIONS 44, see `docs/runbooks/index-watch.md`; trade ideas
 run automatically on the paper host only, ranked from 2026-10-26 by the swing
 funnel's breakout setups on a five-day live gate (F-44 D), unless an admin
 pauses the daily idea scan on `/ideas` (DECISIONS 26), see
@@ -35,8 +37,9 @@ them (DECISIONS 24: one capped model call, checked by core-api, paper host
 only); only the operator's click uses an answer. `PLAN.md`'s open work is its legacy
 decommission checklist (5 items, including credential rotation), the
 nice-to-haves below it, and the SOXL desk section (designed 2026-11-27/29 and
-reviewed against the code 2026-11-29, DECISIONS 28–43; D1 and D2 are built and
-nothing trades; the next task is the window study, D14, and several tasks are
+reviewed against the code 2026-11-29, DECISIONS 28–44; D1 and D2 are built and
+nothing trades; the window study (D14) ran 2026-11-30 and hit its stop rule, so the design is back with the operator and the desk is
+paused while the index watch, DECISIONS 44, alerts on its stocks; several tasks are
 blocked on operator decisions); the defect backlog is `docs/BACKLOG.md`. This line read
 "fresh scaffold — every crate/service is a stub that compiles; no phase 0 work
 has started" from 2026-07-07 until 2026-10-01, through 881 commits — long

@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–43)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–44)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
 are built; nothing trades.** The design was reviewed against the code and
@@ -2763,11 +2763,38 @@ One small PR per task, as everywhere else.
       the SOXL/SOXS (and any other) strategy versions still active on the
       paper host.
 
+### Monitoring, phase 1: the index watch (DECISIONS 44)
+
+The desk is paused (the window study, D14, hit its stop rule). This is what
+runs meanwhile: alerts only, nothing trades. It is the alerting half of D21
+and of 43's news poll; D21's `block` and extended-hours exit, and D9's deep
+analysis, stay where they are.
+
+- [ ] W1. `index-watch` (new batch job), core-api's `watch_*` tables and
+      routes (migration 0031), agent-runner's triage worker, telegram-bot's
+      watch feed and staleness alert, and web-ui's `/watch` page. Armed on
+      the paper host only. Runbook: `docs/runbooks/index-watch.md`. Code in;
+      **not done until verified on the paper host**: the watch ticking
+      (heartbeat on `/watch` under 3 minutes old), a news item triaged with
+      its cost on the budget line, and one event through to the phone. It
+      touches no account state, so the account stays as it is.
+- [ ] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
+      the devbox overlay). *Blocked on the operator:* a BotFather token and
+      the operator's numeric user id in the capybara-paper environment
+      (`docs/runbooks/telegram-bot.md`). Until then events are on `/watch`
+      only.
+- [ ] W3. Phase 2, *not started:* a frontier second opinion on a major item,
+      and the 30-minute sweep of 42 over what the watch has seen.
+
 ### 1. Evidence first (DECISIONS 36)
 
-Nothing under 2 to 5 starts until D14 has run against its pass marks.
+Nothing under 2 to 5 starts until D14 has run against its pass marks. **D14
+ran on 2026-11-30 and hit its stop rule: sections 2 to 5 wait for the
+operator's call on the design.**
 
-- [ ] D14. The window study, judged
+- [x] D14. **Run 2026-11-30: STOP. No measure passed; the build goes back to
+      the operator** (`docs/verification/2026-11-29-d14-window-study.md`).
+      The window study, judged
       on the underlying stocks (DECISIONS 41). Needs 1-minute bars since
       2021-08-25 for the index's constituents, SOXL and QQQ, and the
       current holdings weights, loaded (`tools/backfill`). Read-only: a job
