@@ -2801,6 +2801,10 @@ recommendations to a notification area only, each graded against SOXL.
       action, thesis, evidence, invalidation and expiry from the watch's
       board, events, news and scores; its recommendations graded the same
       way.
+      Built 2026-11-30 (DECISIONS 45, W5 note; migration 0034; core-api
+      `watch/sweep.rs`, agent-runner `watch/sweep.rs`,
+      `prompts/watch_sweep.md`; the LLM sweep panel on `/watch`). Done when
+      the paper host shows a finished sweep and its first recommendation.
 - [ ] W6. The daily brief at 5:00am PT on `/watch`.
 - [ ] W7. Recommendations to Telegram (needs W2).
 

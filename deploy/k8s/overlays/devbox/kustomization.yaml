@@ -188,6 +188,24 @@ configMapGenerator:
       - TRIAGE_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
       # Room for adaptive thinking before the short JSON, as the committee.
       - TRIAGE_LLM_TOKEN_FLOOR_CHEAP=2048
+      # DECISIONS 45 (W5, operator 2026-11-30: "30-min LLM sweep"): a desk
+      # read every 30 minutes on the cheap tier (Haiku 5.5, about a tenth of
+      # a cent), on the frontier tier (Opus 5.5, about 4 cents) when a page
+      # or major/negative news woke it. Per sweep: $0.05 cheap, $0.50
+      # frontier; per day: the base's $5 sweep share of the desk's $10.
+      # Recommendations only, graded and labelled unvalidated.
+      - WATCH_SWEEP_ENABLED=true
+      - SWEEP_WORKER_ENABLED=true
+      - SWEEP_RUN_CAP_CHEAP_USD=0.05
+      - SWEEP_RUN_CAP_FRONTIER_USD=0.50
+      - SWEEP_LLM_PROVIDER=anthropic
+      - SWEEP_LLM_LIVE_ENABLED=true
+      - SWEEP_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - SWEEP_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - SWEEP_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - SWEEP_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      - SWEEP_LLM_TOKEN_FLOOR_CHEAP=2048
+      - SWEEP_LLM_TOKEN_FLOOR_FRONTIER=4096
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

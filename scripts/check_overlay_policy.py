@@ -90,6 +90,9 @@ MUST_EQUAL = {
     "TRIAGE_WORKER_ENABLED": ("false", {"devbox"}),
     # DECISIONS 45: the desk's recommendations on the watch, paper host only.
     "WATCH_DESK_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 45 (W5): the 30-minute sweep, paper host only.
+    "WATCH_SWEEP_ENABLED": ("false", {"devbox"}),
+    "SWEEP_WORKER_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -166,6 +169,43 @@ def triage_failures(configs):
             unset = [k for k in TRIAGE_ARMED_NEEDS if not c.get(k)]
             if unset:
                 failures.append(f"{o}: TRIAGE_WORKER_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
+
+# Wherever the sweep worker is armed, both tiers' caps and prices must be
+# set: a page wakes it on the frontier tier.
+SWEEP_ARMED_NEEDS = [
+    "SWEEP_RUN_CAP_CHEAP_USD",
+    "SWEEP_RUN_CAP_FRONTIER_USD",
+    "WATCH_SWEEP_DAILY_COST_CAP_USD",
+    "WATCH_TRIAGE_DAILY_COST_CAP_USD",
+    "SWEEP_LLM_PROVIDER",
+    "SWEEP_LLM_PRICE_CHEAP_IN_PER_1K",
+    "SWEEP_LLM_PRICE_CHEAP_OUT_PER_1K",
+    "SWEEP_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "SWEEP_LLM_PRICE_FRONTIER_OUT_PER_1K",
+]
+
+
+def sweep_failures(configs):
+    """DECISIONS 45 (W5): core-api schedules sweeps and agent-runner runs
+    them, both or neither; the sweep reads the desk's scores, so the desk
+    must be armed too. Armed, the worker needs both tiers' caps and prices."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        schedules = c.get("WATCH_SWEEP_ENABLED") == "true"
+        runs = c.get("SWEEP_WORKER_ENABLED") == "true"
+        if schedules != runs:
+            failures.append(
+                f"{o}: WATCH_SWEEP_ENABLED and SWEEP_WORKER_ENABLED must be armed together"
+            )
+        if schedules and c.get("WATCH_DESK_ENABLED") != "true":
+            failures.append(f"{o}: WATCH_SWEEP_ENABLED=true needs WATCH_DESK_ENABLED=true")
+        if runs:
+            unset = [k for k in SWEEP_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: SWEEP_WORKER_ENABLED=true needs {', '.join(unset)}")
     return failures
 
 
@@ -303,6 +343,7 @@ def main() -> int:
     failures.extend(history_loader_failures(loader_on))
     failures.extend(levels_failures(configs))
     failures.extend(triage_failures(configs))
+    failures.extend(sweep_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":

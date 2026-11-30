@@ -1,0 +1,587 @@
+//! The 30-minute sweep (DECISIONS 42/43/45): core-api decides when one is
+//! due and on which tier, freezes what it will read, holds its cost inside
+//! the desk's daily cap, and turns its answer into a recommendation when
+//! the answer changes. agent-runner only runs the model.
+//!
+//! A sweep is due every `interval` minutes, or sooner (but not within
+//! `min_gap` of the last) when something woke it: a notifying event, or a
+//! news item triage labelled major or negative. A page, or such news,
+//! runs it on the frontier tier; anything else on the cheap one.
+//!
+//! What the model reads is built here from core-api's own store: the latest
+//! scores, the board without its closes, the last six hours' events (titles
+//! only: a news event's detail carries a vendor headline), and the last
+//! twelve hours' triaged news as labels and triage's own one-line notes,
+//! never a headline. Untrusted vendor text never reaches it.
+
+use chrono::{DateTime, Duration, Utc};
+use contracts::watch::{
+    self as w, clip, NewRecommendation, Sweep, SweepClaim, SweepInput, SweepOutput, SweepReport,
+    WatchBoard,
+};
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+
+use super::db::{self, LOCK};
+use super::desk;
+
+pub const CHEAP: &str = "cheap";
+pub const FRONTIER: &str = "frontier";
+
+#[derive(Debug, Clone)]
+pub struct SweepConfig {
+    pub enabled: bool,
+    pub interval_mins: i64,
+    pub min_gap_mins: i64,
+    pub lease_secs: i64,
+    /// The sweep's own share of the desk's daily cap
+    /// (`WATCH_SWEEP_DAILY_COST_CAP_USD`, $5): a run of pages waking
+    /// frontier sweeps can never starve triage.
+    pub daily_cap_usd: Decimal,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SweepError {
+    #[error("not found")]
+    NotFound,
+    #[error("sweep is {0}, not claimed")]
+    NotClaimed(String),
+    #[error("{0}")]
+    Bad(String),
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+}
+
+#[derive(Debug)]
+pub enum Claim {
+    NotDue,
+    BudgetExhausted {
+        spent: Decimal,
+        reserved: Decimal,
+        cap: Decimal,
+    },
+    Work(Box<SweepClaim>),
+}
+
+fn ts_ns(t: DateTime<Utc>) -> i64 {
+    t.timestamp_nanos_opt().unwrap_or(i64::MAX)
+}
+
+/// Why a sweep is due, and on which tier; `None` when it is not.
+pub fn due(
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    pages: i64,
+    warns: i64,
+    hot_news: i64,
+    cfg: &SweepConfig,
+) -> Option<(String, &'static str)> {
+    let tier = if pages > 0 || hot_news > 0 {
+        FRONTIER
+    } else {
+        CHEAP
+    };
+    let Some(last) = last else {
+        return Some(("first sweep".into(), tier));
+    };
+    let elapsed = (now - last).num_minutes();
+    let woke = pages + warns + hot_news > 0;
+    if woke && elapsed >= cfg.min_gap_mins {
+        let mut why = Vec::new();
+        if pages > 0 {
+            why.push(format!("{pages} page(s)"));
+        }
+        if warns > 0 {
+            why.push(format!("{warns} warning(s)"));
+        }
+        if hot_news > 0 {
+            why.push(format!(
+                "{hot_news} news item(s) labelled major or negative"
+            ));
+        }
+        return Some((format!("woken: {}", why.join(", ")), tier));
+    }
+    (elapsed >= cfg.interval_mins).then(|| ("schedule".to_string(), tier))
+}
+
+/// The board as the model reads it: no closes, the figures that matter.
+fn board_rows(board: &WatchBoard) -> Vec<Value> {
+    board
+        .rows
+        .iter()
+        .map(|r| {
+            json!({
+                "symbol": r.symbol,
+                "role": r.role,
+                "day_pct": r.change_pct,
+                "5d_pct": r.change_5d_pct,
+                "20d_pct": r.change_20d_pct,
+                "window_move_atr": r.move_window_atr,
+                "atr_pct": r.atr_pct,
+                "rel_volume": r.rel_volume,
+            })
+        })
+        .collect()
+}
+
+fn iso(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+/// Settle what time has decided: a claimed sweep whose lease passed fails at
+/// its cap.
+async fn settle(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE watch_sweeps SET state = 'failed', cost_usd = run_cap_usd, \
+                error = 'lease_lapsed', finished_at = now() \
+          WHERE state = 'claimed' AND lease_until < now()",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn claim(
+    pool: &PgPool,
+    cfg: &SweepConfig,
+    cheap_cap: Decimal,
+    frontier_cap: Decimal,
+    daily_cap: Decimal,
+    day_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Claim, SweepError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK)
+        .execute(&mut *tx)
+        .await?;
+    settle(&mut tx).await?;
+    let last: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT MAX(created_at) FROM watch_sweeps")
+            .fetch_one(&mut *tx)
+            .await?;
+    let since = last.unwrap_or(now - Duration::hours(6));
+    let r = sqlx::query(
+        "SELECT COUNT(*) FILTER (WHERE severity = 'page') AS pages, \
+                COUNT(*) FILTER (WHERE severity = 'warn') AS warns \
+           FROM watch_events WHERE notify AND created_at > $1",
+    )
+    .bind(since)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (pages, warns): (i64, i64) = (r.try_get("pages")?, r.try_get("warns")?);
+    let hot_news: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM watch_news WHERE triage_state = 'done' AND triaged_at > $1 \
+            AND (impact = 'major' OR sentiment = 'negative')",
+    )
+    .bind(since)
+    .fetch_one(&mut *tx)
+    .await?;
+    let Some((wake, tier)) = due(last, now, pages, warns, hot_news, cfg) else {
+        tx.commit().await?;
+        return Ok(Claim::NotDue);
+    };
+    let cap = if tier == FRONTIER {
+        frontier_cap
+    } else {
+        cheap_cap
+    };
+    let (spent, reserved) = db::spend(&mut tx, day_start).await?;
+    if spent + reserved + cap > daily_cap {
+        tx.commit().await?;
+        return Ok(Claim::BudgetExhausted {
+            spent,
+            reserved,
+            cap: daily_cap,
+        });
+    }
+    let r = sqlx::query(
+        "SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
+                AND state IN ('done', 'failed')), 0) AS spent, \
+                COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) AS reserved \
+           FROM watch_sweeps",
+    )
+    .bind(day_start)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (s_spent, s_reserved): (Decimal, Decimal) = (r.try_get("spent")?, r.try_get("reserved")?);
+    if s_spent + s_reserved + cap > cfg.daily_cap_usd {
+        tx.commit().await?;
+        return Ok(Claim::BudgetExhausted {
+            spent: s_spent,
+            reserved: s_reserved,
+            cap: cfg.daily_cap_usd,
+        });
+    }
+
+    let input = build_input(&mut tx, &wake, now).await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO watch_sweeps (state, tier, wake, input, lease_until, run_cap_usd) \
+         VALUES ('claimed', $1, $2, $3, now() + make_interval(secs => $4), $5) RETURNING id",
+    )
+    .bind(tier)
+    .bind(&wake)
+    .bind(serde_json::to_value(&input).unwrap_or(Value::Null))
+    .bind(cfg.lease_secs as f64)
+    .bind(cap)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Claim::Work(Box::new(SweepClaim {
+        id,
+        tier: tier.into(),
+        input,
+    })))
+}
+
+async fn build_input(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    wake: &str,
+    now: DateTime<Utc>,
+) -> Result<SweepInput, sqlx::Error> {
+    let scores: Option<Value> =
+        sqlx::query_scalar("SELECT payload FROM watch_scores ORDER BY as_of DESC, id DESC LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?;
+    let board: Option<Value> = sqlx::query_scalar("SELECT board FROM watch_board")
+        .fetch_optional(&mut **tx)
+        .await?;
+    let board = board
+        .and_then(|b| serde_json::from_value::<WatchBoard>(b).ok())
+        .map(|b| board_rows(&b))
+        .unwrap_or_default();
+    let events = sqlx::query(
+        "SELECT kind, symbol, severity, title, observed_at FROM watch_events \
+          WHERE observed_at > $1 ORDER BY id DESC LIMIT 40",
+    )
+    .bind(now - Duration::hours(6))
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(json!({
+            "kind": r.try_get::<String, _>("kind")?,
+            "symbol": r.try_get::<String, _>("symbol")?,
+            "severity": r.try_get::<String, _>("severity")?,
+            "title": r.try_get::<String, _>("title")?,
+            "at": iso(r.try_get("observed_at")?),
+        }))
+    })
+    .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let news = sqlx::query(
+        "SELECT symbols, sentiment, impact, note, published_at FROM watch_news \
+          WHERE triage_state = 'done' AND published_at > $1 \
+          ORDER BY published_at DESC LIMIT 30",
+    )
+    .bind(now - Duration::hours(12))
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(json!({
+            "symbols": r.try_get::<Vec<String>, _>("symbols")?,
+            "sentiment": r.try_get::<Option<String>, _>("sentiment")?,
+            "impact": r.try_get::<Option<String>, _>("impact")?,
+            "note": r.try_get::<Option<String>, _>("note")?,
+            "at": iso(r.try_get("published_at")?),
+        }))
+    })
+    .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT output FROM watch_sweeps WHERE state = 'done' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(SweepInput {
+        as_of_ns: ts_ns(now),
+        wake: wake.to_string(),
+        scores,
+        board,
+        events,
+        news,
+        previous: previous.and_then(|v| serde_json::from_value(v).ok()),
+    })
+}
+
+fn clip_output(o: &SweepOutput) -> SweepOutput {
+    let list = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .filter(|s| !s.trim().is_empty())
+            .take(8)
+            .map(|s| clip(s, 240))
+            .collect()
+    };
+    SweepOutput {
+        thesis: clip(&o.thesis, w::SWEEP_THESIS_CHARS),
+        evidence_for: list(&o.evidence_for),
+        evidence_against: list(&o.evidence_against),
+        invalidation: list(&o.invalidation),
+        ..o.clone()
+    }
+}
+
+/// The recommendation a changed sweep answer becomes, priced from the board
+/// (the constituents at their weights, SOXL for reference). `None` without
+/// a SOXL price.
+pub fn recommendation(
+    id: i64,
+    o: &SweepOutput,
+    board: Option<&WatchBoard>,
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<NewRecommendation> {
+    let board = board?;
+    let soxl = board.rows.iter().find(|r| r.role == "fund")?.last?;
+    let prices: std::collections::BTreeMap<String, Decimal> = board
+        .rows
+        .iter()
+        .filter(|r| r.role == "constituent")
+        .filter_map(|r| r.last.map(|p| (r.symbol.clone(), p)))
+        .collect();
+    let weights = board
+        .weights
+        .iter()
+        .filter(|(k, _)| prices.contains_key(*k))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    Some(NewRecommendation {
+        dedupe_key: format!("sweep:{id}"),
+        source: w::source::SWEEP.into(),
+        action: o.action.clone(),
+        horizon: o.horizon.clone(),
+        why: format!("Risk {}. {}", o.risk_level.to_uppercase(), o.thesis),
+        evidence_for: o.evidence_for.clone(),
+        evidence_against: o.evidence_against.clone(),
+        invalidation: o.invalidation.clone(),
+        issued_at_ns: ts_ns(now),
+        expires_at_ns: Some(ts_ns(now + Duration::minutes(o.expires_in_mins))),
+        soxl_price: soxl,
+        scores: None,
+        model: model.map(str::to_string),
+        constituent_prices: prices,
+        constituent_weights: weights,
+    })
+}
+
+/// Record a claimed sweep's answer; when its action differs from the last
+/// done sweep's, it becomes a recommendation. Returns the recommendation's
+/// id, if one was made.
+pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<i64>, SweepError> {
+    rep.output.check().map_err(SweepError::Bad)?;
+    let out = clip_output(&rep.output);
+    let mut tx = pool.begin().await?;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM watch_sweeps WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match state.as_deref() {
+        None => return Err(SweepError::NotFound),
+        Some("claimed") => {}
+        Some(other) => return Err(SweepError::NotClaimed(other.to_string())),
+    }
+    let previous: Option<String> = sqlx::query_scalar(
+        "SELECT output->>'action' FROM watch_sweeps WHERE state = 'done' AND id < $1 \
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    sqlx::query(
+        "UPDATE watch_sweeps SET state = 'done', output = $2, cost_usd = $3, model = $4, \
+                finished_at = now(), lease_until = NULL WHERE id = $1",
+    )
+    .bind(id)
+    .bind(serde_json::to_value(&out).unwrap_or(Value::Null))
+    .bind(rep.cost_usd.max(Decimal::ZERO))
+    .bind(rep.model.as_deref().map(|m| clip(m, 80)))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if previous.as_deref() == Some(out.action.as_str()) {
+        return Ok(None);
+    }
+    let board = db::get_board(pool)
+        .await?
+        .and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok());
+    let Some(rec) = recommendation(id, &out, board.as_ref(), rep.model.as_deref(), Utc::now())
+    else {
+        tracing::warn!(
+            sweep = id,
+            "sweep: action changed but the board has no SOXL price; no recommendation"
+        );
+        return Ok(None);
+    };
+    if let Err(why) = desk::check_recommendation(&rec) {
+        tracing::warn!(sweep = id, %why, "sweep: recommendation refused");
+        return Ok(None);
+    }
+    let rec_id = desk::insert_recommendation(pool, &rec).await?;
+    if let Some(r) = rec_id {
+        sqlx::query("UPDATE watch_sweeps SET recommendation_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(r)
+            .execute(pool)
+            .await?;
+    }
+    Ok(rec_id)
+}
+
+pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), SweepError> {
+    let n = sqlx::query(
+        "UPDATE watch_sweeps SET state = 'failed', cost_usd = $2, error = $3, \
+                finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
+    )
+    .bind(id)
+    .bind(cost.max(Decimal::ZERO))
+    .bind(clip(error, 80))
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        let s: Option<String> = sqlx::query_scalar("SELECT state FROM watch_sweeps WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+        return Err(match s {
+            None => SweepError::NotFound,
+            Some(s) => SweepError::NotClaimed(s),
+        });
+    }
+    Ok(())
+}
+
+pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Sweep>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, created_at, state, tier, wake, output, cost_usd, model, error, \
+                recommendation_id FROM watch_sweeps ORDER BY id DESC LIMIT $1",
+    )
+    .bind(limit.clamp(1, 100))
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Sweep {
+                id: r.try_get("id")?,
+                created_at_ns: ts_ns(r.try_get("created_at")?),
+                state: r.try_get("state")?,
+                tier: r.try_get("tier")?,
+                wake: r.try_get("wake")?,
+                output: r
+                    .try_get::<Option<Value>, _>("output")?
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                cost_usd: r.try_get("cost_usd")?,
+                model: r.try_get("model")?,
+                error: r.try_get("error")?,
+                recommendation_id: r.try_get("recommendation_id")?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn cfg() -> SweepConfig {
+        SweepConfig {
+            enabled: true,
+            interval_mins: 30,
+            min_gap_mins: 5,
+            lease_secs: 300,
+            daily_cap_usd: Decimal::new(5, 0),
+        }
+    }
+
+    #[test]
+    fn a_sweep_is_due_on_schedule_or_woken_and_the_tier_follows_the_wake() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 18, 0, 0).unwrap();
+        let ago = |m: i64| Some(now - Duration::minutes(m));
+        assert_eq!(
+            due(None, now, 0, 0, 0, &cfg()),
+            Some(("first sweep".into(), CHEAP))
+        );
+        assert_eq!(due(ago(10), now, 0, 0, 0, &cfg()), None);
+        assert_eq!(
+            due(ago(30), now, 0, 0, 0, &cfg()),
+            Some(("schedule".into(), CHEAP))
+        );
+        // A warning wakes it early on the cheap tier; a page or hot news on
+        // the frontier one; never inside the minimum gap.
+        assert_eq!(due(ago(6), now, 0, 1, 0, &cfg()).map(|d| d.1), Some(CHEAP));
+        assert_eq!(
+            due(ago(6), now, 1, 0, 0, &cfg()).map(|d| d.1),
+            Some(FRONTIER)
+        );
+        let (why, tier) = due(ago(6), now, 0, 0, 2, &cfg()).unwrap();
+        assert_eq!(tier, FRONTIER);
+        assert_eq!(why, "woken: 2 news item(s) labelled major or negative");
+        assert_eq!(due(ago(3), now, 1, 0, 0, &cfg()), None);
+    }
+
+    #[test]
+    fn a_recommendation_is_priced_from_the_board_and_expires() {
+        use contracts::watch::BoardRow;
+        use rust_decimal_macros::dec;
+        let row = |sym: &str, role: &str, last: Decimal| BoardRow {
+            symbol: sym.into(),
+            role: role.into(),
+            last: Some(last),
+            last_trade_ns: None,
+            prev_close: None,
+            change_pct: None,
+            change_5d_pct: None,
+            change_20d_pct: None,
+            atr14: None,
+            atr_pct: None,
+            move_window_atr: None,
+            rel_volume: None,
+            closes: vec![],
+        };
+        let board = WatchBoard {
+            as_of_ns: 0,
+            session_phase: None,
+            move_window_mins: 30,
+            rows: vec![
+                row("INDEX", "composite", dec!(82)),
+                row("SOXL", "fund", dec!(40.5)),
+                row("NVDA", "constituent", dec!(150)),
+            ],
+            weights: [
+                ("NVDA".to_string(), dec!(8.21)),
+                ("AMD".to_string(), dec!(9.22)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let o = SweepOutput {
+            risk_level: "elevated".into(),
+            action: "no_new_entries".into(),
+            horizon: "1-5d".into(),
+            thesis: "Export news.".into(),
+            evidence_for: vec![],
+            evidence_against: vec![],
+            invalidation: vec![],
+            expires_in_mins: 60,
+        };
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 18, 0, 0).unwrap();
+        let r = recommendation(7, &o, Some(&board), Some("claude-opus-5-5"), now).unwrap();
+        assert_eq!(r.dedupe_key, "sweep:7");
+        assert_eq!(r.source, "sweep");
+        assert_eq!(r.soxl_price, dec!(40.5));
+        assert_eq!(r.why, "Risk ELEVATED. Export news.");
+        assert_eq!(r.constituent_prices.len(), 1);
+        assert_eq!(
+            r.constituent_weights.keys().collect::<Vec<_>>(),
+            vec!["NVDA"],
+            "weights of priced names only"
+        );
+        assert_eq!(r.expires_at_ns, Some(ts_ns(now + Duration::minutes(60))));
+        assert!(recommendation(7, &o, None, None, now).is_none());
+    }
+}

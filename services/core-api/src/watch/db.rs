@@ -12,9 +12,10 @@ use contracts::watch::{
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-/// Serialises triage claims, so the daily-cap check and the claim it admits
-/// are one decision. The value is this table's own ("wtchnews").
-const LOCK: i64 = 0x7774_6368_6e65_7773;
+/// Serialises triage and sweep claims, so the daily-cap check and the claim
+/// it admits are one decision across both. The value is this table's own
+/// ("wtchnews").
+pub(crate) const LOCK: i64 = 0x7774_6368_6e65_7773;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WatchDbError {
@@ -313,15 +314,22 @@ pub async fn claim(
     })
 }
 
-async fn spend(
+/// The desk's LLM spend today and what claims hold in reserve: triage and
+/// the sweep together, under the one daily cap (DECISIONS 45).
+pub(crate) async fn spend(
     tx: &mut Transaction<'_, Postgres>,
     day_start: DateTime<Utc>,
 ) -> Result<(Decimal, Decimal), sqlx::Error> {
     let r = sqlx::query(
-        "SELECT COALESCE(SUM(cost_usd) FILTER (WHERE triaged_at >= $1 \
-                    AND triage_state IN ('done', 'failed')), 0) AS spent, \
-                COALESCE(SUM(run_cap_usd) FILTER (WHERE triage_state = 'claimed'), 0) AS reserved \
-           FROM watch_news",
+        "SELECT \
+           (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE triaged_at >= $1 \
+                   AND triage_state IN ('done', 'failed')), 0) FROM watch_news) \
+         + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
+                   AND state IN ('done', 'failed')), 0) FROM watch_sweeps) AS spent, \
+           (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE triage_state = 'claimed'), 0) \
+              FROM watch_news) \
+         + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
+              FROM watch_sweeps) AS reserved",
     )
     .bind(day_start)
     .fetch_one(&mut **tx)

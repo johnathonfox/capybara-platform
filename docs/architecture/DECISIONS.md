@@ -836,3 +836,20 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       weights. The watch's move and gap alerts on SOXL move to the composite.
       Grades are the composite's move from the constituents' prices; SOXL's
       is kept beside them as a reference and decides nothing.
+    - **The 30-minute sweep (W5).** core-api, not the model, decides when a
+      sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
+      notifying event or news triaged major or negative arrives, never
+      within `WATCH_SWEEP_MIN_GAP_MINS`, 10, of the last), on which tier
+      (frontier when a page or such news woke it, else cheap), and what it
+      reads: a frozen snapshot of the scores, the board's figures, six
+      hours of event titles and twelve of triage labels and notes. No vendor
+      headline reaches it. agent-runner runs one model call (one strict
+      retry) under a per-sweep cap ($0.05 cheap, $0.50 frontier); its spend
+      counts against the desk's $10 a day and, within that, the sweep's own
+      $5, so it cannot starve triage. The answer is held to closed labels,
+      long-only (DECISIONS 28), with an expiry of 15 to 240 minutes. When its
+      action differs from the last finished sweep's, core-api makes it a
+      recommendation (source `sweep`), priced from the board's constituents
+      at their weights and graded like the rules' (DECISIONS 45 above), its
+      record kept apart. It reaches nothing that can trade. Paper host only.
+      (2026-11-30)
