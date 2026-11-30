@@ -4,7 +4,7 @@ Status: **design; D1 and D2 built, nothing trades.** Written 2026-11-27 with
 the operator. Reviewed against the code and SOXL's price history on
 2026-11-29; that review reordered the build and corrected several sections
 (DECISIONS 36–40, marked where they apply). Build order and tasks: `PLAN.md`
-§ "SOXL desk". Binding decisions: DECISIONS 28–42. Anything under "Open
+§ "SOXL desk". Binding decisions: DECISIONS 28–43. Anything under "Open
 decisions" is a **blocker** for the tasks that need it — stop and ask the
 operator; do not pick a value.
 
@@ -265,12 +265,28 @@ desk did, and none acts.
 
 | Tier | Runs | Does | Model |
 | --- | --- | --- | --- |
-| 1. Triage | Every 30 min, around the clock (48 runs/day; DECISIONS 42) | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
+| 1. Triage | When the news poll finds new articles or a deterministic trigger fires, and every 30 min regardless, around the clock (DECISIONS 43) | One batched call over all 31 symbols: news since last run, move vs ATR, volume vs normal; sentiment score and risk flag per symbol | Low-cost model through the router (DeepSeek) |
 | 2. Deep analysis | Only when triage flags a symbol | Full context on flagged names; written risk assessment for the brief | Claude |
 
-Escalation triggers (starting values, tune on paper): a top-10 name moves
-more than 1.5 ATR; an earnings/guidance surprise; export-control or legal
-news; a symbol's sentiment flips sign.
+**What wakes the models (DECISIONS 43).** A batch job polls the Alpaca news
+API every 2 minutes with no model involved, deduplicates against what triage
+has already seen, and wakes triage when new articles arrive for SOXL or a
+constituent. The deterministic monitor (D21) also wakes it on a significant
+event. Starting triggers, tuned on paper:
+
+- a top-10 name moves more than 1.5 ATR, or SOXL more than 1 ATR, within 30
+  minutes;
+- a gap at 4:00am or at the open beyond a set ATR multiple;
+- a trading halt or limit band on SOXL or a top-10 name;
+- volume several times its usual rate for the minute of day.
+
+A 30-minute check runs whether or not anything woke it, so a silent sweep is
+told apart from a quiet market. A story or event already escalated is not
+escalated again.
+
+Escalation from triage to deep analysis (starting values): a top-10 name
+moves more than 1.5 ATR; an earnings/guidance surprise; export-control or
+legal news; a symbol's sentiment flips sign.
 
 **Message: `desk.signals.v1`** (new versioned topic; decimals as strings)
 
@@ -289,7 +305,7 @@ news; a symbol's sentiment flips sign.
 | `invalidation_conditions[]` | What would make the thesis wrong; logged, and the desk may test them deterministically |
 | `model`, `model_version`, `prompt_version`, `input_snapshot_id`, `raw_response_ref` | Audit and replay; a message missing any of them is rejected. `input_snapshot_id` is the sweep snapshot's id |
 
-**Sweep snapshots.** The sweep has its own 30-minute cycle. Each sweep reads
+**Sweep snapshots.** The sweep has its own cycle: each wake and each 30-minute check. Each sweep reads
 one frozen snapshot, made by the same builder as the decision cycle's
 (DECISIONS 34, 38), and stamps its id on the message. A message is valid while
 it carries the latest sweep snapshot's id and has not expired. Decision cycles
@@ -1095,6 +1111,10 @@ down before a run, never after.
       its own cap, or run live on the desk's own rules only? Every LLM worker
       is paper-host-only today (DECISIONS 39).
 - [ ] **Desk LLM budget.** Daily dollar cap for triage plus deep analysis.
+      Estimate at the configured prices (2026-11-29): about $1 a quiet day,
+      $4 a busy one, $8 if every check escalated. Proposed: a reserve inside
+      the cap for triage, so deep analysis cannot spend the overnight
+      checks.
 - [ ] **Mood data gaps.** A source for put/call volume and intraday VIX. The
       two market-wide components (52-week highs against lows, advancing
       against declining volume) also need every listed stock each minute,
