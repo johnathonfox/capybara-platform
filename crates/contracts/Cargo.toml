@@ -14,6 +14,7 @@ rust_decimal = { workspace = true, features = ["serde-with-str"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+rust_decimal_macros = { workspace = true }
 
 [build-dependencies]
 prost-build = { workspace = true }

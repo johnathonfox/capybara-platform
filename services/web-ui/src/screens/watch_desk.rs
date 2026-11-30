@@ -1,0 +1,324 @@
+//! The desk on `/watch` (DECISIONS 45): the notification area with its
+//! recommendations, the desk's current read (direction, risk, news mood and
+//! the "why" line), and the track record that grades every recommendation
+//! against what SOXL did afterwards. Read-only: nothing here is an order or
+//! sends one, and every recommendation is marked unvalidated.
+
+use dioxus::prelude::*;
+use rust_decimal::Decimal;
+
+use contracts::watch::{DeskScores, Grade, Recommendation, RecordRow};
+
+use crate::components::ui::{chip_class, format_et_day_hm, Tone};
+
+pub fn action_label(a: &str) -> &'static str {
+    match a {
+        "consider_entry" => "Consider an entry",
+        "no_new_entries" => "No new entries",
+        "stay_flat" => "Stay flat",
+        _ => "Wait",
+    }
+}
+
+pub fn action_tone(a: &str) -> Tone {
+    match a {
+        "consider_entry" => Tone::Up,
+        "no_new_entries" => Tone::Warn,
+        "stay_flat" => Tone::Down,
+        _ => Tone::Neutral,
+    }
+}
+
+pub fn risk_tone(level: &str) -> Tone {
+    match level {
+        "low" => Tone::Good,
+        "normal" => Tone::Neutral,
+        "elevated" => Tone::Warn,
+        _ => Tone::Alarm,
+    }
+}
+
+pub fn source_label(s: &str) -> &'static str {
+    match s {
+        "sweep" => "LLM sweep",
+        _ => "Rules",
+    }
+}
+
+/// `+2.50%` / `−1.10%`.
+fn pct(d: Decimal) -> String {
+    if d.is_sign_negative() && !d.is_zero() {
+        format!("−{}%", d.abs())
+    } else {
+        format!("+{d}%")
+    }
+}
+
+fn signed(d: Decimal) -> String {
+    if d.is_sign_negative() && !d.is_zero() {
+        format!("−{}", d.abs())
+    } else {
+        format!("+{d}")
+    }
+}
+
+/// One grade in words: `1d +2.50% ✓`.
+pub fn grade_text(g: &Grade) -> String {
+    let mark = match g.hit {
+        Some(true) => " ✓",
+        Some(false) => " ✗",
+        None => "",
+    };
+    format!("{} {}{mark}", g.horizon, pct(g.return_pct))
+}
+
+/// A hit rate below this many graded calls is shown, but called too few.
+pub const MIN_GRADED: i64 = 30;
+
+#[component]
+pub fn DeskSection(
+    scores: Option<Result<crate::api::WatchScoresView, ServerFnError>>,
+    recs: Option<Result<crate::api::WatchRecommendationsView, ServerFnError>>,
+    record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
+    now: i64,
+) -> Element {
+    rsx! {
+        section { class: "mb-6 grid gap-4 lg:grid-cols-3",
+            div { class: "rounded-xl border border-slate-200 bg-white p-4 lg:col-span-2",
+                div { class: "mb-2 flex items-center gap-2",
+                    h2 { class: "text-sm font-semibold text-slate-800", "Notifications" }
+                    span { class: chip_class(Tone::Warn), title: "Not tested: every recommendation is graded against what SOXL did afterwards; see the track record",
+                        "unvalidated"
+                    }
+                }
+                p { class: "mb-2 text-xs text-slate-500",
+                    "Recommendations only. Nothing here places an order, and none of it has a proven record yet. Long-only: never SOXS."
+                }
+                match recs {
+                    None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                    Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load recommendations." } },
+                    Some(Ok(v)) if v.recommendations.is_empty() => rsx! {
+                        p { class: "text-sm text-slate-500", "No recommendations yet. One is sent when the desk's stance changes and holds." }
+                    },
+                    Some(Ok(v)) => rsx! {
+                        ul { class: "divide-y divide-slate-100",
+                            for r in v.recommendations.iter().cloned() {
+                                RecRow { key: "{r.id}", rec: r, now }
+                            }
+                        }
+                    },
+                }
+            }
+            div { class: "rounded-xl border border-slate-200 bg-white p-4",
+                h2 { class: "mb-2 text-sm font-semibold text-slate-800", "Desk read" }
+                match scores {
+                    None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                    Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the scores." } },
+                    Some(Ok(v)) => match v.scores {
+                        None => rsx! { p { class: "text-sm text-slate-500", "No scores yet (WATCH_DESK_ENABLED is off, or the first tick has not run)." } },
+                        Some(s) => rsx! { ScoresView { scores: s, now } },
+                    },
+                }
+            }
+        }
+        section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
+            h2 { class: "mb-1 text-sm font-semibold text-slate-800", "Track record" }
+            p { class: "mb-2 text-xs text-slate-500",
+                "Each recommendation graded against SOXL's move from the moment it was sent: an hour later, at the close, and one and five sessions on. Right means SOXL rose after a consider, or did not rise after a stay flat or no new entries. Under {MIN_GRADED} graded calls is too few to mean anything."
+            }
+            match record {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the record." } },
+                Some(Ok(v)) if v.record.is_empty() => rsx! { p { class: "text-sm text-slate-500", "Nothing graded yet." } },
+                Some(Ok(v)) => rsx! { RecordTable { rows: v.record } },
+            }
+        }
+    }
+}
+
+#[component]
+fn ScoresView(scores: DeskScores, now: i64) -> Element {
+    let s = scores;
+    let dir = s.direction.clone();
+    rsx! {
+        div { class: "mb-2 flex flex-wrap items-center gap-2",
+            span { class: chip_class(action_tone(&s.stance)), "{action_label(&s.stance)}" }
+            span { class: chip_class(risk_tone(&s.risk.level)), "risk {s.risk.level}" }
+            span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(s.as_of_ns, now)}" }
+        }
+        p { class: "mb-3 text-sm text-slate-800", "{s.why}" }
+        div { class: "mb-3",
+            div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500",
+                match &dir {
+                    Some(d) => rsx! { "Direction {signed(d.value)} ({d.horizon})" },
+                    None => rsx! { "Direction: too few inputs" },
+                }
+            }
+            if let Some(d) = dir {
+                ul { class: "mt-1 space-y-0.5 text-xs",
+                    for c in d.contributions.iter().cloned() {
+                        li { key: "{c.name}", class: "flex gap-2",
+                            span { class: "w-10 shrink-0 text-right font-mono", "{c.value}" }
+                            span { class: "text-slate-700", title: "{c.observed}", "{c.name}" }
+                        }
+                    }
+                }
+                p { class: "mt-1 text-[11px] text-slate-400", "Equal weights, a starting guess; not a tested model." }
+            }
+        }
+        div { class: "mb-3",
+            div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "Risk: the highest input" }
+            ul { class: "mt-1 space-y-0.5 text-xs",
+                for c in s.risk.contributions.iter().cloned() {
+                    li { key: "{c.name}", class: "flex gap-2",
+                        span { class: "w-16 shrink-0 {chip_class(risk_tone(&c.value))}", "{c.value}" }
+                        span { class: "text-slate-700", "{c.name}: {c.observed}" }
+                    }
+                }
+            }
+        }
+        div {
+            div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "News mood, 24h" }
+            p { class: "mt-1 text-xs text-slate-700",
+                match s.mood.value {
+                    Some(v) => rsx! { span { class: "font-mono", "{signed(v)} " } },
+                    None => rsx! { "no labelled news · " },
+                }
+                "{s.mood.positive} positive, {s.mood.neutral} neutral, {s.mood.negative} negative, {s.mood.major} major"
+            }
+        }
+    }
+}
+
+#[component]
+fn RecRow(rec: Recommendation, now: i64) -> Element {
+    let r = rec;
+    rsx! {
+        li { class: "py-2",
+            div { class: "flex flex-wrap items-center gap-2",
+                span { class: chip_class(action_tone(&r.action)), "{action_label(&r.action)}" }
+                span { class: "text-xs text-slate-500", "{source_label(&r.source)} · {r.horizon} · SOXL {r.soxl_price}" }
+                span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(r.issued_at_ns, now)}" }
+            }
+            p { class: "mt-0.5 text-sm text-slate-800", "{r.why}" }
+            if !r.evidence_for.is_empty() || !r.evidence_against.is_empty() {
+                details { class: "mt-1 text-xs text-slate-600",
+                    summary { class: "cursor-pointer text-slate-500", "Evidence and what would prove it wrong" }
+                    if !r.evidence_for.is_empty() {
+                        p { class: "mt-1 font-semibold", "For" }
+                        ul { class: "list-disc pl-4", for e in r.evidence_for.iter() { li { "{e}" } } }
+                    }
+                    if !r.evidence_against.is_empty() {
+                        p { class: "mt-1 font-semibold", "Against" }
+                        ul { class: "list-disc pl-4", for e in r.evidence_against.iter() { li { "{e}" } } }
+                    }
+                    if !r.invalidation.is_empty() {
+                        p { class: "mt-1 font-semibold", "Wrong if" }
+                        ul { class: "list-disc pl-4", for e in r.invalidation.iter() { li { "{e}" } } }
+                    }
+                }
+            }
+            if !r.grades.is_empty() {
+                p { class: "mt-1 font-mono text-xs text-slate-600",
+                    {r.grades.iter().map(grade_text).collect::<Vec<_>>().join(" · ")}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn RecordTable(rows: Vec<RecordRow>) -> Element {
+    rsx! {
+        div { class: "overflow-x-auto",
+            table { class: "w-full text-sm",
+                thead { class: "text-left text-xs uppercase tracking-wide text-slate-500",
+                    tr {
+                        th { class: "px-2 py-1", "Source" }
+                        th { class: "px-2 py-1", "Recommendation" }
+                        th { class: "px-2 py-1", "Horizon" }
+                        th { class: "px-2 py-1 text-right", "Graded" }
+                        th { class: "px-2 py-1 text-right", "Right" }
+                        th { class: "px-2 py-1 text-right", "SOXL after, mean" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-100 font-mono",
+                    for r in rows {
+                        tr { key: "{r.source}-{r.action}-{r.horizon}",
+                            td { class: "px-2 py-1 font-sans", "{source_label(&r.source)}" }
+                            td { class: "px-2 py-1 font-sans", "{action_label(&r.action)}" }
+                            td { class: "px-2 py-1", "{r.horizon}" }
+                            td { class: "px-2 py-1 text-right", "{r.graded}" }
+                            td { class: "px-2 py-1 text-right",
+                                {match r.hit_rate_pct {
+                                    Some(h) if r.graded < MIN_GRADED => format!("{h}% (too few)"),
+                                    Some(h) => format!("{h}%"),
+                                    None => "no call".into(),
+                                }}
+                            }
+                            td { class: "px-2 py-1 text-right",
+                                {r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into())}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_grade_reads_as_horizon_move_and_mark() {
+        let g = Grade {
+            horizon: "1d".into(),
+            at_ns: 0,
+            price: dec!(41),
+            return_pct: dec!(2.50),
+            hit: Some(true),
+        };
+        assert_eq!(grade_text(&g), "1d +2.50% ✓");
+        let g = Grade {
+            return_pct: dec!(-1.1),
+            hit: None,
+            ..g
+        };
+        assert_eq!(grade_text(&g), "1d −1.1%");
+        assert_eq!(action_label("stay_flat"), "Stay flat");
+        assert_eq!(action_label("anything"), "Wait");
+    }
+
+    #[test]
+    fn a_recommendation_renders_unvalidated_with_its_evidence_and_grades() {
+        let r = Recommendation {
+            id: 1,
+            source: "rules".into(),
+            action: "consider_entry".into(),
+            horizon: "1-5d".into(),
+            why: "Consider an entry: direction +55 (1-5d).".into(),
+            evidence_for: vec!["Above 20-day average +60".into()],
+            evidence_against: vec![],
+            invalidation: vec!["Direction falls under +20".into()],
+            issued_at_ns: 0,
+            expires_at_ns: None,
+            soxl_price: dec!(40),
+            model: None,
+            grades: vec![Grade {
+                horizon: "1h".into(),
+                at_ns: 0,
+                price: dec!(41),
+                return_pct: dec!(2.50),
+                hit: Some(true),
+            }],
+        };
+        let html = crate::testing::render(RecRow, RecRowProps { rec: r, now: 0 });
+        assert!(html.contains("Consider an entry"));
+        assert!(html.contains("Direction falls under +20"));
+        assert!(html.contains("1h +2.50% ✓"));
+        assert!(html.contains("SOXL 40"));
+    }
+}

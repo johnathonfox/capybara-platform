@@ -7,5 +7,7 @@ pub mod board;
 pub mod config;
 pub mod core_api;
 pub mod detect;
+pub mod grade;
 pub mod news;
 pub mod run;
+pub mod scores;

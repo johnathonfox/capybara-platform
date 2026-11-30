@@ -168,6 +168,10 @@ configMapGenerator:
       # cap. Alerts only. The phone gets them once TELEGRAM_ENABLED is true
       # above; until then they are on /watch. To stop: both false.
       - INDEX_WATCH_ENABLED=true
+      # DECISIONS 45 (operator 2026-11-30: "build the desk features into
+      # watch and have it pass recommendations only to a notification
+      # area"): scores, stance, recommendations and their grades.
+      - WATCH_DESK_ENABLED=true
       - WATCH_TRIAGE_ENABLED=true
       # The triage worker labels each fresh item: a guardrail paraphrase and
       # one labelling call, both on the cheap tier (Haiku 5.5 here, at the

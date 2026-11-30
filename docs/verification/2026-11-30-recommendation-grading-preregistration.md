@@ -1,0 +1,57 @@
+# Recommendation grading: pre-registration (DECISIONS 45)
+
+Written 2026-11-30, **before the first recommendation is sent**. The marks
+below are proposed for the operator to change; once a recommendation has
+been graded they are fixed, and any change to them, to the scores' inputs or
+weights, or to `WATCH_DIRECTION_STRONG` / `WATCH_STANCE_PERSIST_TICKS` starts
+a new record (noted in the run log below, with the date).
+
+## What is graded
+
+Every recommendation, from either source (`rules` now, `sweep` from W5), at
+four horizons, by core-api from SOXL's last trade when it was sent:
+
+| Horizon | Price |
+|---|---|
+| `1h` | SOXL's last trade at the first watch tick one hour on, if within 10 minutes of it; only for recommendations sent in regular hours whose hour ends before 16:00 ET |
+| `close` | The close of the first session at or after it (that day's, if sent before 16:00 ET) |
+| `1d` | The close one session after that |
+| `5d` | The close five sessions after that |
+
+A **call** is right when SOXL rose after "consider an entry", or did not
+rise after "stay flat" or "no new entries". "Wait" makes no call; its moves
+are recorded.
+
+## Proposed pass marks
+
+The horizon of record is **`1d`**, with `5d` beside it. The baseline is
+SOXL's own mean one-session return over the sessions the record covers
+(every session, recommended or not), so a recommendation is judged against
+simply holding.
+
+| Recommendation | Passes when, after at least 30 graded calls |
+|---|---|
+| Consider an entry | Right on at least 55% at `1d`, **and** SOXL's mean `1d` return after it beats the baseline by at least 0.50 percentage points |
+| Stay flat / no new entries | SOXL's mean `1d` return after them is below the baseline by at least 0.50 percentage points (they kept you out of the bad days) |
+
+**Stop rule.** At 60 graded "consider" calls, if it is right on fewer than
+50% at `1d`, or its mean `1d` return is below the baseline, that source's
+"consider" recommendations have failed: the page says so beside them, and
+whether to keep sending them goes back to the operator. The same at 60
+cautious calls whose mean is above the baseline.
+
+Until a source passes, its recommendations are labelled **unvalidated** and
+are not a reason to trade. Thirty calls is about a month and a half at one
+stance change a day; the record may take longer.
+
+## Not tuned after the fact
+
+No threshold, input or weight is changed because of what the record shows
+without starting a new record. A new hypothesis is pre-registered here
+first, like D14's.
+
+## Run log
+
+| Date | Event |
+|---|---|
+| 2026-11-30 | Written; rules source only; `WATCH_DIRECTION_STRONG=40`, `WATCH_STANCE_PERSIST_TICKS=2` |

@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{DateTime, NaiveDate, Utc};
 use context_sources::alpaca::Alpaca;
 use context_sources::{DailyBar, MultiDailyBarSource, Snapshot, SnapshotSource};
-use contracts::watch::{NewWatchEvent, WatchBoard, WatchHeartbeat};
+use contracts::watch::{DeskScores, NewRecommendation, NewWatchEvent, WatchBoard, WatchHeartbeat};
 
 use crate::board;
 use crate::config::WatchConfig;
 use crate::core_api::CoreApi;
 use crate::detect::{Clock, Detector, Phase, Reference};
 use crate::news;
+use crate::scores::{self, NameFacts, StanceTracker};
 
 pub struct Watch {
     pub cfg: WatchConfig,
@@ -29,6 +30,9 @@ pub struct Watch {
     news_until: Option<DateTime<Utc>>,
     last_news_poll_ns: Option<i64>,
     watched: HashSet<String>,
+    /// The desk's stance tracker, seeded from core-api on the first desk
+    /// tick (DECISIONS 45).
+    tracker: Option<StanceTracker>,
 }
 
 impl Watch {
@@ -44,6 +48,7 @@ impl Watch {
             news_until: None,
             last_news_poll_ns: None,
             watched,
+            tracker: None,
         }
     }
 
@@ -117,6 +122,7 @@ impl Watch {
         };
         let mut events: Vec<NewWatchEvent> = Vec::new();
         let mut rows = Vec::with_capacity(symbols.len());
+        let mut ticks: BTreeMap<String, crate::detect::Tick> = BTreeMap::new();
         for sym in &symbols {
             let is_fund = self.cfg.is_fund(sym);
             let done = self
@@ -128,6 +134,7 @@ impl Watch {
             let snap = snapshots.get(sym);
             let (mut mw, mut rv) = (None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
+                ticks.insert(sym.clone(), t.clone());
                 let o = self.detector.observe(
                     &t,
                     reference.as_ref(),
@@ -189,6 +196,12 @@ impl Watch {
             Err(e) => errors.push(format!("news: {e}")),
         }
 
+        if self.cfg.desk.is_some() {
+            if let Err(e) = self.desk_tick(&rows, &ticks, phase, today, now_ns).await {
+                errors.push(format!("desk: {e}"));
+            }
+        }
+
         let board = WatchBoard {
             as_of_ns: now_ns,
             session_phase: Some(phase_token),
@@ -212,5 +225,125 @@ impl Watch {
             metrics::counter!("index_watch_errors_total").increment(1);
             tracing::warn!(error = %e, "index-watch: board not stored");
         }
+    }
+
+    /// The desk on the watch (DECISIONS 45): scores, the stance and its
+    /// recommendation when it changes, and the grades now owed. Skipped
+    /// whole when an input cannot be read: a stance from half the facts is
+    /// worse than none this tick.
+    async fn desk_tick(
+        &mut self,
+        rows: &[contracts::watch::BoardRow],
+        ticks: &BTreeMap<String, crate::detect::Tick>,
+        phase: Phase,
+        today: NaiveDate,
+        now_ns: i64,
+    ) -> Result<(), String> {
+        let Some(desk) = self.cfg.desk.clone() else {
+            return Ok(());
+        };
+        if self.tracker.is_none() {
+            let last = self
+                .core
+                .last_rules_action()
+                .await
+                .map_err(|e| e.to_string())?;
+            self.tracker = Some(StanceTracker::seeded(last));
+        }
+        let events = self.core.recent_events().await.map_err(|e| e.to_string())?;
+        let news = self.core.recent_news().await.map_err(|e| e.to_string())?;
+
+        let dones: BTreeMap<&str, Vec<&DailyBar>> = rows
+            .iter()
+            .map(|r| {
+                let done = self
+                    .bars
+                    .get(&r.symbol)
+                    .map(|b| board::completed(b, today))
+                    .unwrap_or_default();
+                (r.symbol.as_str(), done)
+            })
+            .collect();
+        fn facts<'a>(
+            r: &'a contracts::watch::BoardRow,
+            dones: &'a BTreeMap<&str, Vec<&'a DailyBar>>,
+        ) -> NameFacts<'a> {
+            NameFacts {
+                row: r,
+                done: dones
+                    .get(r.symbol.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            }
+        }
+        let names: Vec<NameFacts> = rows
+            .iter()
+            .filter(|r| r.role == "constituent")
+            .map(|r| facts(r, &dones))
+            .collect();
+        let soxl_row = rows.iter().find(|r| r.role == "fund");
+        let soxl = soxl_row.map(|r| facts(r, &dones));
+
+        let direction = scores::direction(&names, soxl.as_ref());
+        let risk = scores::risk(soxl.as_ref(), &names, &events, phase, today, now_ns);
+        let mood = scores::mood(&news, now_ns);
+        let stance = scores::stance(direction.as_ref(), &risk, desk.strong);
+        let why = scores::why(stance, direction.as_ref(), &risk);
+        let soxl_last = soxl_row.and_then(|r| r.last);
+        let s = DeskScores {
+            as_of_ns: now_ns,
+            direction: direction.clone(),
+            risk: risk.clone(),
+            mood,
+            stance: stance.into(),
+            why: why.clone(),
+            soxl_last,
+        };
+        self.core.post_scores(&s).await.map_err(|e| e.to_string())?;
+
+        let announce = self
+            .tracker
+            .as_mut()
+            .and_then(|t| t.observe(stance, desk.persist_ticks));
+        if let (Some(action), Some(price)) = (announce, soxl_last) {
+            let (pro, con) = scores::evidence(&action, direction.as_ref(), &risk);
+            let rec = NewRecommendation {
+                dedupe_key: format!("rules:{action}:{}", now_ns / 60_000_000_000),
+                source: contracts::watch::source::RULES.into(),
+                action: action.clone(),
+                horizon: scores::DIRECTION_HORIZON.into(),
+                why,
+                evidence_for: pro,
+                evidence_against: con,
+                invalidation: scores::invalidation(&action, desk.strong),
+                issued_at_ns: now_ns,
+                expires_at_ns: None,
+                soxl_price: price,
+                scores: serde_json::to_value(&s).ok(),
+                model: None,
+            };
+            match self.core.post_recommendation(&rec).await {
+                Ok(_) => tracing::info!(%action, %price, "index-watch: recommendation"),
+                Err(e) => {
+                    // Announce it again next tick rather than lose it.
+                    self.tracker = None;
+                    return Err(e.to_string());
+                }
+            }
+        }
+
+        // Grades now owed.
+        let soxl_sym = soxl_row.map(|r| r.symbol.clone()).unwrap_or_default();
+        let soxl_done = dones.get(soxl_sym.as_str()).cloned().unwrap_or_default();
+        let open = self.core.open_grades().await.map_err(|e| e.to_string())?;
+        for o in &open {
+            for g in crate::grade::due(o, &soxl_done, ticks.get(&soxl_sym), now_ns) {
+                self.core
+                    .post_grade(o.id, &g)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 }

@@ -312,6 +312,259 @@ pub struct WatchHeartbeat {
     pub last_error: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Desk features on the watch (DECISIONS 45): the scores, the "why" line, news
+// mood, and recommendations that go only to a notification area and are
+// graded against what SOXL did afterwards. Nothing here is an order or an
+// input to one.
+
+/// Risk levels, lowest first.
+pub mod risk_level {
+    pub const LOW: &str = "low";
+    pub const NORMAL: &str = "normal";
+    pub const ELEVATED: &str = "elevated";
+    pub const EXTREME: &str = "extreme";
+
+    /// 0 for low up to 3 for extreme; `None` for an unknown label.
+    pub fn rank(level: &str) -> Option<u8> {
+        match level {
+            LOW => Some(0),
+            NORMAL => Some(1),
+            ELEVATED => Some(2),
+            EXTREME => Some(3),
+            _ => None,
+        }
+    }
+
+    pub fn from_rank(r: u8) -> &'static str {
+        match r {
+            0 => LOW,
+            1 => NORMAL,
+            2 => ELEVATED,
+            _ => EXTREME,
+        }
+    }
+}
+
+/// What a recommendation says. Long-only and never SOXS (DECISIONS 28): the
+/// most bearish thing it can say is to stay flat.
+pub mod action {
+    /// Conditions the rules call bullish with acceptable risk.
+    pub const CONSIDER_ENTRY: &str = "consider_entry";
+    /// Neutral or conflicting: no trade.
+    pub const WAIT: &str = "wait";
+    /// Risk elevated or extreme: no new positions.
+    pub const NO_NEW_ENTRIES: &str = "no_new_entries";
+    /// Bearish: stay flat, or reduce a position held.
+    pub const STAY_FLAT: &str = "stay_flat";
+
+    pub fn is_known(a: &str) -> bool {
+        matches!(a, CONSIDER_ENTRY | WAIT | NO_NEW_ENTRIES | STAY_FLAT)
+    }
+
+    /// Which way SOXL has to go for the recommendation to have been right:
+    /// `Some(true)` up, `Some(false)` down or flat, `None` not graded as a
+    /// call (`wait` makes none).
+    pub fn bullish(a: &str) -> Option<bool> {
+        match a {
+            CONSIDER_ENTRY => Some(true),
+            NO_NEW_ENTRIES | STAY_FLAT => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Where a recommendation came from.
+pub mod source {
+    /// The design's decision table over the deterministic scores.
+    pub const RULES: &str = "rules";
+    /// The LLM sweep (DECISIONS 42/43).
+    pub const SWEEP: &str = "sweep";
+
+    pub fn is_known(s: &str) -> bool {
+        matches!(s, RULES | SWEEP)
+    }
+}
+
+/// The horizons a recommendation is graded at.
+pub mod grade_horizon {
+    /// One hour after issue, inside the same regular session.
+    pub const H1: &str = "1h";
+    /// The first regular close at or after issue.
+    pub const CLOSE: &str = "close";
+    /// The close one session after that.
+    pub const D1: &str = "1d";
+    /// The close five sessions after that.
+    pub const D5: &str = "5d";
+    pub const ALL: [&str; 4] = [H1, CLOSE, D1, D5];
+
+    pub fn is_known(h: &str) -> bool {
+        ALL.contains(&h)
+    }
+}
+
+/// One input's share of a score, and what it saw.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Contribution {
+    pub name: String,
+    /// −100 to +100 for a direction input; a risk level for a risk input.
+    pub value: String,
+    /// What the input observed, in words and numbers.
+    pub observed: String,
+}
+
+/// The direction score: −100 (bearish) to +100 (bullish), the mean of the
+/// inputs that could be computed. The inputs and their equal weights are a
+/// starting hypothesis, not a tested model (DECISIONS 45).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectionScore {
+    pub value: Decimal,
+    pub horizon: String,
+    pub contributions: Vec<Contribution>,
+}
+
+/// The risk level: the highest level any input reached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiskScore {
+    pub level: String,
+    pub contributions: Vec<Contribution>,
+}
+
+/// News mood over the last 24 hours, from the triage labels: −100 (all
+/// negative) to +100 (all positive). Not the design's Desk Mood Index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewsMood {
+    #[serde(default)]
+    pub value: Option<Decimal>,
+    pub positive: i64,
+    pub neutral: i64,
+    pub negative: i64,
+    pub major: i64,
+}
+
+/// The desk's read this tick, stored as history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeskScores {
+    pub as_of_ns: i64,
+    #[serde(default)]
+    pub direction: Option<DirectionScore>,
+    pub risk: RiskScore,
+    pub mood: NewsMood,
+    /// The stance the rules give these scores (an `action`).
+    pub stance: String,
+    /// One line, from templates over the scores, never from a model.
+    pub why: String,
+    #[serde(default)]
+    pub soxl_last: Option<Decimal>,
+}
+
+/// A recommendation as its source posts it. Sent to the notification area
+/// only; never an order, never an input to one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewRecommendation {
+    pub dedupe_key: String,
+    pub source: String,
+    pub action: String,
+    pub horizon: String,
+    /// The plain-words reason (the rules' "why", or the sweep's thesis).
+    pub why: String,
+    #[serde(default)]
+    pub evidence_for: Vec<String>,
+    #[serde(default)]
+    pub evidence_against: Vec<String>,
+    /// What would make it wrong.
+    #[serde(default)]
+    pub invalidation: Vec<String>,
+    pub issued_at_ns: i64,
+    #[serde(default)]
+    pub expires_at_ns: Option<i64>,
+    /// SOXL's last trade when it was issued: what every grade measures from.
+    pub soxl_price: Decimal,
+    /// The scores behind it, as stored.
+    #[serde(default)]
+    pub scores: Option<serde_json::Value>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// One grade: SOXL's move from issue to the horizon, and whether the call
+/// was right. Computed by core-api from the posted price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Grade {
+    pub horizon: String,
+    pub at_ns: i64,
+    pub price: Decimal,
+    pub return_pct: Decimal,
+    #[serde(default)]
+    pub hit: Option<bool>,
+}
+
+/// What a grader posts for one horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewGrade {
+    pub horizon: String,
+    pub at_ns: i64,
+    pub price: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recommendation {
+    pub id: i64,
+    pub source: String,
+    pub action: String,
+    pub horizon: String,
+    pub why: String,
+    #[serde(default)]
+    pub evidence_for: Vec<String>,
+    #[serde(default)]
+    pub evidence_against: Vec<String>,
+    #[serde(default)]
+    pub invalidation: Vec<String>,
+    pub issued_at_ns: i64,
+    #[serde(default)]
+    pub expires_at_ns: Option<i64>,
+    pub soxl_price: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub grades: Vec<Grade>,
+}
+
+/// One cell of the track record: a source's action at a horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordRow {
+    pub source: String,
+    pub action: String,
+    pub horizon: String,
+    pub graded: i64,
+    pub hits: i64,
+    #[serde(default)]
+    pub hit_rate_pct: Option<Decimal>,
+    #[serde(default)]
+    pub mean_return_pct: Option<Decimal>,
+}
+
+/// SOXL's percent move from `from` to `to`, to two places.
+pub fn return_pct(from: Decimal, to: Decimal) -> Decimal {
+    if from.is_zero() {
+        return Decimal::ZERO;
+    }
+    ((to - from) / from * Decimal::ONE_HUNDRED).round_dp(2)
+}
+
+/// Whether a call was right: bullish and SOXL rose, or bearish/cautious and
+/// it did not. `None` for an action that makes no call.
+pub fn grade_hit(action: &str, return_pct: Decimal) -> Option<bool> {
+    action::bullish(action).map(|up| {
+        if up {
+            return_pct > Decimal::ZERO
+        } else {
+            return_pct <= Decimal::ZERO
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +593,20 @@ mod tests {
         assert!(t("negative", "major").check_labels().is_ok());
         assert!(t("bearish", "major").check_labels().is_err());
         assert!(t("negative", "huge").check_labels().is_err());
+    }
+
+    #[test]
+    fn a_call_is_graded_by_its_direction_and_wait_makes_none() {
+        use rust_decimal_macros::dec;
+        assert_eq!(return_pct(dec!(40), dec!(41)), dec!(2.50));
+        assert_eq!(grade_hit("consider_entry", dec!(0.4)), Some(true));
+        assert_eq!(grade_hit("consider_entry", dec!(0)), Some(false));
+        assert_eq!(grade_hit("stay_flat", dec!(0)), Some(true));
+        assert_eq!(grade_hit("no_new_entries", dec!(-1)), Some(true));
+        assert_eq!(grade_hit("no_new_entries", dec!(1)), Some(false));
+        assert_eq!(grade_hit("wait", dec!(3)), None);
+        assert_eq!(risk_level::rank("elevated"), Some(2));
+        assert_eq!(risk_level::from_rank(3), "extreme");
     }
 
     #[test]

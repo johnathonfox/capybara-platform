@@ -3,7 +3,12 @@
 
 use std::time::Duration;
 
-use contracts::watch::{NewWatchEvent, NewWatchNews, WatchBoard, WatchHeartbeat, MAX_BATCH};
+use contracts::watch::{
+    DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, Recommendation,
+    WatchBoard, WatchEvent, WatchHeartbeat, WatchNews, MAX_BATCH,
+};
+
+use crate::grade::OpenGrades;
 use serde_json::{json, Value};
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +103,81 @@ impl CoreApi {
             self.http
                 .put(format!("{}/watch/board", self.base))
                 .json(&json!({ "board": board, "heartbeat": hb })),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    // --- The desk (DECISIONS 45) -------------------------------------------
+
+    /// Notifying events, newest first (the risk input reads the last day).
+    pub async fn recent_events(&self) -> CoreResult<Vec<WatchEvent>> {
+        let v = self
+            .send(
+                self.http
+                    .get(format!("{}/watch/events?notify=true&limit=200", self.base)),
+            )
+            .await?;
+        Ok(serde_json::from_value(v["events"].clone()).unwrap_or_default())
+    }
+
+    pub async fn recent_news(&self) -> CoreResult<Vec<WatchNews>> {
+        let v = self
+            .send(self.http.get(format!("{}/watch/news?limit=300", self.base)))
+            .await?;
+        Ok(serde_json::from_value(v["items"].clone()).unwrap_or_default())
+    }
+
+    pub async fn post_scores(&self, s: &DeskScores) -> CoreResult<()> {
+        self.send(
+            self.http
+                .post(format!("{}/watch/scores", self.base))
+                .json(s),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The last stance the rules recommended, to seed the tracker.
+    pub async fn last_rules_action(&self) -> CoreResult<Option<String>> {
+        let v = self
+            .send(self.http.get(format!(
+                "{}/watch/recommendations?source=rules&limit=1",
+                self.base
+            )))
+            .await?;
+        let recs: Vec<Recommendation> =
+            serde_json::from_value(v["recommendations"].clone()).unwrap_or_default();
+        Ok(recs.into_iter().next().map(|r| r.action))
+    }
+
+    /// Returns whether it was new.
+    pub async fn post_recommendation(&self, r: &NewRecommendation) -> CoreResult<bool> {
+        let v = self
+            .send(
+                self.http
+                    .post(format!("{}/watch/recommendations", self.base))
+                    .json(r),
+            )
+            .await?;
+        Ok(v["inserted"].as_bool().unwrap_or(false))
+    }
+
+    pub async fn open_grades(&self) -> CoreResult<Vec<OpenGrades>> {
+        let v = self
+            .send(
+                self.http
+                    .get(format!("{}/watch/recommendations/open-grades", self.base)),
+            )
+            .await?;
+        Ok(serde_json::from_value(v["open"].clone()).unwrap_or_default())
+    }
+
+    pub async fn post_grade(&self, id: i64, g: &NewGrade) -> CoreResult<()> {
+        self.send(
+            self.http
+                .post(format!("{}/watch/recommendations/{id}/grades", self.base))
+                .json(g),
         )
         .await
         .map(|_| ())

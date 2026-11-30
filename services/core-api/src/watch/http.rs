@@ -18,14 +18,15 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use contracts::watch::{
-    NewWatchEvent, NewWatchNews, TriageBudget, TriageFailure, TriageReport, WatchBoard,
-    WatchHeartbeat, MAX_BATCH,
+    DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, TriageBudget,
+    TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::db::{self, Claim, EventQuery, WatchDbError};
+use super::desk::{self, GradeError};
 use super::WatchConfig;
 use crate::ideas::{guard, state::et_day_start};
 
@@ -43,6 +44,9 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/news/claim", post(claim))
         .route("/watch/news/{id}/triage", post(triage))
         .route("/watch/news/{id}/fail", post(fail))
+        .route("/watch/scores", post(post_scores))
+        .route("/watch/recommendations", post(post_recommendation))
+        .route("/watch/recommendations/{id}/grades", post(post_grade))
         .layer(axum::middleware::from_fn(guard::require_service))
         .with_state(st.clone());
     let reads = Router::new()
@@ -51,6 +55,11 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/events/latest", get(latest_event))
         .route("/watch/news", get(list_news))
         .route("/watch/budget", get(budget))
+        .route("/watch/scores/latest", get(latest_scores))
+        .route("/watch/scores/history", get(score_history))
+        .route("/watch/recommendations", get(list_recommendations))
+        .route("/watch/recommendations/open-grades", get(open_grades))
+        .route("/watch/recommendations/record", get(record))
         .with_state(st);
     service.merge(reads)
 }
@@ -327,5 +336,99 @@ async fn fail(
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => db_err(e, "fail"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The desk on the watch (DECISIONS 45).
+
+async fn post_scores(State(st): State<WatchState>, Json(s): Json<DeskScores>) -> Response {
+    match desk::insert_scores(&st.pool, &s).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => internal(e, "insert scores"),
+    }
+}
+
+async fn latest_scores(State(st): State<WatchState>) -> Response {
+    match desk::latest_scores(&st.pool).await {
+        Ok(s) => Json(json!({ "scores": s })).into_response(),
+        Err(e) => internal(e, "latest scores"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryParams {
+    hours: Option<i64>,
+}
+
+async fn score_history(State(st): State<WatchState>, Query(p): Query<HistoryParams>) -> Response {
+    match desk::score_history(&st.pool, p.hours.unwrap_or(48)).await {
+        Ok(points) => Json(json!({ "points": points })).into_response(),
+        Err(e) => internal(e, "score history"),
+    }
+}
+
+async fn post_recommendation(
+    State(st): State<WatchState>,
+    Json(r): Json<NewRecommendation>,
+) -> Response {
+    if let Err(why) = desk::check_recommendation(&r) {
+        return err(StatusCode::BAD_REQUEST, "bad_recommendation", why);
+    }
+    match desk::insert_recommendation(&st.pool, &r).await {
+        Ok(id) => {
+            if id.is_some() {
+                metrics::counter!("watch_recommendations_total", "source" => r.source.clone())
+                    .increment(1);
+            }
+            Json(json!({ "id": id, "inserted": id.is_some() })).into_response()
+        }
+        Err(e) => internal(e, "insert recommendation"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RecParams {
+    source: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_recommendations(
+    State(st): State<WatchState>,
+    Query(p): Query<RecParams>,
+) -> Response {
+    let source = p.source.filter(|s| !s.is_empty());
+    match desk::list_recommendations(&st.pool, source.as_deref(), p.limit.unwrap_or(50)).await {
+        Ok(recs) => Json(json!({ "recommendations": recs })).into_response(),
+        Err(e) => internal(e, "list recommendations"),
+    }
+}
+
+async fn open_grades(State(st): State<WatchState>) -> Response {
+    match desk::open_grades(&st.pool).await {
+        Ok(open) => Json(json!({ "open": open })).into_response(),
+        Err(e) => internal(e, "open grades"),
+    }
+}
+
+async fn post_grade(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(g): Json<NewGrade>,
+) -> Response {
+    match desk::insert_grade(&st.pool, id, &g).await {
+        Ok(grade) => Json(json!({ "grade": grade })).into_response(),
+        Err(GradeError::NotFound) => {
+            err(StatusCode::NOT_FOUND, "not_found", "no such recommendation")
+        }
+        Err(GradeError::Bad(why)) => err(StatusCode::BAD_REQUEST, "bad_grade", why),
+        Err(GradeError::Sql(e)) => internal(e, "insert grade"),
+    }
+}
+
+async fn record(State(st): State<WatchState>) -> Response {
+    match desk::record(&st.pool).await {
+        Ok(rows) => Json(json!({ "record": rows })).into_response(),
+        Err(e) => internal(e, "record"),
     }
 }

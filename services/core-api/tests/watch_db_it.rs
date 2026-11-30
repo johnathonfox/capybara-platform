@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -306,4 +306,145 @@ async fn the_board_is_one_row_replaced() {
         .unwrap();
     let (board, _, _) = db::get_board(&pool).await.unwrap().unwrap();
     assert_eq!(board, serde_json::json!({"rows": [2]}));
+}
+
+fn new_rec(key: &str, action: &str) -> contracts::watch::NewRecommendation {
+    contracts::watch::NewRecommendation {
+        dedupe_key: key.into(),
+        source: "rules".into(),
+        action: action.into(),
+        horizon: "1-5d".into(),
+        why: "Direction +45 (1-5d); risk normal.".into(),
+        evidence_for: vec!["breadth 70% above 20-day".into()],
+        evidence_against: vec![],
+        invalidation: vec!["direction back under +20".into()],
+        issued_at_ns: (Utc::now() - Duration::hours(2))
+            .timestamp_nanos_opt()
+            .unwrap(),
+        expires_at_ns: None,
+        soxl_price: d("40"),
+        scores: Some(serde_json::json!({"direction": 45})),
+        model: None,
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn recommendations_are_graded_by_core_api_and_add_up_to_a_record() {
+    use contracts::watch::NewGrade;
+    use core_api::watch::desk;
+    let pool = pool().await;
+    let a = desk::insert_recommendation(&pool, &new_rec("r1", "consider_entry"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        desk::insert_recommendation(&pool, &new_rec("r1", "consider_entry"))
+            .await
+            .unwrap()
+            .is_none(),
+        "a repost is a no-op"
+    );
+    let b = desk::insert_recommendation(&pool, &new_rec("r2", "stay_flat"))
+        .await
+        .unwrap()
+        .unwrap();
+    let now = Utc::now().timestamp_nanos_opt().unwrap();
+    let g = |h: &str, p: &str| NewGrade {
+        horizon: h.into(),
+        at_ns: now,
+        price: d(p),
+    };
+    let ga = desk::insert_grade(&pool, a, &g("1h", "41"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((ga.return_pct, ga.hit), (d("2.50"), Some(true)));
+    assert!(
+        desk::insert_grade(&pool, a, &g("1h", "30"))
+            .await
+            .unwrap()
+            .is_none(),
+        "written once"
+    );
+    let gb = desk::insert_grade(&pool, b, &g("1h", "41"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gb.hit, Some(false), "stay flat, and SOXL rose");
+    assert!(matches!(
+        desk::insert_grade(&pool, b, &g("2h", "41")).await,
+        Err(desk::GradeError::Bad(_))
+    ));
+    let early = NewGrade {
+        horizon: "close".into(),
+        at_ns: 0,
+        price: d("41"),
+    };
+    assert!(matches!(
+        desk::insert_grade(&pool, a, &early).await,
+        Err(desk::GradeError::Bad(_))
+    ));
+
+    let open = desk::open_grades(&pool).await.unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0].graded, vec!["1h".to_string()]);
+
+    let recs = desk::list_recommendations(&pool, Some("rules"), 10)
+        .await
+        .unwrap();
+    assert_eq!(recs.len(), 2);
+    let ra = recs.iter().find(|r| r.id == a).unwrap();
+    assert_eq!(ra.grades.len(), 1);
+    assert_eq!(
+        ra.invalidation,
+        vec!["direction back under +20".to_string()]
+    );
+
+    let rec = desk::record(&pool).await.unwrap();
+    let row = rec.iter().find(|r| r.action == "consider_entry").unwrap();
+    assert_eq!(
+        (row.graded, row.hits, row.hit_rate_pct),
+        (1, 1, Some(d("100.0")))
+    );
+    assert_eq!(row.mean_return_pct, Some(d("2.50")));
+}
+
+#[tokio::test]
+#[ignore]
+async fn scores_keep_a_history_and_the_latest() {
+    use contracts::watch::{DeskScores, NewsMood, RiskScore};
+    use core_api::watch::desk;
+    let pool = pool().await;
+    assert!(desk::latest_scores(&pool).await.unwrap().is_none());
+    for (i, stance) in ["wait", "consider_entry"].iter().enumerate() {
+        let s = DeskScores {
+            as_of_ns: (Utc::now() - Duration::minutes(10 - i as i64))
+                .timestamp_nanos_opt()
+                .unwrap(),
+            direction: None,
+            risk: RiskScore {
+                level: "normal".into(),
+                contributions: vec![],
+            },
+            mood: NewsMood {
+                value: None,
+                positive: 0,
+                neutral: 0,
+                negative: 0,
+                major: 0,
+            },
+            stance: stance.to_string(),
+            why: "w".into(),
+            soxl_last: None,
+        };
+        desk::insert_scores(&pool, &s).await.unwrap();
+    }
+    let latest = desk::latest_scores(&pool).await.unwrap().unwrap();
+    assert_eq!(latest["stance"], "consider_entry");
+    let h = desk::score_history(&pool, 1).await.unwrap();
+    assert_eq!(
+        h.iter().map(|p| p.stance.as_str()).collect::<Vec<_>>(),
+        vec!["wait", "consider_entry"]
+    );
 }
