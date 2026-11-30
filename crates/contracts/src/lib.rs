@@ -26,6 +26,9 @@
 //! - `levels_ask`: hand-written "Ask the analyst" for a bracket's levels
 //!   (DECISIONS 24): the ask, the analyst's facts and proposal, core-api's
 //!   check. Same additive-only rule.
+//! - `watch`: hand-written index watch (DECISIONS 44): the price events,
+//!   news and triage, and board of trends for the SOXL desk's underlying
+//!   stocks. Same additive-only rule.
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -49,6 +52,7 @@ pub mod idea_ops;
 pub mod levels_ask;
 pub mod registry;
 pub mod spec;
+pub mod watch;
 pub mod ws;
 
 #[cfg(test)]
