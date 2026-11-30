@@ -138,6 +138,10 @@ configMapGenerator:
       - TRIAGE_WORKER_ENABLED=false
       - WATCH_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
       - WATCH_FUND_SYMBOLS=SOXL
+      # DECISIONS 45: the desk on the watch. Scores, the stance, and its
+      # recommendations to the notification area (never an order), graded
+      # against SOXL. OFF in base; devbox arms it (check_overlay_policy.py).
+      - WATCH_DESK_ENABLED=false
       - WATCH_TRIAGE_DAILY_COST_CAP_USD=10
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080

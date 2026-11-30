@@ -15,6 +15,7 @@
 //! Alerts only. Nothing here reads or writes an order, a position or a
 //! setting the order path uses.
 pub mod db;
+pub mod desk;
 pub mod http;
 
 use rust_decimal::Decimal;

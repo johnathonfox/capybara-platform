@@ -88,6 +88,8 @@ MUST_EQUAL = {
     "INDEX_WATCH_ENABLED": ("false", {"devbox"}),
     "WATCH_TRIAGE_ENABLED": ("false", {"devbox"}),
     "TRIAGE_WORKER_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 45: the desk's recommendations on the watch, paper host only.
+    "WATCH_DESK_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for

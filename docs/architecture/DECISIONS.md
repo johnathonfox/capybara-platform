@@ -788,3 +788,40 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       me as phase 1, notifications via telegram"; "build the event watch and
       news watches, and a dedicated dashboard showing news, trends and events
       for the underlying stocks in the index"). (2026-11-29)
+
+45. **The desk's features run on the watch, and its recommendations go only
+    to a notification area, each graded against what SOXL did next.** The
+    operator (2026-11-30: "can we build the desk features into watch and have
+    it pass recommendations only to a notification area") chose the scores
+    and "why" line, the 30-minute sweep, the daily brief and a mood measure,
+    with recommendations on the page and on Telegram, every one graded. In
+    four parts (PLAN W4–W7); the first, deterministic, is:
+    - index-watch computes each tick a **direction** score (−100 to +100,
+      `1-5d`: the share of constituents above their 20- and 50-day averages,
+      advancers vs decliners, the equal-weight 5-day change, SOXL against its
+      20/50-day averages, 20-day highs vs lows; equal weights) and a **risk**
+      level (the highest of SOXL's ATR against its last 40 sessions', SOXL's
+      move today in ATRs, the watch's pages and warnings in 24 hours, and
+      regular-hours data freshness). Equal weights because the holdings
+      loader (D4) is not built; every input and weight is a starting
+      hypothesis, labelled so on the page.
+    - **News mood** is the 24-hour balance of the triage labels. It is not
+      DECISIONS 30's Desk Mood Index, which needs VIX, FRED spreads and
+      put/call data the stack does not have.
+    - The design's decision table (DECISIONS 32) turns the scores into a
+      **stance**: risk ELEVATED or worse is "no new entries"; direction at or
+      past ±`WATCH_DIRECTION_STRONG` (40) is "consider an entry" or "stay
+      flat"; otherwise "wait". Never SOXS (DECISIONS 28). A stance that
+      changes and holds `WATCH_STANCE_PERSIST_TICKS` (2) becomes a
+      **recommendation**: the "why" line from templates (never a model), the
+      evidence for and against from the inputs, and what would make it wrong.
+    - Each recommendation is **graded** by core-api from SOXL's price at
+      issue: an hour later (regular hours only), at the close, and one and
+      five sessions on. The pass marks are pre-registered in
+      `docs/verification/2026-11-30-recommendation-grading-preregistration.md`
+      before the first one is sent. Relative value is not built (it needs a
+      NAV the stack lacks).
+    - This amends 36 in one respect: the scores are shown and recommended
+      from, not only logged. It changes nothing that can trade: no
+      recommendation reaches an order, a spec or a limit, and the desk stays
+      paused. Paper host only. (2026-11-30)

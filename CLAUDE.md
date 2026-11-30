@@ -37,9 +37,10 @@ them (DECISIONS 24: one capped model call, checked by core-api, paper host
 only); only the operator's click uses an answer. `PLAN.md`'s open work is its legacy
 decommission checklist (5 items, including credential rotation), the
 nice-to-haves below it, and the SOXL desk section (designed 2026-11-27/29 and
-reviewed against the code 2026-11-29, DECISIONS 28–44; D1 and D2 are built and
+reviewed against the code 2026-11-29, DECISIONS 28–45; D1 and D2 are built and
 nothing trades; the window study (D14) ran 2026-11-30 and hit its stop rule, so the design is back with the operator and the desk is
-paused while the index watch, DECISIONS 44, alerts on its stocks; several tasks are
+paused while the index watch, DECISIONS 44, alerts on its stocks and, DECISIONS 45,
+shows its scores and graded recommendations (never orders); several tasks are
 blocked on operator decisions); the defect backlog is `docs/BACKLOG.md`. This line read
 "fresh scaffold — every crate/service is a stub that compiles; no phase 0 work
 has started" from 2026-07-07 until 2026-10-01, through 881 commits — long
