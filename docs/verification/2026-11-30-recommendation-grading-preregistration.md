@@ -55,3 +55,4 @@ first, like D14's.
 | Date | Event |
 |---|---|
 | 2026-11-30 | Written; rules source only; `WATCH_DIRECTION_STRONG=40`, `WATCH_STANCE_PERSIST_TICKS=2` |
+| 2026-11-30 16:55 UTC | Risk's volatility input also judged against fixed bands of SOXL's ATR as a share of price (LOW < 6%, NORMAL < 10%, ELEVATED < 15%, else EXTREME), the higher of that and the 40-session percentile counting. On the paper host the percentile alone read LOW with SOXL's ATR at 28% of its price after the November crash. One recommendation (`wait`, no call) existed before the change; the record starts from this version |

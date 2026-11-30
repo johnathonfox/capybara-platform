@@ -222,7 +222,7 @@ pub fn risk(
     let mut parts: Vec<(u8, Contribution)> = Vec::new();
     if let Some(s) = soxl {
         if let Some((atr, pct)) = atr_percentile(s.done) {
-            let rank = if pct < dec!(25) {
+            let relative = if pct < dec!(25) {
                 0
             } else if pct < dec!(75) {
                 1
@@ -231,11 +231,27 @@ pub fn risk(
             } else {
                 3
             };
+            // Against its own recent past alone, a calmer week after a crash
+            // reads LOW while SOXL still swings a quarter of its price a day
+            // (2026-11-30: ATR 28% of price, "above 10% of its last 40
+            // sessions"). So the level is also judged against fixed bands of
+            // ATR as a share of the last close: SOXL's ordinary range is
+            // about 5–8%. The higher of the two counts.
+            let atr_pct = s.row.atr_pct.unwrap_or_default();
+            let absolute = if atr_pct < dec!(6) {
+                0
+            } else if atr_pct < dec!(10) {
+                1
+            } else if atr_pct < dec!(15) {
+                2
+            } else {
+                3
+            };
             parts.push(level(
                 "Volatility regime",
-                rank,
+                relative.max(absolute),
                 format!(
-                    "SOXL's ATR {} is above {pct}% of its last 40 sessions' ATRs",
+                    "SOXL's ATR {} is {atr_pct}% of its price, and above {pct}% of its last 40 sessions' ATRs",
                     atr.round_dp(2)
                 ),
             ));
