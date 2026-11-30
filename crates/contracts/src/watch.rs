@@ -15,6 +15,8 @@
 //! principle 1). Hand-written and the only definition, so a change here is a
 //! change to the wire: additive only, like `levels_ask`.
 
+use std::collections::BTreeMap;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -486,18 +488,35 @@ pub struct NewRecommendation {
     pub scores: Option<serde_json::Value>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Each constituent's last price when it was issued: what the
+    /// composite's grades measure from (operator 2026-11-30: everything
+    /// about SOXL comes from the constituents).
+    #[serde(default)]
+    pub constituent_prices: BTreeMap<String, Decimal>,
+    /// The index weights (percent) the composite used when it was issued:
+    /// SOXX's holdings, the stand-in for the index's own (DECISIONS 41).
+    #[serde(default)]
+    pub constituent_weights: BTreeMap<String, Decimal>,
 }
 
-/// One grade: SOXL's move from issue to the horizon, and whether the call
-/// was right. Computed by core-api from the posted price.
+/// One grade: the index-weighted composite's move from issue to the horizon,
+/// which decides whether the call was right, and SOXL's beside it for
+/// reference. Computed by core-api from the posted prices.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Grade {
     pub horizon: String,
     pub at_ns: i64,
+    /// SOXL's price and move (reference only).
     pub price: Decimal,
     pub return_pct: Decimal,
     #[serde(default)]
     pub hit: Option<bool>,
+    /// The constituents' index-weighted mean move; absent on a grade made
+    /// before the composite (2026-11-30).
+    #[serde(default)]
+    pub composite_return_pct: Option<Decimal>,
+    #[serde(default)]
+    pub constituents_used: Option<i64>,
 }
 
 /// What a grader posts for one horizon.
@@ -506,7 +525,50 @@ pub struct Grade {
 pub struct NewGrade {
     pub horizon: String,
     pub at_ns: i64,
+    /// SOXL's price, for the reference column.
     pub price: Decimal,
+    #[serde(default)]
+    pub constituent_prices: BTreeMap<String, Decimal>,
+}
+
+/// The least share of the index weight a grade must price, at both ends,
+/// for the composite's move to count.
+pub const MIN_COMPOSITE_COVERAGE_PCT: i64 = 80;
+
+/// The index-weighted mean percent move of the names priced at both ends,
+/// the weights renormalized over them, and how many names that was; `None`
+/// when they hold under [`MIN_COMPOSITE_COVERAGE_PCT`] of the weight priced
+/// at issue.
+pub fn composite_return(
+    weights: &BTreeMap<String, Decimal>,
+    at_issue: &BTreeMap<String, Decimal>,
+    at_grade: &BTreeMap<String, Decimal>,
+) -> Option<(Decimal, i64)> {
+    let issued: Decimal = at_issue
+        .iter()
+        .filter(|(s, p)| **p > Decimal::ZERO && weights.get(*s).is_some_and(|w| *w > Decimal::ZERO))
+        .map(|(s, _)| weights[s])
+        .sum();
+    let mut covered = Decimal::ZERO;
+    let mut weighted = Decimal::ZERO;
+    let mut n = 0i64;
+    for (s, p) in at_issue.iter().filter(|(_, p)| **p > Decimal::ZERO) {
+        let (Some(w), Some(g)) = (weights.get(s), at_grade.get(s)) else {
+            continue;
+        };
+        if *w <= Decimal::ZERO || *g <= Decimal::ZERO {
+            continue;
+        }
+        covered += *w;
+        weighted += *w * (*g - *p) / *p;
+        n += 1;
+    }
+    if issued.is_zero()
+        || covered * Decimal::ONE_HUNDRED < issued * Decimal::from(MIN_COMPOSITE_COVERAGE_PCT)
+    {
+        return None;
+    }
+    Some(((weighted / covered * Decimal::ONE_HUNDRED).round_dp(2), n))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -541,8 +603,12 @@ pub struct RecordRow {
     pub hits: i64,
     #[serde(default)]
     pub hit_rate_pct: Option<Decimal>,
+    /// SOXL's mean move after them (reference).
     #[serde(default)]
     pub mean_return_pct: Option<Decimal>,
+    /// The composite's mean move after them: what the record is judged on.
+    #[serde(default)]
+    pub mean_composite_return_pct: Option<Decimal>,
 }
 
 /// SOXL's percent move from `from` to `to`, to two places.
@@ -607,6 +673,28 @@ mod tests {
         assert_eq!(grade_hit("wait", dec!(3)), None);
         assert_eq!(risk_level::rank("elevated"), Some(2));
         assert_eq!(risk_level::from_rank(3), "extreme");
+    }
+
+    #[test]
+    fn the_composite_is_the_weighted_move_of_names_priced_at_both_ends() {
+        use rust_decimal_macros::dec;
+        let m = |v: &[(&str, Decimal)]| -> BTreeMap<String, Decimal> {
+            v.iter().map(|(k, p)| (k.to_string(), *p)).collect()
+        };
+        let w = m(&[("A", dec!(50)), ("B", dec!(30)), ("C", dec!(20))]);
+        let issue = m(&[("A", dec!(100)), ("B", dec!(50)), ("C", dec!(10))]);
+        // +10%, -10%, +5%: 0.5*10 - 0.3*10 + 0.2*5 = +3%.
+        let grade = m(&[("A", dec!(110)), ("B", dec!(45)), ("C", dec!(10.5))]);
+        assert_eq!(composite_return(&w, &issue, &grade), Some((dec!(3.00), 3)));
+        // A and B priced: 80% of the weight, renormalized: (5 - 3) / 0.8.
+        let ab = m(&[("A", dec!(110)), ("B", dec!(45))]);
+        assert_eq!(composite_return(&w, &issue, &ab), Some((dec!(2.50), 2)));
+        // A and C: 70%, not enough.
+        let ac = m(&[("A", dec!(110)), ("C", dec!(10.5))]);
+        assert_eq!(composite_return(&w, &issue, &ac), None);
+        // A name without a weight does not count.
+        let unweighted = m(&[("Z", dec!(1))]);
+        assert_eq!(composite_return(&w, &unweighted, &unweighted), None);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! posted to core-api. Alerts only: it never places, blocks or changes an
 //! order, and never calls an LLM.
 pub mod board;
+pub mod composite;
 pub mod config;
 pub mod core_api;
 pub mod detect;

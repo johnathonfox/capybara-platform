@@ -62,14 +62,23 @@ fn signed(d: Decimal) -> String {
     }
 }
 
-/// One grade in words: `1d +2.50% ✓`.
+/// One grade in words: the index composite's move decides it, SOXL's is
+/// beside it: `1d index +0.80% ✓ (SOXL +2.50%)`.
 pub fn grade_text(g: &Grade) -> String {
     let mark = match g.hit {
         Some(true) => " ✓",
         Some(false) => " ✗",
         None => "",
     };
-    format!("{} {}{mark}", g.horizon, pct(g.return_pct))
+    match g.composite_return_pct {
+        Some(c) => format!(
+            "{} index {}{mark} (SOXL {})",
+            g.horizon,
+            pct(c),
+            pct(g.return_pct)
+        ),
+        None => format!("{} SOXL {}{mark}", g.horizon, pct(g.return_pct)),
+    }
 }
 
 /// A hit rate below this many graded calls is shown, but called too few.
@@ -124,7 +133,7 @@ pub fn DeskSection(
         section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
             h2 { class: "mb-1 text-sm font-semibold text-slate-800", "Track record" }
             p { class: "mb-2 text-xs text-slate-500",
-                "Each recommendation graded against SOXL's move from the moment it was sent: an hour later, at the close, and one and five sessions on. Right means SOXL rose after a consider, or did not rise after a stay flat or no new entries. Under {MIN_GRADED} graded calls is too few to mean anything."
+                "Each recommendation graded on the index composite (the constituents at the index weights) from the moment it was sent: an hour later, at the close, and one and five sessions on. Right means the composite rose after a consider, or did not rise after a stay flat or no new entries. SOXL's move is shown beside it for reference. Under {MIN_GRADED} graded calls is too few to mean anything."
             }
             match record {
                 None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
@@ -239,7 +248,8 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                         th { class: "px-2 py-1", "Horizon" }
                         th { class: "px-2 py-1 text-right", "Graded" }
                         th { class: "px-2 py-1 text-right", "Right" }
-                        th { class: "px-2 py-1 text-right", "SOXL after, mean" }
+                        th { class: "px-2 py-1 text-right", "Index after, mean" }
+                        th { class: "px-2 py-1 text-right text-slate-400", "SOXL after, mean" }
                     }
                 }
                 tbody { class: "divide-y divide-slate-100 font-mono",
@@ -257,6 +267,9 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                                 }}
                             }
                             td { class: "px-2 py-1 text-right",
+                                {r.mean_composite_return_pct.map(pct).unwrap_or_else(|| "—".into())}
+                            }
+                            td { class: "px-2 py-1 text-right text-slate-400",
                                 {r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into())}
                             }
                         }
@@ -280,14 +293,17 @@ mod tests {
             price: dec!(41),
             return_pct: dec!(2.50),
             hit: Some(true),
+            composite_return_pct: Some(dec!(0.80)),
+            constituents_used: Some(29),
         };
-        assert_eq!(grade_text(&g), "1d +2.50% ✓");
+        assert_eq!(grade_text(&g), "1d index +0.80% ✓ (SOXL +2.50%)");
         let g = Grade {
             return_pct: dec!(-1.1),
             hit: None,
+            composite_return_pct: None,
             ..g
         };
-        assert_eq!(grade_text(&g), "1d −1.1%");
+        assert_eq!(grade_text(&g), "1d SOXL −1.1%");
         assert_eq!(action_label("stay_flat"), "Stay flat");
         assert_eq!(action_label("anything"), "Wait");
     }
@@ -313,12 +329,14 @@ mod tests {
                 price: dec!(41),
                 return_pct: dec!(2.50),
                 hit: Some(true),
+                composite_return_pct: Some(dec!(0.80)),
+                constituents_used: Some(29),
             }],
         };
         let html = crate::testing::render(RecRow, RecRowProps { rec: r, now: 0 });
         assert!(html.contains("Consider an entry"));
         assert!(html.contains("Direction falls under +20"));
-        assert!(html.contains("1h +2.50% ✓"));
+        assert!(html.contains("1h index +0.80% ✓ (SOXL +2.50%)"));
         assert!(html.contains("SOXL 40"));
     }
 }

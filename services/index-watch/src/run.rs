@@ -14,11 +14,13 @@ use context_sources::{DailyBar, MultiDailyBarSource, Snapshot, SnapshotSource};
 use contracts::watch::{DeskScores, NewRecommendation, NewWatchEvent, WatchBoard, WatchHeartbeat};
 
 use crate::board;
+use crate::composite;
 use crate::config::WatchConfig;
 use crate::core_api::CoreApi;
 use crate::detect::{Clock, Detector, Phase, Reference};
 use crate::news;
-use crate::scores::{self, NameFacts, StanceTracker};
+use crate::scores::{self, IndexFacts, NameFacts, StanceTracker};
+use rust_decimal::Decimal;
 
 pub struct Watch {
     pub cfg: WatchConfig,
@@ -135,16 +137,19 @@ impl Watch {
             let (mut mw, mut rv) = (None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
                 ticks.insert(sym.clone(), t.clone());
-                let o = self.detector.observe(
-                    &t,
-                    reference.as_ref(),
-                    is_fund,
-                    &clock,
-                    &self.cfg.thresholds,
-                );
-                mw = o.move_window_atr;
-                rv = o.rel_volume;
-                events.extend(o.events);
+                // SOXL is shown for reference only: never judged.
+                if !is_fund {
+                    let o = self.detector.observe(
+                        &t,
+                        reference.as_ref(),
+                        false,
+                        &clock,
+                        &self.cfg.thresholds,
+                    );
+                    mw = o.move_window_atr;
+                    rv = o.rel_volume;
+                    events.extend(o.events);
+                }
             }
             rows.push(board::row(
                 sym,
@@ -155,6 +160,21 @@ impl Watch {
                 mw,
                 rv,
             ));
+        }
+
+        // The index composite, from the constituents at the index weights.
+        let series = self.composite_series(today);
+        let index = self.index_facts(&rows, &ticks, &series, today);
+        if let Some((tick, ix_ref, row)) = index.clone() {
+            let mut row = row;
+            if let Some(t) = tick {
+                let o =
+                    self.detector
+                        .observe(&t, Some(&ix_ref), true, &clock, &self.cfg.thresholds);
+                row.move_window_atr = o.move_window_atr;
+                events.extend(o.events);
+            }
+            rows.insert(0, row);
         }
 
         if !events.is_empty() {
@@ -197,7 +217,10 @@ impl Watch {
         }
 
         if self.cfg.desk.is_some() {
-            if let Err(e) = self.desk_tick(&rows, &ticks, phase, today, now_ns).await {
+            if let Err(e) = self
+                .desk_tick(&rows, &ticks, &series, phase, today, now_ns)
+                .await
+            {
                 errors.push(format!("desk: {e}"));
             }
         }
@@ -231,10 +254,114 @@ impl Watch {
     /// recommendation when it changes, and the grades now owed. Skipped
     /// whole when an input cannot be read: a stance from half the facts is
     /// worse than none this tick.
+    /// The composite's completed sessions from the constituents' bars.
+    fn composite_series(&self, today: NaiveDate) -> Vec<composite::Session> {
+        let done: BTreeMap<&str, Vec<&DailyBar>> = self
+            .cfg
+            .constituents
+            .iter()
+            .filter_map(|s| {
+                self.bars
+                    .get(s)
+                    .map(|b| (s.as_str(), board::completed(b, today)))
+            })
+            .collect();
+        composite::daily(&done, &self.cfg.weights)
+    }
+
+    /// The composite's live tick, its reference facts, and its board row.
+    #[allow(clippy::type_complexity)]
+    fn index_facts(
+        &self,
+        rows: &[contracts::watch::BoardRow],
+        ticks: &BTreeMap<String, crate::detect::Tick>,
+        series: &[composite::Session],
+        today: NaiveDate,
+    ) -> Option<(
+        Option<crate::detect::Tick>,
+        Reference,
+        contracts::watch::BoardRow,
+    )> {
+        let last_close = series.last()?.bar.close;
+        let ohlc: Vec<indicators::Ohlc> = series.iter().map(|s| s.bar).collect();
+        let atr = indicators::atr(&ohlc, board::ATR_PERIOD)?;
+        let changes: BTreeMap<String, Decimal> = rows
+            .iter()
+            .filter(|r| r.role == "constituent")
+            .filter_map(|r| r.change_pct.map(|c| (r.symbol.clone(), c)))
+            .collect();
+        let chg = composite::live_change_pct(&changes, &self.cfg.weights);
+        let level =
+            chg.map(|c| (last_close * (Decimal::ONE + c / Decimal::ONE_HUNDRED)).round_dp(4));
+        // The composite "trades" when its latest constituent did.
+        let latest = self
+            .cfg
+            .constituents
+            .iter()
+            .filter_map(|s| ticks.get(s))
+            .max_by_key(|t| t.at_ns);
+        let tick = match (level, latest) {
+            (Some(price), Some(t)) => Some(crate::detect::Tick {
+                symbol: composite::SYMBOL.into(),
+                price,
+                at_ns: t.at_ns,
+                at_date: t.at_date,
+                at_minute: t.at_minute,
+                day_volume: None,
+            }),
+            _ => None,
+        };
+        let closes: Vec<Decimal> = series.iter().map(|s| s.bar.close).collect();
+        let back = |n: usize| closes.len().checked_sub(n).map(|i| closes[i]);
+        let pct = |from: Option<Decimal>| match (from, level) {
+            (Some(f), Some(l)) if !f.is_zero() => {
+                Some(((l - f) / f * Decimal::ONE_HUNDRED).round_dp(2))
+            }
+            _ => None,
+        };
+        let _ = today;
+        let row = contracts::watch::BoardRow {
+            symbol: composite::SYMBOL.into(),
+            role: "composite".into(),
+            last: level,
+            last_trade_ns: latest.map(|t| t.at_ns),
+            prev_close: Some(last_close.round_dp(4)),
+            change_pct: chg.map(|c| c.round_dp(2)),
+            change_5d_pct: pct(back(5)),
+            change_20d_pct: pct(back(20)),
+            atr14: Some(atr.round_dp(4)),
+            atr_pct: Some((atr / last_close * Decimal::ONE_HUNDRED).round_dp(2)),
+            move_window_atr: None,
+            rel_volume: None,
+            closes: closes
+                .iter()
+                .rev()
+                .take(20)
+                .rev()
+                .map(|c| c.round_dp(2))
+                .collect(),
+        };
+        Some((
+            tick,
+            Reference {
+                atr,
+                ref_close: last_close,
+                avg_volume20: None,
+            },
+            row,
+        ))
+    }
+
+    /// The desk on the watch (DECISIONS 45): scores, the stance and its
+    /// recommendation when it changes, and the grades now owed. Every input
+    /// is the constituents or the composite built from them; SOXL's price
+    /// rides along for reference only. Skipped whole when an input cannot be
+    /// read: a stance from half the facts is worse than none this tick.
     async fn desk_tick(
         &mut self,
         rows: &[contracts::watch::BoardRow],
         ticks: &BTreeMap<String, crate::detect::Tick>,
+        series: &[composite::Session],
         phase: Phase,
         today: NaiveDate,
         now_ns: i64,
@@ -264,32 +391,33 @@ impl Watch {
                 (r.symbol.as_str(), done)
             })
             .collect();
-        fn facts<'a>(
-            r: &'a contracts::watch::BoardRow,
-            dones: &'a BTreeMap<&str, Vec<&'a DailyBar>>,
-        ) -> NameFacts<'a> {
-            NameFacts {
+        let weights = &self.cfg.weights;
+        let names: Vec<NameFacts> = rows
+            .iter()
+            .filter(|r| r.role == "constituent")
+            .map(|r| NameFacts {
                 row: r,
                 done: dones
                     .get(r.symbol.as_str())
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
-            }
-        }
-        let names: Vec<NameFacts> = rows
-            .iter()
-            .filter(|r| r.role == "constituent")
-            .map(|r| facts(r, &dones))
+                weight: weights.get(&r.symbol).copied().unwrap_or_default(),
+            })
             .collect();
-        let soxl_row = rows.iter().find(|r| r.role == "fund");
-        let soxl = soxl_row.map(|r| facts(r, &dones));
+        let index_row = rows.iter().find(|r| r.role == "composite");
+        let index = index_row.map(|r| IndexFacts {
+            last: r.last,
+            change_pct: r.change_pct,
+            series,
+        });
 
-        let direction = scores::direction(&names, soxl.as_ref());
-        let risk = scores::risk(soxl.as_ref(), &names, &events, phase, today, now_ns);
+        let direction = scores::direction(&names, index.as_ref());
+        let risk = scores::risk(index.as_ref(), &names, &events, phase, today, now_ns);
         let mood = scores::mood(&news, now_ns);
         let stance = scores::stance(direction.as_ref(), &risk, desk.strong);
         let why = scores::why(stance, direction.as_ref(), &risk);
-        let soxl_last = soxl_row.and_then(|r| r.last);
+        let fund_row = rows.iter().find(|r| r.role == "fund");
+        let soxl_last = fund_row.and_then(|r| r.last);
         let s = DeskScores {
             as_of_ns: now_ns,
             direction: direction.clone(),
@@ -307,6 +435,12 @@ impl Watch {
             .and_then(|t| t.observe(stance, desk.persist_ticks));
         if let (Some(action), Some(price)) = (announce, soxl_last) {
             let (pro, con) = scores::evidence(&action, direction.as_ref(), &risk);
+            let constituent_prices: BTreeMap<String, Decimal> = self
+                .cfg
+                .constituents
+                .iter()
+                .filter_map(|c| ticks.get(c).map(|t| (c.clone(), t.price)))
+                .collect();
             let rec = NewRecommendation {
                 dedupe_key: format!("rules:{action}:{}", now_ns / 60_000_000_000),
                 source: contracts::watch::source::RULES.into(),
@@ -321,9 +455,17 @@ impl Watch {
                 soxl_price: price,
                 scores: serde_json::to_value(&s).ok(),
                 model: None,
+                constituent_weights: self
+                    .cfg
+                    .weights
+                    .iter()
+                    .filter(|(k, _)| constituent_prices.contains_key(*k))
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect(),
+                constituent_prices,
             };
             match self.core.post_recommendation(&rec).await {
-                Ok(_) => tracing::info!(%action, %price, "index-watch: recommendation"),
+                Ok(_) => tracing::info!(%action, "index-watch: recommendation"),
                 Err(e) => {
                     // Announce it again next tick rather than lose it.
                     self.tracker = None;
@@ -333,11 +475,29 @@ impl Watch {
         }
 
         // Grades now owed.
-        let soxl_sym = soxl_row.map(|r| r.symbol.clone()).unwrap_or_default();
-        let soxl_done = dones.get(soxl_sym.as_str()).cloned().unwrap_or_default();
+        let fund = self.cfg.funds.first().cloned().unwrap_or_default();
+        let mut closes: BTreeMap<String, BTreeMap<NaiveDate, Decimal>> = BTreeMap::new();
+        for (sym, done) in &dones {
+            closes.insert(
+                sym.to_string(),
+                done.iter().map(|b| (b.session, b.close)).collect(),
+            );
+        }
+        let sessions: Vec<NaiveDate> = series.iter().map(|s| s.session).collect();
+        let live: BTreeMap<String, (i64, Decimal)> = ticks
+            .iter()
+            .map(|(k, t)| (k.clone(), (t.at_ns, t.price)))
+            .collect();
+        let prices = crate::grade::Prices {
+            sessions: &sessions,
+            closes: &closes,
+            live: &live,
+            constituents: &self.cfg.constituents,
+            fund: &fund,
+        };
         let open = self.core.open_grades().await.map_err(|e| e.to_string())?;
         for o in &open {
-            for g in crate::grade::due(o, &soxl_done, ticks.get(&soxl_sym), now_ns) {
+            for g in crate::grade::due(o, &prices, now_ns) {
                 self.core
                     .post_grade(o.id, &g)
                     .await

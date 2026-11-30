@@ -9,33 +9,40 @@ a new record (noted in the run log below, with the date).
 ## What is graded
 
 Every recommendation, from either source (`rules` now, `sweep` from W5), at
-four horizons, by core-api from SOXL's last trade when it was sent:
+four horizons, by core-api, on the **index composite**: the index-weighted
+mean move of the constituents from their prices when it was sent (SOXX's
+holding weights, renormalized over the names priced at both ends, at least
+80% of the weight). SOXL's own move is stored beside it for reference and
+decides nothing (operator 2026-11-30).
 
-| Horizon | Price |
+| Horizon | Prices |
 |---|---|
-| `1h` | SOXL's last trade at the first watch tick one hour on, if within 10 minutes of it; only for recommendations sent in regular hours whose hour ends before 16:00 ET |
+| `1h` | Each constituent's last trade at the first watch tick one hour on, if within 10 minutes of it; only for recommendations sent in regular hours whose hour ends before 16:00 ET |
 | `close` | The close of the first session at or after it (that day's, if sent before 16:00 ET) |
 | `1d` | The close one session after that |
 | `5d` | The close five sessions after that |
 
-A **call** is right when SOXL rose after "consider an entry", or did not
-rise after "stay flat" or "no new entries". "Wait" makes no call; its moves
+A **call** is right when the composite rose after "consider an entry", or
+did not rise after "stay flat" or "no new entries". "Wait" makes no call; its moves
 are recorded.
 
 ## Proposed pass marks
 
-The horizon of record is **`1d`**, with `5d` beside it. The baseline is
-SOXL's own mean one-session return over the sessions the record covers
+The horizon of record is **`1d`**, with `5d` beside it. The baseline is the
+composite's own mean one-session return over the sessions the record covers
 (every session, recommended or not), so a recommendation is judged against
-simply holding.
+simply holding the index.
 
 | Recommendation | Passes when, after at least 30 graded calls |
 |---|---|
-| Consider an entry | Right on at least 55% at `1d`, **and** SOXL's mean `1d` return after it beats the baseline by at least 0.50 percentage points |
-| Stay flat / no new entries | SOXL's mean `1d` return after them is below the baseline by at least 0.50 percentage points (they kept you out of the bad days) |
+| Consider an entry | Right on at least 55% at `1d`, **and** the composite's mean `1d` return after it beats the baseline by at least 0.20 percentage points |
+| Stay flat / no new entries | The composite's mean `1d` return after them is below the baseline by at least 0.20 percentage points (they kept you out of the bad days) |
+
+The 0.20 points on the composite is the 0.50 first proposed on SOXL,
+divided by SOXL's 3x leverage and rounded up.
 
 **Stop rule.** At 60 graded "consider" calls, if it is right on fewer than
-50% at `1d`, or its mean `1d` return is below the baseline, that source's
+50% at `1d`, or the composite's mean `1d` return after it is below the baseline, that source's
 "consider" recommendations have failed: the page says so beside them, and
 whether to keep sending them goes back to the operator. The same at 60
 cautious calls whose mean is above the baseline.
@@ -56,3 +63,4 @@ first, like D14's.
 |---|---|
 | 2026-11-30 | Written; rules source only; `WATCH_DIRECTION_STRONG=40`, `WATCH_STANCE_PERSIST_TICKS=2` |
 | 2026-11-30 16:55 UTC | Risk's volatility input also judged against fixed bands of SOXL's ATR as a share of price (LOW < 6%, NORMAL < 10%, ELEVATED < 15%, else EXTREME), the higher of that and the 40-session percentile counting. On the paper host the percentile alone read LOW with SOXL's ATR at 28% of its price after the November crash. One recommendation (`wait`, no call) existed before the change; the record starts from this version |
+| 2026-11-30 17:40 UTC | Everything from the constituents (operator): grades are the index composite's move at SOXX's holding weights, SOXL's kept as a reference; the inputs read the composite and index weights; the 0.50-point marks become 0.20 on the composite. No call had been graded (the one `wait` makes none); the record starts from this version |
