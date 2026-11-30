@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–44)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–45)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
 are built; nothing trades.** The design was reviewed against the code and
@@ -2785,6 +2785,23 @@ analysis, stay where they are.
       only.
 - [ ] W3. Phase 2, *not started:* a frontier second opinion on a major item,
       and the 30-minute sweep of 42 over what the watch has seen.
+
+The desk's features on the watch (DECISIONS 45, operator 2026-11-30):
+recommendations to a notification area only, each graded against SOXL.
+
+- [ ] W4. Scores (direction, risk), the "why" line, news mood, the stance and
+      its recommendations, grading at `1h`/`close`/`1d`/`5d`, the
+      Notifications, Desk read and Track record panels on `/watch`.
+      Pre-registration:
+      `docs/verification/2026-11-30-recommendation-grading-preregistration.md`.
+      Done when the paper host shows scores ticking and a graded
+      recommendation.
+- [ ] W5. The 30-minute LLM sweep (supersedes W3's second half): risk level,
+      action, thesis, evidence, invalidation and expiry from the watch's
+      board, events, news and scores; its recommendations graded the same
+      way.
+- [ ] W6. The daily brief at 5:00am PT on `/watch`.
+- [ ] W7. Recommendations to Telegram (needs W2).
 
 ### 1. Evidence first (DECISIONS 36)
 

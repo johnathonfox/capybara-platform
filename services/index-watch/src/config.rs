@@ -54,6 +54,20 @@ pub struct WatchConfig {
     pub service_token: String,
     pub core_timeout: Duration,
     pub alpaca: AlpacaConfig,
+    pub desk: Option<DeskConfig>,
+}
+
+/// The desk on the watch (DECISIONS 45): scores, the stance and its
+/// recommendations to the notification area, and their grading. Off unless
+/// `WATCH_DESK_ENABLED=true`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeskConfig {
+    /// A direction score at or past this, either way, is a strong read
+    /// (`WATCH_DIRECTION_STRONG`, 40).
+    pub strong: Decimal,
+    /// A new stance must hold this many ticks before it is recommended
+    /// (`WATCH_STANCE_PERSIST_TICKS`, 2: four minutes).
+    pub persist_ticks: u32,
 }
 
 impl WatchConfig {
@@ -135,6 +149,18 @@ impl WatchConfig {
             service_token: token,
             core_timeout: secs("WATCH_CORE_TIMEOUT_SECS", 15)?,
             alpaca,
+            desk: if get("WATCH_DESK_ENABLED")
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("true")
+            {
+                Some(DeskConfig {
+                    strong: dec(get, "WATCH_DIRECTION_STRONG", "40")?.min(Decimal::ONE_HUNDRED),
+                    persist_ticks: parsed(get, "WATCH_STANCE_PERSIST_TICKS", 2u32)?.max(1),
+                })
+            } else {
+                None
+            },
         }))
     }
 }
@@ -225,6 +251,17 @@ mod tests {
         assert_eq!(c.thresholds.fund_move_atr, dec!(1.0));
         assert_eq!(c.thresholds.window_ns, 30 * 60_000_000_000);
         assert_eq!(c.tick, Duration::from_secs(120));
+        assert_eq!(c.desk, None, "the desk is off unless armed");
+        let mut armed = ARMED.to_vec();
+        armed.push(("WATCH_DESK_ENABLED", "true"));
+        let c = WatchConfig::resolve(env(&armed)).unwrap().unwrap();
+        assert_eq!(
+            c.desk,
+            Some(DeskConfig {
+                strong: dec!(40),
+                persist_ticks: 2
+            })
+        );
     }
 
     #[test]

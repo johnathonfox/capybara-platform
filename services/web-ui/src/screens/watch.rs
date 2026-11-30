@@ -177,6 +177,9 @@ pub fn Watch() -> Element {
     let mut budget = use_resource(crate::api::watch_budget);
     let mut events = use_resource(move || crate::api::watch_events(selected()));
     let mut news = use_resource(move || crate::api::watch_news(selected()));
+    let mut scores = use_resource(crate::api::watch_scores);
+    let mut recs = use_resource(crate::api::watch_recommendations);
+    let mut record = use_resource(crate::api::watch_record);
     let tick = use_tick(30_000);
     let mut first = use_signal(|| true);
     use_effect(move || {
@@ -189,6 +192,9 @@ pub fn Watch() -> Element {
         budget.restart();
         events.restart();
         news.restart();
+        scores.restart();
+        recs.restart();
+        record.restart();
     });
     let now = now_ns();
 
@@ -197,7 +203,13 @@ pub fn Watch() -> Element {
             div { class: "mx-auto max-w-7xl p-6",
                 h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
                 p { class: "mb-4 text-sm text-slate-600",
-                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Falls and gaps down, and news triaged negative or major, are sent to Telegram."
+                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Falls and gaps down, and news triaged negative or major, are sent to Telegram. The desk's recommendations appear under Notifications: unvalidated, and graded below."
+                }
+                crate::screens::watch_desk::DeskSection {
+                    scores: scores(),
+                    recs: recs(),
+                    record: record(),
+                    now,
                 }
                 match board() {
                     None => rsx! { p { class: "text-sm text-slate-500", "Loading the board…" } },

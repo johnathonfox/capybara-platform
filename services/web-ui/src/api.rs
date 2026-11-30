@@ -4755,3 +4755,54 @@ pub async fn watch_news(symbol: Option<String>) -> Result<WatchNewsView, ServerF
 pub async fn watch_budget() -> Result<WatchBudgetView, ServerFnError> {
     forward_get_json("/watch/budget", "/watch/budget", "index watch budget", None).await
 }
+
+// The desk on the watch (DECISIONS 45): read-only.
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchScoresView {
+    #[serde(default)]
+    pub scores: Option<contracts::watch::DeskScores>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchRecommendationsView {
+    pub recommendations: Vec<contracts::watch::Recommendation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchRecordView {
+    pub record: Vec<contracts::watch::RecordRow>,
+}
+
+#[server]
+pub async fn watch_scores() -> Result<WatchScoresView, ServerFnError> {
+    forward_get_json(
+        "/watch/scores/latest",
+        "/watch/scores/latest",
+        "desk scores",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn watch_recommendations() -> Result<WatchRecommendationsView, ServerFnError> {
+    forward_get_json(
+        "/watch/recommendations?limit=30",
+        "/watch/recommendations",
+        "desk recommendations",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn watch_record() -> Result<WatchRecordView, ServerFnError> {
+    forward_get_json(
+        "/watch/recommendations/record",
+        "/watch/recommendations/record",
+        "recommendation record",
+        None,
+    )
+    .await
+}

@@ -36,10 +36,41 @@ or sent. The first poll after a start reads `WATCH_NEWS_BACKFILL_MINS` (120);
 later polls overlap the last by `WATCH_NEWS_OVERLAP_MINS` (15), and core-api
 deduplicates.
 
+## The desk on the watch (DECISIONS 45)
+
+With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
+
+- **Direction** (−100 to +100, `1-5d`): share of constituents above their
+  20- and 50-day averages, advancers vs decliners, the equal-weight 5-day
+  change, SOXL against its 20/50-day averages, 20-day highs vs lows. Equal
+  weights; a starting guess.
+- **Risk** (LOW / NORMAL / ELEVATED / EXTREME, the highest input): SOXL's
+  ATR against its last 40 sessions', SOXL's move today in ATRs, the watch's
+  pages and warnings in 24 hours, data freshness in regular hours.
+- **News mood**: the last 24 hours' triage labels, positive minus negative
+  over all labelled.
+- **Stance** by the design's table: risk ELEVATED+ → no new entries;
+  direction ≥ `WATCH_DIRECTION_STRONG` (40) → consider an entry; ≤ −40 →
+  stay flat; else wait. A new stance that holds `WATCH_STANCE_PERSIST_TICKS`
+  (2) ticks becomes a **recommendation** in the Notifications panel.
+
+Every recommendation is graded by core-api against SOXL at `1h`, `close`,
+`1d` and `5d`; the Track record panel shows the hit rate and mean move. The
+pass marks are pre-registered in
+`docs/verification/2026-11-30-recommendation-grading-preregistration.md`.
+Recommendations are unvalidated until a source passes; none reaches an order.
+
+Routes: `POST /watch/scores`, `POST /watch/recommendations`,
+`POST /watch/recommendations/{id}/grades` (service); `GET
+/watch/scores/latest`, `/watch/scores/history?hours=`,
+`/watch/recommendations`, `/watch/recommendations/open-grades`,
+`/watch/recommendations/record`. Tables `watch_scores`,
+`watch_recommendations`, `watch_grades` (migration 0032).
+
 ## Turning it on (devbox)
 
-The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED` and
-`TRIAGE_WORKER_ENABLED` to true. `scripts/check_overlay_policy.py` fails if
+The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED`,
+`TRIAGE_WORKER_ENABLED` and `WATCH_DESK_ENABLED` to true. `scripts/check_overlay_policy.py` fails if
 any other overlay does, or arms the triage queue without its worker. The
 watch uses the host's existing `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and
 `BOT_SERVICE_TOKEN`; the worker uses `ANTHROPIC_API_KEY`. No new secret.

@@ -15,3 +15,4 @@ pub mod strategy_detail;
 pub mod system_health;
 pub mod trading;
 pub mod watch;
+pub mod watch_desk;
