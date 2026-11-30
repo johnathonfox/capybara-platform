@@ -230,6 +230,7 @@ impl Watch {
             session_phase: Some(phase_token),
             move_window_mins: self.cfg.thresholds.window_ns / 60_000_000_000,
             rows,
+            weights: self.cfg.weights.clone(),
         };
         if !errors.is_empty() {
             metrics::counter!("index_watch_errors_total").increment(errors.len() as u64);

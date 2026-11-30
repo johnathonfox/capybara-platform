@@ -302,6 +302,10 @@ pub struct WatchBoard {
     pub session_phase: Option<String>,
     pub move_window_mins: i64,
     pub rows: Vec<BoardRow>,
+    /// The constituents' index weights the composite used (DECISIONS 45):
+    /// core-api prices a sweep's recommendation from them.
+    #[serde(default)]
+    pub weights: BTreeMap<String, Decimal>,
 }
 
 /// The watch's own report of itself, stored with the board.
@@ -326,6 +330,7 @@ pub mod risk_level {
     pub const NORMAL: &str = "normal";
     pub const ELEVATED: &str = "elevated";
     pub const EXTREME: &str = "extreme";
+    pub const ALL: [&str; 4] = [LOW, NORMAL, ELEVATED, EXTREME];
 
     /// 0 for low up to 3 for extreme; `None` for an unknown label.
     pub fn rank(level: &str) -> Option<u8> {
@@ -359,6 +364,7 @@ pub mod action {
     pub const NO_NEW_ENTRIES: &str = "no_new_entries";
     /// Bearish: stay flat, or reduce a position held.
     pub const STAY_FLAT: &str = "stay_flat";
+    pub const ALL: [&str; 4] = [CONSIDER_ENTRY, WAIT, NO_NEW_ENTRIES, STAY_FLAT];
 
     pub fn is_known(a: &str) -> bool {
         matches!(a, CONSIDER_ENTRY | WAIT | NO_NEW_ENTRIES | STAY_FLAT)
@@ -611,6 +617,131 @@ pub struct RecordRow {
     pub mean_composite_return_pct: Option<Decimal>,
 }
 
+/// The horizons a sweep may name. A sweep never speaks for months.
+pub mod sweep_horizon {
+    pub const INTRADAY: &str = "intraday";
+    pub const DAYS: &str = "1-5d";
+    pub const WEEKS: &str = "2-4w";
+    pub const ALL: [&str; 3] = [INTRADAY, DAYS, WEEKS];
+
+    pub fn is_known(h: &str) -> bool {
+        matches!(h, INTRADAY | DAYS | WEEKS)
+    }
+}
+
+/// The longest a sweep's read lasts, and the shortest.
+pub const SWEEP_EXPIRY_MINS: (i64, i64) = (15, 240);
+/// The longest thesis kept, and the most list items.
+pub const SWEEP_THESIS_CHARS: usize = 600;
+
+/// What the sweep model returns (DECISIONS 42/43/45). Strict: unknown keys
+/// and labels are refused. It holds no figure core-api acts on but the
+/// expiry; any number inside the text is the model's and is shown, never
+/// used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepOutput {
+    pub risk_level: String,
+    pub action: String,
+    pub horizon: String,
+    pub thesis: String,
+    #[serde(default)]
+    pub evidence_for: Vec<String>,
+    #[serde(default)]
+    pub evidence_against: Vec<String>,
+    #[serde(default)]
+    pub invalidation: Vec<String>,
+    pub expires_in_mins: i64,
+}
+
+impl SweepOutput {
+    /// The closed labels and the expiry's bounds, or the first fault.
+    pub fn check(&self) -> Result<(), String> {
+        if risk_level::rank(&self.risk_level).is_none() {
+            return Err(format!("unknown risk_level {:?}", self.risk_level));
+        }
+        if !action::is_known(&self.action) {
+            return Err(format!(
+                "unknown action {:?} (long-only, never SOXS)",
+                self.action
+            ));
+        }
+        if !sweep_horizon::is_known(&self.horizon) {
+            return Err(format!("unknown horizon {:?}", self.horizon));
+        }
+        let (lo, hi) = SWEEP_EXPIRY_MINS;
+        if !(lo..=hi).contains(&self.expires_in_mins) {
+            return Err(format!("expires_in_mins must be {lo}..={hi}"));
+        }
+        if self.thesis.trim().is_empty() {
+            return Err("thesis is empty".into());
+        }
+        Ok(())
+    }
+}
+
+/// What a sweep is claimed with: the facts it reads, all from core-api's
+/// own store. News appears only as triage's labels and one-line notes,
+/// never a vendor headline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepInput {
+    pub as_of_ns: i64,
+    /// Why this sweep runs: `schedule`, or the events or news that woke it.
+    pub wake: String,
+    #[serde(default)]
+    pub scores: Option<serde_json::Value>,
+    /// The composite and constituents: symbol, day, 5- and 20-day change,
+    /// move in the window in ATRs, ATR %, relative volume.
+    #[serde(default)]
+    pub board: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub events: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub news: Vec<serde_json::Value>,
+    /// The last sweep's read, for continuity.
+    #[serde(default)]
+    pub previous: Option<SweepOutput>,
+}
+
+/// A claimed sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepClaim {
+    pub id: i64,
+    /// `cheap` or `frontier`: frontier when a page, or news labelled major
+    /// or negative, woke it.
+    pub tier: String,
+    pub input: SweepInput,
+}
+
+/// What the sweep worker reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepReport {
+    pub output: SweepOutput,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// A stored sweep, for the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sweep {
+    pub id: i64,
+    pub created_at_ns: i64,
+    pub state: String,
+    pub tier: String,
+    pub wake: String,
+    #[serde(default)]
+    pub output: Option<SweepOutput>,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub recommendation_id: Option<i64>,
+}
+
 /// SOXL's percent move from `from` to `to`, to two places.
 pub fn return_pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {
@@ -695,6 +826,34 @@ mod tests {
         // A name without a weight does not count.
         let unweighted = m(&[("Z", dec!(1))]);
         assert_eq!(composite_return(&w, &unweighted, &unweighted), None);
+    }
+
+    #[test]
+    fn a_sweep_output_is_long_only_with_closed_labels() {
+        let ok = SweepOutput {
+            risk_level: "elevated".into(),
+            action: "no_new_entries".into(),
+            horizon: "1-5d".into(),
+            thesis: "t".into(),
+            evidence_for: vec![],
+            evidence_against: vec![],
+            invalidation: vec![],
+            expires_in_mins: 60,
+        };
+        assert!(ok.check().is_ok());
+        let mut bad = ok.clone();
+        bad.action = "buy_soxs".into();
+        assert!(bad.check().unwrap_err().contains("never SOXS"));
+        let mut bad = ok.clone();
+        bad.expires_in_mins = 600;
+        assert!(bad.check().is_err());
+        let mut bad = ok.clone();
+        bad.horizon = "1-3m".into();
+        assert!(bad.check().is_err());
+        assert!(serde_json::from_str::<SweepOutput>(
+            r#"{"risk_level":"low","action":"wait","horizon":"1-5d","thesis":"t","expires_in_mins":30,"size":100}"#
+        )
+        .is_err(), "unknown keys are refused");
     }
 
     #[test]

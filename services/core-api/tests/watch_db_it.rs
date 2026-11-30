@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -484,4 +484,234 @@ async fn scores_keep_a_history_and_the_latest() {
         h.iter().map(|p| p.stance.as_str()).collect::<Vec<_>>(),
         vec!["wait", "consider_entry"]
     );
+}
+
+fn sweep_cfg() -> core_api::watch::sweep::SweepConfig {
+    core_api::watch::sweep::SweepConfig {
+        enabled: true,
+        interval_mins: 30,
+        min_gap_mins: 5,
+        lease_secs: 300,
+        daily_cap_usd: d("5"),
+    }
+}
+
+fn sweep_out(action: &str) -> contracts::watch::SweepOutput {
+    contracts::watch::SweepOutput {
+        risk_level: "elevated".into(),
+        action: action.into(),
+        horizon: "1-5d".into(),
+        thesis: "Breadth is thin and the composite sits under its 20-day average.".into(),
+        evidence_for: vec!["3 of 10 heaviest names above SMA20".into()],
+        evidence_against: vec![],
+        invalidation: vec!["composite closes above SMA20".into()],
+        expires_in_mins: 60,
+    }
+}
+
+async fn board_with_prices(pool: &sqlx::PgPool) {
+    let board = serde_json::json!({
+        "as_of_ns": 0, "move_window_mins": 30,
+        "weights": { "NVDA": "8.21", "AMD": "9.22" },
+        "rows": [
+            { "symbol": "INDEX", "role": "composite", "last": "82" },
+            { "symbol": "SOXL", "role": "fund", "last": "40.5" },
+            { "symbol": "NVDA", "role": "constituent", "last": "150" },
+            { "symbol": "AMD", "role": "constituent", "last": "210" }
+        ]
+    });
+    sqlx::query("INSERT INTO watch_board (board, heartbeat) VALUES ($1, '{}')")
+        .bind(board)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendation() {
+    use core_api::watch::sweep::{self, Claim as SClaim};
+    let pool = pool().await;
+    board_with_prices(&pool).await;
+    let cfg = sweep_cfg();
+    let claim = |cap: &str| {
+        let pool = pool.clone();
+        let cfg = cfg.clone();
+        let cap = d(cap);
+        async move {
+            sweep::claim(
+                &pool,
+                &cfg,
+                d("0.05"),
+                d("0.50"),
+                cap,
+                day_start(),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // The first sweep is due at once, on the cheap tier with nothing waking it.
+    let SClaim::Work(c) = claim("10").await else {
+        panic!("first sweep not due")
+    };
+    assert_eq!(c.tier, "cheap");
+    assert_eq!(c.input.wake, "first sweep");
+    assert_eq!(c.input.board.len(), 4);
+    // Not due again inside the interval.
+    assert!(matches!(claim("10").await, SClaim::NotDue));
+
+    let rec = sweep::report(
+        &pool,
+        c.id,
+        &contracts::watch::SweepReport {
+            output: sweep_out("no_new_entries"),
+            cost_usd: d("0.01"),
+            model: Some("claude-haiku-5-5".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let rec_id = rec.expect("the first answer is a change");
+    let recs = core_api::watch::desk::list_recommendations(&pool, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].id, rec_id);
+    assert_eq!(recs[0].source, "sweep");
+    assert_eq!(recs[0].soxl_price, d("40.5"));
+    // A second report of the same sweep is refused.
+    assert!(matches!(
+        sweep::report(
+            &pool,
+            c.id,
+            &contracts::watch::SweepReport {
+                output: sweep_out("wait"),
+                cost_usd: d("0"),
+                model: None,
+            }
+        )
+        .await,
+        Err(sweep::SweepError::NotClaimed(_))
+    ));
+
+    // A page wakes the next one early, past the minimum gap, on the frontier tier.
+    sqlx::query("UPDATE watch_sweeps SET created_at = now() - interval '6 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut page = ev("page-1", true);
+    page.severity = "page".into();
+    db::insert_events(&pool, &[page]).await.unwrap();
+    let SClaim::Work(c2) = claim("10").await else {
+        panic!("a page should wake a sweep")
+    };
+    assert_eq!(c2.tier, "frontier");
+    assert!(c2.input.wake.contains("1 page(s)"), "{}", c2.input.wake);
+    assert_eq!(
+        c2.input.previous.as_ref().map(|p| p.action.as_str()),
+        Some("no_new_entries")
+    );
+    assert_eq!(c2.input.events.len(), 1);
+
+    // The same action again is no new recommendation.
+    let rec = sweep::report(
+        &pool,
+        c2.id,
+        &contracts::watch::SweepReport {
+            output: sweep_out("no_new_entries"),
+            cost_usd: d("0.20"),
+            model: Some("claude-opus-5-5".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rec.is_none());
+
+    // Sweep spend shares the desk's cap with triage: 0.21 spent, a frontier
+    // claim (0.50) would pass a 0.60 cap.
+    let (spent, _, _) = db::budget(&pool, day_start()).await.unwrap();
+    assert_eq!(spent, d("0.21"));
+    sqlx::query("UPDATE watch_sweeps SET created_at = now() - interval '6 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut page = ev("page-2", true);
+    page.severity = "page".into();
+    db::insert_events(&pool, &[page]).await.unwrap();
+    assert!(matches!(
+        claim("0.60").await,
+        SClaim::BudgetExhausted { .. }
+    ));
+
+    // And the sweep's own share: under the desk's $10, over a $0.60 sweep cap.
+    let mut tight = sweep_cfg();
+    tight.daily_cap_usd = d("0.60");
+    assert!(matches!(
+        sweep::claim(
+            &pool,
+            &tight,
+            d("0.05"),
+            d("0.50"),
+            d("10"),
+            day_start(),
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        SClaim::BudgetExhausted { .. }
+    ));
+
+    let listed = sweep::list(&pool, 10).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1].recommendation_id, Some(rec_id));
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_lapsed_sweep_fails_at_its_cap() {
+    use core_api::watch::sweep::{self, Claim as SClaim};
+    let pool = pool().await;
+    let cfg = sweep_cfg();
+    let SClaim::Work(c) = sweep::claim(
+        &pool,
+        &cfg,
+        d("0.05"),
+        d("0.50"),
+        d("10"),
+        day_start(),
+        Utc::now(),
+    )
+    .await
+    .unwrap() else {
+        panic!("first sweep not due")
+    };
+    sqlx::query("UPDATE watch_sweeps SET lease_until = now() - interval '1 second', created_at = now() - interval '31 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The next claim settles it at its cap before deciding.
+    let _ = sweep::claim(
+        &pool,
+        &cfg,
+        d("0.05"),
+        d("0.50"),
+        d("10"),
+        day_start(),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let all = sweep::list(&pool, 10).await.unwrap();
+    let lapsed = all.iter().find(|s| s.id == c.id).unwrap();
+    assert_eq!(lapsed.state, "failed");
+    assert_eq!(lapsed.error.as_deref(), Some("lease_lapsed"));
+    assert_eq!(lapsed.cost_usd, d("0.05"));
+    // Failing an already-failed sweep is refused.
+    assert!(matches!(
+        sweep::fail(&pool, c.id, d("0"), "late").await,
+        Err(sweep::SweepError::NotClaimed(_))
+    ));
 }

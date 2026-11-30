@@ -153,6 +153,16 @@ configMapGenerator:
       # against SOXL. OFF in base; devbox arms it (check_overlay_policy.py).
       - WATCH_DESK_ENABLED=false
       - WATCH_TRIAGE_DAILY_COST_CAP_USD=10
+      # DECISIONS 45 (W5): the 30-minute sweep. core-api decides when one is
+      # due (every 30 minutes, or 10 after a page, a warning or news triage
+      # labelled major or negative), freezes what the model reads, and makes
+      # a recommendation when the read changes; agent-runner's sweep worker
+      # runs the model. Both or neither (check_overlay_policy.py); OFF here.
+      # Its spend counts against the $10 above and, within it, its own $5,
+      # so a run of frontier sweeps can never starve triage.
+      - WATCH_SWEEP_ENABLED=false
+      - SWEEP_WORKER_ENABLED=false
+      - WATCH_SWEEP_DAILY_COST_CAP_USD=5
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the

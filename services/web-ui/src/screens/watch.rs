@@ -185,6 +185,7 @@ pub fn Watch() -> Element {
     let mut scores = use_resource(crate::api::watch_scores);
     let mut recs = use_resource(crate::api::watch_recommendations);
     let mut record = use_resource(crate::api::watch_record);
+    let mut sweeps = use_resource(crate::api::watch_sweeps);
     let tick = use_tick(30_000);
     let mut first = use_signal(|| true);
     use_effect(move || {
@@ -200,6 +201,7 @@ pub fn Watch() -> Element {
         scores.restart();
         recs.restart();
         record.restart();
+        sweeps.restart();
     });
     let now = now_ns();
 
@@ -214,6 +216,7 @@ pub fn Watch() -> Element {
                     scores: scores(),
                     recs: recs(),
                     record: record(),
+                    sweeps: sweeps(),
                     now,
                 }
                 match board() {
@@ -516,6 +519,7 @@ mod tests {
                 session_phase: Some("pre_market".into()),
                 move_window_mins: 30,
                 rows: vec![],
+                weights: Default::default(),
             }),
             heartbeat: Some(WatchHeartbeat {
                 last_tick_ns: 1_000 * s,

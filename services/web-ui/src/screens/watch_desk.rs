@@ -7,7 +7,7 @@
 use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
-use contracts::watch::{DeskScores, Grade, Recommendation, RecordRow};
+use contracts::watch::{DeskScores, Grade, Recommendation, RecordRow, Sweep};
 
 use crate::components::ui::{chip_class, format_et_day_hm, Tone};
 
@@ -89,6 +89,7 @@ pub fn DeskSection(
     scores: Option<Result<crate::api::WatchScoresView, ServerFnError>>,
     recs: Option<Result<crate::api::WatchRecommendationsView, ServerFnError>>,
     record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
+    sweeps: Option<Result<crate::api::WatchSweepsView, ServerFnError>>,
     now: i64,
 ) -> Element {
     rsx! {
@@ -127,6 +128,20 @@ pub fn DeskSection(
                         None => rsx! { p { class: "text-sm text-slate-500", "No scores yet (WATCH_DESK_ENABLED is off, or the first tick has not run)." } },
                         Some(s) => rsx! { ScoresView { scores: s, now } },
                     },
+                }
+                div { class: "mt-4 border-t border-slate-100 pt-3",
+                    div { class: "mb-1 flex items-center gap-2",
+                        h3 { class: "text-sm font-semibold text-slate-800", "LLM sweep" }
+                        span { class: chip_class(Tone::Warn), title: "A model's read of the snapshot, graded like every recommendation", "unvalidated" }
+                    }
+                    match sweeps {
+                        None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                        Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the sweep." } },
+                        Some(Ok(v)) if !v.enabled && v.sweeps.is_empty() => rsx! {
+                            p { class: "text-sm text-slate-500", "Off (WATCH_SWEEP_ENABLED)." }
+                        },
+                        Some(Ok(v)) => rsx! { SweepView { sweeps: v.sweeps, now } },
+                    }
                 }
             }
         }
@@ -195,6 +210,50 @@ fn ScoresView(scores: DeskScores, now: i64) -> Element {
                 }
                 "{s.mood.positive} positive, {s.mood.neutral} neutral, {s.mood.negative} negative, {s.mood.major} major"
             }
+        }
+    }
+}
+
+/// The latest read and, when the newest sweep did not finish with one, what
+/// happened to it.
+pub fn latest_read(sweeps: &[Sweep]) -> (Option<&Sweep>, Option<String>) {
+    let read = sweeps
+        .iter()
+        .find(|s| s.state == "done" && s.output.is_some());
+    let note = sweeps.first().and_then(|s| match s.state.as_str() {
+        "claimed" => Some("A sweep is running.".to_string()),
+        "failed" => Some(format!(
+            "The last sweep failed ({}).",
+            s.error.as_deref().unwrap_or("unknown")
+        )),
+        _ => None,
+    });
+    (read, note)
+}
+
+#[component]
+fn SweepView(sweeps: Vec<Sweep>, now: i64) -> Element {
+    let (read, note) = latest_read(&sweeps);
+    rsx! {
+        if let Some(n) = note {
+            p { class: "mb-1 text-xs text-slate-500", "{n}" }
+        }
+        match read.and_then(|s| s.output.clone().map(|o| (s.clone(), o))) {
+            None => rsx! { p { class: "text-sm text-slate-500", "No read yet. The first runs within half an hour." } },
+            Some((s, o)) => rsx! {
+                div { class: "flex flex-wrap items-center gap-2",
+                    span { class: chip_class(action_tone(&o.action)), "{action_label(&o.action)}" }
+                    span { class: chip_class(risk_tone(&o.risk_level)), "Risk {o.risk_level}" }
+                    span { class: "text-xs text-slate-500", "{o.horizon}" }
+                }
+                p { class: "mt-1 text-sm text-slate-800", "{o.thesis}" }
+                if !o.invalidation.is_empty() {
+                    p { class: "mt-1 text-xs text-slate-600", "Wrong if: " {o.invalidation.join("; ")} }
+                }
+                p { class: "mt-1 text-xs text-slate-500",
+                    "{format_et_day_hm(s.created_at_ns, now)} · {s.tier} · {s.model.clone().unwrap_or_default()} · ${s.cost_usd.round_dp(4)} · {s.wake}"
+                }
+            },
         }
     }
 }
@@ -338,5 +397,43 @@ mod tests {
         assert!(html.contains("Direction falls under +20"));
         assert!(html.contains("1h index +0.80% ✓ (SOXL +2.50%)"));
         assert!(html.contains("SOXL 40"));
+    }
+
+    #[test]
+    fn the_latest_read_skips_a_failed_or_running_sweep_and_says_so() {
+        use rust_decimal::Decimal;
+        let sw = |id: i64, state: &str, output: bool| Sweep {
+            id,
+            created_at_ns: 0,
+            state: state.into(),
+            tier: "cheap".into(),
+            wake: "schedule".into(),
+            output: output.then(|| contracts::watch::SweepOutput {
+                risk_level: "elevated".into(),
+                action: "wait".into(),
+                horizon: "1-5d".into(),
+                thesis: "t".into(),
+                evidence_for: vec![],
+                evidence_against: vec![],
+                invalidation: vec![],
+                expires_in_mins: 60,
+            }),
+            cost_usd: Decimal::ZERO,
+            model: None,
+            error: (state == "failed").then(|| "unparseable".into()),
+            recommendation_id: None,
+        };
+        let list = vec![sw(3, "failed", false), sw(2, "done", true)];
+        let (read, note) = latest_read(&list);
+        assert_eq!(read.map(|s| s.id), Some(2));
+        assert_eq!(
+            note.as_deref(),
+            Some("The last sweep failed (unparseable).")
+        );
+        let list = vec![sw(4, "claimed", false)];
+        let (read, note) = latest_read(&list);
+        assert!(read.is_none());
+        assert_eq!(note.as_deref(), Some("A sweep is running."));
+        assert_eq!(latest_read(&[sw(5, "done", true)]).1, None);
     }
 }

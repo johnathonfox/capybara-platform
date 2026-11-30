@@ -4796,6 +4796,24 @@ pub async fn watch_recommendations() -> Result<WatchRecommendationsView, ServerF
     .await
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchSweepsView {
+    pub sweeps: Vec<contracts::watch::Sweep>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[server]
+pub async fn watch_sweeps() -> Result<WatchSweepsView, ServerFnError> {
+    forward_get_json(
+        "/watch/sweeps?limit=10",
+        "/watch/sweeps",
+        "desk sweeps",
+        None,
+    )
+    .await
+}
+
 #[server]
 pub async fn watch_record() -> Result<WatchRecordView, ServerFnError> {
     forward_get_json(
