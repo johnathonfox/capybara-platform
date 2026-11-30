@@ -133,6 +133,9 @@ configMapGenerator:
       #   (operator 2026-11-29); one triage costs a fraction of a cent.
       - INDEX_WATCH_ENABLED=false
       - WATCH_TRIAGE_ENABLED=false
+      # agent-runner's triage worker: claims what core-api queues (both or
+      # neither, check_overlay_policy.py).
+      - TRIAGE_WORKER_ENABLED=false
       - WATCH_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
       - WATCH_FUND_SYMBOLS=SOXL
       - WATCH_TRIAGE_DAILY_COST_CAP_USD=10

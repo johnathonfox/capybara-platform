@@ -142,6 +142,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // DECISIONS 44: the index watch's news triage, off unless
+    // TRIAGE_WORKER_ENABLED=true.
+    match agent_runner::watch::worker::TriageWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::watch::worker::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: triage worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: triage worker spawned (TRIAGE_WORKER_ENABLED=true)");
+        }
+        None => {
+            tracing::info!("agent-runner: triage worker disabled (TRIAGE_WORKER_ENABLED unset)");
+        }
+    }
+
     common::run_service("agent-runner", extra).await
 }
 

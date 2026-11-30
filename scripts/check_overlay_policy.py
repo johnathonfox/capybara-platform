@@ -87,6 +87,7 @@ MUST_EQUAL = {
     # leads to LLM spend.
     "INDEX_WATCH_ENABLED": ("false", {"devbox"}),
     "WATCH_TRIAGE_ENABLED": ("false", {"devbox"}),
+    "TRIAGE_WORKER_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -132,6 +133,37 @@ def levels_failures(configs):
             unset = [k for k in LEVELS_ARMED_NEEDS if not c.get(k)]
             if unset:
                 failures.append(f"{o}: LEVELS_WORKER_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
+
+# Wherever the triage worker is armed, its cap and prices must be set: it
+# runs on the cheap tier, so the cheap prices are what its cap reserves at.
+TRIAGE_ARMED_NEEDS = [
+    "TRIAGE_RUN_CAP_USD",
+    "WATCH_TRIAGE_DAILY_COST_CAP_USD",
+    "TRIAGE_LLM_PROVIDER",
+    "TRIAGE_LLM_PRICE_CHEAP_IN_PER_1K",
+    "TRIAGE_LLM_PRICE_CHEAP_OUT_PER_1K",
+]
+
+
+def triage_failures(configs):
+    """DECISIONS 44: core-api queues news for triage and agent-runner
+    labels it, both or neither (a queue nobody drains, or a worker with
+    nothing to claim). Armed, the worker needs its cap and prices."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        queues = c.get("WATCH_TRIAGE_ENABLED") == "true"
+        labels = c.get("TRIAGE_WORKER_ENABLED") == "true"
+        if queues != labels:
+            failures.append(
+                f"{o}: WATCH_TRIAGE_ENABLED and TRIAGE_WORKER_ENABLED must be armed together"
+            )
+        if labels:
+            unset = [k for k in TRIAGE_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: TRIAGE_WORKER_ENABLED=true needs {', '.join(unset)}")
     return failures
 
 
@@ -268,6 +300,7 @@ def main() -> int:
     failures.extend(gap_stats_failures(configs, gap_stats_on))
     failures.extend(history_loader_failures(loader_on))
     failures.extend(levels_failures(configs))
+    failures.extend(triage_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":
