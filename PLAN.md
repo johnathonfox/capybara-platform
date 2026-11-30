@@ -2780,7 +2780,7 @@ Nothing under 2 to 5 starts until D14 has run against its pass marks.
       - [x] Pass marks and the result that stops the build, written into
             the record before the run: the moderate set (operator,
             2026-11-29), `docs/verification/2026-11-29-d14-window-study.md`.
-            The data pull is paper-run scenario `d14-bars` (30-minute and
+            The data pull is paper-run scenarios `d14-bars-1` and `-2` (30-minute and
             daily bars; 1-minute against 5-minute moves to D11).
       - [ ] The composite: each constituent's return over the window the
             desk would trade (30 minutes after the open to 30 minutes before
