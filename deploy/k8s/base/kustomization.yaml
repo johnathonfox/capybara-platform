@@ -118,6 +118,24 @@ configMapGenerator:
       # policy check holds it false in EVERY overlay until that slice ships.
       - TELEGRAM_ENABLED=false
       - TELEGRAM_ACTIONS_ENABLED=false
+      # DECISIONS 44: the index watch, phase 1 of 24-hour monitoring for the
+      # SOXL desk's underlying stocks (the desk itself is paused). OFF in
+      # base: index-watch serves health only (INDEX_WATCH_ENABLED) and
+      # core-api queues no news for triage (WATCH_TRIAGE_ENABLED). The devbox
+      # overlay arms both (operator decision 2026-11-29) and
+      # `scripts/check_overlay_policy.py` fails if any other overlay does.
+      # Alerts only: nothing it does reaches the order path.
+      #   WATCH_SYMBOLS: the SOXX constituents the desk's studies use
+      #   (DECISIONS 41; SKHY has no Alpaca bars and is left out), with SOXL
+      #   beside them as the fund. Every threshold is a multiple of the
+      #   name's own ATR (services/index-watch/src/config.rs).
+      #   WATCH_TRIAGE_DAILY_COST_CAP_USD: the desk's $10/day LLM budget
+      #   (operator 2026-11-29); one triage costs a fraction of a cent.
+      - INDEX_WATCH_ENABLED=false
+      - WATCH_TRIAGE_ENABLED=false
+      - WATCH_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
+      - WATCH_FUND_SYMBOLS=SOXL
+      - WATCH_TRIAGE_DAILY_COST_CAP_USD=10
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the

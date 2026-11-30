@@ -161,6 +161,14 @@ configMapGenerator:
       # id, one); the deploy's "Telegram credentials" step refuses to arm it
       # without both. Actions stay off: slice 2.
       - TELEGRAM_ENABLED=false
+      # THE INDEX WATCH (DECISIONS 44, operator decision 2026-11-29: "pause
+      # the desk and do 24 h monitoring ... notifications via telegram"):
+      # index-watch ticks every two minutes around the clock, and core-api
+      # queues fresh news for the triage worker under the base's $10/day
+      # cap. Alerts only. The phone gets them once TELEGRAM_ENABLED is true
+      # above; until then they are on /watch. To stop: both false.
+      - INDEX_WATCH_ENABLED=true
+      - WATCH_TRIAGE_ENABLED=true
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

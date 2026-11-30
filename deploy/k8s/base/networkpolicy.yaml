@@ -24,7 +24,7 @@
 #   - its in-cluster dependencies, by pod label and port, as below.
 #
 # Not here, because they reach vendors by design: core-api (the broker),
-# feed-handlers, scanner, idea-scout, consolidator, the gap-stats and
+# feed-handlers, scanner, idea-scout, index-watch, consolidator, the gap-stats and
 # universe-facts jobs (market and reference data), agent-runner (LLM
 # providers), bank-sync (Plaid).
 #

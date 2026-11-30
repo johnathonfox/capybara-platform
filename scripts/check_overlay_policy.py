@@ -81,6 +81,12 @@ MUST_EQUAL = {
     # (agent-runner) (operator decision 2026-10-19).
     "LEVELS_ANALYST_ENABLED": ("false", {"devbox"}),
     "LEVELS_WORKER_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 44: the index watch (phase 1 of the SOXL desk's 24-hour
+    # monitoring) runs on the paper host only (operator decision
+    # 2026-11-29): index-watch polls vendors, and core-api's triage queue
+    # leads to LLM spend.
+    "INDEX_WATCH_ENABLED": ("false", {"devbox"}),
+    "WATCH_TRIAGE_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for

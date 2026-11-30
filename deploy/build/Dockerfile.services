@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runner mcp-server strategy-controller scanner idea-scout bank-sync telegram-bot"
+ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runner mcp-server strategy-controller scanner idea-scout index-watch bank-sync telegram-bot"
 # Batch tools that run in-cluster as a CronJob rather than a service: built
 # with the services and shipped in ONE image, TOOLS_IMAGE, at
 # /usr/local/bin/<tool>. The consolidator's, because it owns the marketdata
