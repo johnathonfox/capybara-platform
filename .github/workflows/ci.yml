@@ -752,7 +752,7 @@ jobs:
           set -eu
           for d in postgres redis redpanda consolidator core-api gateway web-ui \
                    strategy-controller mcp-server feed-handlers agent-runner scanner \
-                   idea-scout bank-sync telegram-bot; do
+                   idea-scout index-watch bank-sync telegram-bot; do
             echo "--- $d"
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
@@ -976,7 +976,7 @@ jobs:
         # service whose image nothing anywhere builds.
         service: [feed-handlers, consolidator, core-api, gateway, bot-runtime,
                   agent-runner, mcp-server, strategy-controller, scanner,
-                  idea-scout, bank-sync, telegram-bot]
+                  idea-scout, index-watch, bank-sync, telegram-bot]
         include:
           # web-ui does not fit the shared SERVICE= arg: it needs its own
           # dx/wasm/npm Dockerfile. It used to be omitted entirely, which meant
@@ -1066,7 +1066,7 @@ jobs:
       REGISTRY: ghcr.io/${{ github.repository_owner }}
       SERVICES: >-
         feed-handlers consolidator core-api gateway bot-runtime agent-runner
-        mcp-server strategy-controller scanner idea-scout bank-sync telegram-bot
+        mcp-server strategy-controller scanner idea-scout index-watch bank-sync telegram-bot
     steps:
       - uses: actions/checkout@v4
       - name: Container builder is available

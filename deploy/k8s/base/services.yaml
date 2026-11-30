@@ -150,7 +150,7 @@ spec:
             # bot-runtime is not listed: it runs one pod per active strategy.
             # An overlay that scales a listed workload to 0 must patch this.
             - name: SYSTEM_HEALTH_TARGETS
-              value: "feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080,telegram-bot=http://telegram-bot-probe:8080"
+              value: "feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,index-watch=http://index-watch-probe:8080,bank-sync=http://bank-sync-probe:8080,telegram-bot=http://telegram-bot-probe:8080"
             - name: SYSTEM_PROBE_TIMEOUT_MS
               value: "2000"
           livenessProbe:
@@ -644,6 +644,45 @@ spec:
   ports:
     - { name: http, port: 8080, targetPort: http }
 ---
+# The index watch (DECISIONS 44): 24-hour monitoring of the SOXL desk's
+# underlying stocks, phase 1. A batch job like idea-scout: it reads Alpaca
+# market data and news (vendor egress by design, so no egress policy) and
+# posts events, news and the board to core-api's service routes with
+# BOT_SERVICE_TOKEN. Never an order, never an LLM. Off unless the overlay sets
+# INDEX_WATCH_ENABLED=true; disabled, it serves health only. Its memory is
+# about thirty snapshots and sixty daily bars a name.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: index-watch
+  labels: { app: index-watch }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: index-watch }
+  template:
+    metadata:
+      labels: { app: index-watch }
+    spec:
+      containers:
+        - name: index-watch
+          image: capybara/index-watch:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: trading-secrets, optional: true }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+---
 # Read-only net worth (DECISIONS 18). The only workload that links the Plaid
 # client. It deliberately does NOT take `trading-secrets` wholesale like the
 # others: it gets its own `banking-secrets` (Plaid keys, the token-sealing
@@ -743,7 +782,7 @@ spec:
             # Services (a not-ready pod still answers there): the pods
             # core-api's GET /system/health probes, plus core-api itself.
             - name: TELEGRAM_READYZ_TARGETS
-              value: "core-api=http://core-api-probe:8080,feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080"
+              value: "core-api=http://core-api-probe:8080,feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,index-watch=http://index-watch-probe:8080,bank-sync=http://bank-sync-probe:8080"
           # /livez is the bot's own: 503 once the poll loop has missed three
           # cycles (common's /healthz is a fixed 200 and would never restart a
           # wedged poller).
@@ -878,6 +917,18 @@ spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector: { app: idea-scout }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: index-watch-probe
+  labels: { app: index-watch, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: index-watch }
   ports:
     - { name: http, port: 8080, targetPort: http }
 ---
