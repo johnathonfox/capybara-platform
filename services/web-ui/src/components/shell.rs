@@ -207,6 +207,7 @@ fn SideNav(admin_available: bool, submit_enabled: Option<bool>) -> Element {
                 }
                 Link { to: Route::Scanner {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Scanner" }
                 Link { to: Route::Ideas {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Ideas" }
+                Link { to: Route::Watch {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Index watch" }
             }
             NavGroup { label: "Strategies",
                 Link { to: Route::StrategyFactory {}, class: NAV_ITEM, active_class: NAV_ACTIVE,

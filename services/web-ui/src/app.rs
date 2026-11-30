@@ -14,6 +14,7 @@ use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea, TradingScan};
+use crate::screens::watch::Watch;
 
 pub use route::Route;
 
@@ -78,6 +79,10 @@ mod route {
             // /readyz; human sessions only at core-api.
             #[route("/system")]
             SystemHealth {},
+            // The index watch (DECISIONS 44): read-only news, trends and
+            // events for the SOXL desk's underlying stocks.
+            #[route("/watch")]
+            Watch {},
             #[route("/ideas/:id")]
             IdeaDetail { id: String },
             // Detail screen for one strategy id — Task 4. Must be declared
