@@ -3293,6 +3293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "indicators"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+]
+
+[[package]]
 name = "infer"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6118,6 +6125,7 @@ name = "spec-engine"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "indicators",
  "proptest",
  "rust_decimal",
  "serde",
@@ -7102,6 +7110,7 @@ name = "trade-idea"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "indicators",
  "proptest",
  "rust_decimal",
  "serde",

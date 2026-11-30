@@ -266,14 +266,16 @@ configMapGenerator:
       # Arming steps: PLAN, #228.
       - SCANNER_MASSIVE_SNAPSHOT=false
       # Strategy factory (agent-runner's scheduler): one cycle a day over
-      # services/agent-runner/factory_schedule.yaml, six briefs through the
+      # services/agent-runner/factory_schedule.yaml, one brief since
+      # 2026-11-28 (DECISIONS 33: the SPY order-path exercise), through the
       # same pipeline the brief worker uses. With AGENT_SUBMIT_ENABLED (set
       # above) each run registers its strategy and the gate's verdict.
       # Nothing trades until an admin activates a version.
       #
       # Cost: NOT capped in code, unlike the two workers above. A live brief
       # run on these models cost $0.05 (docs/verification/
-      # 2026-10-09-s17-first-live-brief.md), so a cycle is about $0.30. The
+      # 2026-10-09-s17-first-live-brief.md), so a one-brief cycle is about
+      # $0.05. The
       # first cycle fires as agent-runner starts, so every deploy that rolls
       # agent-runner also runs one. The crypto briefs (BTC, ETH) stop at
       # `insufficient_history` for $0 if their bars are missing, as the

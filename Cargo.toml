@@ -11,6 +11,7 @@ members = [
     "crates/promotion",
     "crates/llm",
     "crates/trade-idea",
+    "crates/indicators",
     "crates/context-sources",
     "services/idea-scout",
     "services/bank-sync",

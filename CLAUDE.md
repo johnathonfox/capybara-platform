@@ -33,8 +33,11 @@ and activation stays an admin's step. Since 2026-10-19 the order ticket starts
 as a bracket with rule-based levels filled in, and can "Ask the analyst" for
 them (DECISIONS 24: one capped model call, checked by core-api, paper host
 only); only the operator's click uses an answer. `PLAN.md`'s open work is its legacy
-decommission checklist (5 items, including credential rotation) and the
-nice-to-haves below it; the defect backlog is `docs/BACKLOG.md`. This line read
+decommission checklist (5 items, including credential rotation), the
+nice-to-haves below it, and the SOXL desk section (designed 2026-11-27/29 and
+reviewed against the code 2026-11-29, DECISIONS 28–43; D1 and D2 are built and
+nothing trades; the next task is the window study, D14, and several tasks are
+blocked on operator decisions); the defect backlog is `docs/BACKLOG.md`. This line read
 "fresh scaffold — every crate/service is a stub that compiles; no phase 0 work
 has started" from 2026-07-07 until 2026-10-01, through 881 commits — long
 enough to have told many sessions to re-scaffold work that already existed.
@@ -119,6 +122,7 @@ contracts/            proto/, schemas/, registry/ — language-neutral truth
 crates/
   contracts/          prost-generated types, spec structs, registry loader
   spec-engine/        THE strategy interpreter (bots + backtester share it)
+  indicators/         pure decimal indicator math (ATR, …), shared, WASM-safe
   bus/                topic constants, typed producers/consumers
   marketdata/         normalizers, decimal helpers
   common/             config, ids, telemetry

@@ -28,7 +28,8 @@ use contracts::spec::Exit;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use spec_engine::{
-    EvalCtx, ExitReason, HaltReason, Intent, OrderSide, Position, StrategyEngine, WorkingOrder,
+    EvalCtx, ExitOverride, ExitReason, HaltReason, Intent, OrderSide, Position, StrategyEngine,
+    WorkingOrder,
 };
 
 use crate::fills::{self, FillConfig};
@@ -68,6 +69,10 @@ pub fn run(
     let mut trades = Vec::new();
     let mut queued: Vec<Queued> = Vec::new();
     let mut halted: Option<HaltReason> = None;
+    // The ATR legs the open position's entry resolved to (D2), so its stop,
+    // target and trailing fills price where the interpreter evaluated them.
+    // Empty for a spec without `exit.atr`. Single-symbol, so one slot.
+    let mut position_override = ExitOverride::default();
 
     for bar in bars {
         // Friction is per bar, not per run: an extended-session spec pays the
@@ -127,8 +132,10 @@ pub fn run(
                 Intent::Enter {
                     side,
                     target_fraction,
+                    exit_override,
                     ..
                 } => {
+                    position_override = exit_override;
                     let equity_for_sizing = portfolio.equity(symbol, bar.open);
                     fills::resolve_enter(
                         symbol,
@@ -150,8 +157,15 @@ pub fn run(
                     // interpreter re-decides on the next bar — which is exactly
                     // what the broker does (`fills::defers_to_the_regular_session`).
                     Some(position) => {
-                        match fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
-                        {
+                        match fills::resolve_exit_with(
+                            symbol,
+                            reason,
+                            position,
+                            exit_spec,
+                            &position_override,
+                            bar,
+                            config,
+                        ) {
                             Some(fill) => fill,
                             None => continue,
                         }
@@ -350,6 +364,7 @@ mod tests {
                 take_profit_pct: None,
                 trailing_stop_pct: None,
                 time_stop_bars: None,
+                atr: None,
             },
             sizing: Sizing::FixedFraction { position_pct: 25.0 },
             risk: Risk {
@@ -442,6 +457,63 @@ mod tests {
         assert_eq!(output.equity_curve[3].equity, Decimal::from(100_000));
     }
 
+    fn ohlc(ts_ns: i64, o: Decimal, h: Decimal, l: Decimal, c: Decimal) -> spec_engine::Bar {
+        spec_engine::Bar {
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: Decimal::ONE,
+            ts_ns,
+        }
+    }
+
+    /// D2, end to end: an ATR spec's stop fills where the interpreter put it.
+    ///
+    /// Eight bars at 10 with a range of 2, then a 12 (true range 3) that fires
+    /// the cross: ATR(2) = 2.5, so the 0.125x stop is 0.125 x 2.5 / 12 =
+    /// 2.6041..% of the decision close, a level of 11.6875 — where the spec's
+    /// own 5% would be 11.4. The entry fills at 12 and closes 12.2; a close of 11.5 decides
+    /// the stop (it outranks the signal exit the fall also fires); the next bar trades through it and fills AT 11.6875.
+    #[test]
+    fn an_atr_stop_fills_at_the_level_its_entry_resolved() {
+        let mut spec = sample_spec();
+        spec.exit.atr = Some(contracts::spec::AtrExit {
+            period: 2,
+            stop_loss_mult: Some(0.125),
+            take_profit_mult: None,
+            trailing_stop_mult: None,
+        });
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day = 86_400_000_000_000i64;
+        let d = |units: i64, scale: u32| Decimal::new(units, scale);
+        let mut bars: Vec<_> = (0..8)
+            .map(|i| ohlc(i * day, d(10, 0), d(11, 0), d(9, 0), d(10, 0)))
+            .collect();
+        bars.push(ohlc(8 * day, d(12, 0), d(13, 0), d(11, 0), d(12, 0)));
+        // Still rising, so SmaCross(1,2) does not signal an exit here.
+        bars.push(ohlc(9 * day, d(12, 0), d(125, 1), d(115, 1), d(122, 1)));
+        bars.push(ohlc(10 * day, d(119, 1), d(12, 0), d(11, 0), d(115, 1)));
+        bars.push(ohlc(11 * day, d(118, 1), d(119, 1), d(11, 0), d(112, 1)));
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        let [trade] = output.trades.as_slice() else {
+            panic!("expected one trade, got {:?}", output.trades);
+        };
+        assert_eq!(trade.reason, ExitReason::StopLoss);
+        assert_eq!(trade.entry_price, d(12, 0));
+        assert_eq!(trade.exit_price, d(116875, 4));
+    }
+
     fn untraded(mut bar: spec_engine::Bar) -> spec_engine::Bar {
         bar.volume = Decimal::ZERO;
         bar
@@ -532,6 +604,7 @@ mod tests {
                 symbol: "AAPL.US".into(),
                 side: spec_engine::Side::Short,
                 target_fraction: Decimal::new(25, 2),
+                exit_override: Default::default(),
             },
             Intent::Buy {
                 symbol: "BTC-USD.X".into(),

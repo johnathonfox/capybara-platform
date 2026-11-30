@@ -22,15 +22,20 @@ instruments:
       alpaca: { symbol: SPY }
       massive: { symbol: SPY }
 
+  # factory: false reserves an instrument from the strategy factory, scheduled
+  # or on request (DECISIONS 33). SOXL trades only through the SOXL desk
+  # (DECISIONS 28); SOXS is not traded at all.
   - id: SOXL.US
     asset_class: us_equity
     venues:
       alpaca: { symbol: SOXL }
+    factory: false
 
   - id: SOXS.US
     asset_class: us_equity
     venues:
       alpaca: { symbol: SOXS }
+    factory: false
 
   - id: MSFT.US
     asset_class: us_equity

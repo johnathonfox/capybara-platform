@@ -321,3 +321,435 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       for a report issued before that day's open (2026-10-28): "can we check
       if it's issued already, i think if it's issued read the sentiment and
       allow the trade". (2026-10-28)
+
+28. **SOXL trades through a dedicated desk lane, decided by a spec.** A
+    "SOXL desk" is a strategy spec run by bot-runtime on the one Alpaca
+    account, fed by scheduled scan jobs over SOXL and its index constituents.
+    Once it is live, SOXL trades happen through the desk or not at all.
+    - What stands: every principle. The desk is a bot like any other (one
+      order path, broker-held brackets, paper first, live by values file),
+      and it trades only the platform's account (principle 9); the
+      operator's other brokerage accounts stay outside the platform.
+    - What it adds: ATR-multiple stops and targets, trend-age, breadth and
+      VWAP/volume signals, input-only instruments and a target realism gate,
+      all additive to the strategy spec (principle 3) — optional fields on
+      v0.2, as `side` was, not a v0.3 (ATR exits shipped that way in D2,
+      2026-11-29). Ring 1 holdings
+      come from the ETF look-through (S2–S3), not a second loader.
+    - What it refuses: an LLM deciding a desk trade, SOXS or any inverse
+      fund, and oversized multi-day holds unless the operator changes that
+      rule explicitly.
+    - Rationale: the operator, after a fall of manual SOXL losses driven by
+      position management rather than direction (2026-11-27: "a separate
+      trading agent for it that actively scans on schedules and manages the
+      position, just specializing in this stock and all companies supporting
+      it"). Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`.
+      (2026-11-27)
+
+29. **LLM desk signals are advisory and one-sided.** A sentiment sweep in
+    agent-runner scores news, price action and risk for SOXL and its index
+    names every 30 minutes and publishes `desk.signals.v1`
+    (`consider_entry` | `reduce` | `block`, with an expiry). bot-runtime reads
+    it as one input to the desk spec.
+    - `block` and `reduce` act at once: they can only make the desk more
+      cautious. `consider_entry` trades only when the spec's own price and
+      breadth conditions confirm it independently.
+    - Rust recomputes every number it acts on (size, stop, target, weighted
+      sentiment); numbers in the message are ignored. An expired or missing
+      sweep counts as `block`.
+    - What it refuses: a message that is an order, or a Rust consumer that
+      obeys rather than decides (principle 1). The legacy validator that was
+      not wired to block is the failure this prevents.
+    - Rationale: the operator (2026-11-27: "it should just fire a message and
+      tell our rust based container to trade, the agent shouldn't trade
+      directly"). (2026-11-27)
+    - Revised 2026-11-29 by 39: `consider_entry` is logged only, and a sweep
+      that is off on purpose is not a `block`.
+
+30. **Indicator math lives in a pure decimal crate; the Desk Mood Index is
+    computed, not scraped.** ATR (moved out of `trade_idea::levels`), moving
+    averages, McClellan, percentile ranks and the Desk Mood Index — a 0–100
+    composite of the seven indicators CNN's Fear & Greed uses, scored by the
+    platform's own rules — live in a dedicated library crate with no network,
+    vendor client or clock. Data reaches it from batch jobs through
+    `context-sources`.
+    - `rust_decimal` throughout (principle 4). Open-source TA crates (`ta`,
+      `yata`) are allowed only as test dev-dependencies, to cross-check values.
+    - The index recomputes on every `md.bars.1m.v1` bar close, timestamped
+      from the bar, publishes `md.mood.v1` with per-component live/carried
+      flags, and is stored as a TimescaleDB series (`mood_1m` plus
+      aggregates) that agents read through an mcp-server tool returning
+      Rust-computed trend features.
+    - The desk acts on a smoothed value and never opens a trade on mood alone.
+    - What it refuses: scraping CNN's unofficial feed, and hard-coding vendor
+      API calls in the indicator crate.
+    - Rationale: the operator (2026-11-27: "we can compute our own"; "we want
+      a dedicated library/crate though, not hard coded calls to apis"; "i think
+      every minute is good in theory"; "have it keep a tred/timeseries data for
+      the agents to analyze"). Crate layout is open in the design. (2026-11-27)
+
+31. **Price context only shrinks the desk.** An underlying risk level
+    (normal / elevated / high) built from the index constituents' extension in
+    ATRs, narrowing leadership, top-holding concentration and earnings
+    clustering multiplies the desk's position size down (starting values 1.0 /
+    0.75 / 0.5) and blocks adds at high. Drawdown-recovery statistics and a
+    time-and-volume-at-price profile inform stop width and placement.
+    - What it refuses: forcing an exit, skipping a stop, permitting an
+      unplanned add, sizing above base, and treating "near the 52-week high"
+      or "far below it" as a direction call. SOXL's history does not support
+      either: near-high days led to a median +10.9% over 60 days, and the
+      strong 80%-drawdown recoveries rest on about three episodes.
+    - Drawdown is measured on the underlying index, not SOXL's decaying price.
+    - Nothing changes live sizing until walk-forward tests show high readings
+      preceded larger drops.
+    - Rationale: the operator (2026-11-27: "it should look at pricing of all
+      underlying stocks and see if near peak and declare that high risk";
+      "i would treat it as something to highly consder position sizing
+      reducition on"). Design:
+      `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. (2026-11-27)
+
+32. **The desk decides on three separate scores, under a data-quality gate,
+    and every decision replays.** Adopted 2026-11-28 from an external design
+    review, adapted to this platform
+    (`docs/superpowers/specs/2026-11-27-soxl-desk-design.md` § "Decision
+    model, data quality and audit").
+    - Direction, relative value and risk are scored separately (−100..+100,
+      confidence, per-input contributions, a declared horizon) and never
+      blended; NO TRADE is a first-class, logged outcome. A signal never
+      controls a horizon other than its own.
+    - Data quality is a subsystem (GOOD / DEGRADED / UNRELIABLE /
+      UNAVAILABLE); UNRELIABLE or UNAVAILABLE allows no new risk. Missing data
+      is never zero-filled.
+    - The desk trades cash only. Size cuts (DECISIONS 31, data quality) are
+      computed in spec-engine before an order exists; the risk engine keeps
+      F-11's refuse-never-resize rule.
+    - Every cycle persists inputs, scores, rule outcomes and the LLM message
+      with model and prompt versions, so a decision replays exactly. The LLM
+      message gains horizon, thesis, evidence for and against, invalidation
+      conditions and snapshot/version fields.
+    - LLM signals start in shadow. Comparison runs (deterministic only, each
+      model, both, cash) live in the backtester and a shadow simulator, not
+      in extra broker accounts (principle 9).
+    - Relative value (premium/discount to estimated NAV) is built last and in
+      shadow; order-book depth waits for a depth feed; macro context folds
+      into the Desk Mood Index.
+    - What it refuses: SOXS entries on a bearish read (DECISIONS 28: shrink,
+      flat or `block` instead), a second broker account for comparisons, and
+      an LLM veto that only "requests review" (DECISIONS 29 stands).
+    - Rationale: the operator (2026-11-28: "can you adopt all the elemens").
+      (2026-11-28)
+    - Revised 2026-11-29: the scores are logged only until they beat the
+      first version (36); the cash-only rule is enforced in the order path
+      (37); model comparisons run forward only (39).
+
+33. **SOXL and SOXS are reserved from the strategy factory; the factory's
+    schedule is emptied.** The SOXL desk is built beside the factory, not
+    through it.
+    - `contracts/registry/instruments.yaml` gains an optional `factory` key
+      (default `true`); SOXL.US and SOXS.US carry `factory: false`.
+      `contracts::brief_ops::factory_allows` is the one check: core-api
+      refuses a brief on a reserved instrument (`factory_excluded`, however
+      the instrument is named), web-ui shows the same refusal before sending,
+      and agent-runner drops a scheduled brief on one at load with an error
+      log.
+    - `services/agent-runner/factory_schedule.yaml` keeps one brief, a SPY
+      paper order-path exercise (`spy-order-path-exercise`, long-only),
+      replacing the SOXL/SOXS paper bots as the order path's regular traffic.
+      The BTC, ETH, MSFT, SOXL and SOXS briefs are removed.
+    - What this does not do: deactivate strategy versions already active on
+      the paper host. That stays an admin's step (principle 1).
+    - Rationale: the operator (2026-11-28: "build this next to the existing
+      factory and remove existing strategies and set the factory layer not to
+      work with soxl/soxs for requesting a new strategy"; chose "all factory
+      strategies" removed and "add a SPY paper bot"; then "table the strategy
+      engine for now and focus on this feature"). (2026-11-28)
+
+34. **The desk's core is pure, fed by one frozen snapshot per cycle.**
+    Adopted 2026-11-29 from the external review's Revision 2, adapted
+    (`docs/superpowers/specs/2026-11-27-soxl-desk-design.md` § "Revision 2
+    adoptions"; that section wins over earlier ones where they differ).
+    - The ingestion side freezes an immutable `MarketSnapshot` per cycle;
+      the deterministic core and the LLM analysts read the same one, and a
+      `desk.signals.v1` message on any other `snapshot_id` is rejected.
+    - The signal engine, recommendation validator and risk/lifecycle manager
+      are pure functions of snapshot, portfolio state and an explicit
+      timestamp; decimal newtypes (`Price`, `ShareQty`, `BasisPoints`,
+      `Score`, `Confidence`) keep replay bit-for-bit.
+    - Scoring starts from five orthogonal measures; everything else joins by
+      ablation. Volatility sizes (inverse-ATR) and never votes on direction;
+      the final size is the smallest of every cap. Relative value is only a
+      dislocation gate that can block, never enter.
+    - Positions follow an explicit lifecycle (FLAT, PENDING_ENTRY, OPEN,
+      SCALING/TRIMMING, EXITING, COOLDOWN) with horizon time stops; there is
+      no SOXL↔SOXS flip. Planned orders are collared limits; emergency exits
+      escalate to market rather than hang.
+    - News is deduplicated, stripped of price recaps, tagged by weight tier
+      from current index weights, and timestamped published vs ingested
+      before any model sees it. Models get news, the calendar and regime
+      labels, never raw bars; the thesis is written blind to open positions,
+      with a separate invalidation check for those.
+    - Historical bars must match live bars' trade filter (F-25) before a
+      backtest counts: `tools/backfill` loads Alpaca's pre-built bars today.
+    - What it refuses: SOXS and flips (DECISIONS 28), parallel accounts and
+      GPT comparisons (principle 9, DECISIONS 32), an advisory-only veto
+      (DECISIONS 29), a fixed tier list, float scores.
+    - Rationale: the operator (2026-11-28: "see if you agree with this review
+      or modifications"; 2026-11-29: "spec it now, no building yet").
+      (2026-11-29)
+    - Revised 2026-11-29: the pure core and the scores wait for the first
+      version (36); bar parity is re-decided (38); the sweep has its own
+      snapshot (39); the first lifecycle has no SCALING or TRIMMING, and
+      collared orders wait (40).
+
+35. **Strategies are also tested on every index constituent, weighted by
+    index weight.** A basket mode in the backtester runs one spec on each
+    constituent from a weights file (the SOXX holdings) with the same costs
+    and fill model, and reports weighted averages, worst case, breadth and
+    concentration of the edge, coverage and a per-name table beside the
+    spec's SOXL result.
+    - It is an outer loop over the existing single-symbol engine (principle
+      8); nothing inside the engine changes.
+    - It can only veto: the SOXL backtest stays the primary result, because a
+      weighted average of separate runs is not SOXL's path-dependent 3x
+      daily return.
+    - Fixed-percent-only specs are marked not comparable across names;
+      today's weights applied to the past are labelled survivorship-biased;
+      thresholds are fixed before the first run.
+    - Rationale: the operator (2026-11-28: "backtest strategies against all
+      the components of the index and average it by weight"). Specified, not
+      built: the operator is holding code changes until the docs are done
+      (2026-11-29). (2026-11-29)
+
+36. **Evidence comes before more engine work, and the desk's first version is
+    small.** Adopted 2026-11-29 from a review of the desk design against the
+    code and SOXL's price history
+    (`docs/superpowers/specs/2026-11-27-soxl-desk-design.md` § "Build order
+    and the first version").
+    - The hours the desk would trade have had no upward drift that can be told
+      from zero. Since 2016 SOXL's overnight sessions (close to open) sum to
+      +723% (t 3.35) and its intraday sessions (open to close) to +171% (t
+      0.65); since the 2021-08-25 index switch, +278% (t 1.58) and +78% (t
+      0.37). Intraday still carried about 60% of the variance
+      (`docs/verification/2026-11-29-soxl-overnight-intraday.md`). A
+      long-only desk that is flat before the close has to earn everything
+      from timing.
+    - So the next task is a window study on 1-minute history: the 7:00am to
+      12:30pm PT window's own returns, and whether each of the five core
+      measures (DECISIONS 34) says anything about them. Its pass marks, and
+      the result that stops the build, are written down before it runs.
+    - The first version extends the existing `signal_based` spec: the core
+      measures the study supports as pass/fail signals, an entry window and a
+      flatten tied to the session, fixed-dollar-risk sizing, a daily stop.
+      One bracket in, the whole position out.
+    - The three scores (32), the sweep's messages (29), the Desk Mood Index
+      (30) and the price-context level (31) are computed and stored and
+      decide nothing. Each earns authority only by beating the first version
+      in a forward comparison. A spec kind of the desk's own, with the pure
+      core, is built only if the scores earn it.
+    - Validation is pre-registered: pass marks are numbers set before a run;
+      every backtest run of a desk spec is logged, so the number of tries is
+      known; the most recent six months are held back to the end; "positive
+      in every window" gives way to a stated share of windows and a pooled
+      lower bound above zero. The paper period is an operations gate: at one
+      trade a day it yields 60–90 trades, and an edge worth a tenth of the
+      planned loss per trade needs about 400 to be told from luck.
+    - What it revisits: the order of PLAN's desk tasks, and DECISIONS 32 and
+      34, whose scores, lifecycle states and pure core stay the design's
+      direction but are no longer what is built first.
+    - What it refuses: more engine work ahead of the window study; reading
+      the overnight result as a reason to hold overnight (34 nights since
+      August 2021 opened more than 10% down, the worst since 2016 −31%; the
+      decision stays open).
+    - Rationale: the operator, on the review's recommendations (2026-11-29:
+      "yes go ahead and update everything and add the misssing items, clean up
+      the stale ones"). (2026-11-29)
+
+37. **The desk's limits are dollar limits on SOXL, checked twice.** Design
+    § "Limits".
+    - In the spec: sizing risks a fixed dollar amount at the stop against a
+      capital line stated in dollars. Exposure, a daily stop and a drawdown
+      kill are measured on SOXL's own position and P&L, read from core-api's
+      fills ledger, never on account equity.
+    - Two loss limits, not one. The daily stop closes the position, ends new
+      entries for the session and resets at the next open. The drawdown kill
+      flattens and halts the desk until a person re-arms it; no new spec
+      version is needed.
+    - In the order path: core-api checks the same limits itself, keyed on the
+      instrument. It refuses an order that would take SOXL above the position
+      cap (the cash line: this is "no margin"), an opening order once the
+      day's realized SOXL loss reaches the daily stop, and an opening desk
+      order outside the session window. It refuses and never resizes (F-11).
+    - SOXL is reserved in the order path while the desk is armed: an
+      operator's opening order on SOXL is refused, and a service order on
+      SOXL must carry the desk's strategy id. An opening order on SOXS is
+      refused from everyone. A closing order always passes.
+    - Before the desk is armed on an account, that account holds no SOXL and
+      no SOXS: the desk adopts whatever SOXL position it finds and closes
+      whole positions.
+    - What stands: the risk validator stays blind to the caller
+      (`risk/request.rs`: `strategy_id` is metadata). The instrument rules sit
+      in `submit::http`, which already tells an operator from the service
+      principal. Principle 9 stands: these are limits on one instrument in
+      the one account, not a per-user partition.
+    - What it replaces, for the desk: the spec's `daily_loss_kill_pct` and
+      `max_drawdown_kill_pct`, which compare whole-account equity with the
+      broker's prior-close equity (a cash transfer or another strategy moves
+      them: BACKLOG F-49) and halt the version until a new one is activated.
+    - What it refuses: a percent-of-account limit as the desk's only loss
+      limit, and a limit only the bot enforces on itself.
+    - Rationale: as 36. The amounts are open decisions in the design.
+      (2026-11-29)
+
+38. **A backtest has to see what the live desk sees.** Design § "Backtest and
+    live see the same thing".
+    - The backtester simulates the broker-held stop and target of an open
+      position against each bar's low and high, stop first when one bar holds
+      both, from the two prices fixed at entry. Today it exits only when a
+      bar closes through the level (BACKLOG F-48).
+    - One snapshot builder serves live and the backtester. A cycle decides
+      when every input's bar for that minute has arrived or a deadline has
+      passed; a name that missed is marked missing and never carried forward
+      silently.
+    - The bars a decision was made on are kept with it. The nightly repair
+      (F-36) may correct the stored series; it never rewrites the as-decided
+      copy.
+    - Session gates come from a market calendar file (holidays and early
+      closes) that live and backtests both read, stated as minutes after the
+      open and before the close. A fixed 12:30pm PT flatten falls after a
+      1:00pm ET close. `common::session` keeps its fixed windows for
+      everything else.
+    - ATR for stops is measured on a timeframe the spec names
+      (`exit.atr.timeframe`); the D2 ATR uses the spec's own bars.
+    - Input instruments arrive as Alpaca's minute bars, not as trades; SOXL
+      keeps trades. The inputs are registry entries marked input-only,
+      generated from the holdings file.
+    - Bar parity is re-decided, revising DECISIONS 34 and the operator's
+      first choice of 2026-11-29 ("rebuild from trades"): count decision
+      flips first (the first version's rules replayed on the bars as seen
+      live and on the repaired bars), then rebuild SOXL alone from trades
+      only if flips appear. The measured differences were prints lost in the
+      live stream and Alpaca's later revisions, which rebuilding history does
+      not address, and five years of all 31 names is on the order of ten
+      billion prints.
+    - Rationale: as 36. (2026-11-29)
+
+39. **The sweep's status and authority, corrected.** Revises DECISIONS 29, 32
+    and 34. Design § "Sentiment sweep and desk signals".
+    - `consider_entry` is logged and never acted on: entries come only from
+      the spec's own rules. `block` and `reduce` are the only actions with
+      authority, and both only shrink. (29 said `consider_entry` "trades
+      only when the spec's own price and breadth conditions confirm it
+      independently". Entries that need the spec's conditions either way are
+      not changed by it.)
+    - The sweep has its own 30-minute cycle and snapshot. A message is valid
+      while it carries the latest sweep snapshot's id and has not expired.
+      (34 rejected a message "on any other `snapshot_id`" than the current
+      cycle's. Decision cycles last a minute, so that rejects every message.)
+    - The sweep reports its state every cycle: `running`, or `off` by
+      configuration or a spent budget. Off means the desk trades on its own
+      rules. Configured on and silent for 60 minutes means `block`. (29's
+      "An expired or missing sweep counts as `block`" made a spent budget and
+      an outage one state, against the design's own "the desk trades on price
+      rules alone".)
+    - Until the order path can move a stop or sell part of a position (40),
+      `reduce` is recorded and treated as `block`.
+    - Models are compared forward only: a model has already read the history
+      a backtest would replay. The comparison restarts when a model or prompt
+      version changes. (32's comparison runs "in the backtester" now means
+      the deterministic runs only.)
+    - In the first version the sweep runs in shadow (36). Whether the live
+      host runs it at all is an open decision: every LLM worker is
+      paper-host-only by CI policy today.
+    - Rationale: as 36. (2026-11-29)
+
+40. **Position management starts with one bracket.** Revises DECISIONS 34's
+    lifecycle and order tactics. Design § "Revision 2 adoptions" and
+    "Limits".
+    - Measured in this repo: a resting bracket's legs reserve every share
+      (2026-08-20); a bot's only reducing action is a whole-position close;
+      core-api has no call to change a resting order; and an order placed
+      beside resting protection has been refused once as a wash trade
+      (2026-08-04) and accepted once (2026-10-14).
+    - So adds, trims, partial profit-taking and moved stops wait for three
+      paper measurements: a second bracket beside the first, changing a stop
+      leg's price, and selling part of a bracketed position.
+    - First-version lifecycle: FLAT → PENDING_ENTRY → OPEN → EXITING →
+      COOLDOWN. Lifecycle state (entry time, the levels resolved at entry,
+      the cooldown's end) is stored in core-api and re-read at boot, so a
+      restart resets nothing.
+    - When partial exits are built, each is its own bracket placed at entry,
+      so no share is ever without a stop. When moving a stop is built, a stop
+      may only tighten.
+    - First-version entries are market orders in regular hours, as every bot
+      sends today, with slippage measured on paper. Collared limits and
+      escalating exits wait: the risk engine refuses a plain limit that is
+      already marketable.
+    - Trading halts and limit bands on SOXL are read from the feed; a halted
+      or band-limited SOXL allows no new risk.
+    - Rationale: as 36. (2026-11-29)
+
+41. **The desk's evidence is judged on the underlying stocks, not SOXX or
+    SOXL.** The window study (D14), and the signals it tests, measure the
+    index's constituents: each one's return over the desk's window, combined
+    by index weight. SOXL is shown beside that in every report, after costs,
+    with how closely it tracked 3 × the composite, and is not what a study
+    passes or fails on.
+    - SOXX is not used as a stand-in for the index in any backtest. The
+      relative-strength measure (34's SOXX/QQQ ratio) becomes the
+      constituents' weighted composite against QQQ.
+    - Each signal that passes on the composite is also tested on each
+      constituent alone (35's basket check), so an edge carried by a few
+      names does not pass.
+    - What stands: the desk trades SOXL, so the money is made or lost in
+      SOXL's fills and costs. The walk-forward backtest (D11) still trades
+      SOXL; this decision is about where a signal is found and judged.
+    - Caveat, stated in every record: the weights are today's holdings
+      applied to the past, which favours the names that grew.
+    - Rationale: the operator (2026-11-29: "i don't consider backtests on
+      soxx valid"; "you can validate against soxl and display in a report,
+      but i don't trust soxl it's too volatile and the underlying stocks are
+      really what we need to focus on to understand it"). (2026-11-29)
+
+42. **The desk's risk monitoring runs around the clock.** Broker stops only
+    trigger in the regular session (measured 2026-08-21), so the desk watches
+    for itself outside it.
+    - Deterministic monitoring covers every hour the stack can trade
+      (4:00am–8:00pm ET): SOXL and the constituents' bars, gaps, halts and
+      data quality, alerting through the Telegram bot.
+    - The news sweep runs around the clock, weekends included, under the
+      desk's LLM budget: at least every 30 minutes (the operator, 2026-11-29:
+      "do the fucking checks ever half hour"), and sooner when news or an
+      event wakes it (43).
+    - Authority stays one-sided (29, 39): it may alert, `block` the next
+      session's entries and, if overnight holds are ever allowed, exit a
+      held position with an extended-hours limit (the F-3 path, verified
+      2026-10-16). It never enters.
+    - What it cannot do: exit during the dark stretch (8:00pm–4:00am ET,
+      weekends, holidays), when nothing trades in the stack. A move there
+      arrives as a gap at 4:00am, and only position size limits it. D14
+      measures how much of the worst overnight moves landed there.
+    - What it does not decide: whether the desk holds overnight. That stays
+      open.
+    - Rationale: the operator (2026-11-29: "no stops don't protect us that is
+      the whole point of monitoring it 24h"; "i want the risk desk
+      monitoring 24h"). (2026-11-29)
+
+43. **The sweep wakes on news and events, not only on a clock.** A batch job
+    polls the Alpaca news API every 2 minutes, with no model, and wakes
+    triage when new articles arrive for SOXL or a constituent. The
+    deterministic monitor (42) also wakes it on a significant event: a large
+    move in ATRs, a gap, a halt or limit band, a volume spike. A 30-minute
+    check runs regardless, so a silent sweep is told apart from a quiet
+    market.
+    - Why: news reaches the model in a minute or two instead of up to 30,
+      and a quiet night costs almost nothing. At the configured prices
+      triage was already cents a day; the deep-analysis calls, which are
+      triggered by events, are most of the cost either way.
+    - A story or event already escalated is not escalated again.
+    - The poll is a plain HTTP read from a batch job (about 720 calls a
+      day), inside the broker-call pacing rules; only feed handlers and
+      batch jobs touch vendors, and only agent-runner calls a model.
+    - Authority is unchanged (29, 39, 42).
+    - Rationale: the operator, choosing it over a fixed 15-minute cadence
+      (2026-11-29: "lets do option 3, we could always wake up the lllms on
+      siginficant events from that"). (2026-11-29)

@@ -139,6 +139,7 @@ fn geometry_clean_spec(id: &str) -> AnySpec {
             take_profit_pct: Some(6.0),
             trailing_stop_pct: None,
             time_stop_bars: None,
+            atr: None,
         },
         sizing: Sizing::FixedFraction { position_pct: 25.0 },
         risk: Risk {

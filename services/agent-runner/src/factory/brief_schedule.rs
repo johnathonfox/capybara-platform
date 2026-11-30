@@ -46,7 +46,9 @@ impl FactorySchedule {
     /// file with no `briefs` key parses to an empty schedule. Warns (never
     /// fails) for any `instrument_id` absent from the instrument registry
     /// — an operator typo shouldn't crash the process, but should be loud
-    /// in the logs.
+    /// in the logs. A brief on an instrument the registry reserves from the
+    /// factory (`factory: false`, DECISIONS 33) is dropped with an error
+    /// log; the rest of the schedule still runs.
     pub fn load(path: impl AsRef<Path>) -> Result<Vec<ScheduledBrief>, FactoryError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|error| {
@@ -56,8 +58,38 @@ impl FactorySchedule {
             FactoryError::Schedule(format!("parsing {}: {error}", path.display()))
         })?;
         warn_on_unknown_instruments(&file.briefs);
-        Ok(file.briefs)
+        Ok(drop_excluded(file.briefs))
     }
+}
+
+/// Drops briefs the registry reserves from the factory. If the registry
+/// cannot load, nothing is dropped here: core-api's registry gate still
+/// refuses what the factory registers for an unknown instrument.
+fn drop_excluded(briefs: Vec<ScheduledBrief>) -> Vec<ScheduledBrief> {
+    match contracts::registry::Registry::load_default() {
+        Ok(registry) => drop_excluded_with(&registry, briefs),
+        Err(_) => briefs,
+    }
+}
+
+fn drop_excluded_with(
+    registry: &contracts::registry::Registry,
+    briefs: Vec<ScheduledBrief>,
+) -> Vec<ScheduledBrief> {
+    briefs
+        .into_iter()
+        .filter(|brief| {
+            let allowed =
+                contracts::brief_ops::factory_allows(registry, &brief.instrument_id);
+            if !allowed {
+                tracing::error!(
+                    instrument_id = %brief.instrument_id,
+                    "factory_schedule.yaml schedules an instrument reserved from the factory (DECISIONS 33); brief dropped"
+                );
+            }
+            allowed
+        })
+        .collect()
 }
 
 fn warn_on_unknown_instruments(briefs: &[ScheduledBrief]) {
@@ -124,6 +156,40 @@ mod tests {
             ]
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// DECISIONS 33: a brief on an instrument the registry reserves from the
+    /// factory is dropped at load; the rest of the schedule still runs.
+    #[test]
+    fn load_drops_briefs_on_instruments_reserved_from_the_factory() {
+        let path = temp_yaml_path(
+            "briefs:\n  - instrument_id: SOXL.US\n    objective: long only\n  - instrument_id: SPY.US\n    objective: trend\n  - instrument_id: SOXS.US\n    objective: mean reversion\n",
+        );
+
+        let briefs = FactorySchedule::load(&path).unwrap();
+
+        assert_eq!(
+            briefs
+                .iter()
+                .map(|b| b.instrument_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SPY.US"]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The checked-in schedule passes its own filter: nothing in it is
+    /// silently dropped in production.
+    #[test]
+    fn the_checked_in_schedule_names_no_reserved_instrument() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/factory_schedule.yaml"
+        ))
+        .unwrap();
+        let file: ScheduleFile = serde_yaml::from_str(&text).unwrap();
+        let n = file.briefs.len();
+        assert_eq!(drop_excluded(file.briefs).len(), n);
     }
 
     #[test]

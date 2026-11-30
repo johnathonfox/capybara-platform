@@ -3,7 +3,7 @@
 //! DECISIONS ADR-16: "never trust model-stated numbers"). Pure, deterministic,
 //! all `Decimal`; no IO.
 
-use contracts::spec::{AnySpec, DcaSpec, Kind, Risk, Sizing};
+use contracts::spec::{AnySpec, AtrExit, DcaSpec, Kind, Risk, Sizing};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,9 @@ pub struct RecomputedMetrics {
     /// `take_profit_pct / stop_loss_pct` (nearest-target reward:risk). `None`
     /// when the spec has no `take_profit_pct` (a stop-only spec has no fixed
     /// target) or the spec kind is DCA (no per-position stop at all).
+    ///
+    /// With `exit.atr` (D2) the legs depend on the ATR at entry, so this is the
+    /// LOWEST ratio any ATR can produce — see [`atr_risk_reward_floor`].
     pub risk_reward: Option<Decimal>,
     /// `stop_loss_pct × position_fraction` — the fraction of total equity a
     /// single stopped-out position can lose. `None` for DCA (no stop).
@@ -82,6 +85,7 @@ fn position_fraction(sizing: &Sizing) -> Decimal {
 fn recompute_signal_based(
     stop_loss_pct: f64,
     take_profit_pct: Option<f64>,
+    atr: Option<&AtrExit>,
     sizing: &Sizing,
     risk: &Risk,
 ) -> RecomputedMetrics {
@@ -90,7 +94,15 @@ fn recompute_signal_based(
         if stop.is_zero() {
             Decimal::ZERO
         } else {
-            f64_to_decimal(tp) / stop
+            let pct_ratio = f64_to_decimal(tp) / stop;
+            match atr {
+                None => pct_ratio,
+                Some(a) => atr_risk_reward_floor(
+                    pct_ratio,
+                    a.stop_loss_mult.map(f64_to_decimal),
+                    a.take_profit_mult.map(f64_to_decimal),
+                ),
+            }
         }
     });
     let fraction = position_fraction(sizing);
@@ -102,6 +114,37 @@ fn recompute_signal_based(
         daily_loss_kill_pct: f64_to_decimal(risk.daily_loss_kill_pct),
         max_drawdown_kill_pct: f64_to_decimal(risk.max_drawdown_kill_pct),
         dca_exposure_usd: None,
+    }
+}
+
+/// The lowest reward:risk an ATR spec can enter with, over every possible ATR.
+///
+/// Each leg is `min(mult × ATR, its percent)` (spec-engine
+/// `exit::resolve_overrides`), so the ratio moves with the ATR:
+///
+/// - both legs ATR: `k_tp/k_sl` while neither bound binds, `tp/sl` once both
+///   do, and in between only lower values → the floor is the smaller of the
+///   two;
+/// - stop ATR, target percent: the stop can only shrink, the ratio only grow
+///   → `tp/sl`;
+/// - target ATR, stop percent: a small enough ATR shrinks the target toward
+///   nothing → `0`. Honest, not a bug: that geometry has no reward floor, and
+///   the promotion gate should say so.
+///
+/// Never trust a stated number (LESSONS): the gate judges the worst case the
+/// geometry allows, and the history-based target realism check (D5) judges
+/// what the ATR actually was.
+fn atr_risk_reward_floor(
+    pct_ratio: Decimal,
+    stop_mult: Option<Decimal>,
+    target_mult: Option<Decimal>,
+) -> Decimal {
+    match (stop_mult, target_mult) {
+        (None, None) | (Some(_), None) => pct_ratio,
+        (None, Some(_)) => Decimal::ZERO,
+        // A zero multiple cannot pass the schema or spec-engine; if one did,
+        // the floor is zero rather than a division by it.
+        (Some(k_sl), Some(k_tp)) => pct_ratio.min(k_tp.checked_div(k_sl).unwrap_or(Decimal::ZERO)),
     }
 }
 
@@ -131,6 +174,7 @@ pub fn recompute(spec: &AnySpec) -> RecomputedMetrics {
         AnySpec::V1(v1) => recompute_signal_based(
             v1.exit.stop_loss_pct,
             v1.exit.take_profit_pct,
+            v1.exit.atr.as_ref(),
             &v1.sizing,
             &v1.risk,
         ),
@@ -138,6 +182,7 @@ pub fn recompute(spec: &AnySpec) -> RecomputedMetrics {
             Kind::SignalBased(body) => recompute_signal_based(
                 body.exit.stop_loss_pct,
                 body.exit.take_profit_pct,
+                body.exit.atr.as_ref(),
                 &body.sizing,
                 &body.risk,
             ),
@@ -197,6 +242,7 @@ mod tests {
                 take_profit_pct,
                 trailing_stop_pct: None,
                 time_stop_bars: None,
+                atr: None,
             },
             sizing: Sizing::FixedFraction { position_pct },
             risk: risk(max_positions, max_gross_exposure),
@@ -400,6 +446,7 @@ mod tests {
                     take_profit_pct,
                     trailing_stop_pct: None,
                     time_stop_bars: None,
+                    atr: None,
                 },
                 sizing: Sizing::FixedFraction { position_pct },
                 risk: risk(max_positions, max_gross_exposure),
@@ -469,5 +516,56 @@ mod tests {
             .violations
             .iter()
             .all(|v| !matches!(v, Violation::StatedNeqRecomputed { .. })));
+    }
+
+    // --- ATR exits (D2) ---
+
+    fn with_atr(stop_mult: Option<f64>, target_mult: Option<f64>) -> AnySpec {
+        let mut spec = v1_spec(4.0, Some(10.0), 10.0, 1, 1.0);
+        spec.exit.atr = Some(contracts::spec::AtrExit {
+            period: 14,
+            stop_loss_mult: stop_mult,
+            take_profit_mult: target_mult,
+            trailing_stop_mult: None,
+        });
+        AnySpec::V1(spec)
+    }
+
+    /// Both legs ATR: the floor is the smaller of the multiples' ratio (while
+    /// neither bound binds) and the percents' ratio (once both do).
+    #[test]
+    fn atr_risk_reward_is_the_lower_of_the_two_ratios() {
+        // 3/1.5 = 2 < 10/4 = 2.5
+        let m = recompute(&with_atr(Some(1.5), Some(3.0)));
+        assert_eq!(m.risk_reward, Some(Decimal::from(2)));
+        // 6/1.5 = 4 > 2.5
+        let m = recompute(&with_atr(Some(1.5), Some(6.0)));
+        assert_eq!(m.risk_reward, Some(Decimal::new(25, 1)));
+    }
+
+    /// An ATR stop can only shrink: the percents' ratio is the floor.
+    #[test]
+    fn an_atr_stop_alone_keeps_the_percent_ratio() {
+        let m = recompute(&with_atr(Some(1.5), None));
+        assert_eq!(m.risk_reward, Some(Decimal::new(25, 1)));
+    }
+
+    /// An ATR target over a percent stop has no reward floor at all: a quiet
+    /// enough tape shrinks the target toward nothing. The gate says so.
+    #[test]
+    fn an_atr_target_over_a_percent_stop_has_a_zero_floor() {
+        let m = recompute(&with_atr(None, Some(3.0)));
+        assert_eq!(m.risk_reward, Some(Decimal::ZERO));
+    }
+
+    /// The stop percent is still the worst case, ATR or not.
+    #[test]
+    fn atr_exits_leave_max_loss_at_the_stop_percent() {
+        let plain = recompute(&AnySpec::V1(v1_spec(4.0, Some(10.0), 10.0, 1, 1.0)));
+        let atr = recompute(&with_atr(Some(1.5), Some(3.0)));
+        assert_eq!(
+            atr.max_loss_per_position_pct,
+            plain.max_loss_per_position_pct
+        );
     }
 }
