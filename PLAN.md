@@ -2797,7 +2797,7 @@ recommendations to a notification area only, each graded against SOXL.
       `docs/verification/2026-11-30-recommendation-grading-preregistration.md`.
       Done when the paper host shows scores ticking and a graded
       recommendation.
-- [ ] W5. The 30-minute LLM sweep (supersedes W3's second half): risk level,
+- [x] W5. The 30-minute LLM sweep (supersedes W3's second half): risk level,
       action, thesis, evidence, invalidation and expiry from the watch's
       board, events, news and scores; its recommendations graded the same
       way.
@@ -2805,6 +2805,10 @@ recommendations to a notification area only, each graded against SOXL.
       `watch/sweep.rs`, agent-runner `watch/sweep.rs`,
       `prompts/watch_sweep.md`; the LLM sweep panel on `/watch`). Done when
       the paper host shows a finished sweep and its first recommendation.
+      **Done 2026-11-30:** sweep #1 on Haiku 5.5 ($0.0013), recommendation
+      #3 (`docs/verification/2026-11-30-watch-sweep-w5.md`). Version 2 of
+      the source (SOXL's row out of the snapshot; for/against relative to
+      the action) followed the same day.
 - [ ] W6. The daily brief at 5:00am PT on `/watch`.
 - [ ] W7. Recommendations to Telegram (needs W2).
 
