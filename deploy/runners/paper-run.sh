@@ -263,6 +263,15 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
     | grep -v '"reconcile sweep complete"' | tail -n 150 || true
   echo "::endgroup::"
 
+  # A scenario may name other deployments whose recent log it needs
+  # (`# paper-run-logs: agent-runner index-watch`): read-only, last 200 lines.
+  for d in $(sed -n 's/^# paper-run-logs: \(.*\)$/\1/p' "$DIR/$s.sh" | head -1); do
+    case "$d" in *[!a-z-]*) continue ;; esac
+    echo "::group::$d log ($s)"
+    kubectl -n "$NS" logs "deploy/$d" --tail=200 2>/dev/null | cut -c1-400 || true
+    echo "::endgroup::"
+  done
+
   coids="$(grep -oE '^COID capy-[0-9a-f-]{36}$' <<<"$out" | awk '{print $2}' | sort -u || true)"
   if [ -n "$coids" ]; then
     list="$(sed "s/.*/'&'/" <<<"$coids" | paste -sd, -)"
