@@ -559,7 +559,11 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
     };
     assert_eq!(c.tier, "cheap");
     assert_eq!(c.input.wake, "first sweep");
-    assert_eq!(c.input.board.len(), 4);
+    assert_eq!(
+        c.input.board.len(),
+        3,
+        "SOXL's own row is not in the snapshot"
+    );
     // Not due again inside the interval.
     assert!(matches!(claim("10").await, SClaim::NotDue));
 

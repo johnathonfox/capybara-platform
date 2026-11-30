@@ -9,7 +9,7 @@
 //! runs it on the frontier tier; anything else on the cheap one.
 //!
 //! What the model reads is built here from core-api's own store: the latest
-//! scores, the board without its closes, the last six hours' events (titles
+//! scores, the board without its closes or SOXL's own row, the last six hours' events (titles
 //! only: a news event's detail carries a vendor headline), and the last
 //! twelve hours' triaged news as labels and triage's own one-line notes,
 //! never a headline. Untrusted vendor text never reaches it.
@@ -105,11 +105,14 @@ pub fn due(
     (elapsed >= cfg.interval_mins).then(|| ("schedule".to_string(), tier))
 }
 
-/// The board as the model reads it: no closes, the figures that matter.
+/// The board as the model reads it: the composite and the constituents, no
+/// closes. SOXL's own row is left out: every read comes from the index's
+/// stocks, never the fund's price (operator 2026-11-30).
 fn board_rows(board: &WatchBoard) -> Vec<Value> {
     board
         .rows
         .iter()
+        .filter(|r| r.role != "fund")
         .map(|r| {
             json!({
                 "symbol": r.symbol,
@@ -583,5 +586,8 @@ mod tests {
         );
         assert_eq!(r.expires_at_ns, Some(ts_ns(now + Duration::minutes(60))));
         assert!(recommendation(7, &o, None, None, now).is_none());
+        let rows = board_rows(&board);
+        assert_eq!(rows.len(), 2, "the fund's row is left out");
+        assert!(rows.iter().all(|r| r["symbol"] != "SOXL"));
     }
 }
