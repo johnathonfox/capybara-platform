@@ -7,7 +7,7 @@ NEEDS_OPEN=0
 core GET "/watch/board"
 echo "== board HTTP $code"
 tr -d '\n' < /tmp/body | sed 's/"rows":\[.*"heartbeat"/"rows":[…],"heartbeat"/' | head -c 900; echo
-tr -d '\n' < /tmp/body | grep -o '"symbol":"[A-Z]*","role":"[a-z]*","last":[^,]*,[^}]*"change_pct":[^,]*' | head -40
+tr -d '\n' < /tmp/body | sed 's/},{/}\n{/g' | grep -o '"symbol":"[A-Z]*"\|"last":"[^"]*"\|"change_pct":"[^"]*"\|"atr_pct":"[^"]*"\|"change_20d_pct":"[^"]*"' | paste -sd' ' | sed 's/"symbol"/\n"symbol"/g' | head -40
 core GET "/watch/budget"
 echo "== budget HTTP $code"; head -c 400 /tmp/body; echo
 core GET "/watch/news?limit=15"
