@@ -14,6 +14,11 @@
 # sha256, so the analysis reads exactly what was received.
 # paper-run-deadline: 1500
 NEEDS_OPEN=0
+# The 30-minute pull is ~1,400 pages, so it runs in two parts (d14-bars-1,
+# d14-bars-2), one paper-run each. Part 1 also pulls the daily bars.
+PART=1
+M_START=2021-08-25T00:00:00Z
+M_END=2024-01-01T00:00:00Z
 
 SYMS="AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,SKHY,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM,SOXL,QQQ"
 echo "captured_at $(date -u +%FT%TZ)"
@@ -25,11 +30,19 @@ fetch() {
   while :; do
     q="symbols=$SYMS&timeframe=$tf&start=$start&end=$end&limit=10000&adjustment=all&feed=sip&sort=asc"
     [ -n "$token" ] && q="$q&page_token=$token"
-    code=$(curl -sS -m 60 -o "$out" -w '%{http_code}' \
-      --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
-      --expand-header 'APCA-API-KEY-ID: {{ALPACA_KEY_ID}}' \
-      --expand-header 'APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}' \
-      "$DATA/v2/stocks/bars?$q") || code=000
+    # Up to four tries: one page in ~1,400 timed out on the first run.
+    try=0
+    while :; do
+      code=$(curl -sS -m 60 -o "$out" -w '%{http_code}' \
+        --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
+        --expand-header 'APCA-API-KEY-ID: {{ALPACA_KEY_ID}}' \
+        --expand-header 'APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}' \
+        "$DATA/v2/stocks/bars?$q") || code=000
+      try=$((try + 1))
+      [ "$code" = 200 ] || [ "$try" -ge 4 ] && break
+      echo "retry $tf page $page after HTTP $code" >&2
+      sleep 5
+    done
     if [ "$code" != 200 ]; then
       echo "FAIL $tf page $page HTTP $code: $(head -c 200 "$out")" >&2; touch /tmp/fetch_failed; return 1
     fi
@@ -38,7 +51,7 @@ fetch() {
     page=$((page + 1))
     [ -z "$token" ] && break
     # Paced client-side: well inside the data API's per-minute limit.
-    sleep 0.4
+    sleep 0.3
   done
   echo "$tf pages $page" >&2
 }
@@ -62,10 +75,13 @@ function num(s, k) {
 }'
 }
 
-fetch 1Day 2020-06-01T00:00:00Z 2026-05-29T04:00:00Z | extract | awk -F, '{ print "D," $1 "," substr($2, 1, 10) "," $3 "," $4 "," $5 "," $6 "," $7 }' > /tmp/out
-echo "daily rows $(wc -l < /tmp/out)"
+: > /tmp/out
+if [ "$PART" = 1 ]; then
+  fetch 1Day 2020-06-01T00:00:00Z 2026-05-29T04:00:00Z | extract | awk -F, '{ print "D," $1 "," substr($2, 1, 10) "," $3 "," $4 "," $5 "," $6 "," $7 }' > /tmp/out
+fi
+echo "part $PART: daily rows $(wc -l < /tmp/out)"
 
-fetch 30Min 2021-08-25T00:00:00Z 2026-05-29T04:00:00Z | extract | awk -F, '
+fetch 30Min "$M_START" "$M_END" | extract | awk -F, '
 {
   sym = $1; t = $2; hm = substr(t, 12, 5); hour = substr(t, 12, 2) + 0; date = substr(t, 1, 10)
   # The ET session a bar belongs to: before 06:00Z it is the previous day
@@ -89,7 +105,7 @@ echo "rows by kind: $(cut -c1 /tmp/out | sort | uniq -c | tr '\n' ' ')"
 echo "symbols seen: $(cut -d, -f2 /tmp/out | sort -u | tr '\n' ' ')"
 
 gzip -9cn /tmp/out > /tmp/out.gz
-echo "D14_DATA sha256(raw) $(sha256sum < /tmp/out | cut -c1-64) sha256(gz) $(sha256sum < /tmp/out.gz | cut -c1-64) gz_bytes $(wc -c < /tmp/out.gz)"
+echo "D14_DATA part $PART sha256(raw) $(sha256sum < /tmp/out | cut -c1-64) sha256(gz) $(sha256sum < /tmp/out.gz | cut -c1-64) gz_bytes $(wc -c < /tmp/out.gz)"
 echo "D14_DATA_BEGIN"
 base64 /tmp/out.gz | tr -d '\n' | fold -w 60000
 echo

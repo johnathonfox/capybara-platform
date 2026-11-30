@@ -26,7 +26,8 @@ this commit makes the run exploratory, and the record says so.
 ### Data
 
 - Alpaca market data, feed `sip`, adjustment `all`, read on the paper host by
-  a paper-run scenario (`d14-bars`). Daily bars, and 30-minute bars filtered
+  paper-run scenarios (`d14-bars-1`, `d14-bars-2`, one per date range; first
+  written as one scenario, `d14-bars`, split after its first run timed out). Daily bars, and 30-minute bars filtered
   down to the slots below; nothing else is kept.
 - **Period:** 2021-08-25 (SOXL's index switch) to 2026-05-28.
 - **Held back:** 2026-05-29 to 2026-11-27, the walk-forward's held-back six
@@ -98,3 +99,13 @@ no-go difference in only one calendar year.
 ## Results
 
 Not run yet.
+
+## Run log
+
+Every attempt, so the number of tries is known. A data pull that fails before
+its data is complete is not a run of the study: no analysis read it.
+
+| # | When (UTC) | Commit | What happened |
+| --- | --- | --- | --- |
+| 1 | 2026-11-30 00:12 | `cede35d` | Refused by the harness before anything ran: the commit had no scenario file (a branch mistake) |
+| 2 | 2026-11-30 00:12–00:33 | `ff615f9` | Data pull only. Daily bars complete (5 pages, 43,017 rows); 30-minute page 1,389 timed out after 60 s, so the pull failed with nothing printed. Alpaca returned far fewer bars per page than estimated (about 1,400 pages, not 120). Fixed: up to four tries per page, and the pull split into two date ranges |
