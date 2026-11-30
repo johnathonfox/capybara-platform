@@ -12,6 +12,10 @@
 //! The sweep (agent-runner's sweep worker, service token):
 //! `POST /watch/sweep/claim`, `POST /watch/sweep/{id}/report`,
 //! `POST /watch/sweep/{id}/fail`.
+//!
+//! The daily brief (agent-runner's morning worker, service token):
+//! `POST /watch/morning/claim`, `POST /watch/morning/{id}/report`,
+//! `POST /watch/morning/{id}/fail`; read with `GET /watch/morning`.
 
 use std::sync::Arc;
 
@@ -22,8 +26,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use contracts::watch::{
-    DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, SweepReport,
-    TriageBudget, TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
+    DeskScores, MorningReport, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews,
+    SweepReport, TriageBudget, TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -31,7 +35,7 @@ use serde_json::json;
 
 use super::db::{self, Claim, EventQuery, WatchDbError};
 use super::desk::{self, GradeError};
-use super::{sweep, WatchConfig};
+use super::{morning, sweep, WatchConfig};
 use crate::ideas::{guard, state::et_day_start};
 
 #[derive(Clone)]
@@ -54,6 +58,9 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/claim", post(sweep_claim))
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
+        .route("/watch/morning/claim", post(morning_claim))
+        .route("/watch/morning/{id}/report", post(morning_report))
+        .route("/watch/morning/{id}/fail", post(morning_fail))
         .layer(axum::middleware::from_fn(guard::require_service))
         .with_state(st.clone());
     let reads = Router::new()
@@ -68,6 +75,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/recommendations/open-grades", get(open_grades))
         .route("/watch/recommendations/record", get(record))
         .route("/watch/sweeps", get(list_sweeps))
+        .route("/watch/morning", get(list_morning))
         .with_state(st);
     service.merge(reads)
 }
@@ -244,6 +252,7 @@ async fn budget(State(st): State<WatchState>) -> Response {
             },
             "triage_enabled": st.cfg.triage_enabled,
             "sweep_enabled": st.cfg.sweep.enabled,
+            "morning_enabled": st.cfg.morning.enabled,
         }))
         .into_response(),
         Err(e) => internal(e, "budget"),
@@ -557,5 +566,111 @@ async fn list_sweeps(State(st): State<WatchState>, Query(p): Query<SweepListPara
             Json(json!({ "sweeps": sweeps, "enabled": st.cfg.sweep.enabled })).into_response()
         }
         Err(e) => internal(e, "list sweeps"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The daily brief (DECISIONS 45, W6).
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MorningClaimReq {
+    run_cap_usd: Decimal,
+}
+
+fn morning_err(e: morning::MorningError, what: &str) -> Response {
+    match e {
+        morning::MorningError::NotFound => err(StatusCode::NOT_FOUND, "not_found", "no such brief"),
+        morning::MorningError::NotClaimed(s) => err(
+            StatusCode::CONFLICT,
+            "not_claimed",
+            format!("brief is {s}, not claimed"),
+        ),
+        morning::MorningError::Bad(why) => err(StatusCode::BAD_REQUEST, "bad_output", why),
+        morning::MorningError::Sql(e) => internal(e, what),
+    }
+}
+
+async fn morning_claim(State(st): State<WatchState>, Json(req): Json<MorningClaimReq>) -> Response {
+    if !st.cfg.morning.enabled {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if req.run_cap_usd <= Decimal::ZERO {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_run_cap",
+            "run_cap_usd must be positive",
+        );
+    }
+    let now = Utc::now();
+    match morning::claim(
+        &st.pool,
+        &st.cfg.morning,
+        req.run_cap_usd,
+        st.cfg.daily_cost_cap_usd,
+        et_day_start(now),
+        now,
+    )
+    .await
+    {
+        Ok(morning::Claim::NotDue) => StatusCode::NO_CONTENT.into_response(),
+        Ok(morning::Claim::BudgetExhausted {
+            spent,
+            reserved,
+            cap,
+        }) => {
+            metrics::counter!("watch_morning_claim_refused_budget_total").increment(1);
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "budget_exhausted",
+                    "spent_usd": spent,
+                    "reserved_usd": reserved,
+                    "cap_usd": cap,
+                })),
+            )
+                .into_response()
+        }
+        Ok(morning::Claim::Work(c)) => Json(json!({ "brief": c })).into_response(),
+        Err(e) => morning_err(e, "morning claim"),
+    }
+}
+
+async fn morning_report(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(rep): Json<MorningReport>,
+) -> Response {
+    if let Err(why) = rep.output.check() {
+        let _ = morning::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        return err(StatusCode::BAD_REQUEST, "bad_output", why);
+    }
+    match morning::report(&st.pool, id, &rep).await {
+        Ok(()) => {
+            metrics::counter!("watch_morning_total", "outcome" => "done").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => morning_err(e, "morning report"),
+    }
+}
+
+async fn morning_fail(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(f): Json<TriageFailure>,
+) -> Response {
+    match morning::fail(&st.pool, id, f.cost_usd, &f.error).await {
+        Ok(()) => {
+            metrics::counter!("watch_morning_total", "outcome" => "failed").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => morning_err(e, "morning fail"),
+    }
+}
+
+async fn list_morning(State(st): State<WatchState>, Query(p): Query<SweepListParams>) -> Response {
+    match morning::list(&st.pool, p.limit.unwrap_or(7)).await {
+        Ok(briefs) => Json(json!({ "briefs": briefs, "enabled": st.cfg.morning.enabled, "hour_pt": st.cfg.morning.hour_pt })).into_response(),
+        Err(e) => internal(e, "list morning"),
     }
 }

@@ -122,11 +122,39 @@ The prompt and models are part of the sweep's pre-registered definition: a
 change to either starts a new `sweep` record (log it in the
 pre-registration first).
 
+## The daily brief (DECISIONS 45, W6)
+
+With `WATCH_MORNING_ENABLED=true` (core-api) and `MORNING_WORKER_ENABLED=true`
+(agent-runner), a brief is written each Pacific day from
+`WATCH_MORNING_HOUR_PT` (5:00): a headline, a summary, risk level, what
+happened overnight, what to watch today, and the risks. It reports what the
+watch, the rules and the sweep already said and makes no call of its own:
+no action, nothing recommended or graded from it.
+
+- **When:** core-api decides; the worker polls `POST /watch/morning/claim`
+  every `MORNING_WORKER_POLL_MS` (60 s). Up to three attempts a day, ten
+  minutes apart; the first written one is the day's. Every day, weekends
+  included. Turned on after 5:00, the first brief is written at once.
+- **What it reads:** the last 24 hours, frozen in `watch_morning.input`: the
+  latest scores, the board without SOXL's row, event titles, triaged news
+  (not `none`) as labels and notes, sweep reads, recommendations with their
+  grades on the composite. No vendor headline, no SOXL price.
+- **Cost:** the frontier tier (Opus 5.5), about ten cents; per brief
+  `MORNING_RUN_CAP_USD` ($0.50), per day inside the desk's $10.
+- **Lease:** `WATCH_MORNING_LEASE_SECS` (300); a lapsed attempt fails at its
+  cap at the next claim.
+
+Routes: `POST /watch/morning/claim`, `/watch/morning/{id}/report`,
+`/watch/morning/{id}/fail` (service); `GET /watch/morning?limit=`. Table
+`watch_morning` (migration 0035). The panel is the top of the desk section
+on `/watch`.
+
 ## Turning it on (devbox)
 
 The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED`,
-`TRIAGE_WORKER_ENABLED`, `WATCH_DESK_ENABLED`, `WATCH_SWEEP_ENABLED` and
-`SWEEP_WORKER_ENABLED` to true. `scripts/check_overlay_policy.py` fails if
+`TRIAGE_WORKER_ENABLED`, `WATCH_DESK_ENABLED`, `WATCH_SWEEP_ENABLED`,
+`SWEEP_WORKER_ENABLED`, `WATCH_MORNING_ENABLED` and `MORNING_WORKER_ENABLED`
+to true. `scripts/check_overlay_policy.py` fails if
 any other overlay does, arms the triage queue without its worker, or the
 sweep's schedule without its worker (or without the desk). The
 watch uses the host's existing `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and
@@ -161,6 +189,8 @@ shows the day's spend.
   each item's labels and cost.
 - `kubectl -n trading logs deploy/agent-runner | grep 'sweep worker'`: each
   sweep's tier, action, risk and cost.
+- `kubectl -n trading logs deploy/agent-runner | grep 'morning worker'`: each
+  brief's day, risk and cost.
 
 ## Stopping it
 
@@ -169,4 +199,5 @@ session only: `kubectl -n trading set env deploy/index-watch
 INDEX_WATCH_ENABLED=false` (and `TRIAGE_WORKER_ENABLED=false` on
 agent-runner); a deploy restores the overlay. The sweep alone:
 `WATCH_SWEEP_ENABLED=false` on core-api (the worker then gets 204 and idles)
-and `SWEEP_WORKER_ENABLED=false` on agent-runner.
+and `SWEEP_WORKER_ENABLED=false` on agent-runner. The brief alone:
+`WATCH_MORNING_ENABLED=false` on core-api.

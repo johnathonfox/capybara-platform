@@ -7,7 +7,11 @@
 //! And the 30-minute sweep (DECISIONS 45, W5): a desk read from core-api's
 //! frozen snapshot, which core-api turns into a recommendation when it
 //! changes. Recommendations only; nothing here touches an order.
+//!
+//! And the daily brief (W6): a report before the open on what the watch,
+//! the rules and the sweep said, with no call of its own.
 
+pub mod morning;
 pub mod sweep;
 pub mod triage;
 pub mod worker;

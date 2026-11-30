@@ -206,6 +206,19 @@ configMapGenerator:
       - SWEEP_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
       - SWEEP_LLM_TOKEN_FLOOR_CHEAP=2048
       - SWEEP_LLM_TOKEN_FLOOR_FRONTIER=4096
+      # DECISIONS 45 (W6, operator 2026-11-30: "daily brief"): one brief a
+      # day from 5:00 Pacific on the frontier tier (Opus 5.5, about ten
+      # cents), under $0.50 a brief and the desk's $10 a day.
+      - WATCH_MORNING_ENABLED=true
+      - MORNING_WORKER_ENABLED=true
+      - MORNING_RUN_CAP_USD=0.50
+      - MORNING_LLM_PROVIDER=anthropic
+      - MORNING_LLM_LIVE_ENABLED=true
+      - MORNING_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - MORNING_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - MORNING_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - MORNING_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      - MORNING_LLM_TOKEN_FLOOR_FRONTIER=4096
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

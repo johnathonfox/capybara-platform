@@ -315,7 +315,8 @@ pub async fn claim(
 }
 
 /// The desk's LLM spend today and what claims hold in reserve: triage and
-/// the sweep together, under the one daily cap (DECISIONS 45).
+/// the sweep and the morning brief together, under the one daily cap
+/// (DECISIONS 45).
 pub(crate) async fn spend(
     tx: &mut Transaction<'_, Postgres>,
     day_start: DateTime<Utc>,
@@ -325,11 +326,15 @@ pub(crate) async fn spend(
            (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE triaged_at >= $1 \
                    AND triage_state IN ('done', 'failed')), 0) FROM watch_news) \
          + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
-                   AND state IN ('done', 'failed')), 0) FROM watch_sweeps) AS spent, \
+                   AND state IN ('done', 'failed')), 0) FROM watch_sweeps) \
+         + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
+                   AND state IN ('done', 'failed')), 0) FROM watch_morning) AS spent, \
            (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE triage_state = 'claimed'), 0) \
               FROM watch_news) \
          + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
-              FROM watch_sweeps) AS reserved",
+              FROM watch_sweeps) \
+         + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
+              FROM watch_morning) AS reserved",
     )
     .bind(day_start)
     .fetch_one(&mut **tx)

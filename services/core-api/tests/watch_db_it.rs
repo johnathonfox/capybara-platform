@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -718,4 +718,118 @@ async fn a_lapsed_sweep_fails_at_its_cap() {
         sweep::fail(&pool, c.id, d("0"), "late").await,
         Err(sweep::SweepError::NotClaimed(_))
     ));
+}
+
+fn morning_cfg() -> core_api::watch::morning::MorningConfig {
+    core_api::watch::morning::MorningConfig {
+        enabled: true,
+        hour_pt: 5,
+        lease_secs: 300,
+    }
+}
+
+fn morning_out() -> contracts::watch::MorningOutput {
+    contracts::watch::MorningOutput {
+        headline: "Semis bounce on thin breadth; risk still extreme".into(),
+        summary: "The composite rose but sits under its 50-day average.".into(),
+        risk_level: "extreme".into(),
+        overnight: vec!["NVDA up 2%".into()],
+        watch_today: vec!["The composite against its 20-day average".into()],
+        risks: vec!["A reversal on a 3x fund".into()],
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_cap() {
+    use core_api::watch::morning::{self, Claim as MClaim};
+    let pool = pool().await;
+    board_with_prices(&pool).await;
+    sqlx::query("INSERT INTO watch_recommendations (dedupe_key, source, action, horizon, why, evidence_for, evidence_against, invalidation, issued_at, soxl_price) VALUES ('r1', 'rules', 'wait', '1-5d', 'why', '[]', '[]', '[]', now() - interval '1 hour', 40)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cfg = morning_cfg();
+    // Real time, so the database's now() agrees; the hour is tested in the
+    // unit tests. Hour 0 makes it due at any time of day.
+    let cfg0 = core_api::watch::morning::MorningConfig { hour_pt: 0, ..cfg };
+    let now = Utc::now();
+    let claim = |cap: &str| {
+        let pool = pool.clone();
+        let cfg = cfg0.clone();
+        let cap = d(cap);
+        async move {
+            morning::claim(&pool, &cfg, d("0.50"), cap, day_start(), Utc::now())
+                .await
+                .unwrap()
+        }
+    };
+
+    let MClaim::Work(c) = claim("10").await else {
+        panic!("brief not due")
+    };
+    assert_eq!(c.day, morning::pt_day(now).to_string());
+    assert_eq!(c.input.board.len(), 3, "no SOXL row");
+    assert_eq!(c.input.recommendations.len(), 1);
+    assert!(
+        !c.input.recommendations[0].to_string().contains("soxl"),
+        "no SOXL price or move"
+    );
+    // One in flight: not due again.
+    assert!(matches!(claim("10").await, MClaim::NotDue));
+
+    // A failure: due again only after the retry wait.
+    morning::fail(&pool, c.id, d("0.02"), "unparseable")
+        .await
+        .unwrap();
+    assert!(matches!(claim("10").await, MClaim::NotDue));
+    sqlx::query("UPDATE watch_morning SET created_at = now() - interval '11 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The shared cap: 0.02 spent, a 0.50 claim passes a 0.51 cap.
+    assert!(matches!(
+        claim("0.51").await,
+        MClaim::BudgetExhausted { .. }
+    ));
+    let MClaim::Work(c2) = claim("10").await else {
+        panic!("retry not due")
+    };
+    morning::report(
+        &pool,
+        c2.id,
+        &contracts::watch::MorningReport {
+            output: morning_out(),
+            cost_usd: d("0.04"),
+            model: Some("claude-opus-5-5".into()),
+        },
+    )
+    .await
+    .unwrap();
+    // Done for the day, however long after.
+    sqlx::query("UPDATE watch_morning SET created_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(claim("10").await, MClaim::NotDue));
+    assert!(matches!(
+        morning::report(
+            &pool,
+            c2.id,
+            &contracts::watch::MorningReport {
+                output: morning_out(),
+                cost_usd: d("0"),
+                model: None,
+            }
+        )
+        .await,
+        Err(morning::MorningError::NotClaimed(_))
+    ));
+
+    let (spent, _, _) = db::budget(&pool, day_start()).await.unwrap();
+    assert_eq!(spent, d("0.06"));
+    let briefs = morning::list(&pool, 7).await.unwrap();
+    assert_eq!(briefs.len(), 2);
+    assert_eq!(briefs[0].state, "done");
+    assert_eq!(briefs[0].output.as_ref().unwrap().risk_level, "extreme");
 }
