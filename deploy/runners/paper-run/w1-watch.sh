@@ -2,6 +2,7 @@
 # arriving and being triaged, and what has it reported. Read-only, through
 # core-api; sends no order, so no preflight and no teardown.
 # paper-run-deadline: 60
+# paper-run-logs: agent-runner index-watch
 NEEDS_OPEN=0
 
 core GET "/watch/board"
