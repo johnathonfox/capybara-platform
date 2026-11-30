@@ -262,15 +262,43 @@ pub async fn step<P: Provider, S: Sleeper>(
     Ok(Stepped::Reported)
 }
 
-pub async fn run(cfg: TriageWorkerConfig, prompts: PromptStore) -> anyhow::Result<()> {
-    for role in [triage::ROLE, "guardrail_paraphrase"] {
-        if prompts.get(role).is_none() {
-            anyhow::bail!("triage worker: prompt {role}.md is missing");
-        }
-    }
+/// The prompts the worker needs that the store does not hold.
+pub fn missing_prompts(prompts: &PromptStore) -> Vec<&'static str> {
+    [triage::ROLE, "guardrail_paraphrase"]
+        .into_iter()
+        .filter(|role| prompts.get(role).is_none())
+        .collect()
+}
+
+/// Waits, without claiming, while a prompt is missing: on the paper host the
+/// prompt ConfigMap is synced after the rollout, so a new prompt can arrive
+/// a minute after the pod that needs it (2026-11-30: the worker stopped at
+/// boot on a missing `watch_triage.md` and labelled nothing all morning).
+/// The store re-reads only files it saw when it loaded, so while one is
+/// missing the worker rescans the directory (`AGENT_PROMPTS_DIR`) each poll,
+/// and starts once they land.
+pub async fn run(cfg: TriageWorkerConfig, mut prompts: PromptStore) -> anyhow::Result<()> {
     let router = build_router(&cfg)?;
     let client = TriageClient::new(&cfg.core_api_url, &cfg.service_token, CLIENT_TIMEOUT)?;
+    let mut waiting = false;
     loop {
+        let missing = missing_prompts(&prompts);
+        if !missing.is_empty() {
+            if !waiting {
+                tracing::error!(
+                    ?missing,
+                    "triage worker: prompts missing; waiting for them, claiming nothing"
+                );
+                waiting = true;
+            }
+            tokio::time::sleep(cfg.poll).await;
+            prompts = PromptStore::from_env();
+            continue;
+        }
+        if waiting {
+            tracing::info!("triage worker: prompts present; starting");
+            waiting = false;
+        }
         match step(&router, &prompts, &client, &cfg).await {
             Ok(Stepped::Reported) => continue,
             Ok(Stepped::Idle) => {}
@@ -374,6 +402,19 @@ mod tests {
         );
         let r = reported.lock().unwrap().clone();
         r
+    }
+
+    #[test]
+    fn missing_prompts_are_named_and_the_shipped_ones_are_present() {
+        let dir = std::env::temp_dir().join(format!("triage-prompts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = PromptStore::load(&dir);
+        assert_eq!(
+            missing_prompts(&empty),
+            vec![triage::ROLE, "guardrail_paraphrase"]
+        );
+        let shipped = PromptStore::load(concat!(env!("CARGO_MANIFEST_DIR"), "/prompts"));
+        assert!(missing_prompts(&shipped).is_empty());
     }
 
     #[tokio::test]
