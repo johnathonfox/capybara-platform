@@ -326,6 +326,40 @@ fn news_until_request(symbol: &str, since: DateTime<Utc>, until: DateTime<Utc>) 
     req
 }
 
+impl Alpaca {
+    /// News about any of `symbols` published in `[since, until]`, newest
+    /// first, at most `limit`: one request (and one pacer slot) for the whole
+    /// set, where [`NewsSource::news_until`] asks per symbol. The index watch
+    /// (DECISIONS 44) polls its thirty-odd names this way every two minutes.
+    pub async fn news_for_symbols(
+        &self,
+        symbols: &[String],
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: u32,
+    ) -> SourceResult<Vec<NewsItem>> {
+        self.pacer.slot().await;
+        let req = news_many_request(symbols, since, until);
+        let raw = self.news.news(&req).await.map_err(vendor_err)?;
+        Ok(map_news_until(&raw.news, since, until, limit, self.text))
+    }
+}
+
+/// [`Alpaca::news_for_symbols`]'s request: [`news_until_request`]'s, for a
+/// set of symbols.
+fn news_many_request(
+    symbols: &[String],
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> NewsRequest {
+    let mut req = NewsRequest::for_symbols(symbols.iter().map(String::as_str));
+    req.start = Some(since);
+    req.end = Some(until);
+    req.limit = Some(NEWS_PAGE);
+    req.sort = Some(Sort::Desc);
+    req
+}
+
 /// A bounded news answer as [`NewsSource::news_until`] returns it: each
 /// article mapped ([`map_news`]), only those published in `[since, until]`
 /// kept (the request asks for exactly that; the result promises it whatever
@@ -907,6 +941,23 @@ mod tests {
                 "symbols": "CTVA",
                 "start": "2026-09-28T12:30:00Z",
                 "end": "2026-10-05T12:30:00Z",
+                "limit": 50,
+                "sort": "desc",
+            })
+        );
+    }
+
+    #[test]
+    fn the_many_symbol_news_request_joins_the_set() {
+        let since = Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 11, 29, 12, 2, 0).unwrap();
+        let req = news_many_request(&["NVDA".to_string(), "SOXL".to_string()], since, until);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "symbols": "NVDA,SOXL",
+                "start": "2026-11-29T12:00:00Z",
+                "end": "2026-11-29T12:02:00Z",
                 "limit": 50,
                 "sort": "desc",
             })
