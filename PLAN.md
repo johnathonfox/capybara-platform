@@ -2718,7 +2718,7 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       covered by the ITs; not yet run on the host.
 - [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
-## SOXL desk (decided 2026-11-27/29, DECISIONS 28–42)
+## SOXL desk (decided 2026-11-27/29, DECISIONS 28–43)
 
 Design: `docs/superpowers/specs/2026-11-27-soxl-desk-design.md`. **D1 and D2
 are built; nothing trades.** The design was reviewed against the code and
@@ -2955,8 +2955,9 @@ identically.
 - [ ] D21. 24-hour risk monitoring (DECISIONS 42). Deterministic watch over
       every tradable hour (4:00am–8:00pm ET): SOXL and the constituents'
       bars, gaps, halts and data quality, with the Telegram bot's alerts.
-      The news sweep runs every 30 minutes around the clock, weekends
-      included (48 runs a day), under the desk's LLM budget. What it may do: alert; set a `block` on
+      The news sweep is woken by a 2-minute news poll and by significant
+      events, with a 30-minute check regardless, around the clock (DECISIONS
+      43), under the desk's LLM budget. What it may do: alert; set a `block` on
       the next session's entries; and, only if overnight holds are ever
       allowed, exit a held position with an extended-hours limit (the
       verified F-3 path). It never enters. The dark stretch (8:00pm–4:00am

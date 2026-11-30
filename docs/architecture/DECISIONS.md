@@ -716,10 +716,10 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Deterministic monitoring covers every hour the stack can trade
       (4:00am–8:00pm ET): SOXL and the constituents' bars, gaps, halts and
       data quality, alerting through the Telegram bot.
-    - The news sweep runs every 30 minutes around the clock, weekends
-      included (48 runs a day, against 17 for the trading day alone), under
-      the desk's LLM budget. The operator set the cadence (2026-11-29: "do
-      the fucking checks ever half hour").
+    - The news sweep runs around the clock, weekends included, under the
+      desk's LLM budget: at least every 30 minutes (the operator, 2026-11-29:
+      "do the fucking checks ever half hour"), and sooner when news or an
+      event wakes it (43).
     - Authority stays one-sided (29, 39): it may alert, `block` the next
       session's entries and, if overnight holds are ever allowed, exit a
       held position with an extended-hours limit (the F-3 path, verified
@@ -733,3 +733,23 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     - Rationale: the operator (2026-11-29: "no stops don't protect us that is
       the whole point of monitoring it 24h"; "i want the risk desk
       monitoring 24h"). (2026-11-29)
+
+43. **The sweep wakes on news and events, not only on a clock.** A batch job
+    polls the Alpaca news API every 2 minutes, with no model, and wakes
+    triage when new articles arrive for SOXL or a constituent. The
+    deterministic monitor (42) also wakes it on a significant event: a large
+    move in ATRs, a gap, a halt or limit band, a volume spike. A 30-minute
+    check runs regardless, so a silent sweep is told apart from a quiet
+    market.
+    - Why: news reaches the model in a minute or two instead of up to 30,
+      and a quiet night costs almost nothing. At the configured prices
+      triage was already cents a day; the deep-analysis calls, which are
+      triggered by events, are most of the cost either way.
+    - A story or event already escalated is not escalated again.
+    - The poll is a plain HTTP read from a batch job (about 720 calls a
+      day), inside the broker-call pacing rules; only feed handlers and
+      batch jobs touch vendors, and only agent-runner calls a model.
+    - Authority is unchanged (29, 39, 42).
+    - Rationale: the operator, choosing it over a fixed 15-minute cadence
+      (2026-11-29: "lets do option 3, we could always wake up the lllms on
+      siginficant events from that"). (2026-11-29)
