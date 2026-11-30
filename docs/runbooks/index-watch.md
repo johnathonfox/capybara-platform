@@ -85,11 +85,50 @@ Routes: `POST /watch/scores`, `POST /watch/recommendations`,
 `/watch/recommendations/record`. Tables `watch_scores`,
 `watch_recommendations`, `watch_grades` (migration 0032).
 
+## The 30-minute sweep (DECISIONS 45, W5)
+
+With `WATCH_SWEEP_ENABLED=true` (core-api) and `SWEEP_WORKER_ENABLED=true`
+(agent-runner), a model gives the desk a read: risk level, action
+(long-only), horizon, a thesis, evidence for and against, what would make it
+wrong, and how long it holds.
+
+- **When:** core-api decides. Every `WATCH_SWEEP_INTERVAL_MINS` (30); sooner
+  when a notifying event or news triaged major or negative arrives, but
+  never within `WATCH_SWEEP_MIN_GAP_MINS` (10) of the last. The worker polls
+  `POST /watch/sweep/claim` every `SWEEP_WORKER_POLL_MS` (30 s) and gets 204
+  until one is due.
+- **Tier:** frontier (Opus 5.5) when a page or major/negative news woke it,
+  else cheap (Haiku 5.5).
+- **What it reads:** a snapshot core-api freezes at the claim (stored in
+  `watch_sweeps.input`): the latest scores, the board's figures, six hours of
+  event titles, twelve hours of triage labels and notes. Never a vendor
+  headline.
+- **Recommendation:** when the action differs from the last finished
+  sweep's, core-api stores a recommendation with source `sweep`, priced from
+  the board, graded like the rules' and counted apart in the Track record.
+- **Cost:** a cheap read is about a tenth of a cent, a frontier one about 4
+  cents. Per sweep `SWEEP_RUN_CAP_CHEAP_USD` ($0.05) and
+  `SWEEP_RUN_CAP_FRONTIER_USD` ($0.50); per New York day the sweep's own
+  `WATCH_SWEEP_DAILY_COST_CAP_USD` ($5) inside the desk's $10. A claim
+  refused for budget is a 409 and the worker waits for the next day.
+- **Lease:** a claimed sweep not reported in `WATCH_SWEEP_LEASE_SECS` (300)
+  fails at its cap (`lease_lapsed`) at the next claim.
+
+Routes: `POST /watch/sweep/claim`, `/watch/sweep/{id}/report`,
+`/watch/sweep/{id}/fail` (service); `GET /watch/sweeps?limit=`. Table
+`watch_sweeps` (migration 0034). The panel is under Desk read on `/watch`.
+
+The prompt and models are part of the sweep's pre-registered definition: a
+change to either starts a new `sweep` record (log it in the
+pre-registration first).
+
 ## Turning it on (devbox)
 
 The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED`,
-`TRIAGE_WORKER_ENABLED` and `WATCH_DESK_ENABLED` to true. `scripts/check_overlay_policy.py` fails if
-any other overlay does, or arms the triage queue without its worker. The
+`TRIAGE_WORKER_ENABLED`, `WATCH_DESK_ENABLED`, `WATCH_SWEEP_ENABLED` and
+`SWEEP_WORKER_ENABLED` to true. `scripts/check_overlay_policy.py` fails if
+any other overlay does, arms the triage queue without its worker, or the
+sweep's schedule without its worker (or without the desk). The
 watch uses the host's existing `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and
 `BOT_SERVICE_TOKEN`; the worker uses `ANTHROPIC_API_KEY`. No new secret.
 
@@ -120,10 +159,14 @@ shows the day's spend.
   and news, and any step that failed (retried next tick).
 - `kubectl -n trading logs deploy/agent-runner | grep 'triage worker'`:
   each item's labels and cost.
+- `kubectl -n trading logs deploy/agent-runner | grep 'sweep worker'`: each
+  sweep's tier, action, risk and cost.
 
 ## Stopping it
 
 Set the three flags to false in the devbox overlay and merge. Or, for the
 session only: `kubectl -n trading set env deploy/index-watch
 INDEX_WATCH_ENABLED=false` (and `TRIAGE_WORKER_ENABLED=false` on
-agent-runner); a deploy restores the overlay.
+agent-runner); a deploy restores the overlay. The sweep alone:
+`WATCH_SWEEP_ENABLED=false` on core-api (the worker then gets 204 and idles)
+and `SWEEP_WORKER_ENABLED=false` on agent-runner.

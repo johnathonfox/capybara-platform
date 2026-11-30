@@ -7,7 +7,11 @@
 //!
 //! Reads (any authenticated caller: the web UI, telegram-bot):
 //! - `GET /watch/board`, `GET /watch/events`, `GET /watch/events/latest`,
-//!   `GET /watch/news`, `GET /watch/budget`.
+//!   `GET /watch/news`, `GET /watch/budget`, `GET /watch/sweeps`.
+//!
+//! The sweep (agent-runner's sweep worker, service token):
+//! `POST /watch/sweep/claim`, `POST /watch/sweep/{id}/report`,
+//! `POST /watch/sweep/{id}/fail`.
 
 use std::sync::Arc;
 
@@ -18,8 +22,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use contracts::watch::{
-    DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, TriageBudget,
-    TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
+    DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, SweepReport,
+    TriageBudget, TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -27,7 +31,7 @@ use serde_json::json;
 
 use super::db::{self, Claim, EventQuery, WatchDbError};
 use super::desk::{self, GradeError};
-use super::WatchConfig;
+use super::{sweep, WatchConfig};
 use crate::ideas::{guard, state::et_day_start};
 
 #[derive(Clone)]
@@ -47,6 +51,9 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/scores", post(post_scores))
         .route("/watch/recommendations", post(post_recommendation))
         .route("/watch/recommendations/{id}/grades", post(post_grade))
+        .route("/watch/sweep/claim", post(sweep_claim))
+        .route("/watch/sweep/{id}/report", post(sweep_report))
+        .route("/watch/sweep/{id}/fail", post(sweep_fail))
         .layer(axum::middleware::from_fn(guard::require_service))
         .with_state(st.clone());
     let reads = Router::new()
@@ -60,6 +67,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/recommendations", get(list_recommendations))
         .route("/watch/recommendations/open-grades", get(open_grades))
         .route("/watch/recommendations/record", get(record))
+        .route("/watch/sweeps", get(list_sweeps))
         .with_state(st);
     service.merge(reads)
 }
@@ -235,6 +243,7 @@ async fn budget(State(st): State<WatchState>) -> Response {
                 pending,
             },
             "triage_enabled": st.cfg.triage_enabled,
+            "sweep_enabled": st.cfg.sweep.enabled,
         }))
         .into_response(),
         Err(e) => internal(e, "budget"),
@@ -430,5 +439,123 @@ async fn record(State(st): State<WatchState>) -> Response {
     match desk::record(&st.pool).await {
         Ok(rows) => Json(json!({ "record": rows })).into_response(),
         Err(e) => internal(e, "record"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sweep (DECISIONS 45, W5).
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepClaimReq {
+    cheap_cap_usd: Decimal,
+    frontier_cap_usd: Decimal,
+}
+
+fn sweep_err(e: sweep::SweepError, what: &str) -> Response {
+    match e {
+        sweep::SweepError::NotFound => err(StatusCode::NOT_FOUND, "not_found", "no such sweep"),
+        sweep::SweepError::NotClaimed(s) => err(
+            StatusCode::CONFLICT,
+            "not_claimed",
+            format!("sweep is {s}, not claimed"),
+        ),
+        sweep::SweepError::Bad(why) => err(StatusCode::BAD_REQUEST, "bad_output", why),
+        sweep::SweepError::Sql(e) => internal(e, what),
+    }
+}
+
+async fn sweep_claim(State(st): State<WatchState>, Json(req): Json<SweepClaimReq>) -> Response {
+    if !st.cfg.sweep.enabled {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if req.cheap_cap_usd <= Decimal::ZERO || req.frontier_cap_usd <= Decimal::ZERO {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_run_cap",
+            "run caps must be positive",
+        );
+    }
+    let now = Utc::now();
+    match sweep::claim(
+        &st.pool,
+        &st.cfg.sweep,
+        req.cheap_cap_usd,
+        req.frontier_cap_usd,
+        st.cfg.daily_cost_cap_usd,
+        et_day_start(now),
+        now,
+    )
+    .await
+    {
+        Ok(sweep::Claim::NotDue) => StatusCode::NO_CONTENT.into_response(),
+        Ok(sweep::Claim::BudgetExhausted {
+            spent,
+            reserved,
+            cap,
+        }) => {
+            metrics::counter!("watch_sweep_claim_refused_budget_total").increment(1);
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "budget_exhausted",
+                    "spent_usd": spent,
+                    "reserved_usd": reserved,
+                    "cap_usd": cap,
+                })),
+            )
+                .into_response()
+        }
+        Ok(sweep::Claim::Work(c)) => Json(json!({ "sweep": c })).into_response(),
+        Err(e) => sweep_err(e, "sweep claim"),
+    }
+}
+
+async fn sweep_report(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(rep): Json<SweepReport>,
+) -> Response {
+    if let Err(why) = rep.output.check() {
+        // The worker validates before reporting; one that slips through is
+        // its bug, and the sweep fails at what it cost.
+        let _ = sweep::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        return err(StatusCode::BAD_REQUEST, "bad_output", why);
+    }
+    match sweep::report(&st.pool, id, &rep).await {
+        Ok(rec) => {
+            metrics::counter!("watch_sweep_total", "outcome" => if rec.is_some() { "recommendation" } else { "unchanged" })
+                .increment(1);
+            Json(json!({ "recommendation_id": rec })).into_response()
+        }
+        Err(e) => sweep_err(e, "sweep report"),
+    }
+}
+
+async fn sweep_fail(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(f): Json<TriageFailure>,
+) -> Response {
+    match sweep::fail(&st.pool, id, f.cost_usd, &f.error).await {
+        Ok(()) => {
+            metrics::counter!("watch_sweep_total", "outcome" => "failed").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => sweep_err(e, "sweep fail"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SweepListParams {
+    limit: Option<i64>,
+}
+
+async fn list_sweeps(State(st): State<WatchState>, Query(p): Query<SweepListParams>) -> Response {
+    match sweep::list(&st.pool, p.limit.unwrap_or(10)).await {
+        Ok(sweeps) => {
+            Json(json!({ "sweeps": sweeps, "enabled": st.cfg.sweep.enabled })).into_response()
+        }
+        Err(e) => internal(e, "list sweeps"),
     }
 }

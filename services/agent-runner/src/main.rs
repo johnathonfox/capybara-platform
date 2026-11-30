@@ -159,6 +159,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // DECISIONS 45 (W5): the index watch's 30-minute sweep, off unless
+    // SWEEP_WORKER_ENABLED=true.
+    match agent_runner::watch::sweep::SweepWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::watch::sweep::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: sweep worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: sweep worker spawned (SWEEP_WORKER_ENABLED=true)");
+        }
+        None => {
+            tracing::info!("agent-runner: sweep worker disabled (SWEEP_WORKER_ENABLED unset)");
+        }
+    }
+
     common::run_service("agent-runner", extra).await
 }
 

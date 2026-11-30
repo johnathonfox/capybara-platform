@@ -17,6 +17,7 @@
 pub mod db;
 pub mod desk;
 pub mod http;
+pub mod sweep;
 
 use rust_decimal::Decimal;
 
@@ -40,6 +41,12 @@ pub struct WatchConfig {
     /// first poll after an outage backfills the board without paging the
     /// phone about yesterday.
     pub horizon_secs: i64,
+    /// The 30-minute sweep (DECISIONS 45, W5): `WATCH_SWEEP_ENABLED`,
+    /// `WATCH_SWEEP_INTERVAL_MINS` (30), `WATCH_SWEEP_MIN_GAP_MINS` (10: the
+    /// soonest a wake can run one after the last), `WATCH_SWEEP_LEASE_SECS`
+    /// (300). Its spend counts against the same daily cap as triage, and
+    /// within it against `WATCH_SWEEP_DAILY_COST_CAP_USD` ($5).
+    pub sweep: sweep::SweepConfig,
 }
 
 impl WatchConfig {
@@ -49,6 +56,16 @@ impl WatchConfig {
             daily_cost_cap_usd: dec_env("WATCH_TRIAGE_DAILY_COST_CAP_USD", Decimal::TEN),
             lease_secs: common::config::env_parse("WATCH_TRIAGE_LEASE_SECS", 120),
             horizon_secs: common::config::env_parse("WATCH_TRIAGE_HORIZON_SECS", 6 * 3600),
+            sweep: sweep::SweepConfig {
+                enabled: common::config::env_parse("WATCH_SWEEP_ENABLED", false),
+                interval_mins: common::config::env_parse::<i64>("WATCH_SWEEP_INTERVAL_MINS", 30)
+                    .max(5),
+                min_gap_mins: common::config::env_parse::<i64>("WATCH_SWEEP_MIN_GAP_MINS", 10)
+                    .max(1),
+                lease_secs: common::config::env_parse::<i64>("WATCH_SWEEP_LEASE_SECS", 300)
+                    .clamp(30, 1800),
+                daily_cap_usd: dec_env("WATCH_SWEEP_DAILY_COST_CAP_USD", Decimal::new(5, 0)),
+            },
         }
     }
 }

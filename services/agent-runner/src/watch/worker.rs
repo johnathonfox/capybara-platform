@@ -132,7 +132,11 @@ impl TriageClient {
         })
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<(u16, String), ClientError> {
+    pub(super) async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<(u16, String), ClientError> {
         let resp = self
             .http
             .post(format!("{}{path}", self.base))
@@ -149,7 +153,7 @@ impl TriageClient {
         Ok((status, text))
     }
 
-    fn ok(status: u16, text: String) -> Result<(), ClientError> {
+    pub(super) fn ok(status: u16, text: String) -> Result<(), ClientError> {
         if (200..300).contains(&status) {
             Ok(())
         } else {
