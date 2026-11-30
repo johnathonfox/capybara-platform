@@ -1,0 +1,242 @@
+//! Every knob, from env. Off unless `INDEX_WATCH_ENABLED=true`, which only
+//! the paper host's overlay sets (`scripts/check_overlay_policy.py`).
+
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use context_sources::alpaca::{AlpacaConfig, Feed};
+use context_sources::text::TextLimits;
+use rust_decimal::Decimal;
+
+/// Thresholds the detector judges by. Every one is a multiple of the
+/// name's own 14-session ATR, so a quiet stock and SOXL are measured alike.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thresholds {
+    /// A constituent moving this many ATRs inside the window is an event
+    /// (`WATCH_MOVE_ATR`, 1.5).
+    pub move_atr: Decimal,
+    /// The same for the fund (`WATCH_FUND_MOVE_ATR`, 1.0): SOXL's ATR is
+    /// already about three times the index's.
+    pub fund_move_atr: Decimal,
+    /// The window a move is measured over (`WATCH_MOVE_WINDOW_MINS`, 30).
+    pub window_ns: i64,
+    /// A first price of the day this many ATRs from the last close is a gap
+    /// (`WATCH_GAP_ATR`, 1.5).
+    pub gap_atr: Decimal,
+    /// A move or gap this many times its threshold pages rather than warns
+    /// (`WATCH_SEVERE_MULT`, 2).
+    pub severe_mult: Decimal,
+    /// Volume running this many times its 20-session pace is an event
+    /// (`WATCH_VOLUME_X`, 3).
+    pub volume_x: Decimal,
+    /// The same name and direction is not reported again inside this
+    /// (`WATCH_COOLDOWN_MINS`, 60).
+    pub cooldown_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    /// The index's constituents (`WATCH_SYMBOLS`, comma-separated).
+    pub constituents: Vec<String>,
+    /// The funds watched beside them (`WATCH_FUND_SYMBOLS`, `SOXL`).
+    pub funds: Vec<String>,
+    pub thresholds: Thresholds,
+    /// One tick: snapshots, detection, the board, a news poll
+    /// (`WATCH_TICK_SECS`, 120).
+    pub tick: Duration,
+    /// How far back the first news poll reads (`WATCH_NEWS_BACKFILL_MINS`,
+    /// 120), and how far each later poll overlaps the last
+    /// (`WATCH_NEWS_OVERLAP_MINS`, 15): an article indexed late is still
+    /// seen, and core-api deduplicates.
+    pub news_backfill_mins: i64,
+    pub news_overlap_mins: i64,
+    pub core_api_url: String,
+    pub service_token: String,
+    pub core_timeout: Duration,
+    pub alpaca: AlpacaConfig,
+}
+
+impl WatchConfig {
+    pub fn all_symbols(&self) -> Vec<String> {
+        let mut v = self.constituents.clone();
+        v.extend(self.funds.iter().cloned());
+        v
+    }
+
+    pub fn is_fund(&self, symbol: &str) -> bool {
+        self.funds.iter().any(|f| f == symbol)
+    }
+
+    /// `Ok(None)` when the watch is off (the base default).
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        Self::resolve(|k| std::env::var(k).ok())
+    }
+
+    pub fn resolve(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let get = &get;
+        let flag = get("INDEX_WATCH_ENABLED").unwrap_or_default();
+        if !flag.trim().eq_ignore_ascii_case("true") {
+            return Ok(None);
+        }
+        let constituents = symbols(get("WATCH_SYMBOLS").as_deref());
+        if constituents.is_empty() {
+            bail!("INDEX_WATCH_ENABLED=true requires WATCH_SYMBOLS");
+        }
+        let funds = symbols(Some(get("WATCH_FUND_SYMBOLS").as_deref().unwrap_or("SOXL")));
+        let thresholds = Thresholds {
+            move_atr: dec(get, "WATCH_MOVE_ATR", "1.5")?,
+            fund_move_atr: dec(get, "WATCH_FUND_MOVE_ATR", "1.0")?,
+            window_ns: parsed::<i64>(get, "WATCH_MOVE_WINDOW_MINS", 30)? * 60_000_000_000,
+            gap_atr: dec(get, "WATCH_GAP_ATR", "1.5")?,
+            severe_mult: dec(get, "WATCH_SEVERE_MULT", "2")?,
+            volume_x: dec(get, "WATCH_VOLUME_X", "3")?,
+            cooldown_ns: parsed::<i64>(get, "WATCH_COOLDOWN_MINS", 60)? * 60_000_000_000,
+        };
+        if thresholds.window_ns <= 0 {
+            bail!("WATCH_MOVE_WINDOW_MINS must be positive");
+        }
+        let token = secret(get, "BOT_SERVICE_TOKEN")?;
+        let feed = match get("ALPACA_DATA_FEED")
+            .unwrap_or_else(|| "sip".into())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sip" => Feed::Sip,
+            "iex" => Feed::Iex,
+            other => bail!("ALPACA_DATA_FEED={other:?}: expected sip or iex"),
+        };
+        let secs = |k: &str, d: u64| parsed::<u64>(get, k, d).map(Duration::from_secs);
+        let alpaca = AlpacaConfig {
+            key_id: secret(get, "ALPACA_KEY_ID")?,
+            secret_key: secret(get, "ALPACA_SECRET_KEY")?,
+            data_base_url: get("ALPACA_DATA_REST_URL")
+                .unwrap_or_else(|| "https://data.alpaca.markets".into()),
+            trading_base_url: get("ALPACA_TRADING_REST_URL")
+                .unwrap_or_else(|| "https://paper-api.alpaca.markets".into()),
+            feed,
+            // The watch makes two or three calls a tick; 300 ms keeps any
+            // burst far under paper's ~200 req/min.
+            min_interval: Duration::from_millis(parsed(get, "ALPACA_MIN_INTERVAL_MS", 300)?),
+            timeout: secs("VENDOR_HTTP_TIMEOUT_SECS", 30)?,
+            connect_timeout: secs("VENDOR_CONNECT_TIMEOUT_SECS", 10)?,
+            text: TextLimits {
+                headline_chars: parsed(get, "IDEA_NEWS_HEADLINE_CHARS", 200)?,
+                summary_chars: parsed(get, "IDEA_NEWS_SUMMARY_CHARS", 600)?,
+            },
+        };
+        Ok(Some(Self {
+            constituents,
+            funds,
+            thresholds,
+            tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
+            news_backfill_mins: parsed(get, "WATCH_NEWS_BACKFILL_MINS", 120)?,
+            news_overlap_mins: parsed(get, "WATCH_NEWS_OVERLAP_MINS", 15)?,
+            core_api_url: get("CORE_API_URL").unwrap_or_else(|| "http://core-api:8080".into()),
+            service_token: token,
+            core_timeout: secs("WATCH_CORE_TIMEOUT_SECS", 15)?,
+            alpaca,
+        }))
+    }
+}
+
+/// Upper-cased, trimmed, de-duplicated, order kept.
+fn symbols(raw: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in raw.unwrap_or("").split(',') {
+        let s = s.trim().to_ascii_uppercase();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn parsed<T: std::str::FromStr>(
+    get: &dyn Fn(&str) -> Option<String>,
+    key: &str,
+    default: T,
+) -> anyhow::Result<T> {
+    match get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{key}={v:?} does not parse")),
+    }
+}
+
+fn dec(get: &dyn Fn(&str) -> Option<String>, key: &str, default: &str) -> anyhow::Result<Decimal> {
+    let raw = get(key).unwrap_or_else(|| default.to_string());
+    raw.trim()
+        .parse::<Decimal>()
+        .ok()
+        .filter(|d| *d > Decimal::ZERO)
+        .ok_or_else(|| anyhow::anyhow!("{key}={raw:?} is not a positive decimal"))
+}
+
+fn secret(get: &dyn Fn(&str) -> Option<String>, key: &str) -> anyhow::Result<String> {
+    let v = get(key)
+        .ok_or(std::env::VarError::NotPresent)
+        .with_context(|| format!("{key} not set"))?;
+    if v.trim().is_empty() {
+        bail!("{key} is empty");
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    const ARMED: &[(&str, &str)] = &[
+        ("INDEX_WATCH_ENABLED", "true"),
+        ("WATCH_SYMBOLS", " nvda, AMD,NVDA ,,"),
+        ("BOT_SERVICE_TOKEN", "t"),
+        ("ALPACA_KEY_ID", "k"),
+        ("ALPACA_SECRET_KEY", "s"),
+    ];
+
+    #[test]
+    fn off_unless_armed() {
+        assert!(WatchConfig::resolve(env(&[])).unwrap().is_none());
+        assert!(WatchConfig::resolve(env(&[("INDEX_WATCH_ENABLED", "1")]))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn armed_with_the_defaults() {
+        let c = WatchConfig::resolve(env(ARMED)).unwrap().unwrap();
+        assert_eq!(c.constituents, vec!["NVDA", "AMD"]);
+        assert_eq!(c.funds, vec!["SOXL"]);
+        assert_eq!(c.all_symbols(), vec!["NVDA", "AMD", "SOXL"]);
+        assert!(c.is_fund("SOXL") && !c.is_fund("NVDA"));
+        assert_eq!(c.thresholds.move_atr, dec!(1.5));
+        assert_eq!(c.thresholds.fund_move_atr, dec!(1.0));
+        assert_eq!(c.thresholds.window_ns, 30 * 60_000_000_000);
+        assert_eq!(c.tick, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn armed_without_its_symbols_or_keys_fails_by_name() {
+        let e = WatchConfig::resolve(env(&[("INDEX_WATCH_ENABLED", "true")])).unwrap_err();
+        assert!(e.to_string().contains("WATCH_SYMBOLS"));
+        let mut no_key = ARMED.to_vec();
+        no_key.retain(|(k, _)| *k != "ALPACA_KEY_ID");
+        let e = WatchConfig::resolve(env(&no_key)).unwrap_err();
+        assert!(e.to_string().contains("ALPACA_KEY_ID"));
+        let mut bad = ARMED.to_vec();
+        bad.push(("WATCH_MOVE_ATR", "-1"));
+        assert!(WatchConfig::resolve(env(&bad)).is_err());
+    }
+}

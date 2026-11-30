@@ -1,0 +1,218 @@
+//! Pure arithmetic over vendor facts: each name's reference from its
+//! completed daily bars, the New York clock, and the board row. Decimal
+//! throughout (principle 4); nothing here reads the network or the clock.
+
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use chrono_tz::America::New_York;
+use context_sources::{DailyBar, Snapshot};
+use contracts::watch::BoardRow;
+use indicators::Ohlc;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+use crate::detect::{Reference, Tick};
+
+pub const ATR_PERIOD: usize = 14;
+/// Completed sessions read per name: Wilder's ATR settles over about four
+/// periods, and the board shows 20 closes.
+pub const BARS: u32 = 60;
+const SPARK: usize = 20;
+
+/// Bars from sessions before `today`, oldest first: today's partial bar
+/// never feeds a reference.
+pub fn completed(bars: &[DailyBar], today: NaiveDate) -> Vec<&DailyBar> {
+    let mut v: Vec<&DailyBar> = bars.iter().filter(|b| b.session < today).collect();
+    v.sort_by_key(|b| b.session);
+    v
+}
+
+pub fn reference(done: &[&DailyBar]) -> Option<Reference> {
+    let last = done.last()?;
+    let ohlc: Vec<Ohlc> = done
+        .iter()
+        .map(|b| Ohlc {
+            high: b.high,
+            low: b.low,
+            close: b.close,
+        })
+        .collect();
+    let atr = indicators::atr(&ohlc, ATR_PERIOD)?;
+    let vols: Vec<Decimal> = done.iter().rev().take(20).map(|b| b.volume).collect();
+    let avg_volume20 = (vols.len() == 20).then(|| vols.iter().copied().sum::<Decimal>() / dec!(20));
+    Some(Reference {
+        atr,
+        ref_close: last.close,
+        avg_volume20,
+    })
+}
+
+/// New York date and minutes after midnight for a UTC instant.
+pub fn ny(t: DateTime<Utc>) -> (NaiveDate, u32) {
+    let l = t.with_timezone(&New_York);
+    (l.date_naive(), l.hour() * 60 + l.minute())
+}
+
+/// The share of 09:30–16:00 passed at `minute`, 0..=1.
+pub fn session_elapsed(minute: u32) -> Decimal {
+    let open = 9 * 60 + 30;
+    let len = Decimal::from(390);
+    let m = Decimal::from(minute.saturating_sub(open).min(390));
+    (m / len).round_dp(4)
+}
+
+/// The tick a snapshot gives, when it has a trade.
+pub fn tick(s: &Snapshot, today: NaiveDate) -> Option<Tick> {
+    let t = s.last_trade.as_ref()?;
+    let (at_date, at_minute) = ny(t.at);
+    let day_volume = s
+        .daily
+        .as_ref()
+        .filter(|d| d.session == today)
+        .map(|d| d.volume);
+    Some(Tick {
+        symbol: s.symbol.clone(),
+        price: t.price,
+        at_ns: t.at.timestamp_nanos_opt().unwrap_or(0),
+        at_date,
+        at_minute,
+        day_volume,
+    })
+}
+
+fn pct(from: Decimal, to: Decimal) -> Option<Decimal> {
+    (!from.is_zero()).then(|| ((to - from) / from * dec!(100)).round_dp(2))
+}
+
+/// One board row from what is known about a name this tick.
+pub fn row(
+    symbol: &str,
+    is_fund: bool,
+    snapshot: Option<&Snapshot>,
+    done: &[&DailyBar],
+    reference: Option<&Reference>,
+    move_window_atr: Option<Decimal>,
+    rel_volume: Option<Decimal>,
+) -> BoardRow {
+    let trade = snapshot.and_then(|s| s.last_trade.as_ref());
+    let last = trade.map(|t| t.price);
+    let prev_close = reference.map(|r| r.ref_close);
+    let back = |n: usize| {
+        done.len()
+            .checked_sub(n)
+            .and_then(|i| done.get(i))
+            .map(|b| b.close)
+    };
+    let change = |from: Option<Decimal>| match (from, last) {
+        (Some(f), Some(l)) => pct(f, l),
+        _ => None,
+    };
+    BoardRow {
+        symbol: symbol.to_string(),
+        role: if is_fund { "fund" } else { "constituent" }.into(),
+        last,
+        last_trade_ns: trade.and_then(|t| t.at.timestamp_nanos_opt()),
+        prev_close,
+        change_pct: change(prev_close),
+        change_5d_pct: change(back(5)),
+        change_20d_pct: change(back(20)),
+        atr14: reference.map(|r| r.atr.round_dp(4)),
+        atr_pct: reference.and_then(|r| pct(r.ref_close, r.ref_close + r.atr)),
+        move_window_atr,
+        rel_volume,
+        closes: done
+            .iter()
+            .rev()
+            .take(SPARK)
+            .rev()
+            .map(|b| b.close)
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use context_sources::TradeFacts;
+
+    fn bar(day: u32, close: Decimal) -> DailyBar {
+        DailyBar {
+            symbol: "X".into(),
+            session: NaiveDate::from_ymd_opt(2026, 10, 1).unwrap() + chrono::Days::new(day as u64),
+            open: close,
+            high: close + dec!(1),
+            low: close - dec!(1),
+            close,
+            volume: dec!(1000),
+            vwap: None,
+            trades: None,
+        }
+    }
+
+    #[test]
+    fn todays_partial_bar_never_feeds_the_reference() {
+        let bars: Vec<DailyBar> = (0..30).map(|d| bar(d, Decimal::from(100 + d))).collect();
+        let today = bars[29].session;
+        let done = completed(&bars, today);
+        assert_eq!(done.len(), 29);
+        let r = reference(&done).unwrap();
+        assert_eq!(r.ref_close, dec!(128));
+        // Every true range is 2 (high-low 2, one-point steps inside it).
+        assert_eq!(r.atr, dec!(2));
+        assert_eq!(r.avg_volume20, Some(dec!(1000)));
+    }
+
+    #[test]
+    fn too_few_bars_is_no_reference() {
+        let bars: Vec<DailyBar> = (0..10).map(|d| bar(d, dec!(100))).collect();
+        let done = completed(&bars, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert!(reference(&done).is_none());
+    }
+
+    #[test]
+    fn the_clock_is_new_york_and_the_session_share_is_bounded() {
+        // 14:30 UTC on 2026-11-30 is 09:30 EST.
+        let (d, m) = ny(Utc.with_ymd_and_hms(2026, 11, 30, 14, 30, 0).unwrap());
+        assert_eq!(d, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert_eq!(m, 9 * 60 + 30);
+        assert_eq!(session_elapsed(9 * 60), dec!(0));
+        assert_eq!(session_elapsed(12 * 60 + 45), dec!(0.5));
+        assert_eq!(session_elapsed(20 * 60), dec!(1));
+    }
+
+    #[test]
+    fn the_row_measures_from_completed_closes() {
+        let bars: Vec<DailyBar> = (0..30).map(|d| bar(d, Decimal::from(100 + d))).collect();
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let done = completed(&bars, today);
+        let r = reference(&done).unwrap();
+        let snap = Snapshot {
+            symbol: "X".into(),
+            last_trade: Some(TradeFacts {
+                price: dec!(116),
+                size: dec!(1),
+                at: Utc.with_ymd_and_hms(2026, 11, 30, 17, 0, 0).unwrap(),
+            }),
+            quote: None,
+            daily: None,
+            prev_daily: None,
+        };
+        let row = row(
+            "X",
+            false,
+            Some(&snap),
+            &done,
+            Some(&r),
+            Some(dec!(-0.5)),
+            None,
+        );
+        assert_eq!(row.prev_close, Some(dec!(129)));
+        assert_eq!(row.change_pct, Some(dec!(-10.08)));
+        // Five sessions back is the close of 125.
+        assert_eq!(row.change_5d_pct, Some(dec!(-7.20)));
+        assert_eq!(row.change_20d_pct, Some(dec!(5.45)));
+        assert_eq!(row.closes.len(), 20);
+        assert_eq!(row.closes.last(), Some(&dec!(129)));
+        assert_eq!(row.role, "constituent");
+    }
+}

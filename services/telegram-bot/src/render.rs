@@ -80,6 +80,35 @@ fn duration(from_ns: i64, to_ns: i64) -> String {
 }
 
 /// One alert effect as a message.
+/// One index-watch event (DECISIONS 44), sent once. The headline and the
+/// detail are untrusted vendor text and the watch's own words: escaped like
+/// everything else, and a link only when it is http(s).
+pub fn watch_event(e: &Value, mode: Option<&str>) -> String {
+    let tag = mode_tag(mode);
+    let sev = match e["severity"].as_str() {
+        Some("page") => "PAGE",
+        Some("warn") => "WARN",
+        _ => "INFO",
+    };
+    let title = e["title"].as_str().unwrap_or("INDEX WATCH EVENT");
+    let detail = e["detail"].as_str().unwrap_or("");
+    let mut t = format!("<b>{sev}  {}</b>  {tag}\n{}", esc(title), esc(detail));
+    if let Some(url) = e["url"]
+        .as_str()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+    {
+        t.push_str(&format!("\n<a href=\"{}\">source</a>", esc(url)));
+    }
+    if let Some(at) = e["observed_at_ns"].as_i64() {
+        t.push_str(&format!("\nAt {}", hms(at)));
+    }
+    t.push_str(&format!(
+        "  <code>watch:{}</code>",
+        e["id"].as_i64().unwrap_or(0)
+    ));
+    cap(t)
+}
+
 pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> String {
     let tag = mode_tag(mode);
     let sev = entry.severity.label();

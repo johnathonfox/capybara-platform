@@ -40,6 +40,9 @@ pub struct Poller {
     /// `(source key, url)` per readiness target, built once: the source
     /// name is part of every `check:` key and must not be allocated per cycle.
     readyz: Vec<(String, String)>,
+    /// The last index-watch event sent (DECISIONS 44); `None` until the
+    /// first read places it.
+    watch_cursor: Option<i64>,
 }
 
 /// One rendered announcement, ready to send.
@@ -65,6 +68,7 @@ impl Poller {
             session_phase: None,
             last_feeds: None,
             readyz,
+            watch_cursor: None,
         }
     }
 
@@ -87,6 +91,7 @@ impl Poller {
             let fx = self.apply(r, now_ns);
             announcements.extend(fx);
         }
+        announcements.extend(self.watch_feed(now_ns).await);
         metrics::gauge!("telegram_alerts_firing")
             .set(self.entries.values().filter(|e| e.is_firing()).count() as f64);
         announcements
@@ -97,7 +102,7 @@ impl Poller {
         let mut reads = Vec::new();
         let ideas_worker = format!("{}/ideas/worker", self.cfg.agent_runner_url);
         let briefs_worker = format!("{}/briefs/worker", self.cfg.agent_runner_url);
-        let (caps, session, op, feeds, md, prot, subs, drift, ib, bb, iw, bw) = tokio::join!(
+        let (caps, session, op, feeds, md, prot, subs, drift, ib, bb, iw, bw, wb) = tokio::join!(
             c.get("/capabilities"),
             c.get("/market/session"),
             c.get("/system/order-path"),
@@ -110,6 +115,7 @@ impl Poller {
             c.get("/briefs/budget"),
             c.get_plain(&ideas_worker),
             c.get_plain(&briefs_worker),
+            c.get("/watch/board"),
         );
         // Order matters below: `session` and `feeds` are applied before
         // `md-feeds`, which judges staleness against both.
@@ -126,6 +132,7 @@ impl Poller {
             ("briefs-budget", bb),
             ("ideas-worker", iw),
             ("briefs-worker", bw),
+            ("watch-board", wb),
         ] {
             reads.push(Read {
                 source: source.to_string(),
@@ -185,6 +192,9 @@ impl Poller {
             (Fetch::Ok(v), "briefs-budget") => vec![watch::budget("briefs", v)],
             (Fetch::Ok(v), "ideas-worker") => watch::worker("ideas", v),
             (Fetch::Ok(v), "briefs-worker") => watch::worker("briefs", v),
+            (Fetch::Ok(v), "watch-board") => {
+                watch::watch_board(v, now_ns, self.cfg.watch_stale_mins)
+            }
             (fetch, s) if s.starts_with("readyz:") => {
                 vec![watch::readyz(s.strip_prefix("readyz:").unwrap_or(s), fetch)]
             }
@@ -299,6 +309,71 @@ impl Poller {
             .collect()
     }
 
+    /// The index watch's events (DECISIONS 44): each notifying event after
+    /// the cursor, sent once, oldest first. The first read places the
+    /// cursor before anything created inside the catch-up window and sends
+    /// nothing itself (the start-up line goes first); the next cycle sends
+    /// what it placed the cursor before. A failed read moves nothing and
+    /// steps `check:watch-events`, so a page is late, never lost.
+    async fn watch_feed(&mut self, now_ns: i64) -> Vec<Announcement> {
+        let path = match self.watch_cursor {
+            None => "/watch/events?notify=true&limit=50".to_string(),
+            Some(c) => format!("/watch/events?notify=true&after_id={c}&limit=50"),
+        };
+        let fetch = self.core.get(&path).await;
+        self.watch_step(fetch, now_ns)
+    }
+
+    fn watch_step(&mut self, fetch: Fetch, now_ns: i64) -> Vec<Announcement> {
+        let check = |verdict| Observation {
+            key: "check:watch-events".into(),
+            title: "COULD NOT CHECK".into(),
+            severity: Severity::Warn,
+            verdict,
+        };
+        let events = match &fetch {
+            Fetch::Ok(v) => v["events"].as_array().cloned().unwrap_or_default(),
+            failed => {
+                let reason = failed.failure().unwrap_or_default();
+                return self.step_one(check(Verdict::Unknown(reason)), now_ns);
+            }
+        };
+        let mut out = self.step_one(check(Verdict::Clear), now_ns);
+        let id = |e: &Value| e["id"].as_i64().unwrap_or(0);
+        match self.watch_cursor {
+            None => {
+                // Newest first: the cursor goes before the oldest event
+                // inside the window, or at the newest when none is.
+                let window_start = now_ns - self.cfg.watch_catchup_mins * 60_000_000_000;
+                let recent = events
+                    .iter()
+                    .filter(|e| e["created_at_ns"].as_i64().unwrap_or(0) >= window_start)
+                    .map(id)
+                    .min();
+                let newest = events.iter().map(id).max().unwrap_or(0);
+                self.watch_cursor = Some(recent.map(|r| r - 1).unwrap_or(newest));
+            }
+            Some(cursor) => {
+                let mut next = cursor;
+                for e in &events {
+                    next = next.max(id(e));
+                    let severity = match e["severity"].as_str() {
+                        Some("page") => Severity::Page,
+                        Some("warn") => Severity::Warn,
+                        _ => Severity::Info,
+                    };
+                    out.push(Announcement {
+                        severity,
+                        text: crate::render::watch_event(e, self.mode.as_deref()),
+                    });
+                }
+                metrics::counter!("telegram_watch_events_total").increment(events.len() as u64);
+                self.watch_cursor = Some(next);
+            }
+        }
+        out
+    }
+
     pub fn poll_interval(&self) -> Duration {
         Duration::from_secs(self.cfg.poll_secs)
     }
@@ -322,6 +397,7 @@ fn source_owns(source: &str, key: &str) -> bool {
         "briefs-budget" => key == "budget:briefs",
         "ideas-worker" => key.starts_with("worker:ideas:"),
         "briefs-worker" => key.starts_with("worker:briefs:"),
+        "watch-board" => key == "watch:stale",
         _ => source
             .strip_prefix("readyz:")
             .is_some_and(|name| key == format!("service:{name}")),
@@ -368,6 +444,8 @@ mod tests {
             agent_runner_url: "http://ar".into(),
             core_api_token: Some("b".into()),
             digest_at_et: None,
+            watch_catchup_mins: 10,
+            watch_stale_mins: 10,
             poll_secs: 30,
             remind_mins: 60,
             unknown_after: 3,
@@ -387,6 +465,95 @@ mod tests {
             source: source.to_string(),
             fetch: Fetch::Ok(v),
         }
+    }
+
+    fn event(id: i64, created_s: i64, severity: &str) -> Value {
+        json!({
+            "id": id, "kind": "move", "symbol": "NVDA", "severity": severity,
+            "title": "NVDA DOWN 1.6 ATR IN 30 MIN", "detail": "100 to 96.8 <fast>",
+            "url": null, "observed_at_ns": created_s * S, "created_at_ns": created_s * S,
+            "notify": true,
+        })
+    }
+
+    #[test]
+    fn the_watch_feed_catches_up_the_window_then_sends_each_event_once() {
+        let mut p = poller();
+        let now = 10_000 * S;
+        // The first read: newest first, two inside the 10-minute window.
+        let first = json!({"events": [event(9, 9_900, "page"), event(8, 9_500, "warn"), event(5, 1_000, "warn")]});
+        assert!(p.watch_step(Fetch::Ok(first), now).is_empty());
+        assert_eq!(p.watch_cursor, Some(7));
+        // The next read is after 7, oldest first.
+        let next = json!({"events": [event(8, 9_500, "warn"), event(9, 9_900, "page")]});
+        let sent = p.watch_step(Fetch::Ok(next), now + 30 * S);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].severity, Severity::Page);
+        assert!(sent[1]
+            .text
+            .contains("<b>PAGE  NVDA DOWN 1.6 ATR IN 30 MIN</b>"));
+        assert!(sent[1].text.contains("100 to 96.8 &lt;fast&gt;"), "escaped");
+        assert!(sent[1].text.contains("<code>watch:9</code>"));
+        assert_eq!(p.watch_cursor, Some(9));
+        // Nothing new: nothing sent, the cursor stays.
+        assert!(p
+            .watch_step(Fetch::Ok(json!({"events": []})), now + 60 * S)
+            .is_empty());
+        assert_eq!(p.watch_cursor, Some(9));
+    }
+
+    #[test]
+    fn a_failed_watch_read_moves_nothing_and_says_so_after_the_streak() {
+        let mut p = poller();
+        p.watch_cursor = Some(3);
+        let mut said = Vec::new();
+        for i in 0..3 {
+            said.extend(p.watch_step(Fetch::Unreachable("timeout".into()), i * 30 * S));
+        }
+        assert_eq!(p.watch_cursor, Some(3));
+        assert_eq!(said.len(), 1);
+        assert!(said[0].text.contains("could not check watch-events"));
+        // No window events on a fresh cursor: it starts at the newest.
+        let mut q = poller();
+        q.watch_step(
+            Fetch::Ok(json!({"events": [event(4, 1, "warn")]})),
+            10_000 * S,
+        );
+        assert_eq!(q.watch_cursor, Some(4));
+        let mut empty = poller();
+        empty.watch_step(Fetch::Ok(json!({"events": []})), 10_000 * S);
+        assert_eq!(empty.watch_cursor, Some(0));
+    }
+
+    #[test]
+    fn a_quiet_index_watch_warns_and_an_absent_one_is_not_a_row() {
+        let mut p = poller();
+        let now = 10_000 * S;
+        assert!(p
+            .apply(
+                ok("watch-board", json!({"board": null, "heartbeat": null})),
+                now
+            )
+            .is_empty());
+        assert!(p
+            .apply(
+                ok(
+                    "watch-board",
+                    json!({"heartbeat": {"last_tick_ns": now - 120 * S}})
+                ),
+                now
+            )
+            .is_empty());
+        let fired = p.apply(
+            ok(
+                "watch-board",
+                json!({"heartbeat": {"last_tick_ns": now - 700 * S}}),
+            ),
+            now,
+        );
+        assert_eq!(fired.len(), 1);
+        assert!(fired[0].text.contains("INDEX WATCH NOT TICKING"));
+        assert!(fired[0].text.contains("last tick 11 min ago"));
     }
 
     #[test]

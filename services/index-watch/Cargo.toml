@@ -1,0 +1,39 @@
+[package]
+name = "index-watch"
+version.workspace = true
+edition.workspace = true
+
+# DECISIONS 44. The batch job that watches the SOXL desk's underlying stocks
+# around the clock: price events from Alpaca snapshots, news from Alpaca's
+# news feed, and the board of trends. Talks to vendors only through
+# crates/context-sources, and to the platform only through core-api's service
+# routes. Never places an order; never calls an LLM (news triage is
+# agent-runner's).
+
+[lib]
+name = "index_watch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "index-watch"
+path = "src/main.rs"
+
+[dependencies]
+context-sources = { path = "../../crates/context-sources" }
+common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts", default-features = false }
+indicators = { path = "../../crates/indicators" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+axum = { workspace = true }
