@@ -40,7 +40,14 @@ ARG SERVICE_BINS="agent-runner:idea_replay idea-scout:idea_scan_dryrun"
 # the layer. /out/extra/<service>/ is what that service's image gains besides
 # its own binary: TOOLS for TOOLS_IMAGE, its SERVICE_BINS for a service that
 # has any, empty for the rest.
-RUN --mount=type=cache,id=capybara-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+#
+# The registry cache's id carries a generation (`-v2`). From 2026-11-27 every
+# images-host build failed with `can't find library bytecheck_derive`: the
+# paper host's cached copy of that crate's source had lost its src/, and
+# cargo trusts an unpacked crate it finds. A new id is a new, empty cache;
+# the old one is left for `buildah prune`. Bump the generation again if a
+# cached crate is ever found broken.
+RUN --mount=type=cache,id=capybara-cargo-registry-v2,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=capybara-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=capybara-target-services,target=/app/target,sharing=locked \
     set -eu; args=""; for s in $SERVICES $TOOLS; do args="$args -p $s"; done; \
