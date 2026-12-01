@@ -159,8 +159,10 @@ configMapGenerator:
       # is true AND the capybara-paper environment holds TELEGRAM_BOT_TOKEN
       # (BotFather) and TELEGRAM_OPERATOR_USER_ID (the operator's numeric
       # id, one); the deploy's "Telegram credentials" step refuses to arm it
-      # without both. Actions stay off: slice 2.
-      - TELEGRAM_ENABLED=false
+      # without both. Actions stay off: slice 2. Armed 2026-11-30 (W2,
+      # operator: bot @capybara_watch_jf_bot created, both values in the
+      # environment).
+      - TELEGRAM_ENABLED=true
       # THE INDEX WATCH (DECISIONS 44, operator decision 2026-11-29: "pause
       # the desk and do 24 h monitoring ... notifications via telegram"):
       # index-watch ticks every two minutes around the clock, and core-api
