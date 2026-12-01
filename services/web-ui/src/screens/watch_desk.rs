@@ -262,6 +262,38 @@ pub fn flow_line(f: &serde_json::Value) -> String {
         },
         _ => "short sales: no data yet".into(),
     };
+    if f["rel_volume"].is_null() && sym == "INDEX STOCKS" {
+        let names = |k: &str| {
+            short[k]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| {
+                            Some(format!(
+                                "{} {}% (avg {}%)",
+                                n["symbol"].as_str()?,
+                                n["share_pct"].as_str()?,
+                                n["own_average_pct"].as_str()?
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        let (up, down) = (
+            names("heavy_names_rising_most"),
+            names("heavy_names_falling_most"),
+        );
+        let mut line = format!("Index stocks (weighted): {shorts}");
+        if !up.is_empty() {
+            line.push_str(&format!(" · rising: {up}"));
+        }
+        if !down.is_empty() {
+            line.push_str(&format!(" · falling: {down}"));
+        }
+        return line;
+    }
     format!("{sym}: {vol} · {shorts}")
 }
 
@@ -585,6 +617,22 @@ mod tests {
         assert_eq!(
             flow_line(&empty),
             "SOXL: volume — · short sales: no data yet"
+        );
+    }
+
+    #[test]
+    fn the_index_stocks_line_names_the_heavy_movers() {
+        let f = serde_json::json!({
+            "symbol": "INDEX STOCKS", "role": "x",
+            "short_sales": {
+                "day": "2026-11-30", "off_exchange_short_share_pct": "54", "average_prior_sessions_pct": "42",
+                "heavy_names_rising_most": [{ "symbol": "NVDA", "share_pct": "60", "own_average_pct": "40" }],
+                "heavy_names_falling_most": []
+            }
+        });
+        assert_eq!(
+            flow_line(&f),
+            "Index stocks (weighted): short sales 54% of off-exchange volume on 2026-11-30 (avg 42%) · rising: NVDA 60% (avg 40%)"
         );
     }
 }

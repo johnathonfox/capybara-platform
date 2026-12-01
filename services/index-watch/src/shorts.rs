@@ -149,16 +149,17 @@ pub async fn fetch(
 mod tests {
     use super::*;
 
-    // FINRA's published layout (DailyShortSaleVolumeFileLayout.pdf):
-    // header, pipe-delimited rows, a record-count trailer.
-    const FILE: &str = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n\
-        20261130|AAPL|5000000|1200|11000000|B,Q,N\n\
-        20261130|SOXL|21345678|10234|40123456|B,Q,N\n\
-        20261130|SOXS|8765432|0|15000000|B,Q,N\n\
-        3\n";
+    // Captured from FINRA's CDN on the paper host, 2026-12-01 01:37 UTC
+    // (paper-run `flows`, CNMSshvol20261130.txt, 550,352 bytes): the header,
+    // four of its 12,376 rows, and the trailer, verbatim. Note the
+    // fractional share volumes, which FINRA's layout PDF does not mention.
+    const FILE: &str = include_str!("../tests/fixtures/finra/CNMSshvol20261130-excerpt.txt");
 
     fn syms() -> HashSet<String> {
-        ["SOXL", "SOXS"].into_iter().map(String::from).collect()
+        ["SOXL", "SOXS", "NVDA"]
+            .into_iter()
+            .map(String::from)
+            .collect()
     }
 
     fn day() -> NaiveDate {
@@ -168,11 +169,15 @@ mod tests {
     #[test]
     fn the_watched_rows_are_read_and_the_rest_skipped() {
         let rows = parse(FILE, day(), &syms()).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].symbol, "SOXL");
-        assert_eq!(rows[0].short_volume, 21_345_678);
-        assert_eq!(rows[0].total_volume, 40_123_456);
-        assert_eq!(rows[1].short_exempt_volume, 0);
+        assert_eq!(rows.len(), 3, "AMD is not asked for");
+        assert_eq!(rows[0].symbol, "NVDA");
+        // 41078857.865975 and 105161076.976305: fractional, rounded.
+        assert_eq!(rows[0].short_volume, 41_078_858);
+        assert_eq!(rows[0].total_volume, 105_161_077);
+        assert_eq!(rows[1].symbol, "SOXL");
+        assert_eq!(rows[1].short_exempt_volume, 360_317);
+        assert_eq!(rows[2].symbol, "SOXS");
+        assert_eq!(rows[2].short_volume, 15_314_063);
     }
 
     #[test]
@@ -181,7 +186,7 @@ mod tests {
         assert!(parse(&moved, day(), &syms()).is_err());
         let late = FILE.replace("20261130|SOXL", "20261127|SOXL");
         assert!(parse(&late, day(), &syms()).is_err());
-        let junk = FILE.replace("21345678", "lots");
+        let junk = FILE.replace("40864250.919085", "lots");
         assert!(parse(&junk, day(), &syms()).is_err());
         assert!(parse("", day(), &syms()).is_err());
     }
