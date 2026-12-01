@@ -43,6 +43,8 @@ pub struct Poller {
     /// The last index-watch event sent (DECISIONS 44); `None` until the
     /// first read places it.
     watch_cursor: Option<i64>,
+    /// The last desk recommendation sent (DECISIONS 45, W7); the same.
+    rec_cursor: Option<i64>,
 }
 
 /// One rendered announcement, ready to send.
@@ -69,6 +71,7 @@ impl Poller {
             last_feeds: None,
             readyz,
             watch_cursor: None,
+            rec_cursor: None,
         }
     }
 
@@ -92,6 +95,7 @@ impl Poller {
             announcements.extend(fx);
         }
         announcements.extend(self.watch_feed(now_ns).await);
+        announcements.extend(self.rec_feed(now_ns).await);
         metrics::gauge!("telegram_alerts_firing")
             .set(self.entries.values().filter(|e| e.is_firing()).count() as f64);
         announcements
@@ -374,6 +378,65 @@ impl Poller {
         out
     }
 
+    /// The desk's recommendations (DECISIONS 45, W7): each after the
+    /// cursor, sent once, oldest first, like the watch's events: the first
+    /// read places the cursor before those issued inside the catch-up
+    /// window. Recommendations only, never orders, and labelled
+    /// unvalidated: none has passed its pre-registered test.
+    async fn rec_feed(&mut self, now_ns: i64) -> Vec<Announcement> {
+        let path = match self.rec_cursor {
+            None => "/watch/recommendations?limit=50".to_string(),
+            Some(c) => format!("/watch/recommendations?after_id={c}&limit=50"),
+        };
+        let fetch = self.core.get(&path).await;
+        self.rec_step(fetch, now_ns)
+    }
+
+    fn rec_step(&mut self, fetch: Fetch, now_ns: i64) -> Vec<Announcement> {
+        let check = |verdict| Observation {
+            key: "check:watch-recs".into(),
+            title: "COULD NOT CHECK".into(),
+            severity: Severity::Warn,
+            verdict,
+        };
+        let recs = match &fetch {
+            Fetch::Ok(v) => v["recommendations"].as_array().cloned().unwrap_or_default(),
+            failed => {
+                let reason = failed.failure().unwrap_or_default();
+                return self.step_one(check(Verdict::Unknown(reason)), now_ns);
+            }
+        };
+        let mut out = self.step_one(check(Verdict::Clear), now_ns);
+        let id = |r: &Value| r["id"].as_i64().unwrap_or(0);
+        match self.rec_cursor {
+            None => {
+                let window_start = now_ns - self.cfg.watch_catchup_mins * 60_000_000_000;
+                let recent = recs
+                    .iter()
+                    .filter(|r| r["issued_at_ns"].as_i64().unwrap_or(0) >= window_start)
+                    .map(id)
+                    .min();
+                let newest = recs.iter().map(id).max().unwrap_or(0);
+                self.rec_cursor = Some(recent.map(|r| r - 1).unwrap_or(newest));
+            }
+            Some(cursor) => {
+                let mut next = cursor;
+                for r in &recs {
+                    next = next.max(id(r));
+                    // Audible: the operator asked for these on the phone.
+                    out.push(Announcement {
+                        severity: Severity::Warn,
+                        text: crate::render::watch_recommendation(r, self.mode.as_deref()),
+                    });
+                }
+                metrics::counter!("telegram_watch_recommendations_total")
+                    .increment(recs.len() as u64);
+                self.rec_cursor = Some(next);
+            }
+        }
+        out
+    }
+
     pub fn poll_interval(&self) -> Duration {
         Duration::from_secs(self.cfg.poll_secs)
     }
@@ -398,6 +461,7 @@ fn source_owns(source: &str, key: &str) -> bool {
         "ideas-worker" => key.starts_with("worker:ideas:"),
         "briefs-worker" => key.starts_with("worker:briefs:"),
         "watch-board" => key == "watch:stale",
+        "watch-recs" => false,
         _ => source
             .strip_prefix("readyz:")
             .is_some_and(|name| key == format!("service:{name}")),
@@ -770,5 +834,50 @@ mod tests {
             "{}",
             a[0].text
         );
+    }
+
+    fn rec(id: i64, issued_s: i64, action: &str, source: &str) -> Value {
+        json!({
+            "id": id, "source": source, "action": action, "horizon": "1-5d",
+            "why": "Risk EXTREME <ATR 8%>. Breadth thin.", "evidence_for": [],
+            "evidence_against": [], "invalidation": ["composite closes above SMA20"],
+            "issued_at_ns": issued_s * S, "expires_at_ns": null, "soxl_price": "40.5",
+            "model": null, "grades": [],
+        })
+    }
+
+    #[test]
+    fn recommendations_are_sent_once_oldest_first_and_never_name_a_price() {
+        let mut p = poller();
+        let now = 10_000 * S;
+        let first = json!({"recommendations": [rec(4, 9_900, "stay_flat", "sweep"), rec(2, 1_000, "wait", "rules")]});
+        assert!(p.rec_step(Fetch::Ok(first), now).is_empty());
+        assert_eq!(
+            p.rec_cursor,
+            Some(3),
+            "the one inside the window is sent next"
+        );
+        let next = json!({"recommendations": [rec(4, 9_900, "stay_flat", "sweep"), rec(5, 9_990, "consider_entry", "rules")]});
+        let sent = p.rec_step(Fetch::Ok(next), now + 30 * S);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].severity, Severity::Warn, "audible");
+        assert!(
+            sent[0].text.contains("<b>STAY FLAT</b>"),
+            "{}",
+            sent[0].text
+        );
+        assert!(sent[0].text.contains("UNVALIDATED"));
+        assert!(sent[0].text.contains("&lt;ATR 8%&gt;"), "escaped");
+        assert!(sent[0].text.contains("<code>rec:4</code>"));
+        assert!(!sent[0].text.contains("40.5"), "no SOXL price");
+        assert!(sent[1].text.contains("CONSIDER ENTRY (long only)"));
+        assert_eq!(p.rec_cursor, Some(5));
+        assert!(p
+            .rec_step(Fetch::Ok(json!({"recommendations": []})), now + 60 * S)
+            .is_empty());
+        assert_eq!(p.rec_cursor, Some(5));
+        // A failed read moves nothing.
+        p.rec_step(Fetch::Unreachable("timeout".into()), now + 90 * S);
+        assert_eq!(p.rec_cursor, Some(5));
     }
 }
