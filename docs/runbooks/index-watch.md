@@ -85,6 +85,22 @@ Routes: `POST /watch/scores`, `POST /watch/recommendations`,
 `/watch/recommendations/record`. Tables `watch_scores`,
 `watch_recommendations`, `watch_grades` (migration 0032).
 
+## The market calendar (DECISIONS 45, amended 2026-12-01)
+
+index-watch reads `GET /market/calendar` (core-api, from the broker's
+`/v2/calendar`, cached per New York day) once a day for 40 days back to 30
+ahead. A date in that range the calendar does not list is not a session day;
+outside the range, and whenever the calendar cannot be read (core-api answers
+503), the weekday rule stands.
+
+- The earnings heads-up comes the session before a report (the Wednesday
+  before Thanksgiving for a Friday report), not the weekday before.
+- The FINRA fetch asks only for session days.
+- The board carries `market`: today's regular hours or none (closed), the next
+  session, and its close (13:00 on a half day). The sweep and the brief read
+  it; `null` means the calendar could not be read, never a holiday.
+- Logs: `index-watch: market calendar unavailable; weekdays stand in`.
+
 ## The stocks' earnings (DECISIONS 45, amended 2026-11-30)
 
 With `WATCH_EARNINGS_ENABLED=true`, index-watch reads Finnhub's earnings
@@ -98,8 +114,8 @@ the row, so actuals fill in after a report).
   out (or on the day, if first seen then), titled e.g. "NVDA REPORTS
   TOMORROW AFTER THE CLOSE · 8.21% OF THE INDEX". It notifies the phone only
   for a name of `WATCH_EARNINGS_NOTIFY_WEIGHT` (2) percent of the index or
-  more; lighter ones are on the page. Holidays are not known: a report after
-  one is announced a day early, never late.
+  more; lighter ones are on the page. "The day before" is the session before,
+  by the broker's calendar (see "The market calendar").
 - **Read by** the sweep and the brief (`earnings` in their snapshots) and the
   page's Earnings panel (`GET /watch/earnings`). Not by the rules' scores.
 - **Logs:** `kubectl -n trading logs deploy/index-watch | grep earnings`.

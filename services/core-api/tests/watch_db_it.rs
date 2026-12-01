@@ -1112,3 +1112,41 @@ async fn the_earnings_section_weighs_who_reports_soon_and_how_the_last_ones_land
     assert_eq!(done[0]["eps_surprise_pct"], "10");
     assert!(!e.to_string().contains("AAPL"));
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_board_s_market_reaches_the_sweep_snapshot() {
+    use core_api::watch::sweep::{self, Claim as SClaim};
+    let pool = pool().await;
+    let board = serde_json::json!({
+        "as_of_ns": 0, "move_window_mins": 30, "weights": { "NVDA": "8.21" },
+        "rows": [{ "symbol": "INDEX", "role": "composite", "last": "82" }],
+        "market": {
+            "today": "2026-11-26",
+            "today_session": null,
+            "next_session": { "date": "2026-11-27", "open": "09:30", "close": "13:00" }
+        }
+    });
+    sqlx::query("INSERT INTO watch_board (board, heartbeat) VALUES ($1, '{}')")
+        .bind(board)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let SClaim::Work(c) = sweep::claim(
+        &pool,
+        &sweep_cfg(),
+        d("0.05"),
+        d("0.50"),
+        d("10"),
+        day_start(),
+        Utc::now(),
+    )
+    .await
+    .unwrap() else {
+        panic!("first sweep not due")
+    };
+    let m = c.input.market.expect("the board's market");
+    assert_eq!(m.today, "2026-11-26");
+    assert!(m.today_session.is_none(), "closed: Thanksgiving");
+    assert!(m.next_session.unwrap().early_close());
+}
