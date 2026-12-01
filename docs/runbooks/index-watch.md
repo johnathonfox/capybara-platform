@@ -101,6 +101,25 @@ outside the range, and whenever the calendar cannot be read (core-api answers
   it; `null` means the calendar could not be read, never a holiday.
 - Logs: `index-watch: market calendar unavailable; weekdays stand in`.
 
+## The price panel (DECISIONS 45, amended 2026-12-01)
+
+At the top of `/watch`: today's 1m candles for **SOXX** (standing in for the
+ICE Semiconductor Index, which Alpaca does not serve: `ICESEMI` answers 403)
+and **SOXL**, side by side, each with the regular session's running VWAP
+from 09:30 ET, priced at each bar's (high + low + close) / 3. 1m or 5m
+candles; the figures are last price, change from the previous session's
+regular close, VWAP, and last against VWAP. Refreshes every minute.
+
+- **Display only.** web-ui's `watch_chart` reads the bars from TimescaleDB
+  as the dashboard does; nothing reaches index-watch, a score, the sweep,
+  the brief or a grade.
+- **Where the bars come from.** SOXX.US is in `instruments.yaml`
+  (`factory: false`), so the equity stream subscribes it like SOXL; its bars
+  start from the deploy that added it. Being in the registry also lists it
+  in the order ticket and the dashboard's quote table.
+- **Outside regular hours** the chart shows the latest session with bars
+  (pre-market and after-hours included); before 09:30 there is no VWAP yet.
+
 ## The stocks' earnings (DECISIONS 45, amended 2026-11-30)
 
 With `WATCH_EARNINGS_ENABLED=true`, index-watch reads Finnhub's earnings

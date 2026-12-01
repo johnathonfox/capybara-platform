@@ -7632,6 +7632,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "common",
  "contracts",
  "dioxus",
@@ -7641,6 +7642,7 @@ dependencies = [
  "futures-util",
  "gloo-net",
  "gloo-timers",
+ "indicators",
  "js-sys",
  "marketdata-store",
  "proptest",

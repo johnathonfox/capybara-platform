@@ -219,6 +219,7 @@ pub fn Watch() -> Element {
                 p { class: "mb-4 text-sm text-slate-600",
                     "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Falls and gaps down, and news triaged negative or major, are sent to Telegram. The desk's recommendations appear under Notifications: unvalidated, and graded below."
                 }
+                crate::screens::watch_price::PriceCharts {}
                 crate::screens::watch_desk::DeskSection {
                     scores: scores(),
                     recs: recs(),

@@ -2840,6 +2840,10 @@ recommendations to a notification area only, each graded against SOXL.
       session): beat, miss or met on EPS, with EPS and revenue surprises
       recomputed. Same notify weight as the heads-up. Built; ticks when the
       first heavy report's result reaches the phone on the paper host.
+- [ ] W13. Price panel on `/watch` (operator 2026-12-01): SOXX (the ICE
+      Semiconductor Index's stand-in) and SOXL, 1m/5m candles with the
+      session VWAP, display only. Built; ticks when both charts draw on the
+      paper host with SOXX's bars arriving.
 - [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
       score: risk raised when heavy names report within the horizon. It
       changes the rules' definition, so it starts a new `rules` version,

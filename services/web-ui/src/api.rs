@@ -732,7 +732,7 @@ pub async fn scan_board(window: String) -> Result<ScanResponse, ServerFnError> {
 /// fields are decimal strings on the wire (money is never a float, CLAUDE.md
 /// principle #4) — the chart parses them at its own rendering boundary
 /// (Task 4), never here.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct BarView {
     pub ts_ns: i64,
     pub open: String,
@@ -864,6 +864,150 @@ pub async fn bars(
         views.drain(0..excess);
     }
     Ok(views)
+}
+
+/// One VWAP reading for the index watch's price chart: the running
+/// regular-session VWAP as of the bar starting at `ts_ns`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct VwapPoint {
+    pub ts_ns: i64,
+    pub vwap: String,
+}
+
+/// One session's price chart for the index watch (operator 2026-12-01:
+/// "a chart ... that shows the current pricing action/candlesticks and also
+/// vwap information" for SOXX, the ICE Semiconductor Index's tracking fund,
+/// and SOXL). **For the operator's eyes only**: nothing here reaches a
+/// score, the sweep, the brief or a grade (DECISIONS 45: every input comes
+/// from the constituents). Every price is a decimal string.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct WatchChartView {
+    pub instrument_id: String,
+    /// The latest session with bars, New York date `YYYY-MM-DD`; `None`
+    /// when there are no bars at all.
+    pub session: Option<String>,
+    /// That session's 1m bars, pre-market and after-hours included.
+    pub bars: Vec<BarView>,
+    /// The regular session's running VWAP, from 09:30 ET.
+    pub vwap: Vec<VwapPoint>,
+    /// The previous session's last regular-hours close, when held.
+    pub prev_close: Option<String>,
+}
+
+/// Days of 1m bars read to find the latest session and the one before it:
+/// a long weekend plus a holiday still holds two sessions, and five
+/// extended days stay under [`MAX_BARS`].
+#[cfg(feature = "server")]
+const WATCH_CHART_DAYS: i64 = 5;
+
+/// The instruments the price panel may chart. The panel is a fixed pair;
+/// anything else is refused rather than read.
+pub const WATCH_CHART_INSTRUMENTS: [&str; 2] = ["SOXX.US", "SOXL.US"];
+
+/// Builds the chart from `bars` (oldest first): the latest session's bars,
+/// its regular-hours running VWAP, and the previous session's last regular
+/// close. Pure, so the session and VWAP rules are tested without a database.
+#[cfg(feature = "server")]
+pub fn build_watch_chart(instrument_id: &str, bars: &[spec_engine::Bar]) -> WatchChartView {
+    use common::session::{is_us_regular_hours, us_session_date};
+    let latest = bars.iter().filter_map(|b| us_session_date(b.ts_ns)).max();
+    let Some(latest) = latest else {
+        return WatchChartView {
+            instrument_id: instrument_id.into(),
+            session: None,
+            bars: Vec::new(),
+            vwap: Vec::new(),
+            prev_close: None,
+        };
+    };
+    let day: Vec<&spec_engine::Bar> = bars
+        .iter()
+        .filter(|b| us_session_date(b.ts_ns) == Some(latest))
+        .collect();
+    let regular: Vec<&spec_engine::Bar> = day
+        .iter()
+        .copied()
+        .filter(|b| is_us_regular_hours(b.ts_ns))
+        .collect();
+    let ohlc: Vec<indicators::Ohlc> = regular
+        .iter()
+        .map(|b| indicators::Ohlc {
+            high: b.high,
+            low: b.low,
+            close: b.close,
+        })
+        .collect();
+    let volumes: Vec<rust_decimal::Decimal> = regular.iter().map(|b| b.volume).collect();
+    let vwap = regular
+        .iter()
+        .zip(indicators::running_vwap(&ohlc, &volumes))
+        .filter_map(|(b, v)| {
+            v.map(|v| VwapPoint {
+                ts_ns: b.ts_ns,
+                vwap: v.round_dp(4).normalize().to_string(),
+            })
+        })
+        .collect();
+    let prev_close = bars
+        .iter()
+        .rfind(|b| {
+            us_session_date(b.ts_ns).is_some_and(|d| d < latest) && is_us_regular_hours(b.ts_ns)
+        })
+        .map(|b| b.close.to_string());
+    let session = chrono::NaiveDate::from_num_days_from_ce_opt(latest).map(|d| d.to_string());
+    WatchChartView {
+        instrument_id: instrument_id.into(),
+        session,
+        bars: day.into_iter().map(bar_to_view).collect(),
+        vwap,
+        prev_close,
+    }
+}
+
+/// The index watch's price chart for one of [`WATCH_CHART_INSTRUMENTS`]:
+/// the latest session's 1m bars and its VWAP, read from TimescaleDB like
+/// [`bars`], under the same two guards.
+#[server]
+pub async fn watch_chart(instrument_id: String) -> Result<WatchChartView, ServerFnError> {
+    crate::server::origin::require_same_origin("watch_chart")?;
+    if matches!(current_user().await, Ok(None)) {
+        tracing::warn!(path = "watch_chart", "refused: no authenticated session");
+        return Err(ServerFnError::new("could not load the chart"));
+    }
+    if !WATCH_CHART_INSTRUMENTS.contains(&instrument_id.as_str()) {
+        return Err(ServerFnError::new("not a watch chart instrument"));
+    }
+    let pool = marketdata_store::connect(&marketdata_store::PgConfig::from_env())
+        .await
+        .map_err(|_| {
+            tracing::warn!(
+                path = "watch_chart",
+                kind = "connect",
+                "marketdata-store connect failed"
+            );
+            ServerFnError::new("could not load the chart")
+        })?;
+    let now = common::time::now_unix_ns();
+    let from = now - WATCH_CHART_DAYS * 24 * 3_600_000_000_000;
+    let raw = marketdata_store::fetch_bars(
+        &pool,
+        &instrument_id,
+        "1m",
+        None,
+        common::session::Session::Any,
+        from,
+        now,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            path = "watch_chart",
+            kind = safe_store_error_kind(&e),
+            "fetch_bars failed"
+        );
+        ServerFnError::new("could not load the chart")
+    })?;
+    Ok(build_watch_chart(&instrument_id, &raw))
 }
 
 /// One row of core-api's `GET /orders`, mirrored field-for-field from
@@ -4864,4 +5008,62 @@ pub async fn watch_record() -> Result<WatchRecordView, ServerFnError> {
         None,
     )
     .await
+}
+
+#[cfg(all(test, feature = "server"))]
+mod watch_chart_tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    fn bar(ts_ns: i64, h: &str, l: &str, c: &str, v: &str) -> spec_engine::Bar {
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        spec_engine::Bar {
+            open: d(c),
+            high: d(h),
+            low: d(l),
+            close: d(c),
+            volume: d(v),
+            ts_ns,
+        }
+    }
+
+    #[test]
+    fn the_latest_session_with_vwap_from_the_open_and_the_last_regular_close() {
+        let bars = vec![
+            // Monday 2026-11-30 15:59 ET, the last regular bar.
+            bar(1_796_072_340_000_000_000, "50.5", "49.5", "50", "100"),
+            // Monday 16:05 ET, after-hours: not the previous close.
+            bar(1_796_072_700_000_000_000, "51", "50", "50.8", "10"),
+            // Tuesday 08:00 ET, pre-market: charted, outside the VWAP.
+            bar(1_796_130_000_000_000_000, "52", "51", "51.5", "999"),
+            // Tuesday 09:30 and 09:31 ET: typical prices 10 and 13.
+            bar(1_796_135_400_000_000_000, "11", "9", "10", "100"),
+            bar(1_796_135_460_000_000_000, "14", "12", "13", "300"),
+        ];
+        let v = build_watch_chart("SOXL.US", &bars);
+        assert_eq!(v.session.as_deref(), Some("2026-12-01"));
+        assert_eq!(v.bars.len(), 3, "Tuesday's bars, pre-market included");
+        assert_eq!(v.vwap.len(), 2, "regular hours only");
+        assert_eq!(v.vwap[0].vwap, "10");
+        assert_eq!(v.vwap[1].vwap, "12.25");
+        assert_eq!(v.vwap[1].ts_ns, 1_796_135_460_000_000_000);
+        assert_eq!(v.prev_close.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn no_bars_is_an_empty_chart_not_an_error() {
+        let v = build_watch_chart("SOXX.US", &[]);
+        assert_eq!(v.session, None);
+        assert!(v.bars.is_empty() && v.vwap.is_empty() && v.prev_close.is_none());
+    }
+
+    #[test]
+    fn before_the_open_there_is_no_vwap_yet() {
+        let bars = vec![bar(1_796_130_000_000_000_000, "52", "51", "51.5", "999")];
+        let v = build_watch_chart("SOXX.US", &bars);
+        assert_eq!(v.bars.len(), 1);
+        assert!(v.vwap.is_empty());
+        assert_eq!(v.prev_close, None);
+    }
 }

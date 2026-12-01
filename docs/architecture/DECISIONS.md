@@ -895,6 +895,14 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       the brief read (sweep source version 6). Unreadable, the weekday rule
       stands and the snapshot says `market: null`, never a guessed holiday.
       (2026-12-01)
+    - **A price panel for the operator** (operator 2026-12-01: "a chart
+      ... that shows the current pricing action/candlesticks and also vwap
+      information for icesemi and soxl"; "we can do soxx and soxl, it's
+      close enough"). Alpaca does not serve the ICE Semiconductor Index, so
+      SOXX, the fund that tracks it, stands in; SOXX joins the registry,
+      reserved from the factory, for its bars. `/watch` charts SOXX and
+      SOXL with their session VWAP. It is display only and amends nothing
+      above: their prices still reach no model, score or grade. (2026-12-01)
     - **The 30-minute sweep (W5).** core-api, not the model, decides when a
       sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
       notifying event or news triaged major or negative arrives, never
