@@ -12,6 +12,9 @@ for every symbol the scanner may scan, what the vendors say about it:
 | cap tier | derived from the cap: nano < $50M, micro < $300M, small < $2B, mid < $10B, large |
 | ADV20 | Massive's grouped daily bars, the mean over 20 sessions |
 
+**Depends on the paid Massive plan.** On the free plan this job fails every
+night; see `massive-free-plan.md` (BACKLOG `F-50`).
+
 It writes them to two places: the `universe_facts` table in the marketdata
 database, and the Redis hash `facts:universe`, which the scanner reads.
 Nothing here can be traded. These are vendor symbols and display facts, not
