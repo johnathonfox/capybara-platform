@@ -105,6 +105,14 @@ pub fn due(
     (elapsed >= cfg.interval_mins).then(|| ("schedule".to_string(), tier))
 }
 
+/// The fund's symbol on the board (SOXL when the board has none).
+pub(crate) fn fund_symbol(board: Option<&WatchBoard>) -> String {
+    board
+        .and_then(|b| b.rows.iter().find(|r| r.role == "fund"))
+        .map(|r| r.symbol.clone())
+        .unwrap_or_else(|| "SOXL".to_string())
+}
+
 /// The board as the model reads it: the composite and the constituents, no
 /// closes. SOXL's own row is left out: every read comes from the index's
 /// stocks, never the fund's price (operator 2026-11-30).
@@ -251,15 +259,16 @@ async fn build_input(
     let board: Option<Value> = sqlx::query_scalar("SELECT board FROM watch_board")
         .fetch_optional(&mut **tx)
         .await?;
-    let board = board
-        .and_then(|b| serde_json::from_value::<WatchBoard>(b).ok())
-        .map(|b| board_rows(&b))
-        .unwrap_or_default();
+    let board = board.and_then(|b| serde_json::from_value::<WatchBoard>(b).ok());
+    let fund = fund_symbol(board.as_ref());
+    let board = board.map(|b| board_rows(&b)).unwrap_or_default();
+    // The fund's own events stay out: every read comes from the stocks.
     let events = sqlx::query(
         "SELECT kind, symbol, severity, title, observed_at FROM watch_events \
-          WHERE observed_at > $1 ORDER BY id DESC LIMIT 40",
+          WHERE observed_at > $1 AND symbol <> $2 ORDER BY id DESC LIMIT 40",
     )
     .bind(now - Duration::hours(6))
+    .bind(&fund)
     .fetch_all(&mut **tx)
     .await?
     .iter()
