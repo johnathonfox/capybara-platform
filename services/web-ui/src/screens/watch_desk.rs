@@ -91,6 +91,7 @@ pub fn DeskSection(
     record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
     sweeps: Option<Result<crate::api::WatchSweepsView, ServerFnError>>,
     morning: Option<Result<crate::api::WatchMorningView, ServerFnError>>,
+    flows: Option<Result<crate::api::WatchFlowsView, ServerFnError>>,
     now: i64,
 ) -> Element {
     rsx! {
@@ -143,6 +144,19 @@ pub fn DeskSection(
                         None => rsx! { p { class: "text-sm text-slate-500", "No scores yet (WATCH_DESK_ENABLED is off, or the first tick has not run)." } },
                         Some(s) => rsx! { ScoresView { scores: s, now } },
                     },
+                }
+                div { class: "mt-4 border-t border-slate-100 pt-3",
+                    h3 { class: "mb-1 text-sm font-semibold text-slate-800", "Fund flows" }
+                    match flows {
+                        None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                        Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the flows." } },
+                        Some(Ok(v)) => rsx! {
+                            for line in v.flows.iter().map(flow_line) {
+                                p { class: "text-xs text-slate-700", "{line}" }
+                            }
+                            p { class: "mt-1 text-[11px] text-slate-500", "Short sales: FINRA's daily file, off-exchange trades only, mostly market makers hedging. Read the change from the fund's own average, not the level." }
+                        },
+                    }
                 }
                 div { class: "mt-4 border-t border-slate-100 pt-3",
                     div { class: "mb-1 flex items-center gap-2",
@@ -227,6 +241,28 @@ fn ScoresView(scores: DeskScores, now: i64) -> Element {
             }
         }
     }
+}
+
+/// One fund's flows as a line: relative volume, and the latest off-exchange
+/// short-sale share against its own average.
+pub fn flow_line(f: &serde_json::Value) -> String {
+    let sym = f["symbol"].as_str().unwrap_or("?");
+    let vol = f["rel_volume"]
+        .as_str()
+        .map(|v| format!("volume {v}x pace"))
+        .unwrap_or_else(|| "volume —".into());
+    let short = &f["short_sales"];
+    let shorts = match (
+        short["off_exchange_short_share_pct"].as_str(),
+        short["day"].as_str(),
+    ) {
+        (Some(p), Some(d)) => match short["average_prior_sessions_pct"].as_str() {
+            Some(a) => format!("short sales {p}% of off-exchange volume on {d} (avg {a}%)"),
+            None => format!("short sales {p}% of off-exchange volume on {d}"),
+        },
+        _ => "short sales: no data yet".into(),
+    };
+    format!("{sym}: {vol} · {shorts}")
 }
 
 /// The newest written brief and, when the newest attempt did not finish
@@ -532,5 +568,23 @@ mod tests {
         assert_eq!(brief.map(|x| x.id), Some(1));
         assert!(note.unwrap().contains("unparseable"));
         assert_eq!(latest_brief(&[b(3, "done", true)]).1, None);
+    }
+
+    #[test]
+    fn a_flow_line_reads_volume_and_short_share_against_its_average() {
+        let f = serde_json::json!({
+            "symbol": "SOXS", "rel_volume": "2.4",
+            "short_sales": { "day": "2026-11-30", "off_exchange_short_share_pct": "52.1", "average_prior_sessions_pct": "41.3", "prior_sessions": 20 }
+        });
+        assert_eq!(
+            flow_line(&f),
+            "SOXS: volume 2.4x pace · short sales 52.1% of off-exchange volume on 2026-11-30 (avg 41.3%)"
+        );
+        let empty =
+            serde_json::json!({ "symbol": "SOXL", "rel_volume": null, "short_sales": null });
+        assert_eq!(
+            flow_line(&empty),
+            "SOXL: volume — · short sales: no data yet"
+        );
     }
 }

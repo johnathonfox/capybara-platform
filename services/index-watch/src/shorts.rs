@@ -1,0 +1,223 @@
+//! FINRA's daily short-sale volume (operator 2026-11-30: "it's fine to look
+//! at the trading volumes, and shorts on the stock"; "look at soxs flows
+//! too").
+//!
+//! FINRA's consolidated file (`CNMSshvolYYYYMMDD.txt`) holds, per symbol,
+//! the day's short-sale and total share volume for trades reported to its
+//! own facilities (the TRFs and the ADF): off-exchange trades only, not
+//! consolidated with the exchanges, and not short interest. It is posted by
+//! 6:00pm ET on the trade date. Short-sale volume in a leveraged fund is
+//! largely market makers hedging, so it is read against its own recent
+//! average, never as a count of bets.
+//!
+//! The watch fetches today's file after `after_minute_et`, and fills the
+//! last `backfill_days` from what core-api does not hold yet, a few files a
+//! tick. A day with no file (a weekend, a holiday) is remembered and not
+//! asked for again by this process.
+
+use std::collections::{BTreeSet, HashSet};
+
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use contracts::watch::ShortVolumeDay;
+
+use crate::config::ShortVolumeConfig;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("no file for {0}")]
+    Missing(NaiveDate),
+    #[error("{0}")]
+    Http(String),
+    #[error("unreadable file: {0}")]
+    Parse(String),
+}
+
+/// The rows for `symbols` in one day's file. The first line is a header and
+/// the last a record count; a row that is not `Date|Symbol|Short|Exempt|
+/// Total|Market` with numbers where they belong is an error, not skipped:
+/// a changed layout should stop the feed, not feed it zeros.
+pub fn parse(
+    text: &str,
+    day: NaiveDate,
+    symbols: &HashSet<String>,
+) -> Result<Vec<ShortVolumeDay>, FetchError> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| FetchError::Parse("empty".into()))?;
+    let cols: Vec<&str> = header.split('|').collect();
+    let want = [
+        "Date",
+        "Symbol",
+        "ShortVolume",
+        "ShortExemptVolume",
+        "TotalVolume",
+        "Market",
+    ];
+    if cols.len() != want.len()
+        || cols
+            .iter()
+            .zip(want)
+            .any(|(c, w)| !c.replace(' ', "").eq_ignore_ascii_case(w))
+    {
+        return Err(FetchError::Parse(format!("header {header:?}")));
+    }
+    let stamp = day.format("%Y%m%d").to_string();
+    let mut out = Vec::new();
+    for line in lines {
+        let f: Vec<&str> = line.split('|').collect();
+        if f.len() != 6 {
+            // The trailer: a bare record count.
+            if f.len() == 1 && f[0].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            return Err(FetchError::Parse(format!("row {line:?}")));
+        }
+        if !symbols.contains(f[1]) {
+            continue;
+        }
+        if f[0] != stamp {
+            return Err(FetchError::Parse(format!(
+                "row dated {} in the file for {stamp}",
+                f[0]
+            )));
+        }
+        let n = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as i64)
+                .ok_or_else(|| FetchError::Parse(format!("number {s:?} in {line:?}")))
+        };
+        out.push(ShortVolumeDay {
+            day: day.to_string(),
+            symbol: f[1].to_string(),
+            short_volume: n(f[2])?,
+            short_exempt_volume: n(f[3])?,
+            total_volume: n(f[4])?,
+        });
+    }
+    Ok(out)
+}
+
+/// The weekdays to fetch, newest first: the last `backfill_days` not held
+/// and not known missing, and today only once its file is due.
+pub fn wanted(
+    today: NaiveDate,
+    minute_et: u32,
+    cfg: &ShortVolumeConfig,
+    held: &BTreeSet<NaiveDate>,
+    missing: &BTreeSet<NaiveDate>,
+) -> Vec<NaiveDate> {
+    (0..=cfg.backfill_days)
+        .map(|i| today - Duration::days(i))
+        .filter(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+        .filter(|d| *d != today || minute_et >= cfg.after_minute_et)
+        .filter(|d| !held.contains(d) && !missing.contains(d))
+        .take(cfg.per_tick)
+        .collect()
+}
+
+pub async fn fetch(
+    http: &reqwest::Client,
+    cfg: &ShortVolumeConfig,
+    day: NaiveDate,
+    symbols: &HashSet<String>,
+) -> Result<Vec<ShortVolumeDay>, FetchError> {
+    let url = cfg
+        .url_template
+        .replace("{date}", &day.format("%Y%m%d").to_string());
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| FetchError::Http(e.to_string()))?;
+    match resp.status().as_u16() {
+        200 => {}
+        403 | 404 => return Err(FetchError::Missing(day)),
+        s => return Err(FetchError::Http(format!("HTTP {s} for {day}"))),
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| FetchError::Http(e.to_string()))?;
+    parse(&text, day, symbols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // FINRA's published layout (DailyShortSaleVolumeFileLayout.pdf):
+    // header, pipe-delimited rows, a record-count trailer.
+    const FILE: &str = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n\
+        20261130|AAPL|5000000|1200|11000000|B,Q,N\n\
+        20261130|SOXL|21345678|10234|40123456|B,Q,N\n\
+        20261130|SOXS|8765432|0|15000000|B,Q,N\n\
+        3\n";
+
+    fn syms() -> HashSet<String> {
+        ["SOXL", "SOXS"].into_iter().map(String::from).collect()
+    }
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+    }
+
+    #[test]
+    fn the_watched_rows_are_read_and_the_rest_skipped() {
+        let rows = parse(FILE, day(), &syms()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].symbol, "SOXL");
+        assert_eq!(rows[0].short_volume, 21_345_678);
+        assert_eq!(rows[0].total_volume, 40_123_456);
+        assert_eq!(rows[1].short_exempt_volume, 0);
+    }
+
+    #[test]
+    fn a_changed_layout_or_a_wrong_date_is_an_error_not_zeros() {
+        let moved = FILE.replace("ShortExemptVolume|", "");
+        assert!(parse(&moved, day(), &syms()).is_err());
+        let late = FILE.replace("20261130|SOXL", "20261127|SOXL");
+        assert!(parse(&late, day(), &syms()).is_err());
+        let junk = FILE.replace("21345678", "lots");
+        assert!(parse(&junk, day(), &syms()).is_err());
+        assert!(parse("", day(), &syms()).is_err());
+    }
+
+    #[test]
+    fn wanted_skips_weekends_held_and_missing_days_and_waits_for_today() {
+        let cfg = ShortVolumeConfig {
+            url_template: "x{date}".into(),
+            after_minute_et: 18 * 60 + 15,
+            backfill_days: 7,
+            per_tick: 10,
+        };
+        // Monday 2026-11-30.
+        let mon = day();
+        let held: BTreeSet<_> = [mon - Duration::days(3)].into_iter().collect(); // Fri
+        let missing: BTreeSet<_> = [mon - Duration::days(4)].into_iter().collect(); // Thu
+        let before = wanted(mon, 17 * 60, &cfg, &held, &missing);
+        assert!(
+            !before.contains(&mon),
+            "today's file is not due before 18:15"
+        );
+        assert!(before
+            .iter()
+            .all(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun)));
+        assert!(!before.contains(&(mon - Duration::days(3))));
+        assert!(!before.contains(&(mon - Duration::days(4))));
+        assert_eq!(before.first(), Some(&(mon - Duration::days(5)))); // Wed
+        let after = wanted(mon, 18 * 60 + 20, &cfg, &held, &missing);
+        assert_eq!(after.first(), Some(&mon));
+        let capped = wanted(
+            mon,
+            18 * 60 + 20,
+            &ShortVolumeConfig { per_tick: 2, ..cfg },
+            &held,
+            &missing,
+        );
+        assert_eq!(capped.len(), 2);
+    }
+}

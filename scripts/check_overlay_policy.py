@@ -93,6 +93,8 @@ MUST_EQUAL = {
     # DECISIONS 45 (W5): the 30-minute sweep, paper host only.
     "WATCH_SWEEP_ENABLED": ("false", {"devbox"}),
     "SWEEP_WORKER_ENABLED": ("false", {"devbox"}),
+    # The funds' flows (DECISIONS 45 amendment): FINRA fetch, paper host only.
+    "WATCH_SHORT_VOLUME_ENABLED": ("false", {"devbox"}),
     # DECISIONS 45 (W6): the daily brief, paper host only.
     "WATCH_MORNING_ENABLED": ("false", {"devbox"}),
     "MORNING_WORKER_ENABLED": ("false", {"devbox"}),

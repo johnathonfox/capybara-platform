@@ -6,12 +6,14 @@
 //! watched name, the daily bars once per New York day, and one news call for
 //! the whole set: three or four vendor requests every two minutes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use context_sources::alpaca::Alpaca;
 use context_sources::{DailyBar, MultiDailyBarSource, Snapshot, SnapshotSource};
-use contracts::watch::{DeskScores, NewRecommendation, NewWatchEvent, WatchBoard, WatchHeartbeat};
+use contracts::watch::{
+    kind, DeskScores, NewRecommendation, NewWatchEvent, WatchBoard, WatchHeartbeat,
+};
 
 use crate::board;
 use crate::composite;
@@ -35,6 +37,11 @@ pub struct Watch {
     /// The desk's stance tracker, seeded from core-api on the first desk
     /// tick (DECISIONS 45).
     tracker: Option<StanceTracker>,
+    /// FINRA short-sale volume: the client, the days core-api holds (read
+    /// once), and the days with no file.
+    finra: reqwest::Client,
+    short_held: Option<BTreeSet<NaiveDate>>,
+    short_missing: BTreeSet<NaiveDate>,
 }
 
 impl Watch {
@@ -51,6 +58,13 @@ impl Watch {
             last_news_poll_ns: None,
             watched,
             tracker: None,
+            finra: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .user_agent("capybara-index-watch")
+                .build()
+                .unwrap_or_default(),
+            short_held: None,
+            short_missing: BTreeSet::new(),
         }
     }
 
@@ -126,7 +140,8 @@ impl Watch {
         let mut rows = Vec::with_capacity(symbols.len());
         let mut ticks: BTreeMap<String, crate::detect::Tick> = BTreeMap::new();
         for sym in &symbols {
-            let is_fund = self.cfg.is_fund(sym);
+            let role = self.cfg.role(sym);
+            let flows_only = role != "constituent";
             let done = self
                 .bars
                 .get(sym)
@@ -137,23 +152,26 @@ impl Watch {
             let (mut mw, mut rv) = (None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
                 ticks.insert(sym.clone(), t.clone());
-                // SOXL is shown for reference only: never judged.
-                if !is_fund {
-                    let o = self.detector.observe(
-                        &t,
-                        reference.as_ref(),
-                        false,
-                        &clock,
-                        &self.cfg.thresholds,
-                    );
+                let o = self.detector.observe(
+                    &t,
+                    reference.as_ref(),
+                    false,
+                    &clock,
+                    &self.cfg.thresholds,
+                );
+                rv = o.rel_volume;
+                if flows_only {
+                    // SOXL and SOXS: their flows are read, their price never
+                    // judged (operator 2026-11-30). Volume alerts only.
+                    events.extend(o.events.into_iter().filter(|e| e.kind == kind::VOLUME));
+                } else {
                     mw = o.move_window_atr;
-                    rv = o.rel_volume;
                     events.extend(o.events);
                 }
             }
             rows.push(board::row(
                 sym,
-                is_fund,
+                role,
                 snap,
                 &done,
                 reference.as_ref(),
@@ -216,6 +234,10 @@ impl Watch {
             Err(e) => errors.push(format!("news: {e}")),
         }
 
+        if let Err(e) = self.short_volume_tick(today, minute).await {
+            errors.push(format!("short volume: {e}"));
+        }
+
         if self.cfg.desk.is_some() {
             if let Err(e) = self
                 .desk_tick(&rows, &ticks, &series, phase, today, now_ns)
@@ -249,6 +271,39 @@ impl Watch {
             metrics::counter!("index_watch_errors_total").increment(1);
             tracing::warn!(error = %e, "index-watch: board not stored");
         }
+    }
+
+    /// FINRA's short-sale volume (operator 2026-11-30): a few files a tick,
+    /// today's once it is due, the backfill from what core-api lacks.
+    async fn short_volume_tick(&mut self, today: NaiveDate, minute: u32) -> anyhow::Result<()> {
+        let Some(cfg) = self.cfg.short_volume.clone() else {
+            return Ok(());
+        };
+        if self.short_held.is_none() {
+            let held = self.core.short_volume_days(cfg.backfill_days + 5).await?;
+            self.short_held = Some(held.into_iter().collect());
+        }
+        let held = self.short_held.clone().unwrap_or_default();
+        for day in crate::shorts::wanted(today, minute, &cfg, &held, &self.short_missing) {
+            match crate::shorts::fetch(&self.finra, &cfg, day, &self.watched).await {
+                Ok(rows) => {
+                    let n = self.core.post_short_volume(&rows).await?;
+                    tracing::info!(%day, rows = rows.len(), stored = n, "index-watch: short volume");
+                    if let Some(h) = self.short_held.as_mut() {
+                        h.insert(day);
+                    }
+                }
+                // No file: a holiday, or today's not posted yet (asked again
+                // next tick; a past day is not asked again).
+                Err(crate::shorts::FetchError::Missing(d)) => {
+                    if d < today {
+                        self.short_missing.insert(d);
+                    }
+                }
+                Err(e) => anyhow::bail!("{day}: {e}"),
+            }
+        }
+        Ok(())
     }
 
     /// The desk on the watch (DECISIONS 45): scores, the stance and its

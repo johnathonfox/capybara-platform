@@ -503,6 +503,49 @@ pub async fn get_board(
     .transpose()
 }
 
+/// Store FINRA short-sale volume rows; a day's file read again replaces the
+/// row (FINRA may update a file on a later day).
+pub async fn upsert_short_volume(
+    pool: &PgPool,
+    rows: &[contracts::watch::ShortVolumeDay],
+) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    for r in rows {
+        let day = chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d")
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        n += sqlx::query(
+            "INSERT INTO watch_short_volume (day, symbol, short_volume, short_exempt_volume, total_volume) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (day, symbol) DO UPDATE SET short_volume = EXCLUDED.short_volume, \
+               short_exempt_volume = EXCLUDED.short_exempt_volume, \
+               total_volume = EXCLUDED.total_volume, received_at = now()",
+        )
+        .bind(day)
+        .bind(&r.symbol)
+        .bind(r.short_volume)
+        .bind(r.short_exempt_volume)
+        .bind(r.total_volume)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// The trade dates held since `since`, oldest first.
+pub async fn short_volume_days(
+    pool: &PgPool,
+    since: chrono::NaiveDate,
+) -> Result<Vec<String>, sqlx::Error> {
+    let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT day FROM watch_short_volume WHERE day >= $1 ORDER BY day",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    Ok(days.into_iter().map(|d| d.to_string()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
