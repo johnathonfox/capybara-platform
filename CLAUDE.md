@@ -22,7 +22,12 @@ Fourteen services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
 `telegram-bot` 2026-10-23, alerts and read-only commands on the operator's
 phone, health-only until armed, see `docs/runbooks/telegram-bot.md`;
 `index-watch` 2026-11-29, 24-hour alerts on the SOXL desk's underlying
-stocks with the desk paused, DECISIONS 44, see `docs/runbooks/index-watch.md`; trade ideas
+stocks with the desk paused, DECISIONS 44, see `docs/runbooks/index-watch.md`;
+from 2026-11-30 it also scores the stocks and issues graded, long-only
+recommendations (never orders, DECISIONS 45), with a 30-minute LLM sweep, a
+5:00 Pacific daily brief, and SOXL's and SOXS's flows (volume and FINRA
+off-exchange short sales, never their price), all on the paper host; the
+telegram bot armed there 2026-11-30; trade ideas
 run automatically on the paper host only, ranked from 2026-10-26 by the swing
 funnel's breakout setups on a five-day live gate (F-44 D), unless an admin
 pauses the daily idea scan on `/ideas` (DECISIONS 26), see
