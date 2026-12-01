@@ -9,7 +9,8 @@
 //! runs it on the frontier tier; anything else on the cheap one.
 //!
 //! What the model reads is built here from core-api's own store: the latest
-//! scores, the board without its closes or SOXL's own row, the last six hours' events (titles
+//! scores, the board without its closes or the funds' rows, the funds'
+//! flows (relative volume, off-exchange short-sale share; no price), the last six hours' events (titles
 //! only: a news event's detail carries a vendor headline), and the last
 //! twelve hours' triaged news as labels and triage's own one-line notes,
 //! never a headline. Untrusted vendor text never reaches it.
@@ -27,6 +28,9 @@ use super::db::{self, LOCK};
 use super::desk;
 
 pub const CHEAP: &str = "cheap";
+/// The sweep source's definition (the pre-registration's versions): 3 reads
+/// the constituents and the funds' flows, never a fund's price.
+pub const VERSION: i32 = 3;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]
@@ -105,6 +109,79 @@ pub fn due(
     (elapsed >= cfg.interval_mins).then(|| ("schedule".to_string(), tier))
 }
 
+/// The names read for their flows only: the fund and the inverse funds
+/// (SOXL alone when the board has none).
+pub(crate) fn flow_symbols(board: Option<&WatchBoard>) -> Vec<String> {
+    let v: Vec<String> = board
+        .map(|b| {
+            b.rows
+                .iter()
+                .filter(|r| r.role == "fund" || r.role == "inverse")
+                .map(|r| r.symbol.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if v.is_empty() {
+        vec!["SOXL".to_string()]
+    } else {
+        v
+    }
+}
+
+/// The funds' flows as a model reads them: relative volume now, and the
+/// latest off-exchange short-sale share against its own average over the
+/// sessions before it. No price, no change, no ATR.
+pub(crate) async fn flows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    board: Option<&WatchBoard>,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let Some(board) = board else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for r in board
+        .rows
+        .iter()
+        .filter(|r| r.role == "fund" || r.role == "inverse")
+    {
+        let days = sqlx::query(
+            "SELECT day, short_volume, total_volume FROM watch_short_volume \
+              WHERE symbol = $1 AND total_volume > 0 ORDER BY day DESC LIMIT 21",
+        )
+        .bind(&r.symbol)
+        .fetch_all(&mut **tx)
+        .await?;
+        let share = |row: &sqlx::postgres::PgRow| -> Result<Decimal, sqlx::Error> {
+            let s: i64 = row.try_get("short_volume")?;
+            let t: i64 = row.try_get("total_volume")?;
+            Ok(Decimal::from(s) * Decimal::from(100) / Decimal::from(t))
+        };
+        let short = match days.split_first() {
+            None => Value::Null,
+            Some((latest, before)) => {
+                let prior: Vec<Decimal> = before.iter().map(share).collect::<Result<_, _>>()?;
+                let avg = (!prior.is_empty()).then(|| {
+                    (prior.iter().copied().sum::<Decimal>() / Decimal::from(prior.len()))
+                        .round_dp(1)
+                });
+                json!({
+                    "day": latest.try_get::<chrono::NaiveDate, _>("day")?.to_string(),
+                    "off_exchange_short_share_pct": share(latest)?.round_dp(1),
+                    "average_prior_sessions_pct": avg,
+                    "prior_sessions": prior.len(),
+                })
+            }
+        };
+        out.push(json!({
+            "symbol": r.symbol,
+            "role": if r.role == "inverse" { "inverse fund (bets the index falls)" } else { "3x fund (bets the index rises)" },
+            "rel_volume": r.rel_volume,
+            "short_sales": short,
+        }));
+    }
+    Ok(out)
+}
+
 /// The fund's symbol on the board (SOXL when the board has none).
 pub(crate) fn fund_symbol(board: Option<&WatchBoard>) -> String {
     board
@@ -114,13 +191,14 @@ pub(crate) fn fund_symbol(board: Option<&WatchBoard>) -> String {
 }
 
 /// The board as the model reads it: the composite and the constituents, no
-/// closes. SOXL's own row is left out: every read comes from the index's
-/// stocks, never the fund's price (operator 2026-11-30).
+/// closes. The funds' rows are left out: every read comes from the index's
+/// stocks, never a fund's price (operator 2026-11-30); their flows come
+/// separately, without price ([`flows`]).
 pub(crate) fn board_rows(board: &WatchBoard) -> Vec<Value> {
     board
         .rows
         .iter()
-        .filter(|r| r.role != "fund")
+        .filter(|r| r.role != "fund" && r.role != "inverse")
         .map(|r| {
             json!({
                 "symbol": r.symbol,
@@ -229,14 +307,15 @@ pub async fn claim(
 
     let input = build_input(&mut tx, &wake, now).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO watch_sweeps (state, tier, wake, input, lease_until, run_cap_usd) \
-         VALUES ('claimed', $1, $2, $3, now() + make_interval(secs => $4), $5) RETURNING id",
+        "INSERT INTO watch_sweeps (state, tier, wake, input, lease_until, run_cap_usd, version) \
+         VALUES ('claimed', $1, $2, $3, now() + make_interval(secs => $4), $5, $6) RETURNING id",
     )
     .bind(tier)
     .bind(&wake)
     .bind(serde_json::to_value(&input).unwrap_or(Value::Null))
     .bind(cfg.lease_secs as f64)
     .bind(cap)
+    .bind(VERSION)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -260,15 +339,17 @@ async fn build_input(
         .fetch_optional(&mut **tx)
         .await?;
     let board = board.and_then(|b| serde_json::from_value::<WatchBoard>(b).ok());
-    let fund = fund_symbol(board.as_ref());
+    let flow_names = flow_symbols(board.as_ref());
+    let flows = flows(tx, board.as_ref()).await?;
     let board = board.map(|b| board_rows(&b)).unwrap_or_default();
-    // The fund's own events stay out: every read comes from the stocks.
+    // The funds' events only for their volume: their price is never read.
     let events = sqlx::query(
         "SELECT kind, symbol, severity, title, observed_at FROM watch_events \
-          WHERE observed_at > $1 AND symbol <> $2 ORDER BY id DESC LIMIT 40",
+          WHERE observed_at > $1 AND (kind = 'volume' OR NOT (symbol = ANY($2))) \
+          ORDER BY id DESC LIMIT 40",
     )
     .bind(now - Duration::hours(6))
-    .bind(&fund)
+    .bind(&flow_names)
     .fetch_all(&mut **tx)
     .await?
     .iter()
@@ -314,6 +395,7 @@ async fn build_input(
         events,
         news,
         previous: previous.and_then(|v| serde_json::from_value(v).ok()),
+        flows,
     })
 }
 

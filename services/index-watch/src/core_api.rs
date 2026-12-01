@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use contracts::watch::{
     DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, Recommendation,
-    WatchBoard, WatchEvent, WatchHeartbeat, WatchNews, MAX_BATCH,
+    ShortVolumeDay, WatchBoard, WatchEvent, WatchHeartbeat, WatchNews, MAX_BATCH,
 };
 
 use crate::grade::OpenGrades;
@@ -81,6 +81,32 @@ impl CoreApi {
             n += v["inserted"].as_u64().unwrap_or(0);
         }
         Ok(n)
+    }
+
+    /// Store FINRA short-sale volume rows.
+    pub async fn post_short_volume(&self, rows: &[ShortVolumeDay]) -> CoreResult<u64> {
+        let v = self
+            .send(
+                self.http
+                    .post(format!("{}/watch/short-volume", self.base))
+                    .json(rows),
+            )
+            .await?;
+        Ok(v["stored"].as_u64().unwrap_or(0))
+    }
+
+    /// The trade dates core-api holds short-sale volume for.
+    pub async fn short_volume_days(&self, days: i64) -> CoreResult<Vec<chrono::NaiveDate>> {
+        let v = self
+            .send(
+                self.http
+                    .get(format!("{}/watch/short-volume/days?days={days}", self.base)),
+            )
+            .await?;
+        Ok(v["days"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|d| d.as_str()?.parse().ok()).collect())
+            .unwrap_or_default())
     }
 
     pub async fn post_news(&self, items: &[NewWatchNews]) -> CoreResult<u64> {

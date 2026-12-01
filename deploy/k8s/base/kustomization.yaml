@@ -138,6 +138,14 @@ configMapGenerator:
       - TRIAGE_WORKER_ENABLED=false
       - WATCH_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
       - WATCH_FUND_SYMBOLS=SOXL
+      # Operator 2026-11-30 ("it's fine to look at the trading volumes, and
+      # shorts"; "look at soxs flows too"): the funds' flows, never their
+      # price. WATCH_INVERSE_SYMBOLS adds the inverse fund to the board for
+      # its volume; WATCH_SHORT_VOLUME_ENABLED fetches FINRA's daily
+      # short-sale volume file (off-exchange trades only) each evening.
+      # Both OFF here.
+      - WATCH_INVERSE_SYMBOLS=
+      - WATCH_SHORT_VOLUME_ENABLED=false
       #   WATCH_WEIGHTS: each constituent's index weight, percent, from
       #   iShares' SOXX holdings file (the stand-in for the index's own
       #   weights, DECISIONS 41; the file is

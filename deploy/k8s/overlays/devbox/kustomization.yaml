@@ -209,6 +209,10 @@ configMapGenerator:
       # DECISIONS 45 (W6, operator 2026-11-30: "daily brief"): one brief a
       # day from 5:00 Pacific on the frontier tier (Opus 5.5, about ten
       # cents), under $0.50 a brief and the desk's $10 a day.
+      # The funds' flows (operator 2026-11-30): SOXS on the board for its
+      # volume, and FINRA's short-sale volume each evening after 18:15 ET.
+      - WATCH_INVERSE_SYMBOLS=SOXS
+      - WATCH_SHORT_VOLUME_ENABLED=true
       - WATCH_MORNING_ENABLED=true
       - MORNING_WORKER_ENABLED=true
       - MORNING_RUN_CAP_USD=0.50

@@ -12,3 +12,4 @@ pub mod grade;
 pub mod news;
 pub mod run;
 pub mod scores;
+pub mod shorts;

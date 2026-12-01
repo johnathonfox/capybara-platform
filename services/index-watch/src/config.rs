@@ -36,13 +36,37 @@ pub struct Thresholds {
     pub cooldown_ns: i64,
 }
 
+/// FINRA's daily short-sale volume file: off-exchange trades only (the
+/// TRFs and the ADF), posted by 6:00pm ET on the trade date.
+#[derive(Debug, Clone)]
+pub struct ShortVolumeConfig {
+    /// `WATCH_SHORT_VOLUME_URL`, with `{date}` as YYYYMMDD.
+    pub url_template: String,
+    /// The New York minute of the day from which today's file is fetched
+    /// (`WATCH_SHORT_VOLUME_AFTER_ET`, 18:15 → 1095).
+    pub after_minute_et: u32,
+    /// How many calendar days back to fill (`WATCH_SHORT_VOLUME_BACKFILL_DAYS`,
+    /// 30: about 20 sessions for the average).
+    pub backfill_days: i64,
+    /// Files fetched in one tick, at most (`WATCH_SHORT_VOLUME_PER_TICK`, 3).
+    pub per_tick: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     /// The index's constituents (`WATCH_SYMBOLS`, comma-separated).
     pub constituents: Vec<String>,
     /// The funds shown beside them for reference (`WATCH_FUND_SYMBOLS`,
-    /// `SOXL`): on the board, never judged, never an input.
+    /// `SOXL`): on the board; their price is never judged and never an
+    /// input. Their volume is (operator 2026-11-30: "it's fine to look at
+    /// the trading volumes, and shorts").
     pub funds: Vec<String>,
+    /// The inverse funds watched for their flows only
+    /// (`WATCH_INVERSE_SYMBOLS`, none by default; SOXS on the paper host):
+    /// volume and short-sale volume, never price. Never recommended.
+    pub inverse: Vec<String>,
+    /// FINRA's daily short-sale volume (`WATCH_SHORT_VOLUME_ENABLED`).
+    pub short_volume: Option<ShortVolumeConfig>,
     /// Each constituent's index weight, percent (`WATCH_WEIGHTS`,
     /// `SYM:weight,…`): SOXX's holdings, the stand-in for the index's own
     /// (DECISIONS 41), dated by `WATCH_WEIGHTS_AS_OF`. Every constituent
@@ -83,11 +107,23 @@ impl WatchConfig {
     pub fn all_symbols(&self) -> Vec<String> {
         let mut v = self.constituents.clone();
         v.extend(self.funds.iter().cloned());
+        v.extend(self.inverse.iter().cloned());
         v
     }
 
     pub fn is_fund(&self, symbol: &str) -> bool {
         self.funds.iter().any(|f| f == symbol)
+    }
+
+    /// A name's role on the board: `fund`, `inverse` or `constituent`.
+    pub fn role(&self, symbol: &str) -> &'static str {
+        if self.is_fund(symbol) {
+            "fund"
+        } else if self.inverse.iter().any(|f| f == symbol) {
+            "inverse"
+        } else {
+            "constituent"
+        }
     }
 
     /// `Ok(None)` when the watch is off (the base default).
@@ -106,6 +142,44 @@ impl WatchConfig {
             bail!("INDEX_WATCH_ENABLED=true requires WATCH_SYMBOLS");
         }
         let funds = symbols(Some(get("WATCH_FUND_SYMBOLS").as_deref().unwrap_or("SOXL")));
+        let inverse = symbols(get("WATCH_INVERSE_SYMBOLS").as_deref());
+        if let Some(both) = inverse
+            .iter()
+            .find(|s| funds.contains(s) || constituents.contains(s))
+        {
+            bail!("WATCH_INVERSE_SYMBOLS: {both} is also a fund or a constituent");
+        }
+        let short_volume = if get("WATCH_SHORT_VOLUME_ENABLED")
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("true")
+        {
+            let url_template = get("WATCH_SHORT_VOLUME_URL").unwrap_or_else(|| {
+                "https://cdn.finra.org/equity/regsho/daily/CNMSshvol{date}.txt".into()
+            });
+            if !url_template.contains("{date}") {
+                bail!("WATCH_SHORT_VOLUME_URL must hold {{date}}");
+            }
+            let after = get("WATCH_SHORT_VOLUME_AFTER_ET").unwrap_or_else(|| "18:15".into());
+            let after_minute_et = after
+                .split_once(':')
+                .and_then(|(h, m)| {
+                    Some(h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?)
+                })
+                .filter(|m| *m < 24 * 60)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("WATCH_SHORT_VOLUME_AFTER_ET={after:?}: expected HH:MM")
+                })?;
+            Some(ShortVolumeConfig {
+                url_template,
+                after_minute_et,
+                backfill_days: parsed::<i64>(get, "WATCH_SHORT_VOLUME_BACKFILL_DAYS", 30)?
+                    .clamp(1, 90),
+                per_tick: parsed::<usize>(get, "WATCH_SHORT_VOLUME_PER_TICK", 3)?.clamp(1, 10),
+            })
+        } else {
+            None
+        };
         let weights = weights(get("WATCH_WEIGHTS").as_deref().unwrap_or(""))?;
         let unweighted: Vec<&String> = constituents
             .iter()
@@ -159,6 +233,8 @@ impl WatchConfig {
             weights_as_of: get("WATCH_WEIGHTS_AS_OF").unwrap_or_else(|| "unknown".into()),
             constituents,
             funds,
+            inverse,
+            short_volume,
             weights,
             thresholds,
             tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
@@ -276,6 +352,31 @@ mod tests {
         assert!(WatchConfig::resolve(env(&[("INDEX_WATCH_ENABLED", "1")]))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn the_inverse_fund_is_its_own_role_and_short_volume_is_opt_in() {
+        let mut armed = ARMED.to_vec();
+        armed.push(("WATCH_INVERSE_SYMBOLS", "soxs"));
+        let c = WatchConfig::resolve(env(&armed)).unwrap().unwrap();
+        assert_eq!(c.all_symbols(), vec!["NVDA", "AMD", "SOXL", "SOXS"]);
+        assert_eq!(c.role("SOXS"), "inverse");
+        assert_eq!(c.role("SOXL"), "fund");
+        assert_eq!(c.role("NVDA"), "constituent");
+        assert!(!c.is_fund("SOXS"), "never taken for SOXL's reference price");
+        assert!(c.short_volume.is_none());
+        armed.push(("WATCH_SHORT_VOLUME_ENABLED", "true"));
+        let c = WatchConfig::resolve(env(&armed)).unwrap().unwrap();
+        let sv = c.short_volume.unwrap();
+        assert_eq!(sv.after_minute_et, 18 * 60 + 15);
+        assert!(sv.url_template.contains("{date}"));
+        // An inverse fund that is also a fund or constituent is refused.
+        let mut clash = ARMED.to_vec();
+        clash.push(("WATCH_INVERSE_SYMBOLS", "SOXL"));
+        assert!(WatchConfig::resolve(env(&clash)).is_err());
+        let mut bad = armed.clone();
+        bad.push(("WATCH_SHORT_VOLUME_URL", "https://x/no-date.txt"));
+        assert!(WatchConfig::resolve(env(&bad)).is_err());
     }
 
     #[test]

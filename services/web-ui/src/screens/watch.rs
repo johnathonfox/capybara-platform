@@ -17,8 +17,8 @@ use crate::components::idea_status::ago;
 use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone};
 use crate::screens::net_worth::chart_points;
 
-/// Rows in board order: the index composite, then the fund (reference
-/// only), then the constituents worst day first (a name with no change yet
+/// Rows in board order: the index composite, then the fund and the inverse
+/// fund (flows only), then the constituents worst day first (a name with no change yet
 /// last), ties by symbol.
 pub fn sort_rows(rows: &[BoardRow]) -> Vec<BoardRow> {
     let mut v = rows.to_vec();
@@ -26,7 +26,8 @@ pub fn sort_rows(rows: &[BoardRow]) -> Vec<BoardRow> {
         let rank = |r: &BoardRow| match r.role.as_str() {
             "composite" => 0,
             "fund" => 1,
-            _ => 2,
+            "inverse" => 2,
+            _ => 3,
         };
         rank(a)
             .cmp(&rank(b))
@@ -187,6 +188,7 @@ pub fn Watch() -> Element {
     let mut record = use_resource(crate::api::watch_record);
     let mut sweeps = use_resource(crate::api::watch_sweeps);
     let mut morning = use_resource(crate::api::watch_morning);
+    let mut flows = use_resource(crate::api::watch_flows);
     let tick = use_tick(30_000);
     let mut first = use_signal(|| true);
     use_effect(move || {
@@ -204,6 +206,7 @@ pub fn Watch() -> Element {
         record.restart();
         sweeps.restart();
         morning.restart();
+        flows.restart();
     });
     let now = now_ns();
 
@@ -220,6 +223,7 @@ pub fn Watch() -> Element {
                     record: record(),
                     sweeps: sweeps(),
                     morning: morning(),
+                    flows: flows(),
                     now,
                 }
                 match board() {
@@ -333,7 +337,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                             key: "{r.symbol}",
                             class: match r.role.as_str() {
                                 "composite" => "bg-brand-dim/40",
-                                "fund" => "text-slate-400",
+                                "fund" | "inverse" => "text-slate-400",
                                 _ => "",
                             },
                             td { class: "px-3 py-1.5",
@@ -347,7 +351,10 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                     "{r.symbol}"
                                 }
                                 if r.role == "fund" {
-                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "Shown for reference only: no score, alert or grade uses SOXL's own price", "reference only" }
+                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "Its price is never judged or graded; its volume and short sales are read as flows", "flows only" }
+                                }
+                                if r.role == "inverse" {
+                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "The 3x inverse fund: its volume and short sales are read as flows. Never recommended", "inverse · flows only" }
                                 }
                                 if r.role == "composite" {
                                     span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "The constituents at the index weights (SOXX holdings), chained from 100", "index composite" }
