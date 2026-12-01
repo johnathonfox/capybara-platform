@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -769,6 +769,7 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
     // out. A constituent's event stays.
     let mut fund_ev = ev("soxl-vol", false);
     fund_ev.symbol = "SOXL".into();
+    fund_ev.kind = "volume".into();
     fund_ev.title = "SOXL VOLUME 3.8X PACE".into();
     db::insert_events(&pool, &[fund_ev, ev("nvda-move", false)])
         .await
@@ -785,10 +786,17 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
     let MClaim::Work(c) = claim("10").await else {
         panic!("brief not due")
     };
-    let text = serde_json::to_string(&c.input).unwrap().to_uppercase();
-    assert!(!text.contains("SOXL"), "nothing about the fund: {text}");
-    assert_eq!(c.input.events.len(), 1);
-    assert_eq!(c.input.sweeps.len(), 1);
+    // SOXL's flows may come in (its volume alert); its price (40.5) never
+    // does, and a read from before version 3 that names it is dropped.
+    let text = serde_json::to_string(&c.input).unwrap();
+    assert!(!text.contains("40.5"), "no fund price: {text}");
+    assert_eq!(c.input.events.len(), 2, "the fund's volume alert stays");
+    assert_eq!(
+        c.input.sweeps.len(),
+        1,
+        "the pre-version-3 read naming SOXL is dropped"
+    );
+    assert_eq!(c.input.flows.len(), 1);
     assert_eq!(c.day, morning::pt_day(now).to_string());
     assert_eq!(c.input.board.len(), 3, "no SOXL row");
     assert_eq!(c.input.recommendations.len(), 1);
@@ -853,4 +861,111 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
     assert_eq!(briefs.len(), 2);
     assert_eq!(briefs[0].state, "done");
     assert_eq!(briefs[0].output.as_ref().unwrap().risk_level, "extreme");
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_funds_come_in_as_flows_never_price() {
+    use core_api::watch::sweep::{self, Claim as SClaim};
+    let pool = pool().await;
+    let board = serde_json::json!({
+        "as_of_ns": 0, "move_window_mins": 30,
+        "weights": { "NVDA": "8.21" },
+        "rows": [
+            { "symbol": "INDEX", "role": "composite", "last": "82" },
+            { "symbol": "SOXL", "role": "fund", "last": "40.5", "change_pct": "-6.1", "atr_pct": "31.08", "rel_volume": "2.4" },
+            { "symbol": "SOXS", "role": "inverse", "last": "9.87", "change_pct": "5.9", "rel_volume": "1.1" },
+            { "symbol": "NVDA", "role": "constituent", "last": "150" }
+        ]
+    });
+    sqlx::query("INSERT INTO watch_board (board, heartbeat) VALUES ($1, '{}')")
+        .bind(board)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Short-sale volume: SOXL 50% on the latest day against 40% before.
+    let mut rows = Vec::new();
+    for (i, (short, total)) in [(50, 100), (40, 100), (40, 100), (40, 100)]
+        .iter()
+        .enumerate()
+    {
+        let day = (chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+            - chrono::Duration::days(i as i64))
+        .to_string();
+        rows.push(contracts::watch::ShortVolumeDay {
+            day,
+            symbol: "SOXL".into(),
+            short_volume: *short,
+            short_exempt_volume: 0,
+            total_volume: *total,
+        });
+    }
+    assert_eq!(db::upsert_short_volume(&pool, &rows).await.unwrap(), 4);
+    // Read again: replaced, not doubled.
+    db::upsert_short_volume(&pool, &rows[..1]).await.unwrap();
+    assert_eq!(
+        db::short_volume_days(&pool, chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap())
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    // The fund's volume alert comes in; its move alert does not.
+    let mut vol = ev("soxl-vol", false);
+    vol.symbol = "SOXL".into();
+    vol.kind = "volume".into();
+    vol.title = "SOXL VOLUME 3.1X PACE".into();
+    let mut mv = ev("soxl-move", false);
+    mv.symbol = "SOXL".into();
+    mv.title = "SOXL DOWN 2 ATR".into();
+    db::insert_events(&pool, &[vol, mv, ev("nvda", false)])
+        .await
+        .unwrap();
+
+    let SClaim::Work(c) = sweep::claim(
+        &pool,
+        &sweep_cfg(),
+        d("0.05"),
+        d("0.50"),
+        d("10"),
+        day_start(),
+        Utc::now(),
+    )
+    .await
+    .unwrap() else {
+        panic!("first sweep not due")
+    };
+    let text = serde_json::to_string(&c.input).unwrap();
+    for price in ["40.5", "9.87", "-6.1", "5.9", "31.08"] {
+        assert!(
+            !text.contains(price),
+            "no fund price, change or ATR ({price}): {text}"
+        );
+    }
+    let titles: Vec<&str> = c
+        .input
+        .events
+        .iter()
+        .filter_map(|e| e["title"].as_str())
+        .collect();
+    assert!(titles.contains(&"SOXL VOLUME 3.1X PACE"));
+    assert!(!titles.contains(&"SOXL DOWN 2 ATR"));
+    assert_eq!(c.input.board.len(), 2, "the composite and NVDA only");
+    assert_eq!(c.input.flows.len(), 2);
+    let soxl = &c.input.flows[0];
+    assert_eq!(soxl["symbol"], "SOXL");
+    assert_eq!(soxl["rel_volume"], "2.4");
+    assert_eq!(soxl["short_sales"]["off_exchange_short_share_pct"], "50");
+    assert_eq!(soxl["short_sales"]["average_prior_sessions_pct"], "40");
+    assert_eq!(soxl["short_sales"]["prior_sessions"], 3);
+    let soxs = &c.input.flows[1];
+    assert_eq!(soxs["symbol"], "SOXS");
+    assert!(soxs["role"].as_str().unwrap().starts_with("inverse"));
+    assert!(soxs["short_sales"].is_null(), "no data yet");
+    let version: i32 = sqlx::query_scalar("SELECT version FROM watch_sweeps WHERE id = $1")
+        .bind(c.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version, sweep::VERSION);
 }

@@ -13,6 +13,9 @@
 //! `POST /watch/sweep/claim`, `POST /watch/sweep/{id}/report`,
 //! `POST /watch/sweep/{id}/fail`.
 //!
+//! The funds' flows (index-watch, service token): `POST /watch/short-volume`,
+//! `GET /watch/short-volume/days`; read with `GET /watch/flows`.
+//!
 //! The daily brief (agent-runner's morning worker, service token):
 //! `POST /watch/morning/claim`, `POST /watch/morning/{id}/report`,
 //! `POST /watch/morning/{id}/fail`; read with `GET /watch/morning`.
@@ -27,7 +30,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use contracts::watch::{
     DeskScores, MorningReport, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews,
-    SweepReport, TriageBudget, TriageFailure, TriageReport, WatchBoard, WatchHeartbeat, MAX_BATCH,
+    ShortVolumeDay, SweepReport, TriageBudget, TriageFailure, TriageReport, WatchBoard,
+    WatchHeartbeat, MAX_BATCH,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -58,6 +62,8 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/claim", post(sweep_claim))
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
+        .route("/watch/short-volume", post(post_short_volume))
+        .route("/watch/short-volume/days", get(short_volume_days))
         .route("/watch/morning/claim", post(morning_claim))
         .route("/watch/morning/{id}/report", post(morning_report))
         .route("/watch/morning/{id}/fail", post(morning_fail))
@@ -76,6 +82,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/recommendations/record", get(record))
         .route("/watch/sweeps", get(list_sweeps))
         .route("/watch/morning", get(list_morning))
+        .route("/watch/flows", get(get_flows))
         .with_state(st);
     service.merge(reads)
 }
@@ -672,5 +679,62 @@ async fn list_morning(State(st): State<WatchState>, Query(p): Query<SweepListPar
     match morning::list(&st.pool, p.limit.unwrap_or(7)).await {
         Ok(briefs) => Json(json!({ "briefs": briefs, "enabled": st.cfg.morning.enabled, "hour_pt": st.cfg.morning.hour_pt })).into_response(),
         Err(e) => internal(e, "list morning"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The funds' flows (operator 2026-11-30): FINRA's daily short-sale volume.
+
+async fn post_short_volume(
+    State(st): State<WatchState>,
+    Json(rows): Json<Vec<ShortVolumeDay>>,
+) -> Response {
+    if rows.len() > 500 {
+        return err(StatusCode::BAD_REQUEST, "too_many", "at most 500 rows");
+    }
+    for r in &rows {
+        if chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d").is_err()
+            || r.symbol.is_empty()
+            || r.symbol.len() > 14
+            || r.short_volume < 0
+            || r.short_exempt_volume < 0
+            || r.total_volume < 0
+            || r.short_volume > r.total_volume
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_row", format!("{r:?}"));
+        }
+    }
+    match db::upsert_short_volume(&st.pool, &rows).await {
+        Ok(n) => Json(json!({ "stored": n })).into_response(),
+        Err(e) => internal(e, "short volume"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DaysParams {
+    days: Option<i64>,
+}
+
+async fn short_volume_days(State(st): State<WatchState>, Query(p): Query<DaysParams>) -> Response {
+    let since =
+        Utc::now().date_naive() - chrono::Duration::days(p.days.unwrap_or(40).clamp(1, 120));
+    match db::short_volume_days(&st.pool, since).await {
+        Ok(days) => Json(json!({ "days": days })).into_response(),
+        Err(e) => internal(e, "short volume days"),
+    }
+}
+
+async fn get_flows(State(st): State<WatchState>) -> Response {
+    let board = match db::get_board(&st.pool).await {
+        Ok(b) => b.and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok()),
+        Err(e) => return internal(e, "flows board"),
+    };
+    let mut tx = match st.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return internal(e, "flows"),
+    };
+    match sweep::flows(&mut tx, board.as_ref()).await {
+        Ok(flows) => Json(json!({ "flows": flows })).into_response(),
+        Err(e) => internal(e, "flows"),
     }
 }

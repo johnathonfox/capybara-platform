@@ -836,6 +836,22 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       weights. The watch's move and gap alerts on SOXL move to the composite.
       Grades are the composite's move from the constituents' prices; SOXL's
       is kept beside them as a reference and decides nothing.
+    - **Amended again: the funds' flows are read, never their price**
+      (operator 2026-11-30: "it's fine to look at the trading volumes, and
+      shorts on the stock"; "look at soxs flows too"). SOXL and SOXS (the
+      3x inverse fund, a new board role `inverse`, never SOXL's reference
+      price) get relative volume and volume alerts only; their move and gap
+      alerts stay off. index-watch fetches FINRA's daily short-sale volume
+      file each evening after 18:15 ET (posted by 18:00 ET) and backfills
+      30 days: off-exchange trades only (the TRFs and the ADF), not short
+      interest, and in these funds mostly market makers hedging, so it is
+      shown as the share against the fund's own prior average, never as a
+      count of bets. The sweep and the brief read these as `flows`; the
+      rules' scores do not change, so the rules' record is untouched.
+      Recommendations stay long-only: SOXS is read, never recommended.
+      Prices, changes and ATRs of either fund still reach no model, score or
+      grade. The sweep source becomes version 3 (pre-registration).
+      (2026-11-30)
     - **The 30-minute sweep (W5).** core-api, not the model, decides when a
       sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
       notifying event or news triaged major or negative arrives, never

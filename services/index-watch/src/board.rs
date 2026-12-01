@@ -86,7 +86,7 @@ fn pct(from: Decimal, to: Decimal) -> Option<Decimal> {
 /// One board row from what is known about a name this tick.
 pub fn row(
     symbol: &str,
-    is_fund: bool,
+    role: &str,
     snapshot: Option<&Snapshot>,
     done: &[&DailyBar],
     reference: Option<&Reference>,
@@ -108,7 +108,7 @@ pub fn row(
     };
     BoardRow {
         symbol: symbol.to_string(),
-        role: if is_fund { "fund" } else { "constituent" }.into(),
+        role: role.into(),
         last,
         last_trade_ns: trade.and_then(|t| t.at.timestamp_nanos_opt()),
         prev_close,
@@ -199,7 +199,7 @@ mod tests {
         };
         let row = row(
             "X",
-            false,
+            "constituent",
             Some(&snap),
             &done,
             Some(&r),

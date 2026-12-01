@@ -701,6 +701,10 @@ pub struct SweepInput {
     /// The last sweep's read, for continuity.
     #[serde(default)]
     pub previous: Option<SweepOutput>,
+    /// SOXL's and SOXS's flows: relative volume and off-exchange short-sale
+    /// share, never price (operator 2026-11-30).
+    #[serde(default)]
+    pub flows: Vec<serde_json::Value>,
 }
 
 /// A claimed sweep.
@@ -740,6 +744,19 @@ pub struct Sweep {
     pub error: Option<String>,
     #[serde(default)]
     pub recommendation_id: Option<i64>,
+}
+
+/// One day of FINRA's short-sale volume for one symbol: off-exchange trades
+/// only (the TRFs and the ADF), not short interest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortVolumeDay {
+    /// The trade date, YYYY-MM-DD.
+    pub day: String,
+    pub symbol: String,
+    pub short_volume: i64,
+    pub short_exempt_volume: i64,
+    pub total_volume: i64,
 }
 
 /// The most items in a morning brief's list, and the longest item.
@@ -806,6 +823,9 @@ pub struct MorningInput {
     /// The last day's recommendations, with their grades on the composite.
     #[serde(default)]
     pub recommendations: Vec<serde_json::Value>,
+    /// SOXL's and SOXS's flows, as in the sweep.
+    #[serde(default)]
+    pub flows: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

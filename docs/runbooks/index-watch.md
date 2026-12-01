@@ -85,6 +85,31 @@ Routes: `POST /watch/scores`, `POST /watch/recommendations`,
 `/watch/recommendations/record`. Tables `watch_scores`,
 `watch_recommendations`, `watch_grades` (migration 0032).
 
+## The funds' flows (DECISIONS 45, amended 2026-11-30)
+
+SOXL (role `fund`) and SOXS (role `inverse`, from `WATCH_INVERSE_SYMBOLS`)
+are on the board for their flows only: relative volume and volume alerts.
+Their move and gap alerts stay off, and their price reaches no model, score
+or grade.
+
+With `WATCH_SHORT_VOLUME_ENABLED=true`, index-watch fetches FINRA's daily
+short-sale volume file (`WATCH_SHORT_VOLUME_URL`, `{date}` as YYYYMMDD) for
+every watched name:
+
+- today's file after `WATCH_SHORT_VOLUME_AFTER_ET` (18:15; FINRA posts by
+  18:00 ET), and the last `WATCH_SHORT_VOLUME_BACKFILL_DAYS` (30) days core-api
+  lacks, `WATCH_SHORT_VOLUME_PER_TICK` (3) files a tick;
+- a weekday with no file (a holiday) is not asked for again until restart;
+- a file whose layout changed is an error in the heartbeat, never zeros.
+
+Stored in `watch_short_volume` (migration 0036) via `POST
+/watch/short-volume`; `GET /watch/short-volume/days` lists the dates held;
+`GET /watch/flows` is what the page, the sweep and the brief read. The
+figure is the share of **off-exchange** volume that was short sales (FINRA's
+facilities only, not the exchanges, not short interest), shown against the
+fund's own prior average. In leveraged funds most of it is market makers
+hedging.
+
 ## The 30-minute sweep (DECISIONS 45, W5)
 
 With `WATCH_SWEEP_ENABLED=true` (core-api) and `SWEEP_WORKER_ENABLED=true`
@@ -187,6 +212,8 @@ shows the day's spend.
   and news, and any step that failed (retried next tick).
 - `kubectl -n trading logs deploy/agent-runner | grep 'triage worker'`:
   each item's labels and cost.
+- `kubectl -n trading logs deploy/index-watch | grep 'short volume'`: each
+  FINRA file stored, with its row count.
 - `kubectl -n trading logs deploy/agent-runner | grep 'sweep worker'`: each
   sweep's tier, action, risk and cost.
 - `kubectl -n trading logs deploy/agent-runner | grep 'morning worker'`: each
