@@ -969,3 +969,56 @@ async fn the_funds_come_in_as_flows_never_price() {
         .unwrap();
     assert_eq!(version, sweep::VERSION);
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_stocks_short_share_is_weighted_by_the_index_against_each_names_own_average() {
+    let pool = pool().await;
+    let board: contracts::watch::WatchBoard = serde_json::from_value(serde_json::json!({
+        "as_of_ns": 0, "move_window_mins": 30,
+        "weights": { "NVDA": "8", "AMD": "2", "TER": "1" },
+        "rows": [{ "symbol": "INDEX", "role": "composite", "last": "82" }]
+    }))
+    .unwrap();
+    let day = |i: i64| {
+        (chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap() - chrono::Duration::days(i))
+            .to_string()
+    };
+    let row = |d: String, sym: &str, short: i64| contracts::watch::ShortVolumeDay {
+        day: d,
+        symbol: sym.into(),
+        short_volume: short,
+        short_exempt_volume: 0,
+        total_volume: 100,
+    };
+    let rows = vec![
+        row(day(0), "NVDA", 60),
+        row(day(1), "NVDA", 40),
+        row(day(2), "NVDA", 40),
+        row(day(0), "AMD", 30),
+        row(day(1), "AMD", 50),
+        row(day(2), "AMD", 50),
+        // TER has no row on the latest day: left out, its weight uncovered.
+        row(day(1), "TER", 90),
+        row(day(2), "TER", 90),
+        // A name outside the index never counts.
+        row(day(0), "AAPL", 99),
+        row(day(1), "AAPL", 1),
+    ];
+    db::upsert_short_volume(&pool, &rows).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let v = core_api::watch::sweep::stock_shorts(&mut tx, &board)
+        .await
+        .unwrap()
+        .expect("data for the latest day");
+    let s = &v["short_sales"];
+    assert_eq!(s["day"], "2026-11-30");
+    // (8×60 + 2×30) / 10 = 54; (8×40 + 2×50) / 10 = 42; 10 of 11 weight.
+    assert_eq!(s["off_exchange_short_share_pct"], "54");
+    assert_eq!(s["average_prior_sessions_pct"], "42");
+    assert_eq!(s["weight_covered_pct"], "91");
+    assert_eq!(s["heavy_names_rising_most"][0]["symbol"], "NVDA");
+    assert_eq!(s["heavy_names_rising_most"].as_array().unwrap().len(), 1);
+    assert_eq!(s["heavy_names_falling_most"][0]["symbol"], "AMD");
+    assert!(!v.to_string().contains("AAPL"));
+}

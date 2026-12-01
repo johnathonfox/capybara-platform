@@ -105,7 +105,11 @@ every watched name:
 Stored in `watch_short_volume` (migration 0036) via `POST
 /watch/short-volume`; `GET /watch/short-volume/days` lists the dates held;
 `GET /watch/flows` is what the page, the sweep and the brief read. The
-figure is the share of **off-exchange** volume that was short sales (FINRA's
+`/watch/flows` also carries "INDEX STOCKS": the same share for the index's
+stocks, weighted by the index weights, against each name's own prior
+average, with the weight covered and the heavy names (the ten heaviest)
+that rose and fell most. A name with no row on the latest day is left out.
+Each figure is the share of **off-exchange** volume that was short sales (FINRA's
 facilities only, not the exchanges, not short interest), shown against the
 fund's own prior average. In leveraged funds most of it is market makers
 hedging.

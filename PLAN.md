@@ -2818,6 +2818,21 @@ recommendations to a notification area only, each graded against SOXL.
       (`docs/verification/2026-11-30-watch-morning-w6.md`); its cut summary
       and SOXL figures fixed the same day.
 - [ ] W7. Recommendations to Telegram (needs W2).
+- [x] W7a. The funds' flows and the stocks' short sales (DECISIONS 45,
+      amended 2026-11-30): SOXS on the board, volume for both funds,
+      FINRA's daily short-sale volume for every watched name, the
+      index-weighted share for the stocks in the sweep and the brief (sweep
+      source versions 3 and 4). Verified on the paper host 2026-12-01: 14
+      sessions backfilled, 31 rows each.
+- [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
+      Live off-exchange trades in the index's stocks: the share of each
+      stock's volume printed off-exchange today, and block prints in the
+      heavy names, from the SIP trade feed (trades reported to FINRA's
+      facilities). Prints carry no side, so they say something is
+      unusual, never which way. Needs every trade for 29 stocks (NVDA
+      alone trades millions of times a day): it belongs in feed-handlers,
+      not the watch. Worth more if the desk moves to intraday calls; wait
+      for the sweep's version-4 record before adding it as an input.
 
 ### 1. Evidence first (DECISIONS 36)
 

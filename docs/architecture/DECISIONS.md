@@ -852,6 +852,11 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       Prices, changes and ATRs of either fund still reach no model, score or
       grade. The sweep source becomes version 3 (pre-registration).
       (2026-11-30)
+      The same evening the stocks' share joined them (operator: "a", with
+      live off-exchange prints backlogged as PLAN W8): the file already
+      held every watched name, so the sweep and the brief now also read the
+      index's stocks' off-exchange short-sale share weighted by the index
+      weights, against each name's own average (sweep source version 4).
     - **The 30-minute sweep (W5).** core-api, not the model, decides when a
       sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
       notifying event or news triaged major or negative arrives, never

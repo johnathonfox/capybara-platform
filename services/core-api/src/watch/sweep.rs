@@ -29,8 +29,9 @@ use super::desk;
 
 pub const CHEAP: &str = "cheap";
 /// The sweep source's definition (the pre-registration's versions): 3 reads
-/// the constituents and the funds' flows, never a fund's price.
-pub const VERSION: i32 = 3;
+/// the constituents and the funds' flows, never a fund's price; 4 adds the
+/// stocks' off-exchange short-sale share.
+pub const VERSION: i32 = 4;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]
@@ -179,7 +180,103 @@ pub(crate) async fn flows(
             "short_sales": short,
         }));
     }
+    if let Some(stocks) = stock_shorts(tx, board).await? {
+        out.push(stocks);
+    }
     Ok(out)
+}
+
+/// How many of the heaviest names are listed by their change, each way.
+const STOCK_SHORT_NAMES: usize = 3;
+
+/// The index's stocks' off-exchange short-sale share (operator 2026-11-30,
+/// "a"): each stock's latest share and its own average over the sessions
+/// before, weighted by the index weights, and the heaviest ten names whose
+/// share rose and fell most against their own average. Only names with data
+/// on the latest day count, and the weight they cover is given.
+pub async fn stock_shorts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    board: &WatchBoard,
+) -> Result<Option<Value>, sqlx::Error> {
+    if board.weights.is_empty() {
+        return Ok(None);
+    }
+    let symbols: Vec<String> = board.weights.keys().cloned().collect();
+    let rows = sqlx::query(
+        "SELECT symbol, day, short_volume, total_volume FROM ( \
+           SELECT symbol, day, short_volume, total_volume, \
+                  row_number() OVER (PARTITION BY symbol ORDER BY day DESC) AS rn \
+             FROM watch_short_volume WHERE symbol = ANY($1) AND total_volume > 0) t \
+          WHERE rn <= 21 ORDER BY symbol, day DESC",
+    )
+    .bind(&symbols)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut by: std::collections::BTreeMap<String, Vec<(chrono::NaiveDate, Decimal)>> =
+        Default::default();
+    for r in &rows {
+        let s: i64 = r.try_get("short_volume")?;
+        let t: i64 = r.try_get("total_volume")?;
+        by.entry(r.try_get("symbol")?).or_default().push((
+            r.try_get("day")?,
+            Decimal::from(s) * Decimal::from(100) / Decimal::from(t),
+        ));
+    }
+    let Some(latest_day) = by.values().filter_map(|v| v.first().map(|(d, _)| *d)).max() else {
+        return Ok(None);
+    };
+    // (symbol, weight, latest share, prior average)
+    let mut names: Vec<(String, Decimal, Decimal, Decimal)> = Vec::new();
+    for (sym, days) in &by {
+        let Some(w) = board
+            .weights
+            .get(sym)
+            .copied()
+            .filter(|w| *w > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let Some(((day, latest), prior)) = days.split_first().map(|(f, r)| (*f, r)) else {
+            continue;
+        };
+        if day != latest_day || prior.is_empty() {
+            continue;
+        }
+        let avg = prior.iter().map(|(_, v)| *v).sum::<Decimal>() / Decimal::from(prior.len());
+        names.push((sym.clone(), w, latest, avg));
+    }
+    let covered: Decimal = names.iter().map(|n| n.1).sum();
+    let total: Decimal = board.weights.values().copied().sum();
+    if covered.is_zero() || total.is_zero() {
+        return Ok(None);
+    }
+    let weighted = |f: fn(&(String, Decimal, Decimal, Decimal)) -> Decimal| {
+        (names.iter().map(|n| n.1 * f(n)).sum::<Decimal>() / covered).round_dp(1)
+    };
+    let mut heavy = names.clone();
+    heavy.sort_by_key(|n| std::cmp::Reverse(n.1));
+    heavy.truncate(10);
+    heavy.sort_by_key(|n| std::cmp::Reverse(n.2 - n.3));
+    let line = |n: &(String, Decimal, Decimal, Decimal)| {
+        json!({
+            "symbol": n.0,
+            "weight_pct": n.1,
+            "share_pct": n.2.round_dp(1),
+            "own_average_pct": n.3.round_dp(1),
+        })
+    };
+    Ok(Some(json!({
+        "symbol": "INDEX STOCKS",
+        "role": "the index's stocks at their weights",
+        "short_sales": {
+            "day": latest_day.to_string(),
+            "off_exchange_short_share_pct": weighted(|n| n.2),
+            "average_prior_sessions_pct": weighted(|n| n.3),
+            "weight_covered_pct": (covered * Decimal::from(100) / total).round_dp(0),
+            "heavy_names_rising_most": heavy.iter().take(STOCK_SHORT_NAMES).filter(|n| n.2 > n.3).map(line).collect::<Vec<_>>(),
+            "heavy_names_falling_most": heavy.iter().rev().take(STOCK_SHORT_NAMES).filter(|n| n.2 < n.3).map(line).collect::<Vec<_>>(),
+        },
+    })))
 }
 
 /// The fund's symbol on the board (SOXL when the board has none).
