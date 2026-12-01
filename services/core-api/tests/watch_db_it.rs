@@ -1022,3 +1022,37 @@ async fn the_stocks_short_share_is_weighted_by_the_index_against_each_names_own_
     assert_eq!(s["heavy_names_falling_most"][0]["symbol"], "AMD");
     assert!(!v.to_string().contains("AAPL"));
 }
+
+#[tokio::test]
+#[ignore]
+async fn recommendations_after_a_cursor_come_oldest_first() {
+    let pool = pool().await;
+    for (k, action) in [("a", "wait"), ("b", "no_new_entries"), ("c", "stay_flat")] {
+        sqlx::query("INSERT INTO watch_recommendations (dedupe_key, source, action, horizon, why, evidence_for, evidence_against, invalidation, issued_at, soxl_price) VALUES ($1, 'rules', $2, '1-5d', 'why', '[]', '[]', '[]', now(), 40)")
+            .bind(k)
+            .bind(action)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let all = core_api::watch::desk::list_recommendations(&pool, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![3, 2, 1],
+        "newest first"
+    );
+    let after = core_api::watch::desk::list_recommendations_after(&pool, None, Some(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![2, 3],
+        "after 1, oldest first"
+    );
+    let none = core_api::watch::desk::list_recommendations_after(&pool, None, Some(3), 10)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}

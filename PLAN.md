@@ -2818,6 +2818,9 @@ recommendations to a notification area only, each graded against SOXL.
       (`docs/verification/2026-11-30-watch-morning-w6.md`); its cut summary
       and SOXL figures fixed the same day.
 - [ ] W7. Recommendations to Telegram (needs W2).
+      Built 2026-11-30: telegram-bot's `rec:` feed, a cursor over
+      `/watch/recommendations?after_id=` (added, oldest first), audible,
+      labelled unvalidated, no price. Done when one reaches the phone.
 - [x] W7a. The funds' flows and the stocks' short sales (DECISIONS 45,
       amended 2026-11-30): SOXS on the board, volume for both funds,
       FINRA's daily short-sale volume for every watched name, the

@@ -416,6 +416,8 @@ async fn post_recommendation(
 struct RecParams {
     source: Option<String>,
     limit: Option<i64>,
+    /// Only those after this id, oldest first (telegram-bot's cursor).
+    after_id: Option<i64>,
 }
 
 async fn list_recommendations(
@@ -423,7 +425,14 @@ async fn list_recommendations(
     Query(p): Query<RecParams>,
 ) -> Response {
     let source = p.source.filter(|s| !s.is_empty());
-    match desk::list_recommendations(&st.pool, source.as_deref(), p.limit.unwrap_or(50)).await {
+    match desk::list_recommendations_after(
+        &st.pool,
+        source.as_deref(),
+        p.after_id,
+        p.limit.unwrap_or(50),
+    )
+    .await
+    {
         Ok(recs) => Json(json!({ "recommendations": recs })).into_response(),
         Err(e) => internal(e, "list recommendations"),
     }

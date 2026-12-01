@@ -156,14 +156,27 @@ pub async fn list_recommendations(
     source: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Recommendation>, sqlx::Error> {
+    list_recommendations_after(pool, source, None, limit).await
+}
+
+/// Newest first; with `after_id`, only those after it, OLDEST first (a
+/// reader's cursor, like `/watch/events?after_id=`).
+pub async fn list_recommendations_after(
+    pool: &PgPool,
+    source: Option<&str>,
+    after_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Recommendation>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, source, action, horizon, why, evidence_for, evidence_against, invalidation, \
                 issued_at, expires_at, soxl_price, model \
            FROM watch_recommendations WHERE ($1::TEXT IS NULL OR source = $1) \
-          ORDER BY issued_at DESC, id DESC LIMIT $2",
+            AND ($3::BIGINT IS NULL OR id > $3) \
+          ORDER BY CASE WHEN $3::BIGINT IS NULL THEN -id ELSE id END LIMIT $2",
     )
     .bind(source)
     .bind(limit.clamp(1, 200))
+    .bind(after_id)
     .fetch_all(pool)
     .await?;
     let ids: Vec<i64> = rows
