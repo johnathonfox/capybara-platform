@@ -144,6 +144,14 @@ spec:
             - name: BANK_SYNC_TOKEN
               valueFrom:
                 secretKeyRef: { name: banking-secrets, key: BANK_SYNC_TOKEN, optional: true }
+            # The one Telegram key core-api holds: the read-only bearer
+            # telegram-bot presents (operator 2026-11-30: "we're not giving it
+            # write access to anything"). core-api refuses it on every method
+            # that can change state (auth::session::judge_bearer). The bot
+            # token itself is never in core-api's environment.
+            - name: READ_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef: { name: telegram-secrets, key: TELEGRAM_READ_TOKEN, optional: true }
             # Gap #46: GET /system/health reads each service's /readyz through
             # the headless `<app>-probe` Services at the end of this file.
             # Here, not in trading-config, so adding it rolls core-api only.
@@ -741,9 +749,9 @@ spec:
 # (`scripts/check_vendor_isolation.py`) and reaches nothing but this
 # namespace's pods on 8080 and Telegram's own subnets (`telegram-bot-egress`).
 # Its token lives in its OWN Secret, `telegram-secrets`, mounted by this pod
-# alone; the bearer it presents to core-api (CORE_API_TOKEN, its own slot) is
-# the shared BOT_SERVICE_TOKEN by secretKeyRef in this slice, and slice 2's
-# operator token by a Secret change alone. Off unless the overlay sets TELEGRAM_ENABLED=true;
+# alone; the bearer it presents to core-api (CORE_API_TOKEN) is its own
+# read-only token, TELEGRAM_READ_TOKEN, which the deploy generates once and
+# core-api refuses on every write (operator 2026-11-30: no write access). Off unless the overlay sets TELEGRAM_ENABLED=true;
 # disabled, or missing a credential, it serves health only. One replica,
 # replaced rather than rolled: Telegram allows one getUpdates consumer per
 # token, and two pollers make both miss updates.
@@ -775,9 +783,11 @@ spec:
             - secretRef: { name: telegram-secrets, optional: true }
           env:
             - { name: CORE_API_URL, value: "http://core-api:8080" }
+            # Read-only (operator 2026-11-30): its own token, refused by
+            # core-api on every write. Never the shared BOT_SERVICE_TOKEN.
             - name: CORE_API_TOKEN
               valueFrom:
-                secretKeyRef: { name: trading-secrets, key: BOT_SERVICE_TOKEN, optional: true }
+                secretKeyRef: { name: telegram-secrets, key: TELEGRAM_READ_TOKEN, optional: true }
             # Each service's own /readyz through the headless `*-probe`
             # Services (a not-ready pod still answers there): the pods
             # core-api's GET /system/health probes, plus core-api itself.

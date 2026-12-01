@@ -56,6 +56,7 @@ fn app_remembering(pool: sqlx::PgPool, rate_max: u32, remember_ttl_ns: Option<i6
         pool,
         csrf_exempt_prefixes: Arc::new(vec!["/hooks/".to_string()]),
         bot_service_token: Arc::new(None),
+        read_service_token: Arc::new(None),
     };
     let protected_extra = Router::new()
         .route("/orders", post(|| async { StatusCode::OK }))
@@ -461,6 +462,7 @@ fn app_with_mfa_bypass(pool: sqlx::PgPool) -> Router {
         pool,
         csrf_exempt_prefixes: Arc::new(Vec::new()),
         bot_service_token: Arc::new(None),
+        read_service_token: Arc::new(None),
     };
     build_router(auth_state, mw_state, Router::new())
 }
@@ -539,9 +541,41 @@ fn app_with_bot_token(pool: sqlx::PgPool, token: &str) -> Router {
         pool,
         csrf_exempt_prefixes: Arc::new(Vec::new()),
         bot_service_token: Arc::new(Some(token.to_string())),
+        read_service_token: Arc::new(Some(READ_TOKEN.to_string())),
     };
-    let protected_extra = Router::new().route("/orders", post(|| async { StatusCode::OK }));
+    let protected_extra = Router::new().route(
+        "/orders",
+        post(|| async { StatusCode::OK }).get(|| async { StatusCode::OK }),
+    );
     build_router(auth_state, mw_state, protected_extra)
+}
+
+const READ_TOKEN: &str = "read-secret-456";
+
+/// The read-only token (telegram-bot's) reads a protected route and is
+/// refused 403 on the order route, before any handler runs.
+#[tokio::test]
+#[ignore]
+async fn the_read_only_token_reads_but_cannot_place_an_order() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app_with_bot_token(pool, "bot-secret-123");
+    let req = |m: &str| {
+        Request::builder()
+            .method(m)
+            .uri("/orders")
+            .header(header::AUTHORIZATION, format!("Bearer {READ_TOKEN}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(send(&app, req("GET")).await.status(), StatusCode::OK);
+    for m in ["POST", "PUT", "PATCH", "DELETE"] {
+        assert_eq!(
+            send(&app, req(m)).await.status(),
+            StatusCode::FORBIDDEN,
+            "{m}"
+        );
+    }
 }
 
 #[tokio::test]

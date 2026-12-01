@@ -644,7 +644,8 @@ jobs:
       # The bot token lives in its OWN Secret, `telegram-secrets`, which only
       # telegram-bot mounts: the token is a channel to the operator's phone,
       # and no other pod -- agent-runner above all -- should be able to send
-      # on it. The operator's Telegram user id rides beside it (not a secret,
+      # on it. core-api reads one other key from it by secretKeyRef,
+      # TELEGRAM_READ_TOKEN, the bot's read-only bearer, never the bot token. The operator's Telegram user id rides beside it (not a secret,
       # but the operator's identity, so not in the repo either); ONE id, not a
       # list: principle 9. Values go in via stdin, never on a command line or
       # in a log.
@@ -675,6 +676,14 @@ jobs:
             esac
             put TELEGRAM_OPERATOR_USER_ID "$TELEGRAM_OPERATOR_USER_ID"
             echo "TELEGRAM_OPERATOR_USER_ID: written from the capybara-paper environment"
+          fi
+          # The bot's read-only bearer to core-api (READ_SERVICE_TOKEN there):
+          # generated here once, never in GitHub, never in a manifest. core-api
+          # refuses it on every write. A new one restarts core-api too.
+          if [ -z "$(stored TELEGRAM_READ_TOKEN)" ]; then
+            put TELEGRAM_READ_TOKEN "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            echo "read_token_new=true" >> "$GITHUB_OUTPUT"
+            echo "TELEGRAM_READ_TOKEN: generated"
           fi
           if grep -q 'TELEGRAM_ENABLED: "true"' <<<"$(kubectl kustomize deploy/k8s/overlays/devbox)"; then
             missing=""
@@ -844,6 +853,13 @@ jobs:
           set -eu
           kubectl -n trading rollout restart deploy/telegram-bot
           kubectl -n trading rollout status deploy/telegram-bot --timeout=300s
+
+      - name: Restart core-api if the read-only token is new
+        if: steps.guard.outputs.deploy == 'true' && steps.telegram.outputs.read_token_new == 'true'
+        run: |
+          set -eu
+          kubectl -n trading rollout restart deploy/core-api
+          kubectl -n trading rollout status deploy/core-api --timeout=300s
 
       # bot-runtime is an IMAGE ANCHOR at replicas:0, not a bot -- the
       # strategy-controller reads its `image` field when minting per-strategy

@@ -621,6 +621,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
             pool,
             csrf_exempt_prefixes: Arc::new(auth_cfg.csrf_exempt_prefixes),
             bot_service_token: Arc::new(auth_cfg.bot_service_token.clone()),
+            read_service_token: Arc::new(auth_cfg.read_service_token.clone()),
         };
         tracing::info!("auth ENABLED");
         auth_http::build_router(auth_state, mw_state, protected_extra)

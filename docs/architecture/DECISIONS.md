@@ -258,6 +258,19 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       with a Gemini brainstorm to measure the design against. Design and
       the alternatives: `docs/superpowers/specs/2026-10-22-telegram-bot-design.md`.
       (2026-10-23)
+    - **Amended 2026-11-30: read-only by credential, not only by code**
+      (operator, arming it: "we're not giving it write access to
+      anything"). The bot had read core-api with the shared
+      `BOT_SERVICE_TOKEN`, which bot-runtime places orders with: its code
+      never wrote, but its credential could. It now holds its own
+      `TELEGRAM_READ_TOKEN`, generated once by the deploy into
+      `telegram-secrets`, and core-api (`READ_SERVICE_TOKEN`) refuses that
+      token 403 on every POST, PUT, PATCH and DELETE in the auth middleware,
+      before any route, so a route added later needs no guard of its own.
+      This rests on no GET route changing state (audited the same day).
+      Slice 2's actions, should they ever come, would need a different
+      credential and a new decision. `TELEGRAM_ACTIONS_ENABLED` stays false
+      on every overlay.
 
 26. **An admin setting may narrow what env arms; it never arms.** core-api
     stores a small allow-listed set of operational switches
