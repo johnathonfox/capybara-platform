@@ -882,6 +882,19 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       The rules' scores do not read it, so their record is untouched; the
       page shows it. Revenue, margins and valuation are not here: they move
       quarterly and say little on a 1–5 day horizon. (2026-11-30)
+    - **The market calendar** (operator 2026-12-01: "why doesn't the watch
+      know market holidays and schedules, we have that data"). It should
+      have from the start: `common::session` names the broker's
+      `/v2/calendar` as the source for holidays, the scanner reads it, and
+      core-api reads the broker's clock. core-api now serves `GET
+      /market/calendar` from the broker's calendar, cached per New York
+      day; index-watch reads it once a day and uses it for the earnings
+      heads-up (the next real session, not the next weekday), the FINRA
+      fetch (session days only), and the board's `market` (today's hours or
+      closed, the next session, a half day's close), which the sweep and
+      the brief read (sweep source version 6). Unreadable, the weekday rule
+      stands and the snapshot says `market: null`, never a guessed holiday.
+      (2026-12-01)
     - **The 30-minute sweep (W5).** core-api, not the model, decides when a
       sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
       notifying event or news triaged major or negative arrives, never

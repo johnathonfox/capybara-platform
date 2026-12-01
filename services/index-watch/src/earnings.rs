@@ -2,13 +2,14 @@
 //! revenue, margins and valuation backlogged). Finnhub's calendar, read again
 //! every `refresh_mins`: estimates before a report, actuals once it is out.
 //! The watch stores the index's names and raises one heads-up per report,
-//! the weekday before it or on the day if it is first seen then: a heavy
+//! the session day before it (the broker's calendar) or on the day if it is
+//! first seen then: a heavy
 //! name reporting inside the desk's 1–5 day horizon is one of the largest
 //! known causes of a sharp move in the index, and a 3x fund triples it.
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{Duration, NaiveDate};
 use context_sources::{EarningsEvent, ReportTime};
 use contracts::watch::{kind, report_time, severity, NewWatchEvent, WatchEarnings};
 use rust_decimal::Decimal;
@@ -41,16 +42,6 @@ pub fn rows(events: &[EarningsEvent], weights: &BTreeMap<String, Decimal>) -> Ve
         .collect()
 }
 
-/// The next weekday after `d` (Friday → Monday). Holidays are not known
-/// here; a report after one is announced a day early, never late.
-pub fn next_weekday(d: NaiveDate) -> NaiveDate {
-    let mut n = d + Duration::days(1);
-    while matches!(n.weekday(), Weekday::Sat | Weekday::Sun) {
-        n += Duration::days(1);
-    }
-    n
-}
-
 fn when(t: &str) -> &'static str {
     match t {
         report_time::BEFORE_OPEN => "BEFORE THE OPEN",
@@ -60,7 +51,8 @@ fn when(t: &str) -> &'static str {
     }
 }
 
-/// One heads-up per report not yet out, dated today or the next weekday.
+/// One heads-up per report not yet out, dated today or the next session
+/// (the broker's calendar; the next weekday when it cannot be read).
 /// The dedupe key is the report's, so the one raised the day before stands
 /// and the day's own is never raised twice. Notifies the phone only for a
 /// name at least `notify_weight` percent of the index.
@@ -68,10 +60,11 @@ pub fn heads_up(
     rows: &[WatchEarnings],
     weights: &BTreeMap<String, Decimal>,
     today: NaiveDate,
+    next_session: NaiveDate,
     now_ns: i64,
     notify_weight: Decimal,
 ) -> Vec<NewWatchEvent> {
-    let tomorrow = next_weekday(today);
+    let tomorrow = next_session;
     rows.iter()
         .filter(|r| r.eps_actual.is_none() && r.revenue_actual.is_none())
         .filter_map(|r| {
@@ -162,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heads_up_the_weekday_before_or_on_the_day_and_never_after_the_report() {
+    fn a_heads_up_the_session_before_or_on_the_day_and_never_after_the_report() {
         // Tuesday 2026-12-01.
         let today = d("2026-12-01");
         let rs = vec![
@@ -171,7 +164,7 @@ mod tests {
             row("NVDA", "2026-11-30", "after_close", true), // out already
             row("NVDA", "2026-12-04", "after_close", false), // too far
         ];
-        let ev = heads_up(&rs, &weights(), today, 1, dec!(2));
+        let ev = heads_up(&rs, &weights(), today, d("2026-12-02"), 1, dec!(2));
         assert_eq!(ev.len(), 2);
         assert_eq!(
             ev[0].title,
@@ -187,7 +180,7 @@ mod tests {
         // A Friday names Monday's report by its day.
         let fri = d("2026-12-04");
         let mon = vec![row("NVDA", "2026-12-07", "before_open", false)];
-        let ev = heads_up(&mon, &weights(), fri, 1, dec!(2));
+        let ev = heads_up(&mon, &weights(), fri, d("2026-12-07"), 1, dec!(2));
         assert_eq!(
             ev[0].title,
             "NVDA REPORTS MONDAY BEFORE THE OPEN · 8.21% OF THE INDEX"

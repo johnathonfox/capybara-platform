@@ -44,6 +44,9 @@ pub struct Watch {
     short_missing: BTreeSet<NaiveDate>,
     /// When the earnings calendar was last read.
     earnings_read_ns: Option<i64>,
+    /// The broker's market calendar, read once per New York day (the date
+    /// it was read for, and what it said; `None` inside when unreadable).
+    calendar: Option<(NaiveDate, Option<crate::calendar::Calendar>)>,
 }
 
 impl Watch {
@@ -68,6 +71,7 @@ impl Watch {
             short_held: None,
             short_missing: BTreeSet::new(),
             earnings_read_ns: None,
+            calendar: None,
         }
     }
 
@@ -237,6 +241,10 @@ impl Watch {
             Err(e) => errors.push(format!("news: {e}")),
         }
 
+        if let Err(e) = self.calendar_tick(today).await {
+            errors.push(format!("market calendar: {e}"));
+        }
+
         if let Err(e) = self.earnings_tick(today, now_ns).await {
             errors.push(format!("earnings: {e}"));
         }
@@ -260,6 +268,7 @@ impl Watch {
             move_window_mins: self.cfg.thresholds.window_ns / 60_000_000_000,
             rows,
             weights: self.cfg.weights.clone(),
+            market: self.cal().map(|c| c.market(today)),
         };
         if !errors.is_empty() {
             metrics::counter!("index_watch_errors_total").increment(errors.len() as u64);
@@ -278,6 +287,31 @@ impl Watch {
             metrics::counter!("index_watch_errors_total").increment(1);
             tracing::warn!(error = %e, "index-watch: board not stored");
         }
+    }
+
+    /// The broker's market calendar, once per New York day: 40 days back
+    /// (the FINRA backfill) to 30 ahead (the earnings heads-ups and the next
+    /// session). Unreadable, it is asked again next tick and the weekday rule
+    /// stands meanwhile.
+    async fn calendar_tick(&mut self, today: NaiveDate) -> anyhow::Result<()> {
+        if matches!(&self.calendar, Some((d, Some(_))) if *d == today) {
+            return Ok(());
+        }
+        let (from, to) = (
+            today - chrono::Duration::days(40),
+            today + chrono::Duration::days(30),
+        );
+        let days = self.core.market_calendar(from, to).await?;
+        let read = days.map(|days| crate::calendar::Calendar { from, to, days });
+        if read.is_none() {
+            tracing::warn!("index-watch: market calendar unavailable; weekdays stand in");
+        }
+        self.calendar = Some((today, read));
+        Ok(())
+    }
+
+    fn cal(&self) -> Option<&crate::calendar::Calendar> {
+        self.calendar.as_ref().and_then(|(_, c)| c.as_ref())
     }
 
     /// The constituents' earnings: read Finnhub's calendar from a week back
@@ -304,8 +338,14 @@ impl Watch {
             .map_err(|e| anyhow::anyhow!("calendar: {e}"))?;
         let rows = crate::earnings::rows(&events, &self.cfg.weights);
         let stored = self.core.post_earnings(&rows).await?;
-        let heads =
-            crate::earnings::heads_up(&rows, &self.cfg.weights, today, now_ns, cfg.notify_weight);
+        let heads = crate::earnings::heads_up(
+            &rows,
+            &self.cfg.weights,
+            today,
+            crate::calendar::next_session(self.cal(), today),
+            now_ns,
+            cfg.notify_weight,
+        );
         let new = if heads.is_empty() {
             0
         } else {
@@ -333,7 +373,9 @@ impl Watch {
             self.short_held = Some(held.into_iter().collect());
         }
         let held = self.short_held.clone().unwrap_or_default();
-        for day in crate::shorts::wanted(today, minute, &cfg, &held, &self.short_missing) {
+        let wanted =
+            crate::shorts::wanted(today, minute, &cfg, &held, &self.short_missing, self.cal());
+        for day in wanted {
             match crate::shorts::fetch(&self.finra, &cfg, day, &self.watched).await {
                 Ok(rows) => {
                     let n = self.core.post_short_volume(&rows).await?;
