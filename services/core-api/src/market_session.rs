@@ -129,9 +129,49 @@ async fn market_session(State(st): State<MarketSessionState>) -> Json<MarketSess
     Json(view(now, st.client.is_some(), clock.as_ref()))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct CalendarParams {
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+}
+
+/// `GET /market/calendar?start=&end=`: the US equity session days in the
+/// range, from the broker's `/v2/calendar` (cached per New York day). A date
+/// not listed is not a session day. 503 when the broker cannot answer: a
+/// reader must then assume nothing about holidays.
+async fn market_calendar(
+    State(st): State<MarketSessionState>,
+    axum::extract::Query(p): axum::extract::Query<CalendarParams>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if p.end < p.start || (p.end - p.start).num_days() > 366 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "bad_range", "message": "start..end, at most a year" })),
+        )
+            .into_response();
+    }
+    let days = match &st.client {
+        Some(c) => {
+            c.market_calendar(common::time::now_unix_ns(), p.start, p.end)
+                .await
+        }
+        None => None,
+    };
+    match days {
+        Some(days) => Json(serde_json::json!({ "days": days, "source": "broker" })).into_response(),
+        None => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "calendar_unavailable", "message": "the broker's calendar could not be read" })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn router(state: MarketSessionState) -> Router {
     Router::new()
         .route("/market/session", get(market_session))
+        .route("/market/calendar", get(market_calendar))
         .with_state(state)
 }
 

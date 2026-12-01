@@ -533,6 +533,7 @@ mod tests {
                 move_window_mins: 30,
                 rows: vec![],
                 weights: Default::default(),
+                market: None,
             }),
             heartbeat: Some(WatchHeartbeat {
                 last_tick_ns: 1_000 * s,

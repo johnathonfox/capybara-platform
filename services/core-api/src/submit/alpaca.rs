@@ -336,6 +336,10 @@ pub struct TradingClient {
     /// shell's session chip, so the chip shows the phase routing uses. See
     /// [`TradingClient::session_clock`].
     session: std::sync::Mutex<Option<BrokerSessionClock>>,
+    /// The broker's market calendar (`/v2/calendar`), read once per New York
+    /// day for a window around it: (the day it was read, its days). See
+    /// [`TradingClient::market_calendar`].
+    calendar: std::sync::Mutex<Option<(chrono::NaiveDate, Vec<contracts::watch::MarketDay>)>>,
     /// Bumped by every call that can change the broker's open orders --
     /// placement and every cancel -- whatever it returns (an error can follow
     /// a mutation the broker made). The open-orders cache behind
@@ -673,6 +677,7 @@ impl TradingClient {
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
             session: std::sync::Mutex::new(None),
+            calendar: std::sync::Mutex::new(None),
             equity_quote_feed: None,
             quote_feed_refused_at_ns: std::sync::atomic::AtomicI64::new(0),
             mutations: std::sync::atomic::AtomicU64::new(0),
@@ -702,6 +707,75 @@ impl TradingClient {
     /// (`lunch`, or a new one) is cached too, with `phase: None`; routing then
     /// falls back as before, without a broker call on every order. An error is
     /// never cached. `None` when the broker cannot say.
+    /// The session days from `start` to `end`, from the broker's calendar.
+    ///
+    /// Read once per New York day, for 15 days back to 60 ahead; a range
+    /// outside that is read directly. `None` when the broker cannot answer:
+    /// then no caller may assume a holiday or a full day.
+    pub async fn market_calendar(
+        &self,
+        now_ns: i64,
+        start: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+    ) -> Option<Vec<contracts::watch::MarketDay>> {
+        let today = chrono::DateTime::from_timestamp_nanos(now_ns)
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive();
+        let (lo, hi) = (
+            today - chrono::Duration::days(15),
+            today + chrono::Duration::days(60),
+        );
+        let within = |days: &[contracts::watch::MarketDay]| {
+            days.iter()
+                .filter(|d| {
+                    chrono::NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+                        .is_ok_and(|x| x >= start && x <= end)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let cover = start >= lo && end <= hi;
+        if cover {
+            if let Some((day, days)) = self
+                .calendar
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                if *day == today {
+                    return Some(within(days));
+                }
+            }
+        }
+        let (from, to) = if cover { (lo, hi) } else { (start, end) };
+        self.pace().await;
+        let days = match self
+            .sdk
+            .get_calendar(&alpaca_rs_client::trading::requests::CalendarRequest {
+                start: Some(from),
+                end: Some(to),
+            })
+            .await
+        {
+            Ok(days) => days
+                .into_iter()
+                .map(|d| contracts::watch::MarketDay {
+                    date: d.date.to_string(),
+                    open: d.open,
+                    close: d.close,
+                })
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                tracing::warn!(error = %e, "broker market calendar unavailable");
+                return None;
+            }
+        };
+        if cover {
+            *self.calendar.lock().unwrap_or_else(|p| p.into_inner()) = Some((today, days.clone()));
+        }
+        Some(within(&days))
+    }
+
     pub async fn session_clock(&self, now_ns: i64) -> Option<BrokerSessionClock> {
         if let Some(c) = self
             .session

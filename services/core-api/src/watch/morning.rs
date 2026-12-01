@@ -174,6 +174,7 @@ async fn build_input(
         }
         None => None,
     };
+    let market = board.as_ref().and_then(|b| b.market.clone());
     let board = board.map(|b| board_rows(&b)).unwrap_or_default();
     // The funds' events only for their volume: their price is never read.
     let events = sqlx::query(
@@ -279,6 +280,7 @@ async fn build_input(
         recommendations,
         flows,
         earnings,
+        market,
     })
 }
 

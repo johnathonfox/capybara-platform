@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{Duration, NaiveDate};
 use contracts::watch::ShortVolumeDay;
 
 use crate::config::ShortVolumeConfig;
@@ -101,18 +101,20 @@ pub fn parse(
     Ok(out)
 }
 
-/// The weekdays to fetch, newest first: the last `backfill_days` not held
-/// and not known missing, and today only once its file is due.
+/// The session days to fetch, newest first (the broker's calendar; any
+/// weekday when it cannot be read): the last `backfill_days` not held and
+/// not known missing, and today only once its file is due.
 pub fn wanted(
     today: NaiveDate,
     minute_et: u32,
     cfg: &ShortVolumeConfig,
     held: &BTreeSet<NaiveDate>,
     missing: &BTreeSet<NaiveDate>,
+    cal: Option<&crate::calendar::Calendar>,
 ) -> Vec<NaiveDate> {
     (0..=cfg.backfill_days)
         .map(|i| today - Duration::days(i))
-        .filter(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+        .filter(|d| crate::calendar::is_session(cal, *d))
         .filter(|d| *d != today || minute_et >= cfg.after_minute_et)
         .filter(|d| !held.contains(d) && !missing.contains(d))
         .take(cfg.per_tick)
@@ -148,6 +150,7 @@ pub async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Datelike, Weekday};
 
     // Captured from FINRA's CDN on the paper host, 2026-12-01 01:37 UTC
     // (paper-run `flows`, CNMSshvol20261130.txt, 550,352 bytes): the header,
@@ -203,7 +206,7 @@ mod tests {
         let mon = day();
         let held: BTreeSet<_> = [mon - Duration::days(3)].into_iter().collect(); // Fri
         let missing: BTreeSet<_> = [mon - Duration::days(4)].into_iter().collect(); // Thu
-        let before = wanted(mon, 17 * 60, &cfg, &held, &missing);
+        let before = wanted(mon, 17 * 60, &cfg, &held, &missing, None);
         assert!(
             !before.contains(&mon),
             "today's file is not due before 18:15"
@@ -214,7 +217,7 @@ mod tests {
         assert!(!before.contains(&(mon - Duration::days(3))));
         assert!(!before.contains(&(mon - Duration::days(4))));
         assert_eq!(before.first(), Some(&(mon - Duration::days(5)))); // Wed
-        let after = wanted(mon, 18 * 60 + 20, &cfg, &held, &missing);
+        let after = wanted(mon, 18 * 60 + 20, &cfg, &held, &missing, None);
         assert_eq!(after.first(), Some(&mon));
         let capped = wanted(
             mon,
@@ -222,7 +225,50 @@ mod tests {
             &ShortVolumeConfig { per_tick: 2, ..cfg },
             &held,
             &missing,
+            None,
         );
         assert_eq!(capped.len(), 2);
+    }
+
+    #[test]
+    fn wanted_skips_thanksgiving_by_the_calendar() {
+        let cfg = ShortVolumeConfig {
+            url_template: "x{date}".into(),
+            after_minute_et: 18 * 60 + 15,
+            backfill_days: 7,
+            per_tick: 10,
+        };
+        let cal = crate::calendar::Calendar {
+            from: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            to: NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            days: serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+                "../tests/fixtures/alpaca/calendar_2026-11-25_2026-11-30.json"
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|v| contracts::watch::MarketDay {
+                date: v["date"].as_str().unwrap().into(),
+                open: v["open"].as_str().unwrap().into(),
+                close: v["close"].as_str().unwrap().into(),
+            })
+            .collect(),
+        };
+        let w = wanted(
+            day(),
+            17 * 60,
+            &cfg,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            Some(&cal),
+        );
+        let thanksgiving = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        assert!(
+            !w.contains(&thanksgiving),
+            "no file is asked for a holiday: {w:?}"
+        );
+        assert!(w.contains(&NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()));
+        // 11-25 (in range, listed) and 11-24 (outside it, a weekday) both stay.
+        assert!(w.contains(&NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()));
+        assert!(w.contains(&NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()));
     }
 }

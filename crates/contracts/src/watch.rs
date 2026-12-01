@@ -308,6 +308,10 @@ pub struct WatchBoard {
     /// core-api prices a sweep's recommendation from them.
     #[serde(default)]
     pub weights: BTreeMap<String, Decimal>,
+    /// Today's and the next session from the broker's calendar; `None` when
+    /// the calendar could not be read (then nothing may assume a holiday).
+    #[serde(default)]
+    pub market: Option<WatchMarket>,
 }
 
 /// The watch's own report of itself, stored with the board.
@@ -710,6 +714,9 @@ pub struct SweepInput {
     /// The constituents' earnings: scheduled soon and reported lately.
     #[serde(default)]
     pub earnings: Option<serde_json::Value>,
+    /// Today's and the next session (the broker's calendar), or `None`.
+    #[serde(default)]
+    pub market: Option<WatchMarket>,
 }
 
 /// A claimed sweep.
@@ -749,6 +756,38 @@ pub struct Sweep {
     pub error: Option<String>,
     #[serde(default)]
     pub recommendation_id: Option<i64>,
+}
+
+/// One US equity session day from the broker's calendar (`/v2/calendar`):
+/// regular hours, Eastern, "HH:MM". A date not in the calendar is not a
+/// session day (a weekend or a holiday).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketDay {
+    /// YYYY-MM-DD.
+    pub date: String,
+    pub open: String,
+    pub close: String,
+}
+
+impl MarketDay {
+    /// The regular session ends before 16:00 ET (a half day).
+    pub fn early_close(&self) -> bool {
+        self.close.as_str() < "16:00"
+    }
+}
+
+/// The market as the watch saw it on its last calendar read: today's
+/// session, or none (a weekend or a holiday), and the next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchMarket {
+    /// The New York date it describes, YYYY-MM-DD.
+    pub today: String,
+    #[serde(default)]
+    pub today_session: Option<MarketDay>,
+    #[serde(default)]
+    pub next_session: Option<MarketDay>,
 }
 
 /// When in the day a company reports, as the vendor says.
@@ -868,6 +907,9 @@ pub struct MorningInput {
     /// The constituents' earnings: scheduled soon and reported lately.
     #[serde(default)]
     pub earnings: Option<serde_json::Value>,
+    /// Today's and the next session (the broker's calendar), or `None`.
+    #[serde(default)]
+    pub market: Option<WatchMarket>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

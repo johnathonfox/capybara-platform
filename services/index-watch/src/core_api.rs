@@ -67,6 +67,26 @@ impl CoreApi {
         Ok(v["phase"].as_str().map(str::to_string))
     }
 
+    /// The session days from `start` to `end` (the broker's calendar via
+    /// core-api); `None` when core-api says the broker cannot answer (503).
+    pub async fn market_calendar(
+        &self,
+        start: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+    ) -> CoreResult<Option<Vec<contracts::watch::MarketDay>>> {
+        match self
+            .send(self.http.get(format!(
+                "{}/market/calendar?start={start}&end={end}",
+                self.base
+            )))
+            .await
+        {
+            Ok(v) => Ok(serde_json::from_value(v["days"].clone()).ok()),
+            Err(CoreApiError::Status { status: 503, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Post events in batches; returns how many were new.
     pub async fn post_events(&self, events: &[NewWatchEvent]) -> CoreResult<u64> {
         let mut n = 0;
