@@ -2779,7 +2779,7 @@ analysis, stay where they are.
       triaged with its cost, an event on the board. The phone is W2. Found
       and fixed on the way: the triage worker stopped at boot on a prompt
       the deploy synced a minute later (#323).
-- [ ] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
+- [x] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
       the devbox overlay). *Blocked on the operator:* a BotFather token and
       the operator's numeric user id in the capybara-paper environment
       (`docs/runbooks/telegram-bot.md`). Until then events are on `/watch`
@@ -2790,7 +2790,7 @@ analysis, stay where they are.
 The desk's features on the watch (DECISIONS 45, operator 2026-11-30):
 recommendations to a notification area only, each graded against SOXL.
 
-- [ ] W4. Scores (direction, risk), the "why" line, news mood, the stance and
+- [x] W4. Scores (direction, risk), the "why" line, news mood, the stance and
       its recommendations, grading at `1h`/`close`/`1d`/`5d`, the
       Notifications, Desk read and Track record panels on `/watch`.
       Pre-registration:
@@ -2821,6 +2821,9 @@ recommendations to a notification area only, each graded against SOXL.
       Built 2026-11-30: telegram-bot's `rec:` feed, a cursor over
       `/watch/recommendations?after_id=` (added, oldest first), audible,
       labelled unvalidated, no price. Done when one reaches the phone.
+      Deployed and its cursor verified 2026-12-01 (`docs/verification/
+      2026-12-01-watch-telegram-batch.md`); no new recommendation has been
+      issued since, so none has reached the phone yet.
 - [x] W7a. The funds' flows and the stocks' short sales (DECISIONS 45,
       amended 2026-11-30): SOXS on the board, volume for both funds,
       FINRA's daily short-sale volume for every watched name, the
