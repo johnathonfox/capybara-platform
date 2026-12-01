@@ -44,6 +44,50 @@ pub struct AuthMwState {
     /// when unset — disables the whole service-token path, so no alternate
     /// auth surface exists unless an operator deliberately configures it.
     pub bot_service_token: Arc<Option<String>>,
+    /// A read-only service bearer (`READ_SERVICE_TOKEN`): telegram-bot's,
+    /// operator 2026-11-30 ("we're not giving it write access to
+    /// anything"). It reads what the service token reads and is refused,
+    /// here, on every method that can change state. `None` turns it off.
+    pub read_service_token: Arc<Option<String>>,
+}
+
+/// What a presented bearer token gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerVerdict {
+    /// The service token: the synthetic service caller.
+    Service,
+    /// The read-only token on a safe method: the service caller, reading.
+    Reader,
+    /// The read-only token on a method that can change state: 403.
+    ReadOnly,
+    /// A token that matches neither: 401.
+    Unknown,
+}
+
+/// Judge a presented bearer token. Both comparisons are constant-time, and
+/// both always run, so which token matched is not timed. The read-only
+/// token is refused on every unsafe method whatever the route, so a route
+/// added later needs no guard of its own.
+pub fn judge_bearer(
+    supplied: &str,
+    service: Option<&str>,
+    read: Option<&str>,
+    method: &axum::http::Method,
+) -> BearerVerdict {
+    let is =
+        |t: Option<&str>| t.is_some_and(|t| common::ct::ct_eq(supplied.as_bytes(), t.as_bytes()));
+    let (service_ok, read_ok) = (is(service), is(read));
+    if service_ok {
+        BearerVerdict::Service
+    } else if read_ok {
+        if is_unsafe(method) {
+            BearerVerdict::ReadOnly
+        } else {
+            BearerVerdict::Reader
+        }
+    } else {
+        BearerVerdict::Unknown
+    }
 }
 
 /// Read a named cookie value from the request headers.
@@ -121,19 +165,28 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
     // hard-fails 401. An *absent* header falls through to the human
     // session+CSRF flow below, unchanged. No configured secret means this
     // branch never runs — today's behavior is untouched.
-    if let Some(expected) = st.bot_service_token.as_ref() {
+    let (service, read) = (
+        st.bot_service_token.as_deref(),
+        st.read_service_token.as_deref(),
+    );
+    if service.is_some() || read.is_some() {
         let headers = req.headers().clone();
         if let Some(supplied) = bearer_token(&headers) {
-            return if common::ct::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
-                req.extensions_mut().insert(AuthedUser {
-                    username: "bot-runtime".to_string(),
-                    role: ROLE_SERVICE.to_string(),
-                    csrf_token: String::new(),
-                });
-                next.run(req).await
-            } else {
-                deny(StatusCode::UNAUTHORIZED, "unauthenticated")
+            let username = match judge_bearer(&supplied, service, read, req.method()) {
+                BearerVerdict::Service => "bot-runtime",
+                BearerVerdict::Reader => "read-only service",
+                BearerVerdict::ReadOnly => {
+                    tracing::warn!(method = %req.method(), path = %req.uri().path(), "read-only token refused on a write");
+                    return deny(StatusCode::FORBIDDEN, "read_only");
+                }
+                BearerVerdict::Unknown => return deny(StatusCode::UNAUTHORIZED, "unauthenticated"),
             };
+            req.extensions_mut().insert(AuthedUser {
+                username: username.to_string(),
+                role: ROLE_SERVICE.to_string(),
+                csrf_token: String::new(),
+            });
+            return next.run(req).await;
         }
     }
 
@@ -202,6 +255,49 @@ mod tests {
         h.insert(header::COOKIE, "a=1; session=xyz; b=2".parse().unwrap());
         assert_eq!(read_cookie(&h, "session").as_deref(), Some("xyz"));
         assert_eq!(read_cookie(&h, "missing"), None);
+    }
+
+    #[test]
+    fn the_read_only_token_reads_and_never_writes() {
+        use axum::http::Method;
+        let (svc, rd) = (Some("svc-secret"), Some("read-secret"));
+        for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert_eq!(
+                judge_bearer("read-secret", svc, rd, &m),
+                BearerVerdict::Reader,
+                "{m}"
+            );
+        }
+        for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert_eq!(
+                judge_bearer("read-secret", svc, rd, &m),
+                BearerVerdict::ReadOnly,
+                "{m}"
+            );
+            assert_eq!(
+                judge_bearer("svc-secret", svc, rd, &m),
+                BearerVerdict::Service,
+                "{m}"
+            );
+        }
+        assert_eq!(
+            judge_bearer("nope", svc, rd, &Method::GET),
+            BearerVerdict::Unknown
+        );
+        // Off unless configured: a read token with no read secret is unknown.
+        assert_eq!(
+            judge_bearer("read-secret", svc, None, &Method::GET),
+            BearerVerdict::Unknown
+        );
+        // The read token alone, with the service token unset.
+        assert_eq!(
+            judge_bearer("read-secret", None, rd, &Method::GET),
+            BearerVerdict::Reader
+        );
+        assert_eq!(
+            judge_bearer("", None, rd, &Method::GET),
+            BearerVerdict::Unknown
+        );
     }
 
     #[test]

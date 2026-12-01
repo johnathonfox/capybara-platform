@@ -22,6 +22,9 @@ pub struct AuthConfig {
     /// The bot-runtime service bearer secret. `None`/unset disables the
     /// service-token auth path entirely (see `session::require_auth`).
     pub bot_service_token: Option<String>,
+    /// The read-only service bearer (`READ_SERVICE_TOKEN`): reads only,
+    /// refused on every unsafe method (see `session::judge_bearer`).
+    pub read_service_token: Option<String>,
     /// Whether `AUTH_DEV_BYPASS_MFA` was ASKED for. Not whether it applies —
     /// see [`resolve_mfa_bypass`], which is the only thing entitled to decide
     /// that, because the answer depends on which broker account this process
@@ -73,6 +76,9 @@ impl AuthConfig {
             rate_window_ns: window_secs.saturating_mul(NS_PER_SEC),
             csrf_exempt_prefixes: parse_prefixes(&env_or("CSRF_EXEMPT_PREFIXES", "")),
             bot_service_token: std::env::var("BOT_SERVICE_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            read_service_token: std::env::var("READ_SERVICE_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty()),
             // Secure by default, like `enabled` and `cookie_secure` above.
