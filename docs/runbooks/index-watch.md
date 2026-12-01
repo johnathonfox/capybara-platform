@@ -116,9 +116,21 @@ the row, so actuals fill in after a report).
   for a name of `WATCH_EARNINGS_NOTIFY_WEIGHT` (2) percent of the index or
   more; lighter ones are on the page. "The day before" is the session before,
   by the broker's calendar (see "The market calendar").
+- **Result** (operator 2026-12-01): an `earnings` event once Finnhub has the
+  actual EPS or revenue, for a report dated today or back to the previous
+  session, titled e.g. "NVDA BEAT · EPS 0.85 VS 0.8 EST · 8.21% OF THE
+  INDEX". BEAT, MISSED or MET ESTIMATES is judged on EPS (revenue when EPS has
+  no estimate; REPORTED when neither has one). The detail carries EPS and
+  revenue against their estimates, with the surprise recomputed here. Dedupe
+  `earnings-result:<SYM>:<date>`, so one per report even if Finnhub revises
+  the figures. Same notify rule as the heads-up. **It lags the release** by
+  Finnhub's fill-in time plus up to `WATCH_EARNINGS_REFRESH_MINS`, so an
+  after-close report usually arrives that evening or the next morning; it is
+  not a news alert.
 - **Read by** the sweep and the brief (`earnings` in their snapshots) and the
   page's Earnings panel (`GET /watch/earnings`). Not by the rules' scores.
-- **Logs:** `kubectl -n trading logs deploy/index-watch | grep earnings`.
+- **Logs:** `kubectl -n trading logs deploy/index-watch | grep earnings`
+  (`heads_up`, `results`, `new` per read).
 
 ## The funds' flows (DECISIONS 45, amended 2026-11-30)
 

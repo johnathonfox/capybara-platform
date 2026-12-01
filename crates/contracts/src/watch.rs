@@ -30,7 +30,8 @@ pub mod kind {
     pub const VOLUME: &str = "volume";
     /// A triaged news item core-api's rule says to report.
     pub const NEWS: &str = "news";
-    /// A constituent reports earnings today or on the next weekday.
+    /// A constituent reports earnings today or the next session (dedupe
+    /// `earnings:`), or has just reported (dedupe `earnings-result:`).
     pub const EARNINGS: &str = "earnings";
 
     pub fn is_known(k: &str) -> bool {

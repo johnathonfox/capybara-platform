@@ -2834,6 +2834,12 @@ recommendations to a notification area only, each graded against SOXL.
       Finnhub's calendar into the sweep, the brief, the page and a
       heads-up on the phone the weekday before a heavy name reports (sweep
       source version 5). Not the rules' scores.
+- [ ] W12. Earnings results on the phone (operator 2026-12-01: "can we add
+      support so i get notifications after the reports"). An `earnings`
+      event once Finnhub has a report's actuals (dated today or the previous
+      session): beat, miss or met on EPS, with EPS and revenue surprises
+      recomputed. Same notify weight as the heads-up. Built; ticks when the
+      first heavy report's result reaches the phone on the paper host.
 - [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
       score: risk raised when heavy names report within the horizon. It
       changes the rules' definition, so it starts a new `rules` version,

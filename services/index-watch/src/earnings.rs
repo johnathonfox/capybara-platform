@@ -104,6 +104,103 @@ pub fn heads_up(
         .collect()
 }
 
+/// One result per report out (Finnhub has an actual EPS or revenue), dated
+/// today or back to the previous session (operator 2026-12-01: "can we add
+/// support so i get notifications after the reports"). The window covers an
+/// after-close report whose actuals Finnhub fills in the next day, and keeps
+/// a first run from replaying older results. Surprises are recomputed here
+/// from Finnhub's actual and estimate. Dedupe on the report, so a later
+/// revision of the figures is not sent twice. Notifies the phone on the
+/// same weight rule as the heads-up.
+pub fn results(
+    rows: &[WatchEarnings],
+    weights: &BTreeMap<String, Decimal>,
+    today: NaiveDate,
+    prev_session: NaiveDate,
+    now_ns: i64,
+    notify_weight: Decimal,
+) -> Vec<NewWatchEvent> {
+    rows.iter()
+        .filter(|r| r.eps_actual.is_some() || r.revenue_actual.is_some())
+        .filter_map(|r| {
+            let date = NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").ok()?;
+            if date < prev_session || date > today {
+                return None;
+            }
+            let w = weights.get(&r.symbol).copied()?;
+            let verdict = match (r.eps_actual, r.eps_estimate) {
+                (Some(a), Some(e)) => verdict(a, e),
+                _ => match (r.revenue_actual, r.revenue_estimate) {
+                    (Some(a), Some(e)) => verdict(a, e),
+                    _ => "REPORTED",
+                },
+            };
+            let eps_title = match (r.eps_actual, r.eps_estimate) {
+                (Some(a), Some(e)) => format!(" · EPS {} VS {} EST", a.normalize(), e.normalize()),
+                (Some(a), None) => format!(" · EPS {}", a.normalize()),
+                _ => String::new(),
+            };
+            let mut detail = format!("Reported {} {}.", r.date, when(&r.time).to_lowercase());
+            if let Some(a) = r.eps_actual {
+                detail.push_str(&format!(" EPS {}", a.normalize()));
+                if let Some(e) = r.eps_estimate {
+                    detail.push_str(&format!(" vs estimate {}{}", e.normalize(), surprise(a, e)));
+                }
+                detail.push('.');
+            }
+            if let Some(a) = r.revenue_actual {
+                detail.push_str(&format!(" Revenue {}", dollars(a)));
+                if let Some(e) = r.revenue_estimate {
+                    detail.push_str(&format!(" vs estimate {}{}", dollars(e), surprise(a, e)));
+                }
+                detail.push('.');
+            }
+            detail.push_str(" Finnhub's calendar.");
+            Some(NewWatchEvent {
+                dedupe_key: format!("earnings-result:{}:{}", r.symbol, r.date),
+                kind: kind::EARNINGS.into(),
+                symbol: r.symbol.clone(),
+                severity: severity::WARN.into(),
+                title: format!("{} {verdict}{eps_title} · {w}% OF THE INDEX", r.symbol),
+                detail,
+                url: None,
+                observed_at_ns: now_ns,
+                notify: w >= notify_weight,
+            })
+        })
+        .collect()
+}
+
+fn verdict(actual: Decimal, estimate: Decimal) -> &'static str {
+    match actual.cmp(&estimate) {
+        std::cmp::Ordering::Greater => "BEAT",
+        std::cmp::Ordering::Less => "MISSED",
+        std::cmp::Ordering::Equal => "MET ESTIMATES",
+    }
+}
+
+/// " (+4.1%)", the surprise against the estimate's size; empty for a zero
+/// estimate, where a percentage means nothing.
+fn surprise(actual: Decimal, estimate: Decimal) -> String {
+    if estimate.is_zero() {
+        return String::new();
+    }
+    let pct = ((actual - estimate) / estimate.abs() * Decimal::ONE_HUNDRED)
+        .round_dp_with_strategy(1, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    let sign = if pct.is_sign_negative() { "" } else { "+" };
+    format!(" ({sign}{pct}%)")
+}
+
+fn dollars(v: Decimal) -> String {
+    let billion = Decimal::from(1_000_000_000u64);
+    let million = Decimal::from(1_000_000u64);
+    if v.abs() >= billion {
+        format!("${}B", (v / billion).round_dp(2).normalize())
+    } else {
+        format!("${}M", (v / million).round_dp(1).normalize())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +281,67 @@ mod tests {
         assert_eq!(
             ev[0].title,
             "NVDA REPORTS MONDAY BEFORE THE OPEN · 8.21% OF THE INDEX"
+        );
+    }
+
+    #[test]
+    fn a_result_once_out_dated_back_to_the_previous_session_only() {
+        // Tuesday 2026-12-01; Monday's after-close report filled in today.
+        let today = d("2026-12-01");
+        let mut nvda = row("NVDA", "2026-11-30", "after_close", true);
+        nvda.revenue_estimate = Some(dec!(57000000000));
+        nvda.revenue_actual = Some(dec!(58123000000));
+        let rs = vec![
+            nvda,
+            row("ARM", "2026-12-01", "before_open", true),
+            row("NVDA", "2026-11-27", "before_open", true), // before the window
+            row("NVDA", "2026-12-02", "after_close", false), // not out
+        ];
+        let ev = results(&rs, &weights(), today, d("2026-11-30"), 1, dec!(2));
+        assert_eq!(ev.len(), 2);
+        assert_eq!(
+            ev[0].title,
+            "NVDA BEAT · EPS 0.85 VS 0.8 EST · 8.21% OF THE INDEX"
+        );
+        assert_eq!(
+            ev[0].detail,
+            "Reported 2026-11-30 after the close. EPS 0.85 vs estimate 0.8 (+6.3%). \
+             Revenue $58.12B vs estimate $57B (+2.0%). Finnhub's calendar."
+        );
+        assert_eq!(ev[0].dedupe_key, "earnings-result:NVDA:2026-11-30");
+        assert_ne!(
+            ev[0].dedupe_key, "earnings:NVDA:2026-11-30",
+            "apart from the heads-up"
+        );
+        assert!(ev[0].notify);
+        assert!(!ev[1].notify, "too light to notify; still on the page");
+    }
+
+    #[test]
+    fn a_miss_and_a_report_without_estimates() {
+        let today = d("2026-12-01");
+        let mut miss = row("NVDA", "2026-12-01", "before_open", true);
+        miss.eps_actual = Some(dec!(-0.10));
+        miss.eps_estimate = Some(dec!(-0.05));
+        let mut bare = row("ARM", "2026-12-01", "unknown", true);
+        bare.eps_estimate = None;
+        let ev = results(
+            &[miss, bare],
+            &weights(),
+            today,
+            d("2026-11-30"),
+            1,
+            dec!(2),
+        );
+        assert_eq!(
+            ev[0].title,
+            "NVDA MISSED · EPS -0.1 VS -0.05 EST · 8.21% OF THE INDEX"
+        );
+        assert!(ev[0].detail.contains("(-100"), "{}", ev[0].detail);
+        assert_eq!(ev[1].title, "ARM REPORTED · EPS 0.85 · 0.43% OF THE INDEX");
+        assert_eq!(
+            ev[1].detail,
+            "Reported 2026-12-01 (time not given). EPS 0.85. Finnhub's calendar."
         );
     }
 }

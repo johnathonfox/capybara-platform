@@ -39,6 +39,12 @@ impl Calendar {
         self.sessions().into_iter().find(|x| *x > d)
     }
 
+    /// The last session day before `d` the calendar holds; `None` when the
+    /// range starts later.
+    pub fn prev_session(&self, d: NaiveDate) -> Option<NaiveDate> {
+        self.sessions().into_iter().rev().find(|x| *x < d)
+    }
+
     pub fn covers(&self, d: NaiveDate) -> bool {
         d >= self.from && d <= self.to
     }
@@ -67,6 +73,23 @@ pub fn next_weekday(d: NaiveDate) -> NaiveDate {
 pub fn next_session(cal: Option<&Calendar>, d: NaiveDate) -> NaiveDate {
     cal.and_then(|c| c.next_session(d))
         .unwrap_or_else(|| next_weekday(d))
+}
+
+/// The last weekday before `d`: the fallback when the calendar cannot be
+/// read.
+pub fn prev_weekday(d: NaiveDate) -> NaiveDate {
+    let mut p = d - Duration::days(1);
+    while matches!(p.weekday(), Weekday::Sat | Weekday::Sun) {
+        p -= Duration::days(1);
+    }
+    p
+}
+
+/// The last session before `d`: the calendar's when it holds one, else the
+/// last weekday.
+pub fn prev_session(cal: Option<&Calendar>, d: NaiveDate) -> NaiveDate {
+    cal.and_then(|c| c.prev_session(d))
+        .unwrap_or_else(|| prev_weekday(d))
 }
 
 /// Whether `d` is a session day: the calendar's answer when read, else any
@@ -130,6 +153,10 @@ mod tests {
             .today_session
             .unwrap()
             .early_close());
+        // Friday's last session is Wednesday, not Thanksgiving Thursday.
+        assert_eq!(prev_session(Some(&cal), d("2026-11-27")), d("2026-11-25"));
+        // Without the calendar, the weekday guess: Monday's is Friday.
+        assert_eq!(prev_session(None, d("2026-11-30")), d("2026-11-27"));
         // Without the calendar, the weekday guess lands on the holiday.
         assert_eq!(next_session(None, d("2026-11-25")), d("2026-11-26"));
         // Outside the range read, the calendar says nothing: weekdays stand.
