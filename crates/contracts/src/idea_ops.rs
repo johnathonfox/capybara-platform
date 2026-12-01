@@ -352,11 +352,16 @@ pub struct IdeaWorkerReport {
     pub current: Option<CurrentRun>,
     #[serde(default)]
     pub last_finished_at_ns: Option<i64>,
-    /// [`run_error`] class of the last failed step or run.
+    /// [`run_error`] class of the last failed run.
     #[serde(default)]
     pub last_error_class: Option<String>,
     #[serde(default)]
     pub last_error_at_ns: Option<i64>,
+    /// When a step last failed to reach core-api (a claim or a write).
+    /// Kept apart from `last_error_*`, which say how the last run went: one
+    /// unreachable poll during a deploy is not a verdict on the provider.
+    #[serde(default)]
+    pub last_step_error_at_ns: Option<i64>,
     /// `feeds::exit`, once stopped.
     #[serde(default)]
     pub exit: Option<String>,

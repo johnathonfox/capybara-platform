@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{extract::State, routing::get, Json, Router};
 use contracts::feeds::exit;
-use contracts::idea_ops::{
-    claim, kind, run_error, worker_state, CurrentRun, IdeaWorkerReport, ModelsByTier,
-};
+use contracts::idea_ops::{claim, kind, worker_state, CurrentRun, IdeaWorkerReport, ModelsByTier};
 
 /// What the worker's provider is, captured when its router is built (the
 /// router wraps it, so it is read before wrapping).
@@ -65,6 +63,7 @@ fn blank(started_at_ns: i64, enabled: bool, state: &str) -> IdeaWorkerReport {
         last_finished_at_ns: None,
         last_error_class: None,
         last_error_at_ns: None,
+        last_step_error_at_ns: None,
         exit: None,
         stop_reason: None,
         runs_reported: 0,
@@ -172,8 +171,10 @@ impl WorkerBoard {
                 r.last_claim = Some(claim::ERROR.into());
             }
             r.last_claim_at_ns = Some(now_ns);
-            r.last_error_class = Some(run_error::CORE_API.into());
-            r.last_error_at_ns = Some(now_ns);
+            // A step error, not a run's: it leaves the last run's verdict
+            // standing (one unreachable poll during a deploy said nothing
+            // about the provider). core-api's own health is its own alert.
+            r.last_step_error_at_ns = Some(now_ns);
         });
     }
 
@@ -271,6 +272,7 @@ async fn report(State(board): State<Arc<WorkerBoard>>) -> Json<IdeaWorkerReport>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::idea_ops::run_error;
     use rust_decimal::Decimal;
 
     const S: i64 = 1_000_000_000;
@@ -337,7 +339,8 @@ mod tests {
             Some(claim::WORK),
             "the claim did happen"
         );
-        assert_eq!(r.last_error_class.as_deref(), Some(run_error::CORE_API));
+        assert_eq!(r.last_error_class, None, "a step error is not a run's");
+        assert_eq!(r.last_step_error_at_ns, Some(102 * S));
 
         b.retrying(104 * S);
         assert_eq!(

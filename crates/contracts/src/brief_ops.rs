@@ -592,6 +592,11 @@ pub struct BriefWorkerReport {
     pub last_error_class: Option<String>,
     #[serde(default)]
     pub last_error_at_ns: Option<i64>,
+    /// When a step last failed to reach core-api (a claim or a write).
+    /// Kept apart from `last_error_*`, which say how the last run went: one
+    /// unreachable poll during a deploy is not a verdict on the provider.
+    #[serde(default)]
+    pub last_step_error_at_ns: Option<i64>,
     #[serde(default)]
     pub exit: Option<String>,
     #[serde(default)]

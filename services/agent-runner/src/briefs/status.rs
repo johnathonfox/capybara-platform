@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{extract::State, routing::get, Json, Router};
-use contracts::brief_ops::{kind, run_error, worker_state, BriefWorkerReport, CurrentBriefRun};
+use contracts::brief_ops::{kind, worker_state, BriefWorkerReport, CurrentBriefRun};
 use contracts::feeds::exit;
 use contracts::idea_ops::{claim, ModelsByTier};
 
@@ -40,6 +40,7 @@ fn blank(started_at_ns: i64, enabled: bool, state: &str) -> BriefWorkerReport {
         last_finished_at_ns: None,
         last_error_class: None,
         last_error_at_ns: None,
+        last_step_error_at_ns: None,
         exit: None,
         stop_reason: None,
         runs_reported: 0,
@@ -163,8 +164,10 @@ impl BriefWorkerBoard {
                 r.last_claim = Some(claim::ERROR.into());
             }
             r.last_claim_at_ns = Some(now_ns);
-            r.last_error_class = Some(run_error::CORE_API.into());
-            r.last_error_at_ns = Some(now_ns);
+            // A step error, not a run's: it leaves the last run's verdict
+            // standing (one unreachable poll during a deploy said nothing
+            // about the provider). core-api's own health is its own alert.
+            r.last_step_error_at_ns = Some(now_ns);
         });
     }
 
@@ -257,6 +260,7 @@ async fn report(State(board): State<Arc<BriefWorkerBoard>>) -> Json<BriefWorkerR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::brief_ops::run_error;
     use rust_decimal::Decimal;
 
     const S: i64 = 1_000_000_000;

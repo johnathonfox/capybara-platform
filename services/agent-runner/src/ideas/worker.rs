@@ -365,6 +365,10 @@ mod tests {
         assert!(!ok);
         assert_eq!(r.state, worker_state::RETRYING);
         assert_eq!(r.last_claim.as_deref(), Some(claim::ERROR));
-        assert_eq!(r.last_error_class.as_deref(), Some("core_api"));
+        assert_eq!(
+            r.last_error_class, None,
+            "a step error leaves the run's verdict"
+        );
+        assert!(r.last_step_error_at_ns.is_some());
     }
 }
