@@ -765,9 +765,30 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
         }
     };
 
+    // The fund's own event, a sweep read and a "why" that name it: all left
+    // out. A constituent's event stays.
+    let mut fund_ev = ev("soxl-vol", false);
+    fund_ev.symbol = "SOXL".into();
+    fund_ev.title = "SOXL VOLUME 3.8X PACE".into();
+    db::insert_events(&pool, &[fund_ev, ev("nvda-move", false)])
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO watch_sweeps (state, tier, wake, input, run_cap_usd, output, finished_at) VALUES ('done', 'cheap', 'x', '{}', 0.05, '{\"action\": \"wait\", \"thesis\": \"Soxl ATR is 31%\"}', now()), ('done', 'cheap', 'x', '{}', 0.05, '{\"action\": \"wait\", \"thesis\": \"Breadth thin\"}', now())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO watch_recommendations (dedupe_key, source, action, horizon, why, evidence_for, evidence_against, invalidation, issued_at, soxl_price) VALUES ('r2', 'sweep', 'wait', '1-5d', 'SOXL fell 47%', '[]', '[]', '[]', now() - interval '1 hour', 40)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let MClaim::Work(c) = claim("10").await else {
         panic!("brief not due")
     };
+    let text = serde_json::to_string(&c.input).unwrap().to_uppercase();
+    assert!(!text.contains("SOXL"), "nothing about the fund: {text}");
+    assert_eq!(c.input.events.len(), 1);
+    assert_eq!(c.input.sweeps.len(), 1);
     assert_eq!(c.day, morning::pt_day(now).to_string());
     assert_eq!(c.input.board.len(), 3, "no SOXL row");
     assert_eq!(c.input.recommendations.len(), 1);

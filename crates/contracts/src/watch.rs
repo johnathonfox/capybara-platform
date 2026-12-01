@@ -747,7 +747,7 @@ pub const MORNING_LIST_MAX: usize = 6;
 pub const MORNING_ITEM_CHARS: usize = 240;
 /// The longest headline and summary kept.
 pub const MORNING_HEADLINE_CHARS: usize = 140;
-pub const MORNING_SUMMARY_CHARS: usize = 900;
+pub const MORNING_SUMMARY_CHARS: usize = 1500;
 
 /// The daily brief (DECISIONS 45, W6): a report on what the watch, the
 /// rules and the sweep already said, written once a day before the open.

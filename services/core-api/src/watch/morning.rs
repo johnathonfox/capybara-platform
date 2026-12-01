@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 use super::db::{self, LOCK};
-use super::sweep::{board_rows, iso, ts_ns};
+use super::sweep::{board_rows, fund_symbol, iso, ts_ns};
 
 /// Attempts a day, and the wait between them.
 pub const MAX_ATTEMPTS: i64 = 3;
@@ -158,15 +158,16 @@ async fn build_input(
     let board: Option<Value> = sqlx::query_scalar("SELECT board FROM watch_board")
         .fetch_optional(&mut **tx)
         .await?;
-    let board = board
-        .and_then(|b| serde_json::from_value::<WatchBoard>(b).ok())
-        .map(|b| board_rows(&b))
-        .unwrap_or_default();
+    let board = board.and_then(|b| serde_json::from_value::<WatchBoard>(b).ok());
+    let fund = fund_symbol(board.as_ref());
+    let board = board.map(|b| board_rows(&b)).unwrap_or_default();
+    // The fund's own events stay out: every read comes from the stocks.
     let events = sqlx::query(
         "SELECT kind, symbol, severity, title, observed_at FROM watch_events \
-          WHERE observed_at > $1 ORDER BY id DESC LIMIT 60",
+          WHERE observed_at > $1 AND symbol <> $2 ORDER BY id DESC LIMIT 60",
     )
     .bind(since)
+    .bind(&fund)
     .fetch_all(&mut **tx)
     .await?
     .iter()
@@ -201,9 +202,12 @@ async fn build_input(
     .collect::<Result<Vec<_>, sqlx::Error>>()?;
     let sweeps = sqlx::query(
         "SELECT created_at, tier, output FROM watch_sweeps \
-          WHERE state = 'done' AND created_at > $1 ORDER BY id DESC LIMIT 48",
+          WHERE state = 'done' AND created_at > $1 \
+            AND position(upper($2) in upper(output::text)) = 0 \
+          ORDER BY id DESC LIMIT 48",
     )
     .bind(since)
+    .bind(&fund)
     .fetch_all(&mut **tx)
     .await?
     .iter()
@@ -218,16 +222,20 @@ async fn build_input(
         }))
     })
     .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    // Grades on the composite only: SOXL's own move stays out.
+    // Grades on the composite only: SOXL's own move stays out. A sweep read
+    // or a "why" that names the fund (the sweep's first version could) is
+    // left out whole: the brief reads the stocks, never the fund.
     let recommendations = sqlx::query(
         "SELECT r.source, r.action, r.horizon, r.why, r.issued_at, \
                 COALESCE(jsonb_agg(jsonb_build_object('horizon', g.horizon, \
                          'composite_return_pct', g.composite_return_pct, 'hit', g.hit) \
                          ORDER BY g.at) FILTER (WHERE g.rec_id IS NOT NULL), '[]') AS grades \
            FROM watch_recommendations r LEFT JOIN watch_grades g ON g.rec_id = r.id \
-          WHERE r.issued_at > $1 GROUP BY r.id ORDER BY r.id DESC LIMIT 20",
+          WHERE r.issued_at > $1 AND position(upper($2) in upper(r.why)) = 0 \
+          GROUP BY r.id ORDER BY r.id DESC LIMIT 20",
     )
     .bind(since)
+    .bind(&fund)
     .fetch_all(&mut **tx)
     .await?
     .iter()

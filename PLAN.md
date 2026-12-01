@@ -2809,12 +2809,14 @@ recommendations to a notification area only, each graded against SOXL.
       #3 (`docs/verification/2026-11-30-watch-sweep-w5.md`). Version 2 of
       the source (SOXL's row out of the snapshot; for/against relative to
       the action) followed the same day.
-- [ ] W6. The daily brief at 5:00am PT on `/watch`.
+- [x] W6. The daily brief at 5:00am PT on `/watch`.
       Built 2026-11-30 (DECISIONS 45, W6 note; migration 0035; core-api
       `watch/morning.rs`, agent-runner `watch/morning.rs`,
       `prompts/watch_morning.md`; the Daily brief panel on `/watch`). A
       report with no call of its own. Done when the paper host shows a
-      written brief.
+      written brief. **Done 2026-11-30:** brief #1 on Opus 5.5 ($0.084)
+      (`docs/verification/2026-11-30-watch-morning-w6.md`); its cut summary
+      and SOXL figures fixed the same day.
 - [ ] W7. Recommendations to Telegram (needs W2).
 
 ### 1. Evidence first (DECISIONS 36)
