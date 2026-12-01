@@ -370,9 +370,11 @@ pub fn worker(which: &str, v: &Value) -> Vec<Observation> {
         _ => false,
     };
     let provider_class = matches!(class, "provider_status" | "throttled" | "misconfigured");
-    // `core_api` is written by a STEP that failed to reach core-api (a claim
-    // or a write), not by a run: it overwrites the class without a verdict
-    // on the provider, so it is unknown, never a resolve.
+    // `core_api` was written by a STEP that failed to reach core-api (a
+    // claim or a write), overwriting the run's class without a verdict on
+    // the provider: unknown, never a resolve. agent-runner now keeps step
+    // errors apart (`last_step_error_at_ns`), so only an older agent-runner
+    // still reports it here.
     let step_error = class == "core_api" && latest_run_failed;
     let mut out = Vec::new();
     out.push(obs(
