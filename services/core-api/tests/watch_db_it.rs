@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -1055,4 +1055,60 @@ async fn recommendations_after_a_cursor_come_oldest_first() {
         .await
         .unwrap();
     assert!(none.is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_earnings_section_weighs_who_reports_soon_and_how_the_last_ones_landed() {
+    use contracts::watch::WatchEarnings;
+    let pool = pool().await;
+    let board: contracts::watch::WatchBoard = serde_json::from_value(serde_json::json!({
+        "as_of_ns": 0, "move_window_mins": 30,
+        "weights": { "NVDA": "8.21", "AMD": "9.22", "TER": "2.83" },
+        "rows": [{ "symbol": "INDEX", "role": "composite", "last": "82" }]
+    }))
+    .unwrap();
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let row = |sym: &str, days: i64, time: &str, est: &str, act: Option<&str>| WatchEarnings {
+        symbol: sym.into(),
+        date: (today + chrono::Duration::days(days)).to_string(),
+        time: time.into(),
+        eps_estimate: Some(d(est)),
+        eps_actual: act.map(d),
+        revenue_estimate: None,
+        revenue_actual: None,
+        fiscal_quarter: Some(3),
+        fiscal_year: Some(2027),
+    };
+    let rows = vec![
+        row("NVDA", 2, "after_close", "0.80", None),
+        row("TER", 9, "before_open", "1.10", None),
+        row("AMD", -1, "after_close", "1.00", Some("1.10")),
+        row("AAPL", 1, "after_close", "2.00", None), // not in the index
+    ];
+    assert_eq!(db::upsert_earnings(&pool, &rows).await.unwrap(), 4);
+    // A re-read replaces, never doubles.
+    db::upsert_earnings(&pool, &rows[..1]).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let e = core_api::watch::sweep::earnings_section(&mut tx, &board, today)
+        .await
+        .unwrap()
+        .expect("rows in the window");
+    let up = e["upcoming_next_10_days"].as_array().unwrap();
+    assert_eq!(
+        up.iter()
+            .map(|r| r["symbol"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["NVDA", "TER"]
+    );
+    assert_eq!(up[0]["days_away"], 2);
+    assert_eq!(up[0]["time"], "after_close");
+    // Only NVDA is inside seven days.
+    assert_eq!(e["index_weight_reporting_next_7_days_pct"], "8.21");
+    let done = e["reported_last_5_days"].as_array().unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["symbol"], "AMD");
+    // (1.10 − 1.00) / 1.00 = +10%.
+    assert_eq!(done[0]["eps_surprise_pct"], "10");
+    assert!(!e.to_string().contains("AAPL"));
 }

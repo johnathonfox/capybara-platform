@@ -2779,7 +2779,7 @@ analysis, stay where they are.
       triaged with its cost, an event on the board. The phone is W2. Found
       and fixed on the way: the triage worker stopped at boot on a prompt
       the deploy synced a minute later (#323).
-- [ ] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
+- [x] W2. Arm telegram-bot on the paper host (`TELEGRAM_ENABLED=true` in
       the devbox overlay). *Blocked on the operator:* a BotFather token and
       the operator's numeric user id in the capybara-paper environment
       (`docs/runbooks/telegram-bot.md`). Until then events are on `/watch`
@@ -2790,7 +2790,7 @@ analysis, stay where they are.
 The desk's features on the watch (DECISIONS 45, operator 2026-11-30):
 recommendations to a notification area only, each graded against SOXL.
 
-- [ ] W4. Scores (direction, risk), the "why" line, news mood, the stance and
+- [x] W4. Scores (direction, risk), the "why" line, news mood, the stance and
       its recommendations, grading at `1h`/`close`/`1d`/`5d`, the
       Notifications, Desk read and Track record panels on `/watch`.
       Pre-registration:
@@ -2821,12 +2821,28 @@ recommendations to a notification area only, each graded against SOXL.
       Built 2026-11-30: telegram-bot's `rec:` feed, a cursor over
       `/watch/recommendations?after_id=` (added, oldest first), audible,
       labelled unvalidated, no price. Done when one reaches the phone.
+      Deployed and its cursor verified 2026-12-01 (`docs/verification/
+      2026-12-01-watch-telegram-batch.md`); no new recommendation has been
+      issued since, so none has reached the phone yet.
 - [x] W7a. The funds' flows and the stocks' short sales (DECISIONS 45,
       amended 2026-11-30): SOXS on the board, volume for both funds,
       FINRA's daily short-sale volume for every watched name, the
       index-weighted share for the stocks in the sweep and the brief (sweep
       source versions 3 and 4). Verified on the paper host 2026-12-01: 14
       sessions backfilled, 31 rows each.
+- [x] W9. The stocks' earnings (operator 2026-11-30, "1 and backlog 2"):
+      Finnhub's calendar into the sweep, the brief, the page and a
+      heads-up on the phone the weekday before a heavy name reports (sweep
+      source version 5). Not the rules' scores.
+- [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
+      score: risk raised when heavy names report within the horizon. It
+      changes the rules' definition, so it starts a new `rules` version,
+      pre-registered first.
+- [ ] W11. **Backlog (earnings came first).** Revenue growth, margins and
+      valuation for the stocks, index-weighted, from Finnhub's basic
+      financials (the client already has `basic_financials`), into the
+      daily brief only, as background: they move quarterly and say little
+      on a 1–5 day horizon.
 - [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
       Live off-exchange trades in the index's stocks: the share of each
       stock's volume printed off-exchange today, and block prints in the

@@ -85,6 +85,25 @@ Routes: `POST /watch/scores`, `POST /watch/recommendations`,
 `/watch/recommendations/record`. Tables `watch_scores`,
 `watch_recommendations`, `watch_grades` (migration 0032).
 
+## The stocks' earnings (DECISIONS 45, amended 2026-11-30)
+
+With `WATCH_EARNINGS_ENABLED=true`, index-watch reads Finnhub's earnings
+calendar (the shared `FINNHUB_API_KEY`, free tier paced at
+`FINNHUB_MIN_INTERVAL_MS`, 1,100) every `WATCH_EARNINGS_REFRESH_MINS` (120),
+from a week back to three weeks ahead, and posts the index's names to `POST
+/watch/earnings` (table `watch_earnings`, migration 0037; a re-read replaces
+the row, so actuals fill in after a report).
+
+- **Heads-up:** an `earnings` event the weekday before each report not yet
+  out (or on the day, if first seen then), titled e.g. "NVDA REPORTS
+  TOMORROW AFTER THE CLOSE · 8.21% OF THE INDEX". It notifies the phone only
+  for a name of `WATCH_EARNINGS_NOTIFY_WEIGHT` (2) percent of the index or
+  more; lighter ones are on the page. Holidays are not known: a report after
+  one is announced a day early, never late.
+- **Read by** the sweep and the brief (`earnings` in their snapshots) and the
+  page's Earnings panel (`GET /watch/earnings`). Not by the rules' scores.
+- **Logs:** `kubectl -n trading logs deploy/index-watch | grep earnings`.
+
 ## The funds' flows (DECISIONS 45, amended 2026-11-30)
 
 SOXL (role `fund`) and SOXS (role `inverse`, from `WATCH_INVERSE_SYMBOLS`)

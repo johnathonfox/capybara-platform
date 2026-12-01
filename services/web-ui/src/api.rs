@@ -4824,6 +4824,17 @@ pub async fn watch_morning() -> Result<WatchMorningView, ServerFnError> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchEarningsView {
+    #[serde(default)]
+    pub earnings: Option<serde_json::Value>,
+}
+
+#[server]
+pub async fn watch_earnings() -> Result<WatchEarningsView, ServerFnError> {
+    forward_get_json("/watch/earnings", "/watch/earnings", "earnings", None).await
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WatchFlowsView {
     pub flows: Vec<serde_json::Value>,
 }
