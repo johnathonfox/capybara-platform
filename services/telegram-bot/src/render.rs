@@ -109,6 +109,48 @@ pub fn watch_event(e: &Value, mode: Option<&str>) -> String {
     cap(t)
 }
 
+/// A desk recommendation (DECISIONS 45, W7): the action, its source and
+/// horizon, why, and what would make it wrong. Never a price, never an
+/// order; labelled unvalidated until its source passes the pre-registered
+/// test.
+pub fn watch_recommendation(r: &Value, mode: Option<&str>) -> String {
+    let tag = mode_tag(mode);
+    let action = match r["action"].as_str().unwrap_or("") {
+        "consider_entry" => "CONSIDER ENTRY (long only)",
+        "wait" => "WAIT",
+        "no_new_entries" => "NO NEW ENTRIES",
+        "stay_flat" => "STAY FLAT",
+        _ => "RECOMMENDATION",
+    };
+    let source = match r["source"].as_str().unwrap_or("") {
+        "sweep" => "LLM sweep",
+        "rules" => "rules",
+        other => other,
+    };
+    let horizon = r["horizon"].as_str().unwrap_or("?");
+    let mut t = format!(
+        "<b>{action}</b>  {tag}\nUNVALIDATED · {} · {}\n{}",
+        esc(source),
+        esc(horizon),
+        esc(r["why"].as_str().unwrap_or(""))
+    );
+    let wrong: Vec<&str> = r["invalidation"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).take(3).collect())
+        .unwrap_or_default();
+    if !wrong.is_empty() {
+        t.push_str(&format!("\nWrong if: {}", esc(&wrong.join("; "))));
+    }
+    if let Some(at) = r["issued_at_ns"].as_i64() {
+        t.push_str(&format!("\nAt {}", hms(at)));
+    }
+    t.push_str(&format!(
+        "  <code>rec:{}</code>\nA recommendation, not an order.",
+        r["id"].as_i64().unwrap_or(0)
+    ));
+    cap(t)
+}
+
 pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> String {
     let tag = mode_tag(mode);
     let sev = entry.severity.label();

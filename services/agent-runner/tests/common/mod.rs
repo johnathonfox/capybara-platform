@@ -71,6 +71,7 @@ pub async fn spawn_registry(pool: PgPool) -> String {
                 pool,
                 csrf_exempt_prefixes: std::sync::Arc::new(vec![]),
                 bot_service_token: std::sync::Arc::new(Some(TEST_SERVICE_TOKEN.to_string())),
+                read_service_token: std::sync::Arc::new(None),
             },
             core_api::auth::session::require_auth,
         ));
@@ -106,6 +107,7 @@ pub async fn spawn_core_api_with_briefs(pool: PgPool) -> String {
                 pool,
                 csrf_exempt_prefixes: std::sync::Arc::new(vec![]),
                 bot_service_token: std::sync::Arc::new(Some(TEST_SERVICE_TOKEN.to_string())),
+                read_service_token: std::sync::Arc::new(None),
             },
             core_api::auth::session::require_auth,
         ));
