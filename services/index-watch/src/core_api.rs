@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use contracts::watch::{
     DeskScores, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews, Recommendation,
-    ShortVolumeDay, WatchBoard, WatchEvent, WatchHeartbeat, WatchNews, MAX_BATCH,
+    ShortVolumeDay, WatchBoard, WatchEarnings, WatchEvent, WatchHeartbeat, WatchNews, MAX_BATCH,
 };
 
 use crate::grade::OpenGrades;
@@ -81,6 +81,18 @@ impl CoreApi {
             n += v["inserted"].as_u64().unwrap_or(0);
         }
         Ok(n)
+    }
+
+    /// Store the constituents' earnings rows.
+    pub async fn post_earnings(&self, rows: &[WatchEarnings]) -> CoreResult<u64> {
+        let v = self
+            .send(
+                self.http
+                    .post(format!("{}/watch/earnings", self.base))
+                    .json(rows),
+            )
+            .await?;
+        Ok(v["stored"].as_u64().unwrap_or(0))
     }
 
     /// Store FINRA short-sale volume rows.

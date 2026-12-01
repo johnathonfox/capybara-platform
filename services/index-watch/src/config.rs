@@ -52,6 +52,18 @@ pub struct ShortVolumeConfig {
     pub per_tick: usize,
 }
 
+/// The constituents' earnings (operator 2026-11-30: earnings first).
+#[derive(Debug, Clone)]
+pub struct EarningsConfig {
+    pub finnhub: context_sources::finnhub::FinnhubConfig,
+    /// How often the calendar is read again (`WATCH_EARNINGS_REFRESH_MINS`,
+    /// 120): actuals land after a report, estimates move before one.
+    pub refresh_mins: i64,
+    /// A heads-up notifies the phone only for a name at least this heavy in
+    /// the index, percent (`WATCH_EARNINGS_NOTIFY_WEIGHT`, 2).
+    pub notify_weight: Decimal,
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     /// The index's constituents (`WATCH_SYMBOLS`, comma-separated).
@@ -67,6 +79,9 @@ pub struct WatchConfig {
     pub inverse: Vec<String>,
     /// FINRA's daily short-sale volume (`WATCH_SHORT_VOLUME_ENABLED`).
     pub short_volume: Option<ShortVolumeConfig>,
+    /// The constituents' earnings from Finnhub's calendar
+    /// (`WATCH_EARNINGS_ENABLED`).
+    pub earnings: Option<EarningsConfig>,
     /// Each constituent's index weight, percent (`WATCH_WEIGHTS`,
     /// `SYM:weight,…`): SOXX's holdings, the stand-in for the index's own
     /// (DECISIONS 41), dated by `WATCH_WEIGHTS_AS_OF`. Every constituent
@@ -149,6 +164,33 @@ impl WatchConfig {
         {
             bail!("WATCH_INVERSE_SYMBOLS: {both} is also a fund or a constituent");
         }
+        let earnings = if get("WATCH_EARNINGS_ENABLED")
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("true")
+        {
+            Some(EarningsConfig {
+                finnhub: context_sources::finnhub::FinnhubConfig {
+                    api_key: secret(get, "FINNHUB_API_KEY")?,
+                    base_url: get("FINNHUB_BASE_URL"),
+                    // Free tier: 60/min.
+                    min_interval: Duration::from_millis(parsed(
+                        get,
+                        "FINNHUB_MIN_INTERVAL_MS",
+                        1_100,
+                    )?),
+                    text: TextLimits {
+                        headline_chars: parsed(get, "IDEA_NEWS_HEADLINE_CHARS", 200)?,
+                        summary_chars: parsed(get, "IDEA_NEWS_SUMMARY_CHARS", 600)?,
+                    },
+                },
+                refresh_mins: parsed::<i64>(get, "WATCH_EARNINGS_REFRESH_MINS", 120)?
+                    .clamp(15, 24 * 60),
+                notify_weight: dec(get, "WATCH_EARNINGS_NOTIFY_WEIGHT", "2")?,
+            })
+        } else {
+            None
+        };
         let short_volume = if get("WATCH_SHORT_VOLUME_ENABLED")
             .unwrap_or_default()
             .trim()
@@ -235,6 +277,7 @@ impl WatchConfig {
             funds,
             inverse,
             short_volume,
+            earnings,
             weights,
             thresholds,
             tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
@@ -365,6 +408,21 @@ mod tests {
         assert_eq!(c.role("NVDA"), "constituent");
         assert!(!c.is_fund("SOXS"), "never taken for SOXL's reference price");
         assert!(c.short_volume.is_none());
+        assert!(c.earnings.is_none(), "earnings are opt-in");
+        let mut e = armed.clone();
+        e.push(("WATCH_EARNINGS_ENABLED", "true"));
+        assert!(
+            WatchConfig::resolve(env(&e)).is_err(),
+            "needs FINNHUB_API_KEY"
+        );
+        e.push(("FINNHUB_API_KEY", "k"));
+        let ec = WatchConfig::resolve(env(&e))
+            .unwrap()
+            .unwrap()
+            .earnings
+            .unwrap();
+        assert_eq!(ec.refresh_mins, 120);
+        assert_eq!(ec.notify_weight, dec!(2));
         armed.push(("WATCH_SHORT_VOLUME_ENABLED", "true"));
         let c = WatchConfig::resolve(env(&armed)).unwrap().unwrap();
         let sv = c.short_volume.unwrap();

@@ -13,6 +13,9 @@
 //! `POST /watch/sweep/claim`, `POST /watch/sweep/{id}/report`,
 //! `POST /watch/sweep/{id}/fail`.
 //!
+//! The constituents' earnings (index-watch, service token): `POST
+//! /watch/earnings`; read with `GET /watch/earnings`.
+//!
 //! The funds' flows (index-watch, service token): `POST /watch/short-volume`,
 //! `GET /watch/short-volume/days`; read with `GET /watch/flows`.
 //!
@@ -31,7 +34,7 @@ use chrono::Utc;
 use contracts::watch::{
     DeskScores, MorningReport, NewGrade, NewRecommendation, NewWatchEvent, NewWatchNews,
     ShortVolumeDay, SweepReport, TriageBudget, TriageFailure, TriageReport, WatchBoard,
-    WatchHeartbeat, MAX_BATCH,
+    WatchEarnings, WatchHeartbeat, MAX_BATCH,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -62,6 +65,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/claim", post(sweep_claim))
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
+        .route("/watch/earnings", post(post_earnings))
         .route("/watch/short-volume", post(post_short_volume))
         .route("/watch/short-volume/days", get(short_volume_days))
         .route("/watch/morning/claim", post(morning_claim))
@@ -83,6 +87,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweeps", get(list_sweeps))
         .route("/watch/morning", get(list_morning))
         .route("/watch/flows", get(get_flows))
+        .route("/watch/earnings", get(get_earnings))
         .with_state(st);
     service.merge(reads)
 }
@@ -745,5 +750,52 @@ async fn get_flows(State(st): State<WatchState>) -> Response {
     match sweep::flows(&mut tx, board.as_ref()).await {
         Ok(flows) => Json(json!({ "flows": flows })).into_response(),
         Err(e) => internal(e, "flows"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The constituents' earnings (operator 2026-11-30: "1 and backlog 2").
+
+async fn post_earnings(
+    State(st): State<WatchState>,
+    Json(rows): Json<Vec<WatchEarnings>>,
+) -> Response {
+    if rows.len() > 500 {
+        return err(StatusCode::BAD_REQUEST, "too_many", "at most 500 rows");
+    }
+    for r in &rows {
+        if chrono::NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").is_err()
+            || r.symbol.is_empty()
+            || r.symbol.len() > 14
+            || !contracts::watch::report_time::ALL.contains(&r.time.as_str())
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_row", format!("{r:?}"));
+        }
+    }
+    match db::upsert_earnings(&st.pool, &rows).await {
+        Ok(n) => Json(json!({ "stored": n })).into_response(),
+        Err(e) => internal(e, "earnings"),
+    }
+}
+
+/// The page's view: the same section the sweep and the brief read.
+async fn get_earnings(State(st): State<WatchState>) -> Response {
+    let board = match db::get_board(&st.pool).await {
+        Ok(b) => b.and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok()),
+        Err(e) => return internal(e, "earnings board"),
+    };
+    let Some(board) = board else {
+        return Json(json!({ "earnings": null })).into_response();
+    };
+    let mut tx = match st.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return internal(e, "earnings"),
+    };
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    match sweep::earnings_section(&mut tx, &board, today).await {
+        Ok(e) => Json(json!({ "earnings": e })).into_response(),
+        Err(e) => internal(e, "earnings"),
     }
 }

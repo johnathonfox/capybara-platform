@@ -92,6 +92,7 @@ pub fn DeskSection(
     sweeps: Option<Result<crate::api::WatchSweepsView, ServerFnError>>,
     morning: Option<Result<crate::api::WatchMorningView, ServerFnError>>,
     flows: Option<Result<crate::api::WatchFlowsView, ServerFnError>>,
+    earnings: Option<Result<crate::api::WatchEarningsView, ServerFnError>>,
     now: i64,
 ) -> Element {
     rsx! {
@@ -144,6 +145,18 @@ pub fn DeskSection(
                         None => rsx! { p { class: "text-sm text-slate-500", "No scores yet (WATCH_DESK_ENABLED is off, or the first tick has not run)." } },
                         Some(s) => rsx! { ScoresView { scores: s, now } },
                     },
+                }
+                div { class: "mt-4 border-t border-slate-100 pt-3",
+                    h3 { class: "mb-1 text-sm font-semibold text-slate-800", "Earnings" }
+                    match earnings {
+                        None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                        Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load earnings." } },
+                        Some(Ok(v)) => rsx! {
+                            for line in earnings_lines(v.earnings.as_ref()) {
+                                p { class: "text-xs text-slate-700", "{line}" }
+                            }
+                        },
+                    }
                 }
                 div { class: "mt-4 border-t border-slate-100 pt-3",
                     h3 { class: "mb-1 text-sm font-semibold text-slate-800", "Fund flows" }
@@ -241,6 +254,53 @@ fn ScoresView(scores: DeskScores, now: i64) -> Element {
             }
         }
     }
+}
+
+/// The earnings panel's lines: the weight reporting within a week, each
+/// report due in the next ten days, and the last few days' surprises.
+pub fn earnings_lines(e: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(e) = e.filter(|v| !v.is_null()) else {
+        return vec!["No earnings calendar yet.".into()];
+    };
+    let when = |t: &str| match t {
+        "before_open" => "before the open",
+        "after_close" => "after the close",
+        "during_market" => "during the session",
+        _ => "time not given",
+    };
+    let mut out = Vec::new();
+    if let Some(w) = e["index_weight_reporting_next_7_days_pct"].as_str() {
+        out.push(format!("{w}% of the index reports within 7 days."));
+    }
+    for r in e["upcoming_next_10_days"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} ({}%): {} {}",
+            r["symbol"].as_str().unwrap_or("?"),
+            r["weight_pct"].as_str().unwrap_or("?"),
+            r["date"].as_str().unwrap_or("?"),
+            when(r["time"].as_str().unwrap_or(""))
+        ));
+    }
+    for r in e["reported_last_5_days"].as_array().into_iter().flatten() {
+        let s = r["eps_surprise_pct"]
+            .as_str()
+            .map(|p| {
+                format!(
+                    "EPS {}{p}% vs estimate",
+                    if p.starts_with('-') { "" } else { "+" }
+                )
+            })
+            .unwrap_or_else(|| "no estimate to compare".into());
+        out.push(format!(
+            "{} reported {}: {s}",
+            r["symbol"].as_str().unwrap_or("?"),
+            r["date"].as_str().unwrap_or("?")
+        ));
+    }
+    if out.is_empty() {
+        out.push("No reports in the window.".into());
+    }
+    out
 }
 
 /// One fund's flows as a line: relative volume, and the latest off-exchange
@@ -634,5 +694,24 @@ mod tests {
             flow_line(&f),
             "Index stocks (weighted): short sales 54% of off-exchange volume on 2026-11-30 (avg 42%) · rising: NVDA 60% (avg 40%)"
         );
+    }
+
+    #[test]
+    fn earnings_lines_read_the_week_the_reports_and_the_surprises() {
+        let e = serde_json::json!({
+            "today": "2026-12-01",
+            "index_weight_reporting_next_7_days_pct": "8.21",
+            "upcoming_next_10_days": [{ "symbol": "NVDA", "weight_pct": "8.21", "date": "2026-12-02", "time": "after_close" }],
+            "reported_last_5_days": [{ "symbol": "AMD", "date": "2026-11-30", "eps_surprise_pct": "10" }]
+        });
+        assert_eq!(
+            earnings_lines(Some(&e)),
+            vec![
+                "8.21% of the index reports within 7 days.",
+                "NVDA (8.21%): 2026-12-02 after the close",
+                "AMD reported 2026-11-30: EPS +10% vs estimate",
+            ]
+        );
+        assert_eq!(earnings_lines(None), vec!["No earnings calendar yet."]);
     }
 }

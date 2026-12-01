@@ -146,6 +146,12 @@ configMapGenerator:
       # Both OFF here.
       - WATCH_INVERSE_SYMBOLS=
       - WATCH_SHORT_VOLUME_ENABLED=false
+      # The constituents' earnings (operator 2026-11-30: "1 and backlog 2"):
+      # index-watch reads Finnhub's calendar every WATCH_EARNINGS_REFRESH_MINS
+      # (120) with the shared FINNHUB_API_KEY, stores the index's names, and
+      # raises a heads-up the weekday before each report (notifying the phone
+      # from WATCH_EARNINGS_NOTIFY_WEIGHT, 2% of the index). OFF here.
+      - WATCH_EARNINGS_ENABLED=false
       #   WATCH_WEIGHTS: each constituent's index weight, percent, from
       #   iShares' SOXX holdings file (the stand-in for the index's own
       #   weights, DECISIONS 41; the file is

@@ -2830,6 +2830,19 @@ recommendations to a notification area only, each graded against SOXL.
       index-weighted share for the stocks in the sweep and the brief (sweep
       source versions 3 and 4). Verified on the paper host 2026-12-01: 14
       sessions backfilled, 31 rows each.
+- [x] W9. The stocks' earnings (operator 2026-11-30, "1 and backlog 2"):
+      Finnhub's calendar into the sweep, the brief, the page and a
+      heads-up on the phone the weekday before a heavy name reports (sweep
+      source version 5). Not the rules' scores.
+- [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
+      score: risk raised when heavy names report within the horizon. It
+      changes the rules' definition, so it starts a new `rules` version,
+      pre-registered first.
+- [ ] W11. **Backlog (earnings came first).** Revenue growth, margins and
+      valuation for the stocks, index-weighted, from Finnhub's basic
+      financials (the client already has `basic_financials`), into the
+      daily brief only, as background: they move quarterly and say little
+      on a 1–5 day horizon.
 - [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
       Live off-exchange trades in the index's stocks: the share of each
       stock's volume printed off-exchange today, and block prints in the

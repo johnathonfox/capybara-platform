@@ -30,8 +30,8 @@ use super::desk;
 pub const CHEAP: &str = "cheap";
 /// The sweep source's definition (the pre-registration's versions): 3 reads
 /// the constituents and the funds' flows, never a fund's price; 4 adds the
-/// stocks' off-exchange short-sale share.
-pub const VERSION: i32 = 4;
+/// stocks' off-exchange short-sale share; 5 adds their earnings.
+pub const VERSION: i32 = 5;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]
@@ -184,6 +184,69 @@ pub(crate) async fn flows(
         out.push(stocks);
     }
     Ok(out)
+}
+
+/// The constituents' earnings as a model reads them: those reporting in the
+/// next `ahead` days with their index weight and the estimates, the weight
+/// reporting in the next week, and those reported in the last `back` days
+/// with how far the actuals landed from the estimates. Only names in the
+/// index weights. `None` when nothing is held for the window.
+pub async fn earnings_section(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    board: &WatchBoard,
+    today: chrono::NaiveDate,
+) -> Result<Option<Value>, sqlx::Error> {
+    const AHEAD: i64 = 10;
+    const BACK: i64 = 5;
+    let rows = db::list_earnings(
+        &mut **tx,
+        today - Duration::days(BACK),
+        today + Duration::days(AHEAD),
+    )
+    .await?;
+    let weight = |s: &str| board.weights.get(s).copied();
+    let surprise = |actual: Option<Decimal>, est: Option<Decimal>| match (actual, est) {
+        (Some(a), Some(e)) if !e.is_zero() => {
+            Some(((a - e) * Decimal::from(100) / e.abs()).round_dp(1))
+        }
+        _ => None,
+    };
+    let (mut upcoming, mut reported) = (Vec::new(), Vec::new());
+    let mut weight_next_week = Decimal::ZERO;
+    for r in rows.iter() {
+        let Some(w) = weight(&r.symbol) else { continue };
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&r.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let days = (date - today).num_days();
+        let out = r.eps_actual.is_some() || r.revenue_actual.is_some();
+        if date >= today && !out {
+            if days <= 7 {
+                weight_next_week += w;
+            }
+            upcoming.push(json!({
+                "symbol": r.symbol, "weight_pct": w, "date": r.date, "time": r.time,
+                "days_away": days,
+                "eps_estimate": r.eps_estimate, "revenue_estimate": r.revenue_estimate,
+            }));
+        } else if out {
+            reported.push(json!({
+                "symbol": r.symbol, "weight_pct": w, "date": r.date, "time": r.time,
+                "eps_actual": r.eps_actual, "eps_estimate": r.eps_estimate,
+                "eps_surprise_pct": surprise(r.eps_actual, r.eps_estimate),
+                "revenue_surprise_pct": surprise(r.revenue_actual, r.revenue_estimate),
+            }));
+        }
+    }
+    if upcoming.is_empty() && reported.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "today": today.to_string(),
+        "upcoming_next_10_days": upcoming,
+        "index_weight_reporting_next_7_days_pct": weight_next_week,
+        "reported_last_5_days": reported,
+    })))
 }
 
 /// How many of the heaviest names are listed by their change, each way.
@@ -438,6 +501,18 @@ async fn build_input(
     let board = board.and_then(|b| serde_json::from_value::<WatchBoard>(b).ok());
     let flow_names = flow_symbols(board.as_ref());
     let flows = flows(tx, board.as_ref()).await?;
+    let earnings = match board.as_ref() {
+        Some(b) => {
+            earnings_section(
+                tx,
+                b,
+                now.with_timezone(&chrono_tz::America::New_York)
+                    .date_naive(),
+            )
+            .await?
+        }
+        None => None,
+    };
     let board = board.map(|b| board_rows(&b)).unwrap_or_default();
     // The funds' events only for their volume: their price is never read.
     let events = sqlx::query(
@@ -493,6 +568,7 @@ async fn build_input(
         news,
         previous: previous.and_then(|v| serde_json::from_value(v).ok()),
         flows,
+        earnings,
     })
 }
 

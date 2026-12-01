@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 use super::db::{self, LOCK};
-use super::sweep::{board_rows, flow_symbols, flows, fund_symbol, iso, ts_ns};
+use super::sweep::{board_rows, earnings_section, flow_symbols, flows, fund_symbol, iso, ts_ns};
 
 /// Attempts a day, and the wait between them.
 pub const MAX_ATTEMPTS: i64 = 3;
@@ -162,6 +162,18 @@ async fn build_input(
     let fund = fund_symbol(board.as_ref());
     let flow_names = flow_symbols(board.as_ref());
     let flows = flows(tx, board.as_ref()).await?;
+    let earnings = match board.as_ref() {
+        Some(b) => {
+            earnings_section(
+                tx,
+                b,
+                now.with_timezone(&chrono_tz::America::New_York)
+                    .date_naive(),
+            )
+            .await?
+        }
+        None => None,
+    };
     let board = board.map(|b| board_rows(&b)).unwrap_or_default();
     // The funds' events only for their volume: their price is never read.
     let events = sqlx::query(
@@ -266,6 +278,7 @@ async fn build_input(
         sweeps,
         recommendations,
         flows,
+        earnings,
     })
 }
 
