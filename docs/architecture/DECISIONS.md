@@ -870,6 +870,18 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       held every watched name, so the sweep and the brief now also read the
       index's stocks' off-exchange short-sale share weighted by the index
       weights, against each name's own average (sweep source version 4).
+    - **The stocks' earnings** (operator 2026-11-30, choosing earnings
+      before revenue, margins and valuation, and backlogging earnings in the
+      rules' risk score). index-watch reads Finnhub's earnings calendar every
+      two hours (a week back to three weeks ahead) and stores the index's
+      names; the sweep and the brief read who reports in the next ten days
+      with their weight, the weight reporting within a week, and the last
+      five days' surprises (sweep source version 5). A heads-up event is
+      raised the weekday before each report, or on the day if first seen
+      then, and notifies the phone for a name of 2% of the index or more.
+      The rules' scores do not read it, so their record is untouched; the
+      page shows it. Revenue, margins and valuation are not here: they move
+      quarterly and say little on a 1–5 day horizon. (2026-11-30)
     - **The 30-minute sweep (W5).** core-api, not the model, decides when a
       sweep runs (every `WATCH_SWEEP_INTERVAL_MINS`, 30, or sooner when a
       notifying event or news triaged major or negative arrives, never

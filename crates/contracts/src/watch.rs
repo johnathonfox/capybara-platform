@@ -30,9 +30,11 @@ pub mod kind {
     pub const VOLUME: &str = "volume";
     /// A triaged news item core-api's rule says to report.
     pub const NEWS: &str = "news";
+    /// A constituent reports earnings today or on the next weekday.
+    pub const EARNINGS: &str = "earnings";
 
     pub fn is_known(k: &str) -> bool {
-        matches!(k, MOVE | GAP | VOLUME | NEWS)
+        matches!(k, MOVE | GAP | VOLUME | NEWS | EARNINGS)
     }
 }
 
@@ -705,6 +707,9 @@ pub struct SweepInput {
     /// share, never price (operator 2026-11-30).
     #[serde(default)]
     pub flows: Vec<serde_json::Value>,
+    /// The constituents' earnings: scheduled soon and reported lately.
+    #[serde(default)]
+    pub earnings: Option<serde_json::Value>,
 }
 
 /// A claimed sweep.
@@ -744,6 +749,40 @@ pub struct Sweep {
     pub error: Option<String>,
     #[serde(default)]
     pub recommendation_id: Option<i64>,
+}
+
+/// When in the day a company reports, as the vendor says.
+pub mod report_time {
+    pub const BEFORE_OPEN: &str = "before_open";
+    pub const AFTER_CLOSE: &str = "after_close";
+    pub const DURING_MARKET: &str = "during_market";
+    pub const UNKNOWN: &str = "unknown";
+    pub const ALL: [&str; 4] = [BEFORE_OPEN, AFTER_CLOSE, DURING_MARKET, UNKNOWN];
+}
+
+/// One constituent's earnings report, scheduled or out (operator
+/// 2026-11-30: earnings first; revenue, margins and valuation later).
+/// Finnhub's calendar: estimates before, actuals once reported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchEarnings {
+    pub symbol: String,
+    /// The report date, YYYY-MM-DD.
+    pub date: String,
+    /// [`report_time`].
+    pub time: String,
+    #[serde(default)]
+    pub eps_estimate: Option<Decimal>,
+    #[serde(default)]
+    pub eps_actual: Option<Decimal>,
+    #[serde(default)]
+    pub revenue_estimate: Option<Decimal>,
+    #[serde(default)]
+    pub revenue_actual: Option<Decimal>,
+    #[serde(default)]
+    pub fiscal_quarter: Option<i64>,
+    #[serde(default)]
+    pub fiscal_year: Option<i64>,
 }
 
 /// One day of FINRA's short-sale volume for one symbol: off-exchange trades
@@ -826,6 +865,9 @@ pub struct MorningInput {
     /// SOXL's and SOXS's flows, as in the sweep.
     #[serde(default)]
     pub flows: Vec<serde_json::Value>,
+    /// The constituents' earnings: scheduled soon and reported lately.
+    #[serde(default)]
+    pub earnings: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

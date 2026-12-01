@@ -546,6 +546,77 @@ pub async fn short_volume_days(
     Ok(days.into_iter().map(|d| d.to_string()).collect())
 }
 
+/// Store earnings rows; a re-read of the same report replaces it.
+pub async fn upsert_earnings(
+    pool: &PgPool,
+    rows: &[contracts::watch::WatchEarnings],
+) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    for r in rows {
+        let date = chrono::NaiveDate::parse_from_str(&r.date, "%Y-%m-%d")
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        n += sqlx::query(
+            "INSERT INTO watch_earnings (symbol, date, time, eps_estimate, eps_actual, \
+               revenue_estimate, revenue_actual, fiscal_quarter, fiscal_year) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (symbol, date) DO UPDATE SET time = EXCLUDED.time, \
+               eps_estimate = EXCLUDED.eps_estimate, eps_actual = EXCLUDED.eps_actual, \
+               revenue_estimate = EXCLUDED.revenue_estimate, \
+               revenue_actual = EXCLUDED.revenue_actual, \
+               fiscal_quarter = EXCLUDED.fiscal_quarter, fiscal_year = EXCLUDED.fiscal_year, \
+               updated_at = now()",
+        )
+        .bind(&r.symbol)
+        .bind(date)
+        .bind(&r.time)
+        .bind(r.eps_estimate)
+        .bind(r.eps_actual)
+        .bind(r.revenue_estimate)
+        .bind(r.revenue_actual)
+        .bind(r.fiscal_quarter)
+        .bind(r.fiscal_year)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// Earnings rows dated from `from` to `to`, by date.
+pub async fn list_earnings<'e, E>(
+    ex: E,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> Result<Vec<contracts::watch::WatchEarnings>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, date, time, eps_estimate, eps_actual, revenue_estimate, revenue_actual, \
+                fiscal_quarter, fiscal_year FROM watch_earnings \
+          WHERE date BETWEEN $1 AND $2 ORDER BY date, symbol",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(ex)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(contracts::watch::WatchEarnings {
+                symbol: r.try_get("symbol")?,
+                date: r.try_get::<chrono::NaiveDate, _>("date")?.to_string(),
+                time: r.try_get("time")?,
+                eps_estimate: r.try_get("eps_estimate")?,
+                eps_actual: r.try_get("eps_actual")?,
+                revenue_estimate: r.try_get("revenue_estimate")?,
+                revenue_actual: r.try_get("revenue_actual")?,
+                fiscal_quarter: r.try_get("fiscal_quarter")?,
+                fiscal_year: r.try_get("fiscal_year")?,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

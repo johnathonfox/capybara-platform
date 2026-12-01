@@ -42,6 +42,8 @@ pub struct Watch {
     finra: reqwest::Client,
     short_held: Option<BTreeSet<NaiveDate>>,
     short_missing: BTreeSet<NaiveDate>,
+    /// When the earnings calendar was last read.
+    earnings_read_ns: Option<i64>,
 }
 
 impl Watch {
@@ -65,6 +67,7 @@ impl Watch {
                 .unwrap_or_default(),
             short_held: None,
             short_missing: BTreeSet::new(),
+            earnings_read_ns: None,
         }
     }
 
@@ -234,6 +237,10 @@ impl Watch {
             Err(e) => errors.push(format!("news: {e}")),
         }
 
+        if let Err(e) = self.earnings_tick(today, now_ns).await {
+            errors.push(format!("earnings: {e}"));
+        }
+
         if let Err(e) = self.short_volume_tick(today, minute).await {
             errors.push(format!("short volume: {e}"));
         }
@@ -271,6 +278,48 @@ impl Watch {
             metrics::counter!("index_watch_errors_total").increment(1);
             tracing::warn!(error = %e, "index-watch: board not stored");
         }
+    }
+
+    /// The constituents' earnings: read Finnhub's calendar from a week back
+    /// to three weeks ahead every `refresh_mins`, store the index's names,
+    /// and raise each report's heads-up (core-api dedupes them).
+    async fn earnings_tick(&mut self, today: NaiveDate, now_ns: i64) -> anyhow::Result<()> {
+        use context_sources::EarningsSource;
+        let Some(cfg) = self.cfg.earnings.clone() else {
+            return Ok(());
+        };
+        let due = self
+            .earnings_read_ns
+            .is_none_or(|t| now_ns - t >= cfg.refresh_mins * 60_000_000_000);
+        if !due {
+            return Ok(());
+        }
+        let finnhub = context_sources::finnhub::Finnhub::new(&cfg.finnhub);
+        let events = finnhub
+            .earnings(
+                today - chrono::Duration::days(7),
+                today + chrono::Duration::days(21),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("calendar: {e}"))?;
+        let rows = crate::earnings::rows(&events, &self.cfg.weights);
+        let stored = self.core.post_earnings(&rows).await?;
+        let heads =
+            crate::earnings::heads_up(&rows, &self.cfg.weights, today, now_ns, cfg.notify_weight);
+        let new = if heads.is_empty() {
+            0
+        } else {
+            self.core.post_events(&heads).await?
+        };
+        tracing::info!(
+            rows = rows.len(),
+            stored,
+            heads_up = heads.len(),
+            new,
+            "index-watch: earnings"
+        );
+        self.earnings_read_ns = Some(now_ns);
+        Ok(())
     }
 
     /// FINRA's short-sale volume (operator 2026-11-30): a few files a tick,

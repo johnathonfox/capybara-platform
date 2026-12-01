@@ -215,6 +215,8 @@ configMapGenerator:
       # volume, and FINRA's short-sale volume each evening after 18:15 ET.
       - WATCH_INVERSE_SYMBOLS=SOXS
       - WATCH_SHORT_VOLUME_ENABLED=true
+      # The constituents' earnings from Finnhub (operator 2026-11-30).
+      - WATCH_EARNINGS_ENABLED=true
       - WATCH_MORNING_ENABLED=true
       - MORNING_WORKER_ENABLED=true
       - MORNING_RUN_CAP_USD=0.50
