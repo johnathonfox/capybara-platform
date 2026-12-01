@@ -37,6 +37,16 @@ instruments:
       alpaca: { symbol: SOXS }
     factory: false
 
+  # The index watch's chart stand-in for the ICE Semiconductor Index, which
+  # Alpaca does not serve (operator 2026-12-01: "we can do soxx and soxl,
+  # it's close enough"). Streamed for its 1m bars; reserved from the
+  # factory like the funds beside it.
+  - id: SOXX.US
+    asset_class: us_equity
+    venues:
+      alpaca: { symbol: SOXX }
+    factory: false
+
   - id: MSFT.US
     asset_class: us_equity
     venues:

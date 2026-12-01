@@ -14,10 +14,12 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use trading_charts_dioxus::chart::Chart;
+use trading_charts_dioxus::data::ValueData;
 use trading_charts_dioxus::data::{Candlestick, HistogramData, UTCTimestamp};
 use trading_charts_dioxus::panel::ChartPanel;
 use trading_charts_dioxus::series::candlesticks::CandleStickSeries;
 use trading_charts_dioxus::series::histograms::HistogramSeries;
+use trading_charts_dioxus::series::lines::{LineSeries, LineSeriesOptions};
 
 /// One OHLC candle for rendering. `ts_ns` is nanoseconds since the epoch,
 /// matching the repo-wide `ts_event_ns` convention; `open`/`high`/`low`/
@@ -181,6 +183,47 @@ pub fn DailyChart(candles: Vec<Candle>, volumes: Vec<VolumeBar>) -> Element {
             ChartPanel {
                 HistogramSeries { data: vols, markers: vec![] }
             }
+        }
+    }
+}
+
+/// Candles with a VWAP line over them, on one price scale, for the index
+/// watch's price panel. `vwap` is `(ts_ns, value)`, a chart-render value
+/// like [`Candle`]. Drawn in the browser only, as [`DailyChart`] is.
+#[component]
+pub fn CandleVwapChart(candles: Vec<Candle>, vwap: Vec<(i64, f64)>) -> Element {
+    if candles.is_empty() {
+        return rsx! {
+            div { class: "flex h-72 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                "No bars for this session yet"
+            }
+        };
+    }
+    if cfg!(not(target_arch = "wasm32")) {
+        return rsx! {
+            div { class: "flex h-72 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                "Loading chart…"
+            }
+        };
+    }
+    let data: Vec<Candlestick> = candles.iter().map(to_candlestick).collect();
+    let line: Vec<ValueData> = vwap
+        .iter()
+        .map(|(ts, v)| {
+            ValueData::new(
+                UTCTimestamp::from_value(ts / 1_000_000).unwrap_or_default(),
+                *v,
+            )
+        })
+        .collect();
+    let options = LineSeriesOptions::new()
+        .with_title("VWAP".to_string())
+        .with_color("#7c3aed".to_string());
+
+    rsx! {
+        Chart { class: "h-72 w-full rounded-lg border border-slate-200 bg-white",
+            CandleStickSeries { data, markers: vec![] }
+            LineSeries { data: line, markers: vec![], options: Some(options) }
         }
     }
 }

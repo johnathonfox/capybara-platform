@@ -547,6 +547,7 @@ mod tests {
                 "MSFT".to_string(),
                 "SOXL".to_string(),
                 "SOXS".to_string(),
+                "SOXX".to_string(), // the index watch's chart, 2026-12-01
                 "SPY".to_string()
             ]
         );

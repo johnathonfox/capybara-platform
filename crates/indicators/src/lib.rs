@@ -44,6 +44,29 @@ pub fn atr(bars: &[Ohlc], period: usize) -> Option<Decimal> {
     Some(atr)
 }
 
+/// Running volume-weighted average price: for each bar, the VWAP from the
+/// first bar through that one, priced at the bar's typical price
+/// (high + low + close) / 3 weighted by its volume. `bars` and `volumes`
+/// are oldest first and paired by index (extra entries on either side are
+/// ignored). A bar reads `None` while no volume has traded yet.
+///
+/// The caller chooses the anchor by the bars it passes (the watch's chart
+/// passes one regular session). From 1-minute bars this is the usual
+/// charting approximation, not a trade-by-trade VWAP.
+pub fn running_vwap(bars: &[Ohlc], volumes: &[Decimal]) -> Vec<Option<Decimal>> {
+    let three = Decimal::from(3);
+    let mut pv = Decimal::ZERO;
+    let mut vol = Decimal::ZERO;
+    bars.iter()
+        .zip(volumes)
+        .map(|(b, v)| {
+            pv += (b.high + b.low + b.close) / three * *v;
+            vol += *v;
+            (!vol.is_zero()).then(|| pv / vol)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +74,25 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn vwap_weights_each_typical_price_by_its_volume() {
+        // Typical prices 10 and 13 (12+14+13 = 39, / 3).
+        let bars = [bar("11", "9", "10"), bar("14", "12", "13")];
+        let v = running_vwap(&bars, &[d("100"), d("300")]);
+        assert_eq!(v[0], Some(d("10")));
+        // (10 x 100 + 13 x 300) / 400 = 4900 / 400.
+        assert_eq!(v[1], Some(d("12.25")));
+    }
+
+    #[test]
+    fn vwap_is_none_until_volume_trades() {
+        let bars = [bar("11", "9", "10"), bar("14", "12", "13")];
+        let v = running_vwap(&bars, &[d("0"), d("50")]);
+        assert_eq!(v[0], None);
+        assert_eq!(v[1], Some(d("13")));
+        assert!(running_vwap(&[], &[]).is_empty());
     }
 
     fn bar(h: &str, l: &str, c: &str) -> Ohlc {

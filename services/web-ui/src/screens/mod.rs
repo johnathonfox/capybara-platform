@@ -16,3 +16,4 @@ pub mod system_health;
 pub mod trading;
 pub mod watch;
 pub mod watch_desk;
+pub mod watch_price;
