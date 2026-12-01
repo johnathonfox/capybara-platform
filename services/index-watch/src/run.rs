@@ -346,15 +346,25 @@ impl Watch {
             now_ns,
             cfg.notify_weight,
         );
-        let new = if heads.is_empty() {
+        let results = crate::earnings::results(
+            &rows,
+            &self.cfg.weights,
+            today,
+            crate::calendar::prev_session(self.cal(), today),
+            now_ns,
+            cfg.notify_weight,
+        );
+        let events: Vec<_> = heads.iter().chain(&results).cloned().collect();
+        let new = if events.is_empty() {
             0
         } else {
-            self.core.post_events(&heads).await?
+            self.core.post_events(&events).await?
         };
         tracing::info!(
             rows = rows.len(),
             stored,
             heads_up = heads.len(),
+            results = results.len(),
             new,
             "index-watch: earnings"
         );
