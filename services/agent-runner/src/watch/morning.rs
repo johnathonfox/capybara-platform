@@ -402,6 +402,7 @@ mod tests {
             flows: vec![],
             earnings: None,
             market: None,
+            fundamentals: None,
         }
     }
 

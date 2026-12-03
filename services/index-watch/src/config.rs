@@ -59,6 +59,9 @@ pub struct EarningsConfig {
     /// A heads-up notifies the phone only for a name at least this heavy in
     /// the index, percent (`WATCH_EARNINGS_NOTIFY_WEIGHT`, 2).
     pub notify_weight: Decimal,
+    /// Fundamentals (W11) read per tick, once a New York day for every
+    /// constituent (`WATCH_FUNDAMENTALS_PER_TICK`, 5; 0 turns them off).
+    pub fundamentals_per_tick: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +189,7 @@ impl WatchConfig {
                 refresh_mins: parsed::<i64>(get, "WATCH_EARNINGS_REFRESH_MINS", 120)?
                     .clamp(15, 24 * 60),
                 notify_weight: dec(get, "WATCH_EARNINGS_NOTIFY_WEIGHT", "2")?,
+                fundamentals_per_tick: parsed::<usize>(get, "WATCH_FUNDAMENTALS_PER_TICK", 5)?,
             })
         } else {
             None

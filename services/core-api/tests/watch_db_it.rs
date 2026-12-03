@@ -1150,3 +1150,45 @@ async fn the_board_s_market_reaches_the_sweep_snapshot() {
     assert!(m.today_session.is_none(), "closed: Thanksgiving");
     assert!(m.next_session.unwrap().early_close());
 }
+
+#[tokio::test]
+#[ignore]
+async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
+    use contracts::watch::WatchFundamentals;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+    let pool = pool().await;
+    sqlx::query("DELETE FROM watch_fundamentals")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = |as_of: &str, pe: &str| WatchFundamentals {
+        symbol: "NVDA".into(),
+        as_of: as_of.into(),
+        revenue_growth_ttm_yoy: Some(Decimal::from_str("62.5").unwrap()),
+        revenue_growth_quarterly_yoy: None,
+        gross_margin_ttm: Some(Decimal::from_str("75.3").unwrap()),
+        operating_margin_ttm: None,
+        net_margin_ttm: None,
+        pe_ttm: Some(Decimal::from_str(pe).unwrap()),
+        ps_ttm: None,
+        raw: Some(serde_json::json!({ "peTTM": 41.2 })),
+    };
+    core_api::watch::db::upsert_fundamentals(&pool, &[row("2026-12-02", "40.1")])
+        .await
+        .unwrap();
+    core_api::watch::db::upsert_fundamentals(&pool, &[row("2026-12-03", "41.2")])
+        .await
+        .unwrap();
+    let plain = core_api::watch::db::list_fundamentals(&pool, false)
+        .await
+        .unwrap();
+    assert_eq!(plain.len(), 1, "one row per symbol");
+    assert_eq!(plain[0].as_of, "2026-12-03");
+    assert_eq!(plain[0].pe_ttm, Some(Decimal::from_str("41.2").unwrap()));
+    assert!(plain[0].raw.is_none());
+    let raw = core_api::watch::db::list_fundamentals(&pool, true)
+        .await
+        .unwrap();
+    assert_eq!(raw[0].raw, Some(serde_json::json!({ "peTTM": 41.2 })));
+}

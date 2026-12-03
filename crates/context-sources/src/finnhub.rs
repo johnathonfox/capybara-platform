@@ -114,6 +114,41 @@ where
     Ok(rows)
 }
 
+impl Finnhub {
+    /// Finnhub's basic financials for one symbol (`/stock/metric?metric=all`):
+    /// the `metric` object as sent, numeric values only (a few keys carry
+    /// dates or strings). `None` when Finnhub has no metrics for the symbol.
+    /// The caller picks the keys it reads; the raw object is kept so a key
+    /// read wrong can be fixed without a re-read.
+    pub async fn basic_metrics(
+        &self,
+        symbol: &str,
+    ) -> SourceResult<Option<serde_json::Map<String, serde_json::Value>>> {
+        self.pacer.slot().await;
+        let raw = self
+            .client
+            .stock()
+            .basic_financials(symbol)
+            .await
+            .map_err(vendor_err)?;
+        Ok(numeric_metrics(raw.metric.as_ref()))
+    }
+}
+
+/// The numeric entries of a `metric` object; `None` when it is absent, not
+/// an object, or holds no numbers.
+pub fn numeric_metrics(
+    metric: Option<&serde_json::Value>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let obj = metric?.as_object()?;
+    let out: serde_json::Map<String, serde_json::Value> = obj
+        .iter()
+        .filter(|(_, v)| v.is_number())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 impl EarningsSource for Finnhub {
     async fn earnings(&self, from: NaiveDate, to: NaiveDate) -> SourceResult<Vec<EarningsEvent>> {
         let raw = uncapped(from, to, CALENDAR_ROW_CAP, |a, b| async move {

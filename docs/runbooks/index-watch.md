@@ -128,6 +128,32 @@ outside the range, and whenever the calendar cannot be read (core-api answers
   it; `null` means the calendar could not be read, never a holiday.
 - Logs: `index-watch: market calendar unavailable; weekdays stand in`.
 
+## The stocks' fundamentals (W11, 2026-12-03)
+
+Revenue growth, margins and valuation for the index's stocks, for the
+**daily brief only** (not the sweep, not the rules: they move quarterly).
+
+- **Source:** Finnhub's basic financials (`/stock/metric?metric=all`),
+  every constituent once a New York day, `WATCH_FUNDAMENTALS_PER_TICK` (5)
+  names a tick, so the whole index takes about six ticks (12 minutes). A
+  failed name is retried next tick. Needs the earnings config (Finnhub's
+  key); 0 turns it off.
+- **Stored:** `watch_fundamentals`, one row per symbol (migration 0038),
+  with Finnhub's whole numeric `metric` object in `raw`.
+- **Figures and Finnhub keys** (first found wins, `fundamentals.rs`):
+  revenue growth TTM and quarterly YoY (`revenueGrowthTTMYoy`,
+  `revenueGrowthQuarterlyYoy`), gross, operating and net margin TTM
+  (`grossMarginTTM`, `operatingMarginTTM`, `netProfitMarginTTM`), P/E TTM
+  (`peTTM`, else `peExclExtraTTM`, else `peBasicExclExtraTTM`), P/S TTM
+  (`psTTM`). **Proven only on the paper host:** no golden frame of
+  `/stock/metric` existed, and the runtime images cannot curl. Check with
+  `GET /watch/fundamentals?raw=NVDA` (the raw object's key names) and the
+  `index-watch: fundamentals` log's `with_pe`, `with_growth`, `with_margin`.
+- **The brief's section:** growth and margins as index-weighted means;
+  P/E and P/S as weighted harmonic means over positive ratios (loss-makers'
+  weight given apart); each with its coverage of the index weight; the five
+  heaviest names' own figures.
+
 ## The price panel (DECISIONS 45, amended 2026-12-01)
 
 At the top of `/watch`: today's 1m candles for **SOXX** (standing in for the

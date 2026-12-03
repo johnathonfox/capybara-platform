@@ -825,6 +825,35 @@ pub struct WatchEarnings {
     pub fiscal_year: Option<i64>,
 }
 
+/// One constituent's fundamentals (W11, operator 2026-11-30: "revenue,
+/// margins, or valuation"): Finnhub's basic financials, read once a New York
+/// day by index-watch, for the daily brief only. Percentages are in percent
+/// (a 75% gross margin is 75). `raw` is Finnhub's `metric` object as sent,
+/// numbers only, kept so a key read wrong can be fixed from what was stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchFundamentals {
+    pub symbol: String,
+    /// The New York date it was read, YYYY-MM-DD.
+    pub as_of: String,
+    #[serde(default)]
+    pub revenue_growth_ttm_yoy: Option<Decimal>,
+    #[serde(default)]
+    pub revenue_growth_quarterly_yoy: Option<Decimal>,
+    #[serde(default)]
+    pub gross_margin_ttm: Option<Decimal>,
+    #[serde(default)]
+    pub operating_margin_ttm: Option<Decimal>,
+    #[serde(default)]
+    pub net_margin_ttm: Option<Decimal>,
+    #[serde(default)]
+    pub pe_ttm: Option<Decimal>,
+    #[serde(default)]
+    pub ps_ttm: Option<Decimal>,
+    #[serde(default)]
+    pub raw: Option<serde_json::Value>,
+}
+
 /// One day of FINRA's short-sale volume for one symbol: off-exchange trades
 /// only (the TRFs and the ADF), not short interest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -911,6 +940,10 @@ pub struct MorningInput {
     /// Today's and the next session (the broker's calendar), or `None`.
     #[serde(default)]
     pub market: Option<WatchMarket>,
+    /// The stocks' revenue growth, margins and valuation at the index
+    /// weights (W11): quarterly background, not a 1–5 day signal.
+    #[serde(default)]
+    pub fundamentals: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

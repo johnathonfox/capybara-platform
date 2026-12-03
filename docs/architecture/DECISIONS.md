@@ -895,6 +895,11 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       the brief read (sweep source version 6). Unreadable, the weekday rule
       stands and the snapshot says `market: null`, never a guessed holiday.
       (2026-12-01)
+    - **The stocks' fundamentals in the daily brief** (W11, operator
+      2026-12-03: "lets do the rest of the index watch"). Finnhub's basic
+      financials once a day: revenue growth, margins, P/E and P/S at the
+      index weights, for the brief only, as background. The sweep and the
+      rules do not read them, so no graded source changes. (2026-12-03)
     - **Gaps every 15 minutes, up and down, in percent** (operator
       2026-12-02: "can you send me alerts on significant price gaps up or
       down and check every 15 minutes"; "price change greater than 2%";

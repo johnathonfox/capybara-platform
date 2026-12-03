@@ -115,6 +115,21 @@ impl CoreApi {
         Ok(v["stored"].as_u64().unwrap_or(0))
     }
 
+    /// Store the constituents' fundamentals (W11).
+    pub async fn post_fundamentals(
+        &self,
+        rows: &[contracts::watch::WatchFundamentals],
+    ) -> CoreResult<u64> {
+        let v = self
+            .send(
+                self.http
+                    .post(format!("{}/watch/fundamentals", self.base))
+                    .json(rows),
+            )
+            .await?;
+        Ok(v["stored"].as_u64().unwrap_or(0))
+    }
+
     /// Store FINRA short-sale volume rows.
     pub async fn post_short_volume(&self, rows: &[ShortVolumeDay]) -> CoreResult<u64> {
         let v = self
