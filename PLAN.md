@@ -2853,6 +2853,10 @@ recommendations to a notification area only, each graded against SOXL.
       score: risk raised when heavy names report within the horizon. It
       changes the rules' definition, so it starts a new `rules` version,
       pre-registered first.
+      Built 2026-12-03, pre-registered as `rules` record 2 (the record's
+      run log): "Earnings by next session", the weight reporting today (not
+      out) or the next session, 5/15/25% for normal/elevated/extreme; sweep
+      version 8. Ticks when the paper host's scores show the input.
 - [ ] W11. **Backlog (earnings came first).** Revenue growth, margins and
       valuation for the stocks, index-weighted, from Finnhub's basic
       financials (the client already has `basic_financials`), into the

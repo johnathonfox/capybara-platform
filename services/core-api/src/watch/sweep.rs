@@ -34,8 +34,10 @@ pub const CHEAP: &str = "cheap";
 /// market calendar (but this constant was left at 5: rows labelled 5 from
 /// that deploy, 2026-12-01 17:45 UTC, ran version 6); 7 the gap alerts in
 /// percent, both directions, every 15 minutes outside regular hours with
-/// the overnight session, and earnings results among the events.
-pub const VERSION: i32 = 7;
+/// the overnight session, and earnings results among the events; 8 the
+/// rules' risk score's new input, the weight reporting by the next session
+/// (W10), among the scores it reads.
+pub const VERSION: i32 = 8;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]

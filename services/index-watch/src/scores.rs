@@ -8,6 +8,8 @@
 //! did afterwards so the record, not this file, decides whether they mean
 //! anything.
 
+use std::collections::BTreeMap;
+
 use context_sources::DailyBar;
 use contracts::watch::{
     action, risk_level, BoardRow, Contribution, DirectionScore, NewsMood, RiskScore, WatchEvent,
@@ -242,17 +244,84 @@ fn atr_percentile(ohlc: &[Ohlc]) -> Option<(Decimal, Decimal)> {
     ))
 }
 
+/// The constituents' earnings for the risk score (W10): the rows read from
+/// Finnhub's calendar, the index weights, and the next session after today.
+pub struct EarningsFacts<'a> {
+    pub rows: &'a [contracts::watch::WatchEarnings],
+    pub weights: &'a BTreeMap<String, Decimal>,
+    pub next_session: chrono::NaiveDate,
+}
+
+/// W10 (operator 2026-12-03, rules record 2, pre-registered before deploy):
+/// the index weight with a report due today and not yet out (Finnhub has no
+/// actuals for it), or due the next session. A report is a known risk of a
+/// sharp move either way. At least 5% normal, 15% elevated, 25% extreme.
+pub fn earnings_risk(e: &EarningsFacts, today: chrono::NaiveDate) -> (u8, Contribution) {
+    let mut w = Decimal::ZERO;
+    let mut who: Vec<(&str, Decimal)> = Vec::new();
+    for r in e.rows {
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&r.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let out = r.eps_actual.is_some() || r.revenue_actual.is_some();
+        let due = (date == today && !out) || (date > today && date <= e.next_session);
+        if !due {
+            continue;
+        }
+        if let Some(weight) = e.weights.get(&r.symbol) {
+            w += weight;
+            who.push((r.symbol.as_str(), *weight));
+        }
+    }
+    who.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let rank = if w >= dec!(25) {
+        3
+    } else if w >= dec!(15) {
+        2
+    } else if w >= dec!(5) {
+        1
+    } else {
+        0
+    };
+    let names = if who.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({})",
+            who.iter()
+                .take(4)
+                .map(|(s, w)| format!("{s} {}%", w.round_dp(1)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    level(
+        "Earnings by next session",
+        rank,
+        format!(
+            "{}% of the index weight reports today or by {}{names}",
+            w.round_dp(1),
+            e.next_session
+        ),
+    )
+}
+
 /// The risk level: the highest any input reaches. Every input reads the
 /// constituents or the composite built from them.
+#[allow(clippy::too_many_arguments)]
 pub fn risk(
     index: Option<&IndexFacts>,
     names: &[NameFacts],
     events: &[WatchEvent],
+    earnings: Option<&EarningsFacts>,
     phase: Phase,
     today: chrono::NaiveDate,
     now_ns: i64,
 ) -> RiskScore {
     let mut parts: Vec<(u8, Contribution)> = Vec::new();
+    if let Some(e) = earnings {
+        parts.push(earnings_risk(e, today));
+    }
     if let Some(ix) = index {
         let ohlc = ix.ohlc();
         let last_close = ix.series.last().map(|s| s.bar.close);
@@ -700,6 +769,95 @@ mod tests {
         }
     }
 
+    fn er(sym: &str, date: &str, out: bool) -> contracts::watch::WatchEarnings {
+        contracts::watch::WatchEarnings {
+            symbol: sym.into(),
+            date: date.into(),
+            time: "after_close".into(),
+            eps_estimate: Some(dec!(1)),
+            eps_actual: out.then_some(dec!(1.1)),
+            revenue_estimate: None,
+            revenue_actual: None,
+            fiscal_quarter: None,
+            fiscal_year: None,
+        }
+    }
+
+    #[test]
+    fn earnings_risk_counts_today_not_out_and_the_next_session() {
+        let weights: BTreeMap<String, Decimal> = [
+            ("NVDA", dec!(8.21)),
+            ("AVGO", dec!(8.1)),
+            ("AMD", dec!(9.22)),
+            ("MRVL", dec!(4.0)),
+            ("TER", dec!(2.83)),
+        ]
+        .into_iter()
+        .map(|(s, w)| (s.to_string(), w))
+        .collect();
+        // Thursday 2026-12-03; next session Friday 12-04.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let next = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let rows = [
+            er("AVGO", "2026-12-03", false), // today, not out: counts
+            er("MRVL", "2026-12-03", true),  // today, out: does not
+            er("NVDA", "2026-12-04", false), // next session: counts
+            er("AMD", "2026-12-07", false),  // after the next session: not
+            er("TER", "2026-12-02", false),  // past: not
+            er("SOXL", "2026-12-04", false), // not a constituent
+        ];
+        let e = EarningsFacts {
+            rows: &rows,
+            weights: &weights,
+            next_session: next,
+        };
+        let (rank, c) = earnings_risk(&e, today);
+        assert_eq!(rank, 2, "16.31% is at least 15");
+        assert_eq!(c.value, "elevated");
+        assert_eq!(
+            c.observed,
+            "16.3% of the index weight reports today or by 2026-12-04 (NVDA 8.2%, AVGO 8.1%)"
+        );
+    }
+
+    #[test]
+    fn earnings_risk_tiers() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let next = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let rank_at = |w: Decimal| {
+            let weights: BTreeMap<String, Decimal> = [("NVDA".to_string(), w)].into();
+            let rows = [er("NVDA", "2026-12-04", false)];
+            earnings_risk(
+                &EarningsFacts {
+                    rows: &rows,
+                    weights: &weights,
+                    next_session: next,
+                },
+                today,
+            )
+            .0
+        };
+        assert_eq!(rank_at(dec!(4.99)), 0);
+        assert_eq!(rank_at(dec!(5)), 1);
+        assert_eq!(rank_at(dec!(15)), 2);
+        assert_eq!(rank_at(dec!(25)), 3);
+        // Nobody reporting: the input reads low, it is not left out.
+        let weights: BTreeMap<String, Decimal> = [("NVDA".to_string(), dec!(9))].into();
+        let none = earnings_risk(
+            &EarningsFacts {
+                rows: &[],
+                weights: &weights,
+                next_session: next,
+            },
+            today,
+        );
+        assert_eq!(none.0, 0);
+        assert_eq!(
+            none.1.observed,
+            "0% of the index weight reports today or by 2026-12-04"
+        );
+    }
+
     #[test]
     fn an_up_gap_is_sent_but_is_not_risk() {
         let now = 100 * DAY_NS;
@@ -710,7 +868,7 @@ mod tests {
             ..ev("warn", 1, now)
         };
         let count = |evs: &[WatchEvent]| {
-            risk(None, &[], evs, Phase::Closed, today, now)
+            risk(None, &[], evs, None, Phase::Closed, today, now)
                 .contributions
                 .into_iter()
                 .find(|c| c.name == "Watch events (24h)")
@@ -743,6 +901,7 @@ mod tests {
             Some(&ix),
             &[],
             &[ev("page", 30, now)],
+            None,
             Phase::Closed,
             today,
             now,
@@ -752,6 +911,7 @@ mod tests {
             Some(&ix),
             &[],
             &[ev("page", 2, now), ev("page", 3, now)],
+            None,
             Phase::Closed,
             today,
             now,
@@ -764,7 +924,7 @@ mod tests {
             change_pct: Some(dec!(1)),
             series: &wild_s,
         };
-        let r = risk(Some(&wild), &[], &[], Phase::Closed, today, now);
+        let r = risk(Some(&wild), &[], &[], None, Phase::Closed, today, now);
         assert_eq!(r.level, "extreme");
         assert!(
             r.contributions[0].observed.contains("6.00% of its level"),
@@ -777,7 +937,7 @@ mod tests {
             change_pct: Some(dec!(-3)),
             series: &calm,
         };
-        let r = risk(Some(&big), &[], &[], Phase::Closed, today, now);
+        let r = risk(Some(&big), &[], &[], None, Phase::Closed, today, now);
         assert_eq!(r.level, "extreme");
         assert_eq!(r.contributions[1].name, "Index move today");
     }
