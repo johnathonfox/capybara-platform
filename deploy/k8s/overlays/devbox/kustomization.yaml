@@ -93,6 +93,14 @@ configMapGenerator:
       # live bars short of Alpaca's. Paced at REST_MIN_INTERVAL_MS (300 ms
       # unset), at most 50 pages of 1,000 prints per symbol per reconnect.
       - BACKFILL_ENABLED=true
+      # W8 (operator 2026-12-03: "Collect and show only"): the index's 29
+      # stocks ride the same SIP socket, and their prints are only counted
+      # (off-exchange share, blocks of $1M+), never published to the bus.
+      # More trades on the one socket raise the slow-client (407) risk above;
+      # a dropped socket's backfill covers the registry's symbols, not these.
+      # Watch feed_reconnects_total and the trade stream's lag after arming;
+      # delete this line to turn it off.
+      - FEED_PRINTS_SYMBOLS=AMD,NVDA,INTC,MU,AVGO,TXN,ADI,MRVL,QCOM,KLAC,NXPI,AMAT,MPWR,LRCX,TSM,TER,MCHP,ALAB,ON,CRDO,ASML,ENTG,TSEM,MTSI,ASX,CBRS,UMC,ARM,STM
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and

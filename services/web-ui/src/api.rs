@@ -4988,6 +4988,19 @@ pub async fn watch_flows() -> Result<WatchFlowsView, ServerFnError> {
     forward_get_json("/watch/flows", "/watch/flows", "fund flows", None).await
 }
 
+/// The index's stocks' prints today (W8), from feed-handlers through
+/// core-api. Display only.
+#[server]
+pub async fn watch_prints() -> Result<contracts::watch::PrintsReport, ServerFnError> {
+    forward_get_json(
+        "/watch/prints",
+        "/watch/prints",
+        "off-exchange prints",
+        None,
+    )
+    .await
+}
+
 #[server]
 pub async fn watch_sweeps() -> Result<WatchSweepsView, ServerFnError> {
     forward_get_json(

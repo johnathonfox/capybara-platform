@@ -2881,6 +2881,11 @@ recommendations to a notification area only, each graded against SOXL.
       alone trades millions of times a day): it belongs in feed-handlers,
       not the watch. Worth more if the desk moves to intraday calls; wait
       for the sweep's version-4 record before adding it as an input.
+      Built 2026-12-03, display only (operator: "Collect and show only"):
+      feed-handlers `prints.rs` on the existing SIP socket, core-api
+      `GET /watch/prints`, the panel on `/watch`. Not an input to anything.
+      Ticks when the paper host's panel fills through a regular session
+      without new reconnects.
 
 ### 1. Evidence first (DECISIONS 36)
 

@@ -24,6 +24,7 @@ mod crypto;
 mod crypto_trades;
 mod followed;
 mod liveness;
+mod prints;
 mod publish;
 mod ready;
 mod status;
@@ -51,6 +52,11 @@ async fn main() -> anyhow::Result<()> {
     // Gap #56: every boot decision below is recorded here, before the
     // server binds, and served as `GET /feeds`.
     let board = Board::new(common::time::now_unix_ns());
+    // W8: the index's stocks whose prints are counted (never published),
+    // `FEED_PRINTS_SYMBOLS` (comma list; empty is off) and the block size,
+    // `FEED_PRINTS_BLOCK_NOTIONAL_USD` ($1,000,000).
+    let prints_book = prints_from_env()?;
+    let prints_routes = prints_book.clone();
 
     // `F-15`: the one place DATA_SOURCE is read. Unset or unknown stops the
     // service here. A label that is not live opens no Alpaca market-data
@@ -101,10 +107,11 @@ async fn main() -> anyhow::Result<()> {
                         followed_board.set_followed(row, ids);
                     }),
                 );
+                let book = prints_book.clone();
                 tokio::spawn(async move {
                     let mut guard = guard;
                     if let Err(err) =
-                        stream::run(config, registry, Some(subscribed), Some(followed)).await
+                        stream::run(config, registry, Some(subscribed), Some(followed), book).await
                     {
                         guard.failed();
                         tracing::error!(error = %err, "feed task exited");
@@ -157,9 +164,47 @@ async fn main() -> anyhow::Result<()> {
                  vendor outage or a refused socket cannot hold a deploy"
             );
         }
-        Ok(status::router(board))
+        let routes = status::router(board);
+        Ok(match prints_routes {
+            Some(book) => routes.merge(prints::router(book)),
+            None => routes,
+        })
     })
     .await
+}
+
+/// The prints book (W8), or `None` when `FEED_PRINTS_SYMBOLS` is unset or
+/// empty.
+fn prints_from_env() -> anyhow::Result<Option<Arc<prints::PrintBook>>> {
+    let raw = common::config::env_or("FEED_PRINTS_SYMBOLS", "");
+    let symbols: std::collections::BTreeSet<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if symbols.is_empty() {
+        return Ok(None);
+    }
+    if symbols.len() > 60
+        || symbols
+            .iter()
+            .any(|s| !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+    {
+        anyhow::bail!("FEED_PRINTS_SYMBOLS must be at most 60 plain tickers");
+    }
+    let block_raw = common::config::env_or("FEED_PRINTS_BLOCK_NOTIONAL_USD", "1000000");
+    let block: rust_decimal::Decimal = block_raw
+        .trim()
+        .parse()
+        .ok()
+        .filter(|d: &rust_decimal::Decimal| *d > rust_decimal::Decimal::ZERO)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "FEED_PRINTS_BLOCK_NOTIONAL_USD={block_raw:?} is not a positive decimal"
+            )
+        })?;
+    tracing::info!(symbols = symbols.len(), block_notional_usd = %block, "prints: counting the index's stocks (W8)");
+    Ok(Some(prints::PrintBook::new(symbols, block)))
 }
 
 /// The Alpaca market-data sockets `DATA_SOURCE` governs (`F-15`), as recorded
