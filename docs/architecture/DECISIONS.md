@@ -895,6 +895,16 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       the brief read (sweep source version 6). Unreadable, the weekday rule
       stands and the snapshot says `market: null`, never a guessed holiday.
       (2026-12-01)
+    - **Gaps every 15 minutes, up and down, in percent** (operator
+      2026-12-02: "can you send me alerts on significant price gaps up or
+      down and check every 15 minutes"; "price change greater than 2%";
+      overnight "with a guard"; "all stocks + the index"). Amends DECISIONS
+      44's gap rule (once a day, ATRs, down only): a constituent or the
+      composite 2% from the last regular close alerts, and again at each
+      further 2%, in pre-market, at the open, after hours, and overnight
+      from Alpaca's overnight feed, where a step must hold two checks. Up
+      gaps notify but stay out of the rules' risk count. Sweep source
+      version 7. (2026-12-02)
     - **A price panel for the operator** (operator 2026-12-01: "a chart
       ... that shows the current pricing action/candlesticks and also vwap
       information for icesemi and soxl"; "we can do soxx and soxl, it's

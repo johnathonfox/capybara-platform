@@ -45,6 +45,14 @@ impl Calendar {
         self.sessions().into_iter().rev().find(|x| *x < d)
     }
 
+    /// The session's regular close, minutes after New York midnight (13:00
+    /// on a half day); `None` when `d` is not a session the calendar holds.
+    pub fn close_minute(&self, d: NaiveDate) -> Option<u32> {
+        let m = self.day(d)?;
+        let (h, mm) = m.close.split_once(':')?;
+        Some(h.parse::<u32>().ok()? * 60 + mm.parse::<u32>().ok()?)
+    }
+
     pub fn covers(&self, d: NaiveDate) -> bool {
         d >= self.from && d <= self.to
     }
@@ -90,6 +98,21 @@ pub fn prev_weekday(d: NaiveDate) -> NaiveDate {
 pub fn prev_session(cal: Option<&Calendar>, d: NaiveDate) -> NaiveDate {
     cal.and_then(|c| c.prev_session(d))
         .unwrap_or_else(|| prev_weekday(d))
+}
+
+/// The last session whose regular close has passed at New York `today`,
+/// `minute`: today once its close is behind us, else the session before.
+/// The calendar's when it covers today (a half day closes at 13:00), else
+/// weekdays closing at 16:00.
+pub fn last_closed_session(cal: Option<&Calendar>, today: NaiveDate, minute: u32) -> NaiveDate {
+    let close_today = match cal.filter(|c| c.covers(today)) {
+        Some(c) => c.close_minute(today),
+        None => (!matches!(today.weekday(), Weekday::Sat | Weekday::Sun)).then_some(16 * 60),
+    };
+    match close_today {
+        Some(close) if minute >= close => today,
+        _ => prev_session(cal, today),
+    }
 }
 
 /// Whether `d` is a session day: the calendar's answer when read, else any
@@ -155,6 +178,30 @@ mod tests {
             .early_close());
         // Friday's last session is Wednesday, not Thanksgiving Thursday.
         assert_eq!(prev_session(Some(&cal), d("2026-11-27")), d("2026-11-25"));
+        // The last close: Wednesday's from 16:00, Tuesday's before it, and
+        // the half day's (Friday 2026-11-27, 13:00) from 13:00.
+        assert_eq!(
+            last_closed_session(Some(&cal), d("2026-11-25"), 16 * 60),
+            d("2026-11-25")
+        );
+        assert_eq!(
+            last_closed_session(Some(&cal), d("2026-11-25"), 15 * 60 + 59),
+            d("2026-11-24")
+        );
+        assert_eq!(
+            last_closed_session(Some(&cal), d("2026-11-27"), 13 * 60 + 5),
+            d("2026-11-27")
+        );
+        // Thanksgiving, all day: Wednesday's.
+        assert_eq!(
+            last_closed_session(Some(&cal), d("2026-11-26"), 20 * 60),
+            d("2026-11-25")
+        );
+        // Without the calendar: Saturday's is Friday's.
+        assert_eq!(
+            last_closed_session(None, d("2026-11-28"), 9 * 60),
+            d("2026-11-27")
+        );
         // Without the calendar, the weekday guess: Monday's is Friday.
         assert_eq!(prev_session(None, d("2026-11-30")), d("2026-11-27"));
         // Without the calendar, the weekday guess lands on the holiday.
