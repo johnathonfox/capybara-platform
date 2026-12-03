@@ -2844,10 +2844,11 @@ recommendations to a notification area only, each graded against SOXL.
       Semiconductor Index's stand-in) and SOXL, 1m/5m candles with the
       session VWAP, display only. Built; ticks when both charts draw on the
       paper host with SOXX's bars arriving.
-- [ ] W14. Gap alerts every 15 minutes, up and down, 2% steps from the
-      last regular close, overnight included (operator 2026-12-02). Built;
-      ticks when a gap check's alert reaches the phone from the paper host
-      (or the logs show checks in every window with none due).
+- [x] W14. Gap alerts every 15 minutes, up and down, 2% steps from the
+      last regular close, overnight included (operator 2026-12-02).
+      Verified on the paper host 2026-12-03: overnight checks 15 minutes
+      apart, the second sent one alert, and it reached the phone
+      (`docs/verification/2026-12-03-w14-gap-checks.md`).
 - [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
       score: risk raised when heavy names report within the horizon. It
       changes the rules' definition, so it starts a new `rules` version,
