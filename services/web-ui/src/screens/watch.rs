@@ -239,6 +239,12 @@ pub fn Watch() -> Element {
                     },
                     Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected } },
                 }
+                crate::screens::watch_prints::PrintsPanel {
+                    weights: match board() {
+                        Some(Ok(v)) => v.board.as_ref().map(|b| b.weights.clone()).unwrap_or_default(),
+                        _ => Default::default(),
+                    },
+                }
                 match budget() {
                     Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
                     Some(Err(_)) => rsx! { p { class: "mt-2 text-xs text-amber-800", "Triage budget: could not load." } },

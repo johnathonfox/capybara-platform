@@ -327,6 +327,30 @@ things that would confirm it, and up to three that would undo it.
 - **Arming:** `WATCH_REVIEW_ENABLED` and `REVIEW_WORKER_ENABLED` together
   (`check_overlay_policy.py`), devbox only.
 
+## Off-exchange prints (W8, 2026-12-03)
+
+Operator 2026-12-03: "Collect and show only". The index's stocks ride the
+equity SIP socket (`FEED_PRINTS_SYMBOLS`, devbox only), and feed-handlers
+counts their trades without publishing them (`services/feed-handlers/src/
+prints.rs`): per stock today, all prints and those reported off-exchange
+(Alpaca exchange code `D`: FINRA's facilities, where dark pools and
+internalizers report), and blocks of at least `FEED_PRINTS_BLOCK_NOTIONAL_USD`
+($1M), the three largest kept.
+
+- **Read:** feed-handlers `GET /prints`, passed through by core-api as
+  `GET /watch/prints` (503 when it cannot be read, never "no prints"); the
+  "Off-exchange prints today" panel on `/watch`, with the index-weighted
+  off-exchange share.
+- **Display only.** No model, score, alert or recommendation reads it. A
+  print has no side.
+- **In memory.** Counts reset each New York date; a restart counts from then
+  (the panel says since when). The trades come through the shared decoder, so
+  prices and sizes are decimals; corrections are not applied to the counts.
+- **Risk to watch:** more trades on the one socket raise Alpaca's slow-client
+  (407) risk. Watch `feed_reconnects_total`, `feed_prints_counted_total` and
+  the stream's lag after arming; delete `FEED_PRINTS_SYMBOLS` from the devbox
+  overlay to turn it off.
+
 ## Turning it on (devbox)
 
 The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED`,

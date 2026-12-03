@@ -1060,6 +1060,50 @@ pub struct WatchReview {
     pub model: Option<String>,
 }
 
+/// The index's stocks' prints today (W8, operator 2026-12-03: "Collect and
+/// show only"): feed-handlers counts every SIP trade in the watched stocks
+/// and reports how much printed off-exchange (FINRA's trade reporting
+/// facilities, Alpaca exchange code `D`) and the block prints. A print has
+/// no side: this says something is unusual, never which way. Display only:
+/// no model, score or alert reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrintsReport {
+    pub generated_at_ns: i64,
+    /// The New York date counted, YYYY-MM-DD; `None` before the first print.
+    #[serde(default)]
+    pub day: Option<String>,
+    /// When counting began for `day`: a restart mid-day counts from then.
+    #[serde(default)]
+    pub counting_since_ns: Option<i64>,
+    /// A print at least this large in dollars is a block.
+    pub block_notional_usd: Decimal,
+    pub symbols: Vec<PrintStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrintStats {
+    pub symbol: String,
+    pub trades: u64,
+    pub volume: Decimal,
+    pub off_exchange_trades: u64,
+    pub off_exchange_volume: Decimal,
+    pub blocks: u64,
+    pub block_notional: Decimal,
+    pub off_exchange_blocks: u64,
+    /// The largest blocks today, largest first (at most three).
+    #[serde(default)]
+    pub largest_blocks: Vec<BlockPrint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockPrint {
+    pub at_ns: i64,
+    pub price: Decimal,
+    pub size: Decimal,
+    /// Alpaca's exchange code; `D` is off-exchange.
+    pub exchange: String,
+}
+
 /// SOXL's percent move from `from` to `to`, to two places.
 pub fn return_pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {

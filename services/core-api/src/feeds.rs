@@ -43,7 +43,39 @@ impl FeedsState {
 }
 
 pub fn router(st: FeedsState) -> Router {
-    Router::new().route("/feeds", get(feeds)).with_state(st)
+    Router::new()
+        .route("/feeds", get(feeds))
+        .route("/watch/prints", get(prints))
+        .with_state(st)
+}
+
+/// The largest prints report accepted: a few dozen symbols with three blocks
+/// each is well under this.
+pub const MAX_PRINTS_BODY: usize = 256 * 1024;
+
+/// `GET /watch/prints` (W8): feed-handlers' count of the index's stocks'
+/// prints today, passed through after it parses as a
+/// `contracts::watch::PrintsReport`. A 404 from feed-handlers (counting off)
+/// and any failure read the same: unavailable, never "no prints".
+async fn prints(State(st): State<FeedsState>) -> axum::response::Response {
+    let url = format!("{}/prints", st.base);
+    let body = crate::passthrough::fetch_body(&st.http, &url, MAX_PRINTS_BODY, "prints").await;
+    match body.filter(|b| serde_json::from_slice::<contracts::watch::PrintsReport>(b).is_ok()) {
+        Some(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "prints_unavailable",
+                "message": "feed-handlers' print counts could not be read; this is unknown, not \"no prints\"",
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn unavailable() -> axum::response::Response {

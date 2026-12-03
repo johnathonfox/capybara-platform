@@ -912,6 +912,12 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       phone silently after the page. A read, never a recommendation: no
       action, no grade, and neither the sweep nor the rules read it. Six a
       day and $2 of the desk's $10 at most. (2026-12-03)
+    - **The stocks' off-exchange prints, shown only** (W8, operator
+      2026-12-03: "Collect and show only"). feed-handlers counts the 29
+      stocks' SIP trades on the existing socket without publishing them:
+      the off-exchange share and $1M+ blocks, on `/watch`. Nothing scores,
+      alerts or recommends from them; the sweep reads them only after its
+      own record says so. (2026-12-03)
     - **Gaps every 15 minutes, up and down, in percent** (operator
       2026-12-02: "can you send me alerts on significant price gaps up or
       down and check every 15 minutes"; "price change greater than 2%";

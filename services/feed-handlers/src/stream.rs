@@ -50,6 +50,7 @@ const M_BACKFILL_OVERLAP: &str = "feed_backfill_overlap_dropped_total";
 const M_CONNECTION_LIMIT: &str = "feed_connection_limit_refused_total";
 const M_BACKFILL_SKIPPED: &str = "feed_backfill_followed_skipped_total";
 const M_FOLLOWED_CHANGES: &str = "feed_followed_subscription_changes_total";
+const M_PRINTS_COUNTED: &str = "feed_prints_counted_total";
 
 /// Whether a session's error chain is Alpaca's 406 "connection limit
 /// exceeded" (`F-15`). The SDK keeps the message and drops the numeric code
@@ -86,6 +87,9 @@ pub struct StreamParams {
     /// The followed equities this stream also carries (DECISIONS 23): the
     /// equities stream only. `None` carries the registry's symbols alone.
     pub followed: Option<FollowedFeed>,
+    /// The index's stocks whose prints are counted and never published
+    /// (W8, `prints`): the equities stream only, `None` elsewhere.
+    pub prints: Option<Arc<crate::prints::PrintBook>>,
 }
 
 /// Told the followed symbols a stream's socket subscribes, whenever that
@@ -183,6 +187,7 @@ pub async fn run(
     registry: Arc<Registry>,
     subscribed: Option<crate::ready::Subscribed>,
     followed: Option<FollowedFeed>,
+    prints: Option<Arc<crate::prints::PrintBook>>,
 ) -> anyhow::Result<()> {
     let backfiller = config.backfill_enabled.then(|| {
         info!("REST gap backfill enabled");
@@ -205,6 +210,7 @@ pub async fn run(
         symbols: demanded_symbols(&registry),
         subscribed,
         followed,
+        prints,
     };
     run_stream(params, registry, backfiller).await
 }
@@ -302,7 +308,11 @@ async fn session(
         Some(f) => (**f.rx.borrow_and_update()).clone(),
         None => BTreeSet::new(),
     };
-    let symbols = followed::session_symbols(&params.symbols, &held);
+    // The registry's symbols and the counted ones (W8) are always held; the
+    // followed ones come and go. Backfill stays the registry's and the
+    // followed ones': the counted stocks are never published.
+    let base_symbols = with_prints(&params.symbols, params.prints.as_deref());
+    let symbols = followed::session_symbols(&base_symbols, &held);
     // Connect + authenticate + subscribe under the handshake timeout, so a
     // silent upstream fails fast rather than hanging a task that looks alive.
     // The SDK's auto-reconnect stays OFF: this loop owns reconnection, because
@@ -387,10 +397,25 @@ async fn session(
         Followed {
             feed: followed,
             held: &mut held,
-            registry_symbols: &params.symbols,
+            registry_symbols: &base_symbols,
         },
+        params.prints.as_deref(),
     )
     .await
+}
+
+/// `registry` and then each counted symbol not already in it.
+fn with_prints(registry: &[String], prints: Option<&crate::prints::PrintBook>) -> Vec<String> {
+    let mut all = registry.to_vec();
+    if let Some(book) = prints {
+        all.extend(
+            book.symbols()
+                .iter()
+                .filter(|s| !registry.contains(s))
+                .cloned(),
+        );
+    }
+    all
 }
 
 /// A session's followed equities: the feed it listens to, what the socket
@@ -398,6 +423,7 @@ async fn session(
 struct Followed<'a> {
     feed: Option<&'a mut FollowedFeed>,
     held: &'a mut BTreeSet<String>,
+    /// The registry's symbols and the counted ones (W8): always held.
     registry_symbols: &'a [String],
 }
 
@@ -511,6 +537,7 @@ async fn stream_frames(
     gaps: &mut GapTracker,
     subscribed: Option<&crate::ready::Subscribed>,
     mut followed: Followed<'_>,
+    prints: Option<&crate::prints::PrintBook>,
 ) -> anyhow::Result<()> {
     // A silent socket is probed, and one that stays silent ends the session
     // with an error, so the caller reconnects instead of waiting forever.
@@ -534,8 +561,22 @@ async fn stream_frames(
                 Err(err) => warn!(error = %err, "capture write failed"),
             }
         }
-        let resolver = Resolver::with_followed(registry, followed.held);
-        handle_batch(&raw, resolver, publisher, source, gaps).await;
+        // The counted stocks resolve like followed ones so the shared decoder
+        // reads them; `handle_batch` counts them and publishes only what the
+        // registry or the followed set owns.
+        let resolve: std::borrow::Cow<'_, BTreeSet<String>> = match prints {
+            Some(book) => {
+                std::borrow::Cow::Owned(followed.held.union(book.symbols()).cloned().collect())
+            }
+            None => std::borrow::Cow::Borrowed(&*followed.held),
+        };
+        let resolver = Resolver::with_followed(registry, &resolve);
+        let count = prints.map(|book| Counted {
+            book,
+            registry,
+            held: &*followed.held,
+        });
+        handle_batch(&raw, resolver, publisher, source, gaps, count).await;
         // A quiet socket still comes round here: liveness probes it every
         // `FEED_IDLE_PROBE_SECS` of silence and its answer is a frame.
         followed.apply(socket).await?;
@@ -550,12 +591,35 @@ async fn stream_frames(
 /// edge and drops a print the reconnect backfill already produced. Nothing
 /// here waits for the broker (`publish.rs`), so the socket is read as fast as
 /// frames decode.
+/// The prints count (W8) for one batch: the book, and what decides that a
+/// counted stock's trade is also published (the registry or the followed set
+/// owns it).
+struct Counted<'a> {
+    book: &'a crate::prints::PrintBook,
+    registry: &'a Registry,
+    held: &'a BTreeSet<String>,
+}
+
+impl Counted<'_> {
+    /// Count `trade` if its stock is counted; `true` when it must not be
+    /// published (counted only).
+    fn take(&self, trade: &contracts::proto::market::Trade) -> bool {
+        let Some(sym) = self.book.watched(trade) else {
+            return false;
+        };
+        self.book.observe(&sym, trade);
+        metrics::counter!(M_PRINTS_COUNTED).increment(1);
+        !self.held.contains(&sym) && self.registry.resolve(CAPTURE_SOURCE, &sym).is_none()
+    }
+}
+
 async fn handle_batch(
     text: &str,
     resolver: Resolver<'_>,
     publisher: &Publisher,
     source: i32,
     gaps: &mut GapTracker,
+    counted: Option<Counted<'_>>,
 ) {
     let decoded = decode_trade_batch_with(text, resolver, now_unix_ns(), source);
     if decoded.unknown > 0 {
@@ -585,6 +649,9 @@ async fn handle_batch(
         publisher.publish(&correction, Kind::Correction).await;
     }
     for trade in decoded.trades {
+        if counted.as_ref().is_some_and(|c| c.take(&trade)) {
+            continue;
+        }
         if !gaps.admit_live(
             &trade.instrument_id,
             trade.ts_event_ns,
@@ -633,6 +700,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         M_BACKFILL_SKIPPED,
         "followed symbols a reconnect's backfill left for the next one, its budget spent"
+    );
+    metrics::describe_counter!(
+        M_PRINTS_COUNTED,
+        "trades in the index's stocks counted for the watch's prints (W8), never published"
     );
     metrics::describe_counter!(
         M_FOLLOWED_CHANGES,
@@ -715,6 +786,7 @@ mod ready_tests {
             symbols: vec!["AAPL".into()],
             subscribed: Some(subscribed),
             followed: None,
+            prints: None,
         };
         let registry = Arc::new(Registry::load_default().unwrap());
         let stream = tokio::spawn(run_stream(params, registry, None));
@@ -896,6 +968,7 @@ mod followed_tests {
                 }),
                 backfill_budget: Duration::from_secs(10),
             }),
+            prints: None,
         };
         let registry = Arc::new(Registry::load_default().unwrap());
         let stream = tokio::spawn(run_stream(params, registry, None));
@@ -924,5 +997,53 @@ mod followed_tests {
             "/feeds hears what the socket holds, at connect and after the change"
         );
         stream.abort();
+    }
+
+    #[test]
+    fn a_counted_stock_is_counted_and_only_a_registry_or_followed_one_published() {
+        use contracts::proto::market::Trade;
+        let registry = Registry::load_default().unwrap();
+        let book = crate::prints::PrintBook::new(
+            ["NVDA".to_string(), "SOXL".to_string(), "AMD".to_string()].into(),
+            rust_decimal::Decimal::from(1_000_000),
+        );
+        let held: BTreeSet<String> = ["AMD".to_string()].into();
+        let c = crate::stream::Counted {
+            book: &book,
+            registry: &registry,
+            held: &held,
+        };
+        let t = |id: &str| Trade {
+            instrument_id: id.into(),
+            price: "10".into(),
+            size: "1".into(),
+            exchange: "D".into(),
+            ts_event_ns: 1_796_310_000_000_000_000,
+            ..Default::default()
+        };
+        assert!(c.take(&t("NVDA.US")), "counted only: never published");
+        assert!(
+            !c.take(&t("SOXL.US")),
+            "the registry's: counted and published"
+        );
+        assert!(!c.take(&t("AMD.US")), "followed: counted and published");
+        assert!(!c.take(&t("AAPL.US")), "not counted: published as before");
+        let r = book.report(0);
+        let syms: Vec<&str> = r.symbols.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(syms, vec!["AMD", "NVDA", "SOXL"]);
+    }
+
+    #[test]
+    fn the_counted_stocks_join_the_subscription_once() {
+        let book = crate::prints::PrintBook::new(
+            ["NVDA".to_string(), "SOXL".to_string()].into(),
+            rust_decimal::Decimal::ONE,
+        );
+        let reg = vec!["AAPL".to_string(), "SOXL".to_string()];
+        assert_eq!(
+            crate::stream::with_prints(&reg, Some(&book)),
+            vec!["AAPL", "SOXL", "NVDA"]
+        );
+        assert_eq!(crate::stream::with_prints(&reg, None), reg);
     }
 }
