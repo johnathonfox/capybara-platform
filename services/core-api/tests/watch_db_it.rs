@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings, watch_reviews RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -1191,4 +1191,97 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
         .await
         .unwrap();
     assert_eq!(raw[0].raw, Some(serde_json::json!({ "peTTM": 41.2 })));
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
+    use core_api::watch::review::{self, Claim, ReviewConfig};
+    let pool = pool().await;
+    let cfg = ReviewConfig {
+        enabled: true,
+        daily_max: 6,
+        daily_cap_usd: d("2"),
+        max_age_mins: 60,
+        lease_secs: 300,
+    };
+    let page = |key: &str, sym: &str| NewWatchEvent {
+        severity: "page".into(),
+        kind: "gap".into(),
+        symbol: sym.into(),
+        title: format!("{sym} GAP DOWN 4.2% AFTER HOURS"),
+        ..ev(key, true)
+    };
+    // A warning is not reviewed; nothing to do yet.
+    db::insert_events(&pool, &[ev("w", true)]).await.unwrap();
+    let claim = || review::claim(&pool, &cfg, d("0.50"), d("10"), day_start(), Utc::now());
+    assert!(matches!(claim().await.unwrap(), Claim::NotDue));
+    db::insert_events(&pool, &[page("p1", "NVDA"), page("p2", "AMD")])
+        .await
+        .unwrap();
+    let Claim::Work(c) = claim().await.unwrap() else {
+        panic!("the oldest page is due")
+    };
+    assert_eq!(c.input.event["symbol"], "NVDA");
+    // One at a time.
+    assert!(matches!(claim().await.unwrap(), Claim::NotDue));
+    review::report(
+        &pool,
+        c.id,
+        &contracts::watch::ReviewReport {
+            output: contracts::watch::ReviewOutput {
+                take: "A heavy name down after hours.".into(),
+                confirms: vec!["It holds at the open".into()],
+                undoes: vec![],
+            },
+            cost_usd: d("0.07"),
+            model: Some("claude-opus-5-5".into()),
+        },
+    )
+    .await
+    .unwrap();
+    // The next page, and never the reviewed one again.
+    let Claim::Work(c2) = claim().await.unwrap() else {
+        panic!("the second page is due")
+    };
+    assert_eq!(c2.input.event["symbol"], "AMD");
+    review::fail(&pool, c2.id, d("0.01"), "unparseable")
+        .await
+        .unwrap();
+    // A failed attempt waits five minutes before its second.
+    assert!(matches!(claim().await.unwrap(), Claim::NotDue));
+    let done = review::list_done(&pool, None, 20).await.unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].symbol, "NVDA");
+    assert_eq!(done[0].event_title, "NVDA GAP DOWN 4.2% AFTER HOURS");
+    assert!(review::list_done(&pool, Some(done[0].id), 20)
+        .await
+        .unwrap()
+        .is_empty());
+    // The desk's spend counts the reviews.
+    let (spent, _, _) = db::budget(&pool, day_start()).await.unwrap();
+    assert_eq!(spent, d("0.08"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn reviews_stop_at_their_own_daily_cap() {
+    use core_api::watch::review::{self, Claim, ReviewConfig};
+    let pool = pool().await;
+    let cfg = ReviewConfig {
+        enabled: true,
+        daily_max: 6,
+        daily_cap_usd: d("0.40"),
+        max_age_mins: 60,
+        lease_secs: 300,
+    };
+    let page = NewWatchEvent {
+        severity: "page".into(),
+        ..ev("p", true)
+    };
+    db::insert_events(&pool, &[page]).await.unwrap();
+    let r = review::claim(&pool, &cfg, d("0.50"), d("10"), day_start(), Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(r, Claim::BudgetExhausted { .. }), "{r:?}");
 }

@@ -10,8 +10,12 @@
 //!
 //! And the daily brief (W6): a report before the open on what the watch,
 //! the rules and the sweep said, with no call of its own.
+//!
+//! And the take on a page (W3): a frontier read sent to the phone after a
+//! page, with no call of its own.
 
 pub mod morning;
+pub mod review;
 pub mod sweep;
 pub mod triage;
 pub mod worker;

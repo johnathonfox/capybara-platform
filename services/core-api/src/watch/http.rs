@@ -42,7 +42,7 @@ use serde_json::json;
 
 use super::db::{self, Claim, EventQuery, WatchDbError};
 use super::desk::{self, GradeError};
-use super::{morning, sweep, WatchConfig};
+use super::{morning, review, sweep, WatchConfig};
 use crate::ideas::{guard, state::et_day_start};
 
 #[derive(Clone)]
@@ -72,6 +72,9 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/morning/claim", post(morning_claim))
         .route("/watch/morning/{id}/report", post(morning_report))
         .route("/watch/morning/{id}/fail", post(morning_fail))
+        .route("/watch/review/claim", post(review_claim))
+        .route("/watch/review/{id}/report", post(review_report))
+        .route("/watch/review/{id}/fail", post(review_fail))
         .layer(axum::middleware::from_fn(guard::require_service))
         .with_state(st.clone());
     let reads = Router::new()
@@ -87,6 +90,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/recommendations/record", get(record))
         .route("/watch/sweeps", get(list_sweeps))
         .route("/watch/morning", get(list_morning))
+        .route("/watch/reviews", get(list_reviews))
         .route("/watch/flows", get(get_flows))
         .route("/watch/earnings", get(get_earnings))
         .route("/watch/fundamentals", get(get_fundamentals))
@@ -267,6 +271,7 @@ async fn budget(State(st): State<WatchState>) -> Response {
             "triage_enabled": st.cfg.triage_enabled,
             "sweep_enabled": st.cfg.sweep.enabled,
             "morning_enabled": st.cfg.morning.enabled,
+            "review_enabled": st.cfg.review.enabled,
         }))
         .into_response(),
         Err(e) => internal(e, "budget"),
@@ -599,6 +604,114 @@ async fn list_sweeps(State(st): State<WatchState>, Query(p): Query<SweepListPara
 #[serde(deny_unknown_fields)]
 struct MorningClaimReq {
     run_cap_usd: Decimal,
+}
+
+// ---------------------------------------------------------------------------
+// The frontier take on a page (W3).
+
+fn review_err(e: review::ReviewError, what: &str) -> Response {
+    match e {
+        review::ReviewError::NotFound => err(StatusCode::NOT_FOUND, "not_found", "no such review"),
+        review::ReviewError::NotClaimed(s) => err(
+            StatusCode::CONFLICT,
+            "not_claimed",
+            format!("review is {s}, not claimed"),
+        ),
+        review::ReviewError::Bad(why) => err(StatusCode::BAD_REQUEST, "bad_output", why),
+        review::ReviewError::Sql(e) => internal(e, what),
+    }
+}
+
+async fn review_claim(State(st): State<WatchState>, Json(req): Json<MorningClaimReq>) -> Response {
+    if !st.cfg.review.enabled {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if req.run_cap_usd <= Decimal::ZERO {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_run_cap",
+            "run_cap_usd must be positive",
+        );
+    }
+    let now = Utc::now();
+    match review::claim(
+        &st.pool,
+        &st.cfg.review,
+        req.run_cap_usd,
+        st.cfg.daily_cost_cap_usd,
+        et_day_start(now),
+        now,
+    )
+    .await
+    {
+        Ok(review::Claim::NotDue) => StatusCode::NO_CONTENT.into_response(),
+        Ok(review::Claim::BudgetExhausted {
+            spent,
+            reserved,
+            cap,
+        }) => {
+            metrics::counter!("watch_review_claim_refused_budget_total").increment(1);
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "budget_exhausted",
+                    "spent_usd": spent,
+                    "reserved_usd": reserved,
+                    "cap_usd": cap,
+                })),
+            )
+                .into_response()
+        }
+        Ok(review::Claim::Work(c)) => Json(json!({ "review": c })).into_response(),
+        Err(e) => review_err(e, "review claim"),
+    }
+}
+
+async fn review_report(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(rep): Json<contracts::watch::ReviewReport>,
+) -> Response {
+    if let Err(why) = rep.output.check() {
+        let _ = review::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        return err(StatusCode::BAD_REQUEST, "bad_output", why);
+    }
+    match review::report(&st.pool, id, &rep).await {
+        Ok(()) => {
+            metrics::counter!("watch_review_total", "outcome" => "done").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => review_err(e, "review report"),
+    }
+}
+
+async fn review_fail(
+    State(st): State<WatchState>,
+    Path(id): Path<i64>,
+    Json(f): Json<TriageFailure>,
+) -> Response {
+    match review::fail(&st.pool, id, f.cost_usd, &f.error).await {
+        Ok(()) => {
+            metrics::counter!("watch_review_total", "outcome" => "failed").increment(1);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => review_err(e, "review fail"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewsQuery {
+    after_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// Finished reviews: `after_id` for the bot's cursor (oldest first),
+/// otherwise the newest.
+async fn list_reviews(State(st): State<WatchState>, Query(q): Query<ReviewsQuery>) -> Response {
+    match review::list_done(&st.pool, q.after_id, q.limit.unwrap_or(20)).await {
+        Ok(r) => Json(json!({ "reviews": r })).into_response(),
+        Err(e) => internal(e, "reviews"),
+    }
 }
 
 fn morning_err(e: morning::MorningError, what: &str) -> Response {

@@ -978,6 +978,88 @@ pub struct MorningBrief {
     pub error: Option<String>,
 }
 
+/// A frontier model's take on a page (W3, operator 2026-12-03: "Review on
+/// page alerts"): what it means for the index, what would confirm it and
+/// what would undo it. A read sent to the phone, never a recommendation:
+/// nothing grades it and nothing acts on it.
+pub const REVIEW_TAKE_CHARS: usize = 700;
+pub const REVIEW_ITEM_CHARS: usize = 200;
+pub const REVIEW_LIST_MAX: usize = 3;
+
+/// What core-api freezes for a review: the page itself, and around it the
+/// same kind of snapshot the sweep reads (no fund price, no vendor headline).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewInput {
+    pub as_of_ns: i64,
+    /// The page: kind, symbol, severity, title, detail, when.
+    pub event: serde_json::Value,
+    #[serde(default)]
+    pub scores: Option<serde_json::Value>,
+    #[serde(default)]
+    pub board: Vec<serde_json::Value>,
+    /// The last six hours' other events.
+    #[serde(default)]
+    pub events: Vec<serde_json::Value>,
+    /// The last six hours' triaged news.
+    #[serde(default)]
+    pub news: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub earnings: Option<serde_json::Value>,
+    #[serde(default)]
+    pub market: Option<WatchMarket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewOutput {
+    /// What the page means for the index's stocks, plainly.
+    pub take: String,
+    /// What would confirm it.
+    #[serde(default)]
+    pub confirms: Vec<String>,
+    /// What would undo it.
+    #[serde(default)]
+    pub undoes: Vec<String>,
+}
+
+impl ReviewOutput {
+    pub fn check(&self) -> Result<(), String> {
+        if self.take.trim().is_empty() {
+            return Err("take is empty".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewClaim {
+    pub id: i64,
+    pub event_id: i64,
+    pub input: ReviewInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewReport {
+    pub output: ReviewOutput,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// A finished review, for the phone and the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchReview {
+    pub id: i64,
+    pub event_id: i64,
+    pub symbol: String,
+    /// The page's own title.
+    pub event_title: String,
+    pub created_at_ns: i64,
+    pub output: ReviewOutput,
+    pub cost_usd: Decimal,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// SOXL's percent move from `from` to `to`, to two places.
 pub fn return_pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {

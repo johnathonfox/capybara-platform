@@ -193,6 +193,22 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // W3: the frontier take on a page, off unless REVIEW_WORKER_ENABLED=true.
+    match agent_runner::watch::review::ReviewWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::watch::review::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: review worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: review worker spawned (REVIEW_WORKER_ENABLED=true)");
+        }
+        None => {
+            tracing::info!("agent-runner: review worker disabled (REVIEW_WORKER_ENABLED unset)");
+        }
+    }
+
     common::run_service("agent-runner", extra).await
 }
 

@@ -2786,6 +2786,11 @@ analysis, stay where they are.
       only.
 - [ ] W3. Phase 2, *not started:* a frontier second opinion on a major item,
       and the 30-minute sweep of 42 over what the watch has seen.
+      The sweep half became W5. The second opinion built 2026-12-03 as a
+      take on each page (operator: "Review on page alerts"; migration 0039,
+      core-api and agent-runner `watch/review.rs`, `prompts/watch_review.md`,
+      the bot's `review:` feed). Ticks when a page's take reaches the phone
+      from the paper host.
 
 The desk's features on the watch (DECISIONS 45, operator 2026-11-30):
 recommendations to a notification area only, each graded against SOXL.
