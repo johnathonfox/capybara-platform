@@ -30,8 +30,12 @@ use super::desk;
 pub const CHEAP: &str = "cheap";
 /// The sweep source's definition (the pre-registration's versions): 3 reads
 /// the constituents and the funds' flows, never a fund's price; 4 adds the
-/// stocks' off-exchange short-sale share; 5 adds their earnings.
-pub const VERSION: i32 = 5;
+/// stocks' off-exchange short-sale share; 5 adds their earnings; 6 the
+/// market calendar (but this constant was left at 5: rows labelled 5 from
+/// that deploy, 2026-12-01 17:45 UTC, ran version 6); 7 the gap alerts in
+/// percent, both directions, every 15 minutes outside regular hours with
+/// the overnight session, and earnings results among the events.
+pub const VERSION: i32 = 7;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]

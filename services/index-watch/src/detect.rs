@@ -7,9 +7,8 @@
 //!   in ATRs. Down past the threshold warns (pages at `severe_mult` times
 //!   it) and notifies; up is recorded on the board and never notifies. One
 //!   report per name and direction per cooldown.
-//! - **gap**: the day's first pre-market trade, and the first regular-hours
-//!   trade before 10:00 ET, against the last completed close, in ATRs. Each
-//!   is judged once a day; down notifies.
+//! - **gap**: moved to `gaps.rs` (2026-12-02): every 15 minutes outside
+//!   regular hours, in percent, both directions.
 //! - **volume**: in regular hours, the day's volume against its 20-session
 //!   average paced by how much of the session has passed. Once a day, on the
 //!   board, never notifies (a heavy down day is already a move).
@@ -114,10 +113,6 @@ pub struct Observed {
     pub move_window_atr: Option<Decimal>,
     pub rel_volume: Option<Decimal>,
 }
-
-const OPEN_MINUTE: u32 = 9 * 60 + 30;
-const OPEN_GAP_UNTIL: u32 = 10 * 60;
-const PRE_MARKET_MINUTE: u32 = 4 * 60;
 
 fn pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {
@@ -235,57 +230,6 @@ impl Detector {
             }
         }
 
-        // Gaps: the day's first pre-market trade, and the first regular one
-        // before 10:00.
-        let gap_slot = match clock.phase {
-            Phase::PreMarket if tick.at_minute >= PRE_MARKET_MINUTE => Some("pre"),
-            Phase::Regular if (OPEN_MINUTE..OPEN_GAP_UNTIL).contains(&tick.at_minute) => {
-                Some("open")
-            }
-            _ => None,
-        };
-        if let (true, Some(slot)) = (judging, gap_slot) {
-            let key = format!("gap:{}:{}:{slot}", tick.symbol, clock.today);
-            if self.judged.insert(key.clone()) {
-                let gap = ((tick.price - r.ref_close) / r.atr).round_dp(2);
-                if gap.abs() >= th.gap_atr {
-                    let down = gap.is_sign_negative();
-                    let sev = match (down, gap.abs() >= th.gap_atr * th.severe_mult) {
-                        (true, true) => severity::PAGE,
-                        (true, false) => severity::WARN,
-                        (false, _) => severity::INFO,
-                    };
-                    let when = if slot == "pre" {
-                        "PRE-MARKET"
-                    } else {
-                        "AT THE OPEN"
-                    };
-                    out.events.push(NewWatchEvent {
-                        dedupe_key: key,
-                        kind: kind::GAP.into(),
-                        symbol: tick.symbol.clone(),
-                        severity: sev.into(),
-                        title: format!(
-                            "{} GAP {} {} ATR {when}",
-                            tick.symbol,
-                            if down { "DOWN" } else { "UP" },
-                            gap.abs().normalize()
-                        ),
-                        detail: format!(
-                            "{} against last close {} ({}%). ATR {}.",
-                            tick.price,
-                            r.ref_close,
-                            signed(pct(r.ref_close, tick.price)),
-                            r.atr.round_dp(2)
-                        ),
-                        url: None,
-                        observed_at_ns: tick.at_ns,
-                        notify: down,
-                    });
-                }
-            }
-        }
-
         // Volume, paced.
         if let (Some(vol), Some(avg)) = (tick.day_volume, r.avg_volume20) {
             let elapsed = clock.session_elapsed;
@@ -331,7 +275,6 @@ mod tests {
             move_atr: dec!(1.5),
             index_move_atr: dec!(1.0),
             window_ns: 30 * MIN,
-            gap_atr: dec!(1.5),
             severe_mult: dec!(2),
             volume_x: dec!(3),
             cooldown_ns: 60 * MIN,
@@ -461,42 +404,6 @@ mod tests {
     }
 
     #[test]
-    fn a_premarket_gap_down_is_judged_once_and_the_open_again() {
-        let mut d = Detector::new();
-        let o = run(&mut d, 4 * 60 + 2, dec!(96), Phase::PreMarket);
-        assert_eq!(o.events.len(), 1);
-        let e = &o.events[0];
-        assert_eq!(e.kind, "gap");
-        assert_eq!(e.title, "NVDA GAP DOWN 2 ATR PRE-MARKET");
-        assert_eq!(e.dedupe_key, "gap:NVDA:2026-11-30:pre");
-        assert!(e.notify);
-        // Judged: a later pre-market trade is not a second gap.
-        let o = run(&mut d, 5 * 60, dec!(95.5), Phase::PreMarket);
-        assert!(o.events.iter().all(|e| e.kind != "gap"));
-        // The open is its own judgement.
-        let o = run(&mut d, 9 * 60 + 31, dec!(95), Phase::Regular);
-        let gaps: Vec<_> = o.events.iter().filter(|e| e.kind == "gap").collect();
-        assert_eq!(gaps.len(), 1);
-        assert_eq!(gaps[0].title, "NVDA GAP DOWN 2.5 ATR AT THE OPEN");
-        // A watch started after 10:00 judges no open gap.
-        let mut late = Detector::new();
-        let o = run(&mut late, 10 * 60 + 5, dec!(90), Phase::Regular);
-        assert!(o.events.iter().all(|e| e.kind != "gap"));
-    }
-
-    #[test]
-    fn a_small_gap_is_judged_and_quiet() {
-        let mut d = Detector::new();
-        assert!(run(&mut d, 4 * 60 + 2, dec!(98), Phase::PreMarket)
-            .events
-            .is_empty());
-        assert!(run(&mut d, 4 * 60 + 4, dec!(96), Phase::PreMarket)
-            .events
-            .iter()
-            .all(|e| e.kind != "gap"));
-    }
-
-    #[test]
     fn heavy_volume_is_on_the_board_once_and_never_notifies() {
         let mut d = Detector::new();
         let (mut t, mut c) = at(NOON, dec!(100), Phase::Regular);
@@ -517,17 +424,21 @@ mod tests {
     }
 
     #[test]
-    fn a_new_day_starts_the_window_and_judgements_afresh() {
+    fn a_new_day_starts_the_window_afresh() {
         let mut d = Detector::new();
-        run(&mut d, 4 * 60 + 2, dec!(96), Phase::PreMarket);
-        let (mut t, mut c) = at(4 * 60 + 2, dec!(96), Phase::PreMarket);
+        run(&mut d, NOON, dec!(100), Phase::Regular);
+        let (mut t, mut c) = at(4 * 60 + 2, dec!(90), Phase::PreMarket);
         let next = day().succ_opt().unwrap();
         t.at_date = next;
         c.today = next;
         t.at_ns += 24 * 60 * MIN;
         c.now_ns = t.at_ns;
         let o = d.observe(&t, Some(&r()), false, &c, &th());
-        assert_eq!(o.events.len(), 1, "the next day's gap is judged too");
+        assert!(
+            o.events.is_empty(),
+            "yesterday's price is not this window's start"
+        );
+        assert_eq!(o.move_window_atr, Some(dec!(0)));
     }
 
     #[test]

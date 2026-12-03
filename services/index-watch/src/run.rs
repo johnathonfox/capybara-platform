@@ -29,6 +29,7 @@ pub struct Watch {
     pub core: CoreApi,
     pub alpaca: Alpaca,
     detector: Detector,
+    gaps: crate::gaps::GapWatch,
     bars: BTreeMap<String, Vec<DailyBar>>,
     bars_day: Option<NaiveDate>,
     news_until: Option<DateTime<Utc>>,
@@ -57,6 +58,7 @@ impl Watch {
             core,
             alpaca,
             detector: Detector::new(),
+            gaps: crate::gaps::GapWatch::new(),
             bars: BTreeMap::new(),
             bars_day: None,
             news_until: None,
@@ -202,6 +204,14 @@ impl Watch {
             rows.insert(0, row);
         }
 
+        match self
+            .gap_tick(phase, today, minute, now_ns, &snapshots)
+            .await
+        {
+            Ok(g) => events.extend(g),
+            Err(e) => errors.push(format!("gaps: {e}")),
+        }
+
         if !events.is_empty() {
             match self.core.post_events(&events).await {
                 Ok(n) => {
@@ -287,6 +297,67 @@ impl Watch {
             metrics::counter!("index_watch_errors_total").increment(1);
             tracing::warn!(error = %e, "index-watch: board not stored");
         }
+    }
+
+    /// Gaps outside regular hours, every `gaps.check_ns` (`gaps.rs`):
+    /// pre-market and after-hours from the platform feed's snapshots
+    /// already read this tick, the open (09:30–10:00) likewise, and the
+    /// overnight session from Alpaca's overnight feed, one extra call per
+    /// check. Not due, or regular hours past 10:00: nothing.
+    async fn gap_tick(
+        &mut self,
+        phase: Phase,
+        today: NaiveDate,
+        minute: u32,
+        now_ns: i64,
+        regular: &BTreeMap<String, Snapshot>,
+    ) -> anyhow::Result<Vec<NewWatchEvent>> {
+        use crate::gaps::Window;
+        let cfg = self.cfg.gaps.clone();
+        if !self.gaps.due(now_ns, &cfg) {
+            return Ok(Vec::new());
+        }
+        let window = match phase {
+            Phase::PreMarket => Window::PreMarket,
+            Phase::Regular if (9 * 60 + 30..10 * 60).contains(&minute) => Window::Open,
+            Phase::AfterHours => Window::AfterHours,
+            Phase::Closed if cfg.overnight => Window::Overnight,
+            _ => return Ok(Vec::new()),
+        };
+        let overnight: BTreeMap<String, Snapshot>;
+        let prices = if window == Window::Overnight {
+            overnight = self
+                .alpaca
+                .overnight_snapshots(&self.cfg.constituents)
+                .await?
+                .into_iter()
+                .map(|s| (s.symbol.clone(), s))
+                .collect();
+            &overnight
+        } else {
+            regular
+        };
+        let session = crate::calendar::last_closed_session(self.cal(), today, minute);
+        let readings = crate::gaps::readings(
+            &self.cfg.constituents,
+            &self.cfg.weights,
+            prices,
+            regular,
+            &self.bars,
+            session,
+            window,
+            now_ns,
+            cfg.stale_ns,
+        );
+        let events = self.gaps.check(now_ns, &readings, &cfg);
+        tracing::info!(
+            window = ?window,
+            close = %session,
+            readings = readings.len(),
+            alerts = events.len(),
+            "index-watch: gap check"
+        );
+        Ok(events)
     }
 
     /// The broker's market calendar, once per New York day: 40 days back

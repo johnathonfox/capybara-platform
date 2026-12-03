@@ -22,7 +22,7 @@ bars (today's partial bar never counts):
 | Event | Rule (defaults) | Sent to the phone |
 |---|---|---|
 | `move` | last price vs the oldest price in the last `WATCH_MOVE_WINDOW_MINS` (30): `WATCH_MOVE_ATR` (1.5) for a constituent, `WATCH_INDEX_MOVE_ATR` (1.0) for the index composite. SOXL itself is never judged. Once per name and direction per `WATCH_COOLDOWN_MINS` (60). | Down: WARN, PAGE at `WATCH_SEVERE_MULT` (2×) the threshold. Up: board only. |
-| `gap` | The day's first pre-market trade, and the first regular trade before 10:00 ET, vs the last close: `WATCH_GAP_ATR` (1.5). Each judged once a day. | Down: WARN, PAGE at 2×. Up: board only. |
+| `gap` | Every `WATCH_GAP_CHECK_MINS` (15) in pre-market, at the open (09:30–10:00), after hours, and overnight: last trade vs the last regular close, in percent. `WATCH_GAP_PCT` (2), and again at each further multiple (4%, 6%, ...), per close and direction. Constituents and the composite; never SOXL. See "Gaps" below. | Both directions: WARN; down from the second step (4%) PAGE. |
 | `volume` | Regular hours, at least 10% of the session gone: today's volume ≥ `WATCH_VOLUME_X` (3) times the 20-session average, paced. Once a day. | Board only. |
 | `news` | A triaged item, by core-api's rule: negative + major → PAGE, negative + minor → WARN, major otherwise → INFO. | Yes (INFO is silent). |
 
@@ -35,6 +35,33 @@ arrives while triage is off, is stored as `skipped`: shown, never labelled
 or sent. The first poll after a start reads `WATCH_NEWS_BACKFILL_MINS` (120);
 later polls overlap the last by `WATCH_NEWS_OVERLAP_MINS` (15), and core-api
 deduplicates.
+
+### Gaps (operator 2026-12-02)
+
+"can you send me alerts on significant price gaps up or down and check
+every 15 minutes"; "price change greater than 2%". `services/index-watch/src/gaps.rs`.
+
+- **Baseline:** the last regular close that has passed (the broker's
+  calendar: today's from 16:00, or 13:00 on a half day; else the session
+  before). Today's close is the platform feed's daily bar, which is the
+  regular session's (MRVL 2026-12-02: 153.92, the 15:59 bar's close; its
+  after-hours trades ran on to 152.11); earlier closes from the daily bars.
+- **Price:** each name's last trade, if under `WATCH_GAP_STALE_MINS` (60)
+  old. Pre-market, the open and after hours read the platform's SIP
+  snapshots (SIP has trades 04:00–20:00 ET). Overnight (20:00–04:00 ET,
+  Sunday to Thursday nights) reads **Alpaca's overnight feed**, one extra
+  call per check, `WATCH_GAP_OVERNIGHT` (true). On weekends and holidays
+  its trades are stale and nothing is judged.
+- **Overnight guard:** overnight trading is thin, so a step there must be
+  reached at two checks in a row (15 minutes apart) before it alerts.
+- **The composite** is the constituents' gaps at the index weights, with
+  the composite's 80%-of-weight coverage rule.
+- **Risk:** up gaps notify but are kept out of the rules' "Watch events
+  (24h)" risk input, which counts adverse alerts.
+- Regular hours past 10:00 are the `move` rule's. The once-a-day ATR gap
+  (`WATCH_GAP_ATR`) is gone.
+- **Logs:** `index-watch: gap check` with the window, the close, readings
+  and alerts.
 
 ## The index composite
 

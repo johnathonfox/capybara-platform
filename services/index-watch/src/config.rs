@@ -22,10 +22,7 @@ pub struct Thresholds {
     pub index_move_atr: Decimal,
     /// The window a move is measured over (`WATCH_MOVE_WINDOW_MINS`, 30).
     pub window_ns: i64,
-    /// A first price of the day this many ATRs from the last close is a gap
-    /// (`WATCH_GAP_ATR`, 1.5).
-    pub gap_atr: Decimal,
-    /// A move or gap this many times its threshold pages rather than warns
+    /// A move this many times its threshold pages rather than warns
     /// (`WATCH_SEVERE_MULT`, 2).
     pub severe_mult: Decimal,
     /// Volume running this many times its 20-session pace is an event
@@ -89,6 +86,8 @@ pub struct WatchConfig {
     pub weights: BTreeMap<String, Decimal>,
     pub weights_as_of: String,
     pub thresholds: Thresholds,
+    /// Gaps outside regular hours (`gaps.rs`).
+    pub gaps: crate::gaps::GapConfig,
     /// One tick: snapshots, detection, the board, a news poll
     /// (`WATCH_TICK_SECS`, 120).
     pub tick: Duration,
@@ -234,11 +233,22 @@ impl WatchConfig {
             move_atr: dec(get, "WATCH_MOVE_ATR", "1.5")?,
             index_move_atr: dec(get, "WATCH_INDEX_MOVE_ATR", "1.0")?,
             window_ns: parsed::<i64>(get, "WATCH_MOVE_WINDOW_MINS", 30)? * 60_000_000_000,
-            gap_atr: dec(get, "WATCH_GAP_ATR", "1.5")?,
             severe_mult: dec(get, "WATCH_SEVERE_MULT", "2")?,
             volume_x: dec(get, "WATCH_VOLUME_X", "3")?,
             cooldown_ns: parsed::<i64>(get, "WATCH_COOLDOWN_MINS", 60)? * 60_000_000_000,
         };
+        let gaps = crate::gaps::GapConfig {
+            pct: dec(get, "WATCH_GAP_PCT", "2")?,
+            check_ns: parsed::<i64>(get, "WATCH_GAP_CHECK_MINS", 15)? * 60_000_000_000,
+            stale_ns: parsed::<i64>(get, "WATCH_GAP_STALE_MINS", 60)? * 60_000_000_000,
+            overnight: get("WATCH_GAP_OVERNIGHT")
+                .unwrap_or_else(|| "true".into())
+                .trim()
+                .eq_ignore_ascii_case("true"),
+        };
+        if gaps.pct <= Decimal::ZERO || gaps.check_ns <= 0 || gaps.stale_ns <= 0 {
+            bail!("WATCH_GAP_PCT, WATCH_GAP_CHECK_MINS and WATCH_GAP_STALE_MINS must be positive");
+        }
         if thresholds.window_ns <= 0 {
             bail!("WATCH_MOVE_WINDOW_MINS must be positive");
         }
@@ -280,6 +290,7 @@ impl WatchConfig {
             earnings,
             weights,
             thresholds,
+            gaps,
             tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
             news_backfill_mins: parsed(get, "WATCH_NEWS_BACKFILL_MINS", 120)?,
             news_overlap_mins: parsed(get, "WATCH_NEWS_OVERLAP_MINS", 15)?,

@@ -171,6 +171,23 @@ impl SnapshotSource for Alpaca {
     }
 }
 
+impl Alpaca {
+    /// Snapshots from Alpaca's `overnight` feed: the 24/5 overnight session
+    /// (20:00–04:00 ET, Sunday to Thursday nights), where the platform's
+    /// feed has no trades. Its trades are thin; the caller decides how far
+    /// to trust one. Same mapping as [`SnapshotSource::snapshots`].
+    pub async fn overnight_snapshots(&self, symbols: &[String]) -> SourceResult<Vec<Snapshot>> {
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.pacer.slot().await;
+        let mut req = LatestRequest::new(symbols);
+        req.feed = Some(DataFeed::Overnight);
+        let raw = self.stocks.snapshots(&req).await.map_err(vendor_err)?;
+        map_snapshots(&raw.snapshots)
+    }
+}
+
 impl DailyBarSource for Alpaca {
     async fn daily_bars(&self, symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
         self.symbol_daily_bars(symbol, limit, None).await

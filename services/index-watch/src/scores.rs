@@ -309,9 +309,14 @@ pub fn risk(
             }
         }
     }
+    // Up gaps notify since 2026-12-02 but are not risk: this input has
+    // always counted adverse alerts (an up move or gap never notified
+    // before). The event row carries no direction, so the gap's own title
+    // tells it ("NVDA GAP UP 2.3% AFTER HOURS", gaps.rs).
     let recent: Vec<&WatchEvent> = events
         .iter()
         .filter(|e| e.notify && now_ns - e.observed_at_ns <= DAY_NS)
+        .filter(|e| !(e.kind == contracts::watch::kind::GAP && e.title.contains(" GAP UP ")))
         .collect();
     let pages = recent.iter().filter(|e| e.severity == "page").count();
     let warns = recent.iter().filter(|e| e.severity == "warn").count();
@@ -693,6 +698,33 @@ mod tests {
             notify: true,
             news_id: None,
         }
+    }
+
+    #[test]
+    fn an_up_gap_is_sent_but_is_not_risk() {
+        let now = 100 * DAY_NS;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let gap = |title: &str| WatchEvent {
+            kind: "gap".into(),
+            title: title.into(),
+            ..ev("warn", 1, now)
+        };
+        let count = |evs: &[WatchEvent]| {
+            risk(None, &[], evs, Phase::Closed, today, now)
+                .contributions
+                .into_iter()
+                .find(|c| c.name == "Watch events (24h)")
+                .unwrap()
+                .observed
+        };
+        assert_eq!(
+            count(&[gap("MRVL GAP UP 2.2% OVERNIGHT")]),
+            "0 pages and 0 warnings sent in the last 24 hours"
+        );
+        assert_eq!(
+            count(&[gap("NVDA GAP DOWN 2.1% AFTER HOURS")]),
+            "0 pages and 1 warnings sent in the last 24 hours"
+        );
     }
 
     #[test]
