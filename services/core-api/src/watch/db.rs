@@ -328,13 +328,17 @@ pub(crate) async fn spend(
          + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
                    AND state IN ('done', 'failed')), 0) FROM watch_sweeps) \
          + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
-                   AND state IN ('done', 'failed')), 0) FROM watch_morning) AS spent, \
+                   AND state IN ('done', 'failed')), 0) FROM watch_morning) \
+         + (SELECT COALESCE(SUM(cost_usd) FILTER (WHERE finished_at >= $1 \
+                   AND state IN ('done', 'failed')), 0) FROM watch_reviews) AS spent, \
            (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE triage_state = 'claimed'), 0) \
               FROM watch_news) \
          + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
               FROM watch_sweeps) \
          + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
-              FROM watch_morning) AS reserved",
+              FROM watch_morning) \
+         + (SELECT COALESCE(SUM(run_cap_usd) FILTER (WHERE state = 'claimed'), 0) \
+              FROM watch_reviews) AS reserved",
     )
     .bind(day_start)
     .fetch_one(&mut **tx)

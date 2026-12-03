@@ -99,6 +99,9 @@ MUST_EQUAL = {
     # DECISIONS 45 (W6): the daily brief, paper host only.
     "WATCH_MORNING_ENABLED": ("false", {"devbox"}),
     "MORNING_WORKER_ENABLED": ("false", {"devbox"}),
+    # W3: the frontier take on a page, paper host only.
+    "WATCH_REVIEW_ENABLED": ("false", {"devbox"}),
+    "REVIEW_WORKER_ENABLED": ("false", {"devbox"}),
 }
 # Wherever the brief worker is armed, these must be set: it registers specs
 # (so registry submission must be armed too, or every run spends for
@@ -248,6 +251,39 @@ def morning_failures(configs):
     return failures
 
 
+# Wherever the review worker is armed, its cap and frontier prices must be
+# set: it writes on the frontier tier.
+REVIEW_ARMED_NEEDS = [
+    "REVIEW_RUN_CAP_USD",
+    "WATCH_TRIAGE_DAILY_COST_CAP_USD",
+    "REVIEW_LLM_PROVIDER",
+    "REVIEW_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "REVIEW_LLM_PRICE_FRONTIER_OUT_PER_1K",
+]
+
+
+def review_failures(configs):
+    """W3: core-api picks the page to review and agent-runner writes the
+    take, both or neither; it reads the desk's scores, so the desk must be
+    armed too. Armed, the worker needs its cap and prices."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        picks = c.get("WATCH_REVIEW_ENABLED") == "true"
+        writes = c.get("REVIEW_WORKER_ENABLED") == "true"
+        if picks != writes:
+            failures.append(
+                f"{o}: WATCH_REVIEW_ENABLED and REVIEW_WORKER_ENABLED must be armed together"
+            )
+        if picks and c.get("WATCH_DESK_ENABLED") != "true":
+            failures.append(f"{o}: WATCH_REVIEW_ENABLED=true needs WATCH_DESK_ENABLED=true")
+        if writes:
+            unset = [k for k in REVIEW_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: REVIEW_WORKER_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
+
 # F-21a: overlays that may arm SUBMIT_ENABLED without running gap-stats.
 # `local` is the operator's laptop: a nightly 1095-day SIP backfill is not
 # wanted there, and its orders are the operator's own on paper. Its gap gate
@@ -384,6 +420,7 @@ def main() -> int:
     failures.extend(triage_failures(configs))
     failures.extend(sweep_failures(configs))
     failures.extend(morning_failures(configs))
+    failures.extend(review_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":

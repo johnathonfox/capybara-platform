@@ -45,6 +45,7 @@ pub struct Poller {
     watch_cursor: Option<i64>,
     /// The last desk recommendation sent (DECISIONS 45, W7); the same.
     rec_cursor: Option<i64>,
+    review_cursor: Option<i64>,
 }
 
 /// One rendered announcement, ready to send.
@@ -72,6 +73,7 @@ impl Poller {
             readyz,
             watch_cursor: None,
             rec_cursor: None,
+            review_cursor: None,
         }
     }
 
@@ -96,6 +98,7 @@ impl Poller {
         }
         announcements.extend(self.watch_feed(now_ns).await);
         announcements.extend(self.rec_feed(now_ns).await);
+        announcements.extend(self.review_feed(now_ns).await);
         metrics::gauge!("telegram_alerts_firing")
             .set(self.entries.values().filter(|e| e.is_firing()).count() as f64);
         announcements
@@ -432,6 +435,62 @@ impl Poller {
                 metrics::counter!("telegram_watch_recommendations_total")
                     .increment(recs.len() as u64);
                 self.rec_cursor = Some(next);
+            }
+        }
+        out
+    }
+
+    /// The frontier take on a page (W3): each finished review after the
+    /// cursor, sent once, oldest first, silently (the page itself already
+    /// rang). The first read places the cursor before those finished inside
+    /// the catch-up window. A read, never a recommendation.
+    async fn review_feed(&mut self, now_ns: i64) -> Vec<Announcement> {
+        let path = match self.review_cursor {
+            None => "/watch/reviews?limit=50".to_string(),
+            Some(c) => format!("/watch/reviews?after_id={c}&limit=50"),
+        };
+        let fetch = self.core.get(&path).await;
+        self.review_step(fetch, now_ns)
+    }
+
+    fn review_step(&mut self, fetch: Fetch, now_ns: i64) -> Vec<Announcement> {
+        let check = |verdict| Observation {
+            key: "check:watch-reviews".into(),
+            title: "COULD NOT CHECK".into(),
+            severity: Severity::Warn,
+            verdict,
+        };
+        let reviews = match &fetch {
+            Fetch::Ok(v) => v["reviews"].as_array().cloned().unwrap_or_default(),
+            failed => {
+                let reason = failed.failure().unwrap_or_default();
+                return self.step_one(check(Verdict::Unknown(reason)), now_ns);
+            }
+        };
+        let mut out = self.step_one(check(Verdict::Clear), now_ns);
+        let id = |r: &Value| r["id"].as_i64().unwrap_or(0);
+        match self.review_cursor {
+            None => {
+                let window_start = now_ns - self.cfg.watch_catchup_mins * 60_000_000_000;
+                let recent = reviews
+                    .iter()
+                    .filter(|r| r["created_at_ns"].as_i64().unwrap_or(0) >= window_start)
+                    .map(id)
+                    .min();
+                let newest = reviews.iter().map(id).max().unwrap_or(0);
+                self.review_cursor = Some(recent.map(|r| r - 1).unwrap_or(newest));
+            }
+            Some(cursor) => {
+                let mut next = cursor;
+                for r in &reviews {
+                    next = next.max(id(r));
+                    out.push(Announcement {
+                        severity: Severity::Info,
+                        text: crate::render::watch_review(r, self.mode.as_deref()),
+                    });
+                }
+                metrics::counter!("telegram_watch_reviews_total").increment(reviews.len() as u64);
+                self.review_cursor = Some(next);
             }
         }
         out
@@ -834,6 +893,46 @@ mod tests {
             "{}",
             a[0].text
         );
+    }
+
+    fn review(id: i64, at_s: i64) -> Value {
+        json!({
+            "id": id, "event_id": 40 + id, "symbol": "NVDA",
+            "event_title": "NVDA GAP DOWN 4.2% AFTER HOURS", "created_at_ns": at_s * S,
+            "output": {"take": "8% of the index <alone>; AMD flat.",
+                       "confirms": ["Still down at the open"], "undoes": []},
+            "cost_usd": "0.07", "model": "claude-opus-5-5",
+        })
+    }
+
+    #[test]
+    fn reviews_follow_the_page_once_silently() {
+        let mut p = poller();
+        let now = 10_000 * S;
+        let first = json!({"reviews": [review(1, 1_000), review(2, 9_950)]});
+        assert!(p.review_step(Fetch::Ok(first), now).is_empty());
+        assert_eq!(
+            p.review_cursor,
+            Some(1),
+            "the one inside the window is next"
+        );
+        let next = json!({"reviews": [review(2, 9_950)]});
+        let sent = p.review_step(Fetch::Ok(next), now + 30 * S);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].severity, Severity::Info, "silent: the page rang");
+        assert!(
+            sent[0].text.contains("NVDA GAP DOWN 4.2% AFTER HOURS"),
+            "{}",
+            sent[0].text
+        );
+        assert!(sent[0].text.contains("&lt;alone&gt;"), "escaped");
+        assert!(sent[0]
+            .text
+            .contains("Would confirm: Still down at the open"));
+        assert!(sent[0].text.contains("not a recommendation"));
+        assert_eq!(p.review_cursor, Some(2));
+        p.review_step(Fetch::Unreachable("timeout".into()), now + 60 * S);
+        assert_eq!(p.review_cursor, Some(2));
     }
 
     fn rec(id: i64, issued_s: i64, action: &str, source: &str) -> Value {

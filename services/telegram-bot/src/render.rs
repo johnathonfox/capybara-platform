@@ -151,6 +151,41 @@ pub fn watch_recommendation(r: &Value, mode: Option<&str>) -> String {
     cap(t)
 }
 
+/// A frontier model's take on a page (W3), after the page itself.
+pub fn watch_review(r: &Value, mode: Option<&str>) -> String {
+    let tag = mode_tag(mode);
+    let o = &r["output"];
+    let mut t = format!(
+        "<b>TAKE</b>  {tag}\nOn: {}\n{}",
+        esc(r["event_title"].as_str().unwrap_or("")),
+        esc(o["take"].as_str().unwrap_or(""))
+    );
+    let list = |k: &str| -> Vec<String> {
+        o[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .take(3)
+                    .map(esc)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (yes, no) = (list("confirms"), list("undoes"));
+    if !yes.is_empty() {
+        t.push_str(&format!("\nWould confirm: {}", yes.join("; ")));
+    }
+    if !no.is_empty() {
+        t.push_str(&format!("\nWould undo: {}", no.join("; ")));
+    }
+    t.push_str(&format!(
+        "\n<code>review:{}</code> {}\nA model's read, not a recommendation.",
+        r["id"].as_i64().unwrap_or(0),
+        esc(r["model"].as_str().unwrap_or(""))
+    ));
+    cap(t)
+}
+
 pub fn alert(entry: &Entry, fx: &Effect, mode: Option<&str>, now_ns: i64) -> String {
     let tag = mode_tag(mode);
     let sev = entry.severity.label();

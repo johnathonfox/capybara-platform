@@ -906,6 +906,12 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       next session, at least 5% normal, 15% elevated, 25% extreme. Starts
       `rules` record 2, pre-registered before deploy; sweep version 8.
       (2026-12-03)
+    - **A frontier take on each page** (W3, operator 2026-12-03: "Review
+      on page alerts"). After a PAGE, a frontier model writes what it means
+      for the index's stocks and what would confirm or undo it, sent to the
+      phone silently after the page. A read, never a recommendation: no
+      action, no grade, and neither the sweep nor the rules read it. Six a
+      day and $2 of the desk's $10 at most. (2026-12-03)
     - **Gaps every 15 minutes, up and down, in percent** (operator
       2026-12-02: "can you send me alerts on significant price gaps up or
       down and check every 15 minutes"; "price change greater than 2%";

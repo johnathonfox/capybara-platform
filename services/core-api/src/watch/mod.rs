@@ -19,6 +19,7 @@ pub mod desk;
 pub mod fundamentals;
 pub mod http;
 pub mod morning;
+pub mod review;
 pub mod sweep;
 
 use rust_decimal::Decimal;
@@ -54,6 +55,11 @@ pub struct WatchConfig {
     /// `WATCH_MORNING_LEASE_SECS` (300). Its spend counts against the same
     /// daily cap as triage and the sweep.
     pub morning: morning::MorningConfig,
+    /// The frontier take on a page (W3): `WATCH_REVIEW_ENABLED`,
+    /// `WATCH_REVIEW_DAILY_MAX` (6), `WATCH_REVIEW_DAILY_COST_CAP_USD` ($2,
+    /// within the daily cap above), `WATCH_REVIEW_MAX_AGE_MINS` (60),
+    /// `WATCH_REVIEW_LEASE_SECS` (300).
+    pub review: review::ReviewConfig,
 }
 
 impl WatchConfig {
@@ -77,6 +83,15 @@ impl WatchConfig {
                 enabled: common::config::env_parse("WATCH_MORNING_ENABLED", false),
                 hour_pt: common::config::env_parse::<u32>("WATCH_MORNING_HOUR_PT", 5).min(23),
                 lease_secs: common::config::env_parse::<i64>("WATCH_MORNING_LEASE_SECS", 300)
+                    .clamp(30, 1800),
+            },
+            review: review::ReviewConfig {
+                enabled: common::config::env_parse("WATCH_REVIEW_ENABLED", false),
+                daily_max: common::config::env_parse::<i64>("WATCH_REVIEW_DAILY_MAX", 6).max(0),
+                daily_cap_usd: dec_env("WATCH_REVIEW_DAILY_COST_CAP_USD", Decimal::new(2, 0)),
+                max_age_mins: common::config::env_parse::<i64>("WATCH_REVIEW_MAX_AGE_MINS", 60)
+                    .clamp(5, 24 * 60),
+                lease_secs: common::config::env_parse::<i64>("WATCH_REVIEW_LEASE_SECS", 300)
                     .clamp(30, 1800),
             },
         }

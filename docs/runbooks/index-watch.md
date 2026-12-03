@@ -301,6 +301,32 @@ Routes: `POST /watch/morning/claim`, `/watch/morning/{id}/report`,
 `watch_morning` (migration 0035). The panel is the top of the desk section
 on `/watch`.
 
+## The take on a page (W3, 2026-12-03)
+
+Operator 2026-12-03: "Review on page alerts". When the watch sends a PAGE
+(a down gap of 4% or more, a severe move, major negative news), a frontier
+model writes a short take, and the bot sends it after the page, **silently**
+(the page already rang): what it means for the index's stocks, up to three
+things that would confirm it, and up to three that would undo it.
+
+- **A read, never a recommendation.** No action, no grade; neither the sweep
+  nor the rules read it. Labelled "A model's read, not a recommendation."
+- **Who picks:** core-api (`watch/review.rs`): the oldest page under
+  `WATCH_REVIEW_MAX_AGE_MINS` (60) old with no finished review, one at a
+  time, two attempts five minutes apart, never a fund's own page, at most
+  `WATCH_REVIEW_DAILY_MAX` (6) a New York day. The snapshot: the page, the
+  scores, the board (no fund price), the last six hours' other events and
+  triaged news, earnings, the calendar.
+- **Who writes:** agent-runner's review worker (`watch/review.rs`,
+  `prompts/watch_review.md`), the frontier tier, one strict retry, polling
+  every 20 seconds (`REVIEW_WORKER_POLL_MS`).
+- **Cost:** `REVIEW_RUN_CAP_USD` ($0.50) a take; the reviews' own
+  `WATCH_REVIEW_DAILY_COST_CAP_USD` ($2) a day, within the desk's $10.
+- **Stored:** `watch_reviews` (migration 0039); read with
+  `GET /watch/reviews` (`?after_id=` for the bot's cursor).
+- **Arming:** `WATCH_REVIEW_ENABLED` and `REVIEW_WORKER_ENABLED` together
+  (`check_overlay_policy.py`), devbox only.
+
 ## Turning it on (devbox)
 
 The devbox overlay sets `INDEX_WATCH_ENABLED`, `WATCH_TRIAGE_ENABLED`,

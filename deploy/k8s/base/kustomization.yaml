@@ -185,6 +185,16 @@ configMapGenerator:
       - WATCH_MORNING_ENABLED=false
       - MORNING_WORKER_ENABLED=false
       - WATCH_MORNING_HOUR_PT=5
+      # W3 (operator 2026-12-03: "Review on page alerts"): a frontier
+      # model's take on each page, sent to the phone after it. core-api picks
+      # the page (one at a time, two attempts, pages under an hour old) and
+      # freezes the snapshot; agent-runner's review worker writes it. A read,
+      # never a recommendation. Both or neither; OFF here. At most
+      # WATCH_REVIEW_DAILY_MAX a day and $2 of the desk's $10.
+      - WATCH_REVIEW_ENABLED=false
+      - REVIEW_WORKER_ENABLED=false
+      - WATCH_REVIEW_DAILY_MAX=6
+      - WATCH_REVIEW_DAILY_COST_CAP_USD=2
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the
