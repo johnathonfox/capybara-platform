@@ -900,6 +900,12 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       financials once a day: revenue growth, margins, P/E and P/S at the
       index weights, for the brief only, as background. The sweep and the
       rules do not read them, so no graded source changes. (2026-12-03)
+    - **Earnings in the rules' risk score** (W10, operator 2026-11-30,
+      rule chosen 2026-12-03: "Weight reporting by next session"). A new
+      risk input: the index weight reporting today (not yet out) or the
+      next session, at least 5% normal, 15% elevated, 25% extreme. Starts
+      `rules` record 2, pre-registered before deploy; sweep version 8.
+      (2026-12-03)
     - **Gaps every 15 minutes, up and down, in percent** (operator
       2026-12-02: "can you send me alerts on significant price gaps up or
       down and check every 15 minutes"; "price change greater than 2%";

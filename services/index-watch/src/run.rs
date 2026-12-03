@@ -49,6 +49,9 @@ pub struct Watch {
     /// still to read that day.
     fundamentals_day: Option<NaiveDate>,
     fundamentals_todo: Vec<String>,
+    /// The constituents' earnings rows from the last calendar read, for
+    /// the risk score (W10); `None` until one succeeds.
+    earnings_rows: Option<Vec<contracts::watch::WatchEarnings>>,
     /// The broker's market calendar, read once per New York day (the date
     /// it was read for, and what it said; `None` inside when unreadable).
     calendar: Option<(NaiveDate, Option<crate::calendar::Calendar>)>,
@@ -79,6 +82,7 @@ impl Watch {
             earnings_read_ns: None,
             fundamentals_day: None,
             fundamentals_todo: Vec::new(),
+            earnings_rows: None,
             calendar: None,
         }
     }
@@ -509,6 +513,7 @@ impl Watch {
             new,
             "index-watch: earnings"
         );
+        self.earnings_rows = Some(rows.clone());
         self.earnings_read_ns = Some(now_ns);
         Ok(())
     }
@@ -710,7 +715,23 @@ impl Watch {
         });
 
         let direction = scores::direction(&names, index.as_ref());
-        let risk = scores::risk(index.as_ref(), &names, &events, phase, today, now_ns);
+        let earnings = self
+            .earnings_rows
+            .as_ref()
+            .map(|rows| scores::EarningsFacts {
+                rows,
+                weights: &self.cfg.weights,
+                next_session: crate::calendar::next_session(self.cal(), today),
+            });
+        let risk = scores::risk(
+            index.as_ref(),
+            &names,
+            &events,
+            earnings.as_ref(),
+            phase,
+            today,
+            now_ns,
+        );
         let mood = scores::mood(&news, now_ns);
         let stance = scores::stance(direction.as_ref(), &risk, desk.strong);
         let why = scores::why(stance, direction.as_ref(), &risk);

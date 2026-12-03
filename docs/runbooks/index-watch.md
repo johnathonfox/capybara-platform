@@ -88,7 +88,11 @@ With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
   composite's ATR against its last 40 sessions' and against fixed bands of
   ATR as a share of its level (2/3.5/5%), the composite's move today in
   ATRs, the watch's pages and warnings in 24 hours, the weight with no trade
-  today in regular hours.
+  today in regular hours, and (W10, `rules` record 2 from 2026-12-03) the
+  weight with a report due today and not out, or due the next session:
+  5/15/25% for normal/elevated/extreme. At 15% or more the stance turns to
+  no new entries around the report. Shown only once the earnings calendar
+  has been read.
 - **News mood**: the last 24 hours' triage labels, positive minus negative
   over all labelled.
 - **Stance** by the design's table: risk ELEVATED+ → no new entries;
