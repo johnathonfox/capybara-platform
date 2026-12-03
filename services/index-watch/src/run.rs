@@ -45,6 +45,10 @@ pub struct Watch {
     short_missing: BTreeSet<NaiveDate>,
     /// When the earnings calendar was last read.
     earnings_read_ns: Option<i64>,
+    /// The New York day the fundamentals were queued for, and the names
+    /// still to read that day.
+    fundamentals_day: Option<NaiveDate>,
+    fundamentals_todo: Vec<String>,
     /// The broker's market calendar, read once per New York day (the date
     /// it was read for, and what it said; `None` inside when unreadable).
     calendar: Option<(NaiveDate, Option<crate::calendar::Calendar>)>,
@@ -73,6 +77,8 @@ impl Watch {
             short_held: None,
             short_missing: BTreeSet::new(),
             earnings_read_ns: None,
+            fundamentals_day: None,
+            fundamentals_todo: Vec::new(),
             calendar: None,
         }
     }
@@ -258,6 +264,9 @@ impl Watch {
         if let Err(e) = self.earnings_tick(today, now_ns).await {
             errors.push(format!("earnings: {e}"));
         }
+        if let Err(e) = self.fundamentals_tick(today).await {
+            errors.push(format!("fundamentals: {e}"));
+        }
 
         if let Err(e) = self.short_volume_tick(today, minute).await {
             errors.push(format!("short volume: {e}"));
@@ -383,6 +392,67 @@ impl Watch {
 
     fn cal(&self) -> Option<&crate::calendar::Calendar> {
         self.calendar.as_ref().and_then(|(_, c)| c.as_ref())
+    }
+
+    /// The constituents' fundamentals (W11): every name once a New York
+    /// day, `fundamentals_per_tick` names a tick so a tick never waits on 29
+    /// reads. A name Finnhub fails stays queued for the next tick.
+    async fn fundamentals_tick(&mut self, today: NaiveDate) -> anyhow::Result<()> {
+        let Some(cfg) = self.cfg.earnings.clone() else {
+            return Ok(());
+        };
+        if cfg.fundamentals_per_tick == 0 {
+            return Ok(());
+        }
+        if self.fundamentals_day != Some(today) {
+            self.fundamentals_day = Some(today);
+            self.fundamentals_todo = self.cfg.constituents.clone();
+        }
+        if self.fundamentals_todo.is_empty() {
+            return Ok(());
+        }
+        let finnhub = context_sources::finnhub::Finnhub::new(&cfg.finnhub);
+        let take = cfg.fundamentals_per_tick.min(self.fundamentals_todo.len());
+        let batch: Vec<String> = self.fundamentals_todo.drain(..take).collect();
+        let mut rows = Vec::new();
+        let mut failed = Vec::new();
+        for sym in batch {
+            match finnhub.basic_metrics(&sym).await {
+                Ok(m) => rows.push(crate::fundamentals::map(&sym, today, m)),
+                Err(e) => {
+                    tracing::warn!(symbol = %sym, error = %e, "index-watch: fundamentals read failed");
+                    failed.push(sym);
+                }
+            }
+        }
+        // Retried next tick, after the rest of the day's queue.
+        self.fundamentals_todo.extend(failed);
+        if !rows.is_empty() {
+            let stored = match self.core.post_fundamentals(&rows).await {
+                Ok(n) => n,
+                Err(e) => {
+                    // Nothing stored: the whole batch goes back on the queue.
+                    self.fundamentals_todo
+                        .extend(rows.iter().map(|r| r.symbol.clone()));
+                    return Err(e.into());
+                }
+            };
+            let with_pe = rows.iter().filter(|r| r.pe_ttm.is_some()).count();
+            let with_growth = rows
+                .iter()
+                .filter(|r| r.revenue_growth_ttm_yoy.is_some())
+                .count();
+            let with_margin = rows.iter().filter(|r| r.gross_margin_ttm.is_some()).count();
+            tracing::info!(
+                stored,
+                with_pe,
+                with_growth,
+                with_margin,
+                left = self.fundamentals_todo.len(),
+                "index-watch: fundamentals"
+            );
+        }
+        Ok(())
     }
 
     /// The constituents' earnings: read Finnhub's calendar from a week back

@@ -66,6 +66,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
         .route("/watch/earnings", post(post_earnings))
+        .route("/watch/fundamentals", post(post_fundamentals))
         .route("/watch/short-volume", post(post_short_volume))
         .route("/watch/short-volume/days", get(short_volume_days))
         .route("/watch/morning/claim", post(morning_claim))
@@ -88,6 +89,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/morning", get(list_morning))
         .route("/watch/flows", get(get_flows))
         .route("/watch/earnings", get(get_earnings))
+        .route("/watch/fundamentals", get(get_fundamentals))
         .with_state(st);
     service.merge(reads)
 }
@@ -776,6 +778,73 @@ async fn post_earnings(
         Ok(n) => Json(json!({ "stored": n })).into_response(),
         Err(e) => internal(e, "earnings"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The constituents' fundamentals (W11): index-watch posts, the brief reads.
+
+async fn post_fundamentals(
+    State(st): State<WatchState>,
+    Json(rows): Json<Vec<contracts::watch::WatchFundamentals>>,
+) -> Response {
+    if rows.len() > 100 {
+        return err(StatusCode::BAD_REQUEST, "too_many", "at most 100 rows");
+    }
+    for r in &rows {
+        let raw_ok = r
+            .raw
+            .as_ref()
+            .is_none_or(|v| v.is_object() && v.to_string().len() <= 64 * 1024);
+        if chrono::NaiveDate::parse_from_str(&r.as_of, "%Y-%m-%d").is_err()
+            || r.symbol.is_empty()
+            || r.symbol.len() > 14
+            || !raw_ok
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_row", r.symbol.clone());
+        }
+    }
+    match db::upsert_fundamentals(&st.pool, &rows).await {
+        Ok(n) => Json(json!({ "stored": n })).into_response(),
+        Err(e) => internal(e, "fundamentals"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FundamentalsQuery {
+    /// One symbol's stored row with Finnhub's raw `metric` object.
+    raw: Option<String>,
+}
+
+/// The brief's section, every stored row, and (`?raw=SYM`) one row's raw
+/// metrics: how the key names are checked against what Finnhub sent.
+async fn get_fundamentals(
+    State(st): State<WatchState>,
+    Query(q): Query<FundamentalsQuery>,
+) -> Response {
+    let rows = match db::list_fundamentals(&st.pool, q.raw.is_some()).await {
+        Ok(r) => r,
+        Err(e) => return internal(e, "fundamentals"),
+    };
+    let board = match db::get_board(&st.pool).await {
+        Ok(b) => b.and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok()),
+        Err(e) => return internal(e, "fundamentals board"),
+    };
+    let section = board
+        .as_ref()
+        .and_then(|b| super::fundamentals::section(&rows, &b.weights));
+    let raw = q
+        .raw
+        .as_deref()
+        .and_then(|sym| rows.iter().find(|r| r.symbol == sym))
+        .cloned();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|mut r| {
+            r.raw = None;
+            r
+        })
+        .collect();
+    Json(json!({ "fundamentals": section, "rows": rows, "raw": raw })).into_response()
 }
 
 /// The page's view: the same section the sweep and the brief read.

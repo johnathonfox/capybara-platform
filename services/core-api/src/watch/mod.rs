@@ -16,6 +16,7 @@
 //! setting the order path uses.
 pub mod db;
 pub mod desk;
+pub mod fundamentals;
 pub mod http;
 pub mod morning;
 pub mod sweep;

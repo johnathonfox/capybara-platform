@@ -583,6 +583,80 @@ pub async fn upsert_earnings(
 }
 
 /// Earnings rows dated from `from` to `to`, by date.
+/// Upserts the constituents' fundamentals (W11), one row per symbol.
+pub async fn upsert_fundamentals(
+    pool: &PgPool,
+    rows: &[contracts::watch::WatchFundamentals],
+) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    for r in rows {
+        let as_of = chrono::NaiveDate::parse_from_str(&r.as_of, "%Y-%m-%d")
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        n += sqlx::query(
+            "INSERT INTO watch_fundamentals (symbol, as_of, revenue_growth_ttm_yoy, \
+               revenue_growth_quarterly_yoy, gross_margin_ttm, operating_margin_ttm, \
+               net_margin_ttm, pe_ttm, ps_ttm, raw) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (symbol) DO UPDATE SET as_of = EXCLUDED.as_of, \
+               revenue_growth_ttm_yoy = EXCLUDED.revenue_growth_ttm_yoy, \
+               revenue_growth_quarterly_yoy = EXCLUDED.revenue_growth_quarterly_yoy, \
+               gross_margin_ttm = EXCLUDED.gross_margin_ttm, \
+               operating_margin_ttm = EXCLUDED.operating_margin_ttm, \
+               net_margin_ttm = EXCLUDED.net_margin_ttm, pe_ttm = EXCLUDED.pe_ttm, \
+               ps_ttm = EXCLUDED.ps_ttm, raw = EXCLUDED.raw, updated_at = now()",
+        )
+        .bind(&r.symbol)
+        .bind(as_of)
+        .bind(r.revenue_growth_ttm_yoy)
+        .bind(r.revenue_growth_quarterly_yoy)
+        .bind(r.gross_margin_ttm)
+        .bind(r.operating_margin_ttm)
+        .bind(r.net_margin_ttm)
+        .bind(r.pe_ttm)
+        .bind(r.ps_ttm)
+        .bind(&r.raw)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// Every stored fundamentals row; `raw` only when `with_raw`.
+pub async fn list_fundamentals<'e, E>(
+    ex: E,
+    with_raw: bool,
+) -> Result<Vec<contracts::watch::WatchFundamentals>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, as_of, revenue_growth_ttm_yoy, revenue_growth_quarterly_yoy, \
+                gross_margin_ttm, operating_margin_ttm, net_margin_ttm, pe_ttm, ps_ttm, \
+                CASE WHEN $1 THEN raw END AS raw \
+           FROM watch_fundamentals ORDER BY symbol",
+    )
+    .bind(with_raw)
+    .fetch_all(ex)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(contracts::watch::WatchFundamentals {
+                symbol: r.try_get("symbol")?,
+                as_of: r.try_get::<chrono::NaiveDate, _>("as_of")?.to_string(),
+                revenue_growth_ttm_yoy: r.try_get("revenue_growth_ttm_yoy")?,
+                revenue_growth_quarterly_yoy: r.try_get("revenue_growth_quarterly_yoy")?,
+                gross_margin_ttm: r.try_get("gross_margin_ttm")?,
+                operating_margin_ttm: r.try_get("operating_margin_ttm")?,
+                net_margin_ttm: r.try_get("net_margin_ttm")?,
+                pe_ttm: r.try_get("pe_ttm")?,
+                ps_ttm: r.try_get("ps_ttm")?,
+                raw: r.try_get("raw")?,
+            })
+        })
+        .collect()
+}
+
 pub async fn list_earnings<'e, E>(
     ex: E,
     from: chrono::NaiveDate,

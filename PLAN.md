@@ -2858,6 +2858,11 @@ recommendations to a notification area only, each graded against SOXL.
       financials (the client already has `basic_financials`), into the
       daily brief only, as background: they move quarterly and say little
       on a 1–5 day horizon.
+      Built 2026-12-03 (migration 0038, index-watch `fundamentals.rs`,
+      core-api `watch/fundamentals.rs`, `GET /watch/fundamentals`). Ticks
+      when the paper host stores all 29 names and Finnhub's raw keys match
+      the ones read; then a golden frame of `/stock/metric` is saved from a
+      stored `raw`.
 - [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
       Live off-exchange trades in the index's stocks: the share of each
       stock's volume printed off-exchange today, and block prints in the

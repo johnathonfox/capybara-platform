@@ -10,6 +10,7 @@ pub mod config;
 pub mod core_api;
 pub mod detect;
 pub mod earnings;
+pub mod fundamentals;
 pub mod gaps;
 pub mod grade;
 pub mod news;
