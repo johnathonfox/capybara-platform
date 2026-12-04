@@ -91,8 +91,9 @@ pub struct WatchConfig {
     pub thresholds: Thresholds,
     /// Gaps outside regular hours (`gaps.rs`).
     pub gaps: crate::gaps::GapConfig,
-    /// One tick: snapshots, detection, the board, a news poll
-    /// (`WATCH_TICK_SECS`, 120).
+    /// One tick: snapshots, detection, the board, the desk's scores, a news
+    /// poll (`WATCH_TICK_SECS`, 60; a minute from 2026-12-04, operator:
+    /// "update the pricing and direction on ticks once per minute").
     pub tick: Duration,
     /// How far back the first news poll reads (`WATCH_NEWS_BACKFILL_MINS`,
     /// 120), and how far each later poll overlaps the last
@@ -116,7 +117,8 @@ pub struct DeskConfig {
     /// (`WATCH_DIRECTION_STRONG`, 40).
     pub strong: Decimal,
     /// A new stance must hold this many ticks before it is recommended
-    /// (`WATCH_STANCE_PERSIST_TICKS`, 2: four minutes).
+    /// (`WATCH_STANCE_PERSIST_TICKS`, 4: four minutes at the one-minute
+    /// tick, the hold the rules were registered with at two ticks of two).
     pub persist_ticks: u32,
 }
 
@@ -295,7 +297,7 @@ impl WatchConfig {
             weights,
             thresholds,
             gaps,
-            tick: secs("WATCH_TICK_SECS", 120)?.max(Duration::from_secs(30)),
+            tick: secs("WATCH_TICK_SECS", 60)?.max(Duration::from_secs(30)),
             news_backfill_mins: parsed(get, "WATCH_NEWS_BACKFILL_MINS", 120)?,
             news_overlap_mins: parsed(get, "WATCH_NEWS_OVERLAP_MINS", 15)?,
             core_api_url: get("CORE_API_URL").unwrap_or_else(|| "http://core-api:8080".into()),
@@ -309,7 +311,7 @@ impl WatchConfig {
             {
                 Some(DeskConfig {
                     strong: dec(get, "WATCH_DIRECTION_STRONG", "40")?.min(Decimal::ONE_HUNDRED),
-                    persist_ticks: parsed(get, "WATCH_STANCE_PERSIST_TICKS", 2u32)?.max(1),
+                    persist_ticks: parsed(get, "WATCH_STANCE_PERSIST_TICKS", 4u32)?.max(1),
                 })
             } else {
                 None
@@ -463,7 +465,7 @@ mod tests {
         assert_eq!(c.thresholds.index_move_atr, dec!(1.0));
         assert_eq!(c.weights.get("AMD"), Some(&dec!(9.22)));
         assert_eq!(c.thresholds.window_ns, 30 * 60_000_000_000);
-        assert_eq!(c.tick, Duration::from_secs(120));
+        assert_eq!(c.tick, Duration::from_secs(60));
         assert_eq!(c.desk, None, "the desk is off unless armed");
         let mut armed = ARMED.to_vec();
         armed.push(("WATCH_DESK_ENABLED", "true"));
@@ -472,7 +474,7 @@ mod tests {
             c.desk,
             Some(DeskConfig {
                 strong: dec!(40),
-                persist_ticks: 2
+                persist_ticks: 4
             })
         );
     }
