@@ -249,7 +249,7 @@ pub fn readings(
             window,
             detail: format!(
                 "{} at {at}{source}, against the {session} close of {close} ({sign}{pct}%).",
-                t.price
+                t.price.round_dp(2)
             ),
             at_ns,
         });

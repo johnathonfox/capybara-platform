@@ -72,6 +72,11 @@ pub fn breadth(rows: &[BoardRow]) -> (usize, usize, usize, Option<Decimal>) {
     (up, down, other, median)
 }
 
+/// A price to the cent, as a board shows it: `80.4721` reads `80.47`.
+pub fn price(d: Decimal) -> String {
+    d.round_dp(2).to_string()
+}
+
 /// `+1.25%` / `−0.40%`, or an em dash.
 pub fn pct(d: Option<Decimal>) -> String {
     match d {
@@ -176,6 +181,104 @@ fn spark(closes: &[Decimal]) -> String {
     chart_points(&refs, 80.0, 20.0)
 }
 
+/// Events and news items listed before "show all".
+pub const LIST_SHOWN: usize = 10;
+/// This many events of one kind close together read as one row.
+pub const GROUP_MIN: usize = 3;
+/// How far apart in time two events of one kind may be and still group.
+const GROUP_SPAN_NS: i64 = 10 * 60 * 1_000_000_000;
+
+/// The page's sections, in order, for the jump bar: (element id, label).
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("board", "Board"),
+    ("charts", "Charts"),
+    ("desk", "Desk read"),
+    ("brief", "Brief"),
+    ("record", "Track record"),
+    ("prints", "Prints"),
+    ("events", "Events"),
+    ("news", "News"),
+];
+
+/// An event's title with its symbol and its figures taken out:
+/// `CBRS GAP DOWN 10.8% AT THE OPEN` reads `GAP DOWN AT THE OPEN`.
+pub fn event_pattern(e: &WatchEvent) -> String {
+    let t = e.title.strip_prefix(e.symbol.as_str()).unwrap_or(&e.title);
+    t.split_whitespace()
+        .filter(|w| !w.chars().any(|c| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One row of the events list: an event, or several of one kind and
+/// severity within ten minutes of each other (the open's gap pages).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventItem {
+    One(WatchEvent),
+    Group {
+        severity: String,
+        pattern: String,
+        events: Vec<WatchEvent>,
+    },
+}
+
+pub fn group_events(events: &[WatchEvent]) -> Vec<EventItem> {
+    // (severity, pattern, earliest, latest, members), in first-seen order.
+    let mut clusters: Vec<(String, String, i64, i64, Vec<WatchEvent>)> = Vec::new();
+    for e in events {
+        let pat = event_pattern(e);
+        let t = e.observed_at_ns;
+        let found = clusters.iter_mut().find(|c| {
+            c.0 == e.severity && c.1 == pat && t >= c.2 - GROUP_SPAN_NS && t <= c.3 + GROUP_SPAN_NS
+        });
+        match found {
+            Some(c) => {
+                c.2 = c.2.min(t);
+                c.3 = c.3.max(t);
+                c.4.push(e.clone());
+            }
+            None => clusters.push((e.severity.clone(), pat, t, t, vec![e.clone()])),
+        }
+    }
+    let mut out = Vec::new();
+    for (severity, pattern, _, _, members) in clusters {
+        if members.len() >= GROUP_MIN && !pattern.is_empty() {
+            out.push(EventItem::Group {
+                severity,
+                pattern,
+                events: members,
+            });
+        } else {
+            out.extend(members.into_iter().map(EventItem::One));
+        }
+    }
+    out
+}
+
+/// The symbols a viewer can filter the events and news to: the index's
+/// stocks, A to Z.
+pub fn filter_symbols(v: &WatchBoardView) -> Vec<String> {
+    let mut s: Vec<String> = v
+        .board
+        .as_ref()
+        .map(|b| {
+            b.rows
+                .iter()
+                .filter(|r| r.role == "constituent")
+                .map(|r| r.symbol.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    s.sort();
+    s
+}
+
+fn jump_to(id: &'static str) {
+    dioxus::document::eval(&format!(
+        "document.getElementById('{id}')?.scrollIntoView({{behavior: 'smooth', block: 'start'}})"
+    ));
+}
+
 #[component]
 pub fn Watch() -> Element {
     let mut selected = use_signal(|| None::<String>);
@@ -190,6 +293,8 @@ pub fn Watch() -> Element {
     let mut morning = use_resource(crate::api::watch_morning);
     let mut flows = use_resource(crate::api::watch_flows);
     let mut earnings = use_resource(crate::api::watch_earnings);
+    let all_events = use_signal(|| false);
+    let all_news = use_signal(|| false);
     let tick = use_tick(30_000);
     let mut first = use_signal(|| true);
     use_effect(move || {
@@ -211,58 +316,97 @@ pub fn Watch() -> Element {
         earnings.restart();
     });
     let now = now_ns();
+    let board_view = match board() {
+        Some(Ok(v)) => Some(v),
+        _ => None,
+    };
+    let freshness = match board() {
+        None => (Tone::Neutral, "Loading…".to_string()),
+        Some(Err(_)) => (Tone::Bad, "Board: could not load".to_string()),
+        Some(Ok(v)) => watch_status(&v, now),
+    };
+    let symbols = board_view.as_ref().map(filter_symbols).unwrap_or_default();
 
     rsx! {
         div { class: "min-w-0",
-            div { class: "mx-auto max-w-7xl p-6",
-                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
-                p { class: "mb-4 text-sm text-slate-600",
-                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Falls and gaps down, and news triaged negative or major, are sent to Telegram. The desk's recommendations appear under Notifications: unvalidated, and graded below."
+            div { class: "mx-auto max-w-7xl px-6 pb-6",
+                h1 { class: "mt-6 mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
+                p { class: "mb-3 text-sm text-slate-600",
+                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record."
                 }
-                crate::screens::watch_price::PriceCharts {}
+                nav { class: "sticky top-0 z-20 -mx-6 mb-4 flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-slate-200 bg-slate-50 px-6 py-2",
+                    "aria-label": "Sections",
+                    for (id, label) in SECTIONS {
+                        button {
+                            key: "{id}",
+                            r#type: "button",
+                            class: "rounded px-2 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900",
+                            onclick: move |_| jump_to(id),
+                            "{label}"
+                        }
+                    }
+                    span { class: "ml-auto {chip_class(freshness.0)}", "{freshness.1}" }
+                }
+                crate::screens::watch_desk::StatusStrip { scores: scores(), now }
+                section { id: "board", class: "mb-6 scroll-mt-16",
+                    match board() {
+                        None => rsx! { p { class: "text-sm text-slate-500", "Loading the board…" } },
+                        Some(Err(_)) => rsx! {
+                            p { class: "rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800",
+                                "Could not load the board from core-api. This is unknown, not all clear."
+                            }
+                        },
+                        Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected } },
+                    }
+                    match budget() {
+                        Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
+                        Some(Err(_)) => rsx! { p { class: "mt-2 text-xs text-amber-800", "Triage budget: could not load." } },
+                        None => rsx! {},
+                    }
+                }
+                div { id: "charts", class: "scroll-mt-16",
+                    crate::screens::watch_price::PriceCharts {}
+                }
                 crate::screens::watch_desk::DeskSection {
                     scores: scores(),
                     recs: recs(),
-                    record: record(),
                     sweeps: sweeps(),
-                    morning: morning(),
                     flows: flows(),
                     earnings: earnings(),
                     now,
                 }
-                match board() {
-                    None => rsx! { p { class: "text-sm text-slate-500", "Loading the board…" } },
-                    Some(Err(_)) => rsx! {
-                        p { class: "rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800",
-                            "Could not load the board from core-api. This is unknown, not all clear."
+                crate::screens::watch_desk::BriefSection { morning: morning(), now }
+                crate::screens::watch_desk::RecordSection { record: record() }
+                div { id: "prints", class: "scroll-mt-16",
+                    crate::screens::watch_prints::PrintsPanel {
+                        weights: board_view.as_ref().and_then(|v| v.board.as_ref().map(|b| b.weights.clone())).unwrap_or_default(),
+                    }
+                }
+                div { class: "mt-4 flex flex-wrap items-center gap-2 text-sm",
+                    label { class: "text-slate-600", r#for: "watch-filter", "Events and news for" }
+                    select {
+                        id: "watch-filter",
+                        class: "rounded border border-slate-300 bg-white px-2 py-0.5 text-sm text-slate-800",
+                        value: selected().unwrap_or_default(),
+                        onchange: move |e| {
+                            let v = e.value();
+                            selected.set(if v.is_empty() { None } else { Some(v) });
+                        },
+                        option { value: "", "every name" }
+                        for sym in symbols.iter() {
+                            option { key: "{sym}", value: "{sym}", "{sym}" }
                         }
-                    },
-                    Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected } },
-                }
-                crate::screens::watch_prints::PrintsPanel {
-                    weights: match board() {
-                        Some(Ok(v)) => v.board.as_ref().map(|b| b.weights.clone()).unwrap_or_default(),
-                        _ => Default::default(),
-                    },
-                }
-                match budget() {
-                    Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
-                    Some(Err(_)) => rsx! { p { class: "mt-2 text-xs text-amber-800", "Triage budget: could not load." } },
-                    None => rsx! {},
-                }
-                if let Some(sym) = selected() {
-                    div { class: "mt-4 flex items-center gap-2 text-sm",
-                        span { class: "text-slate-600", "Showing " }
-                        span { class: chip_class(Tone::Info), "{sym}" }
+                    }
+                    if selected().is_some() {
                         button {
-                            class: "rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-50",
+                            class: "rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100",
                             onclick: move |_| selected.set(None),
-                            "Show all"
+                            "Show all names"
                         }
                     }
                 }
                 div { class: "mt-4 grid gap-4 lg:grid-cols-2",
-                    section { class: "rounded-xl border border-slate-200 bg-white p-4",
+                    section { id: "events", class: "scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4",
                         h2 { class: "mb-2 text-sm font-semibold text-slate-800", "Events" }
                         match events() {
                             None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
@@ -270,16 +414,29 @@ pub fn Watch() -> Element {
                             Some(Ok(v)) if v.events.is_empty() => rsx! {
                                 p { class: "text-sm text-slate-500", "No events yet." }
                             },
-                            Some(Ok(v)) => rsx! {
-                                ul { class: "divide-y divide-slate-100",
-                                    for e in v.events.iter().cloned() {
-                                        EventRow { key: "{e.id}", event: e, now }
+                            Some(Ok(v)) => {
+                                let items = group_events(&v.events);
+                                let total = items.len();
+                                let shown = if all_events() { total } else { total.min(LIST_SHOWN) };
+                                rsx! {
+                                    ul { class: "divide-y divide-slate-100",
+                                        for (i, item) in items.into_iter().take(shown).enumerate() {
+                                            match item {
+                                                EventItem::One(e) => rsx! { EventRow { key: "e{e.id}", event: e, now } },
+                                                EventItem::Group { severity, pattern, events } => rsx! {
+                                                    EventGroup { key: "g{i}", severity, pattern, events, now }
+                                                },
+                                            }
+                                        }
+                                    }
+                                    if total > LIST_SHOWN {
+                                        crate::screens::watch_desk::ShowMore { all: all_events, total, shown: LIST_SHOWN }
                                     }
                                 }
-                            },
+                            }
                         }
                     }
-                    section { class: "rounded-xl border border-slate-200 bg-white p-4",
+                    section { id: "news", class: "scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4",
                         h2 { class: "mb-2 text-sm font-semibold text-slate-800", "News" }
                         match news() {
                             None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
@@ -287,13 +444,20 @@ pub fn Watch() -> Element {
                             Some(Ok(v)) if v.items.is_empty() => rsx! {
                                 p { class: "text-sm text-slate-500", "No news yet." }
                             },
-                            Some(Ok(v)) => rsx! {
-                                ul { class: "divide-y divide-slate-100",
-                                    for n in v.items.iter().cloned() {
-                                        NewsRow { key: "{n.id}", item: n, now }
+                            Some(Ok(v)) => {
+                                let total = v.items.len();
+                                let shown = if all_news() { total } else { total.min(LIST_SHOWN) };
+                                rsx! {
+                                    ul { class: "divide-y divide-slate-100",
+                                        for n in v.items.iter().take(shown).cloned() {
+                                            NewsRow { key: "{n.id}", item: n, now }
+                                        }
+                                    }
+                                    if total > LIST_SHOWN {
+                                        crate::screens::watch_desk::ShowMore { all: all_news, total, shown: LIST_SHOWN }
                                     }
                                 }
-                            },
+                            }
                         }
                     }
                 }
@@ -304,17 +468,14 @@ pub fn Watch() -> Element {
 
 #[component]
 fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>) -> Element {
-    let (tone, status) = watch_status(&view, now);
     let Some(board) = view.board.clone() else {
+        let (tone, status) = watch_status(&view, now);
         return rsx! { p { class: chip_class(tone), "{status}" } };
     };
     let rows = sort_rows(&board.rows);
     let (up, down, other, median) = breadth(&board.rows);
     let mins = board.move_window_mins;
     rsx! {
-        div { class: "mb-3 flex flex-wrap items-center gap-2 text-sm",
-            span { class: chip_class(tone), "{status}" }
-        }
         p { class: "mb-2 text-sm text-slate-700",
             "Constituents: "
             span { class: "text-up font-semibold", "{up} up" }
@@ -329,7 +490,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
             table { class: "w-full text-sm",
                 thead { class: "bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500",
                     tr {
-                        th { class: "px-3 py-2", "Name" }
+                        th { class: "sticky left-0 z-10 bg-slate-50 px-3 py-2", "Name" }
                         th { class: "px-3 py-2 text-right", "Last" }
                         th { class: "px-3 py-2 text-right", "Day" }
                         th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
@@ -350,7 +511,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                 "fund" | "inverse" => "text-slate-400",
                                 _ => "",
                             },
-                            td { class: "px-3 py-1.5",
+                            td { class: if r.role == "composite" { "sticky left-0 z-10 bg-brand-dim px-3 py-1.5" } else { "sticky left-0 z-10 bg-white px-3 py-1.5" },
                                 button {
                                     class: "font-semibold text-slate-900 hover:underline",
                                     title: "Show this name's events and news",
@@ -371,7 +532,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right",
-                                {r.last.map(|l| l.to_string()).unwrap_or_else(|| "—".into())}
+                                {r.last.map(price).unwrap_or_else(|| "—".into())}
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
                             td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
@@ -429,6 +590,38 @@ fn EventRow(event: WatchEvent, now: i64) -> Element {
 }
 
 #[component]
+fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
+    let n = events.len();
+    let names = events
+        .iter()
+        .map(|e| e.symbol.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let latest = events
+        .iter()
+        .map(|e| e.observed_at_ns)
+        .max()
+        .unwrap_or_default();
+    rsx! {
+        li { class: "py-2",
+            details {
+                summary { class: "flex cursor-pointer list-none flex-wrap items-center gap-2",
+                    span { class: chip_class(severity_tone(&severity)), "{severity}" }
+                    span { class: "text-sm font-semibold text-slate-900", "{n} names: {pattern}" }
+                    span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(latest, now)}" }
+                    span { class: "w-full text-xs text-slate-600", "{names}" }
+                }
+                ul { class: "ml-3 mt-1 border-l-2 border-slate-200 pl-3",
+                    for e in events.iter().cloned() {
+                        EventRow { key: "{e.id}", event: e, now }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn NewsRow(item: WatchNews, now: i64) -> Element {
     let n = item;
     let link = n
@@ -441,7 +634,9 @@ fn NewsRow(item: WatchNews, now: i64) -> Element {
                 span { class: "font-mono text-xs text-slate-500", {n.symbols.join(", ")} }
                 if let Some(t) = n.triage.clone() {
                     span { class: chip_class(sentiment_tone(&t.sentiment)), "{t.sentiment}" }
-                    span { class: chip_class(impact_tone(&t.impact)), "{t.impact}" }
+                    if t.impact == "major" {
+                        span { class: chip_class(impact_tone(&t.impact)), "{t.impact}" }
+                    }
                 } else {
                     span { class: chip_class(Tone::Neutral), title: "Triage state", "{n.triage_state}" }
                 }
@@ -622,6 +817,119 @@ mod tests {
         assert!(html.contains("NVDA, AMD"));
         assert!(html.contains("negative") && html.contains("major"));
         assert!(html.contains("Outlook lowered."));
+    }
+
+    fn ev(id: i64, sym: &str, severity: &str, title: &str, min: i64) -> WatchEvent {
+        WatchEvent {
+            id,
+            kind: "gap".into(),
+            symbol: sym.into(),
+            severity: severity.into(),
+            title: title.into(),
+            detail: String::new(),
+            url: None,
+            observed_at_ns: min * 60_000_000_000,
+            created_at_ns: 0,
+            notify: true,
+            news_id: None,
+        }
+    }
+
+    #[test]
+    fn an_event_pattern_drops_the_symbol_and_the_figures() {
+        let e = ev(1, "CBRS", "page", "CBRS GAP DOWN 10.8% AT THE OPEN", 0);
+        assert_eq!(event_pattern(&e), "GAP DOWN AT THE OPEN");
+    }
+
+    #[test]
+    fn three_of_a_kind_close_together_read_as_one_row() {
+        let list = vec![
+            ev(1, "CBRS", "page", "CBRS GAP DOWN 10.8% AT THE OPEN", 576),
+            ev(2, "CRDO", "page", "CRDO GAP DOWN 8.2% AT THE OPEN", 576),
+            ev(3, "ENTG", "page", "ENTG GAP DOWN 6.3% PRE-MARKET", 568),
+            ev(4, "ALAB", "page", "ALAB GAP DOWN 8.2% AT THE OPEN", 576),
+            ev(5, "QCOM", "page", "QCOM GAP DOWN 4.4% PRE-MARKET", 540),
+            ev(6, "TXN", "warn", "TXN GAP DOWN 2.2% PRE-MARKET", 539),
+            // The same kind a day earlier stays apart.
+            ev(
+                7,
+                "AMAT",
+                "page",
+                "AMAT GAP DOWN 6.2% AT THE OPEN",
+                576 - 1440,
+            ),
+        ];
+        let items = group_events(&list);
+        assert_eq!(items.len(), 5, "{items:?}");
+        match &items[0] {
+            EventItem::Group {
+                severity,
+                pattern,
+                events,
+            } => {
+                assert_eq!(severity, "page");
+                assert_eq!(pattern, "GAP DOWN AT THE OPEN");
+                let ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+                assert_eq!(ids, vec![1, 2, 4]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let rest: Vec<i64> = items[1..]
+            .iter()
+            .map(|i| match i {
+                EventItem::One(e) => e.id,
+                EventItem::Group { .. } => -1,
+            })
+            .collect();
+        assert_eq!(rest, vec![3, 5, 6, 7], "a pair and a warn stay single");
+    }
+
+    #[test]
+    fn a_board_price_reads_to_the_cent_and_the_filter_lists_the_stocks() {
+        assert_eq!(price(dec!(80.4721)), "80.47");
+        assert_eq!(price(dec!(161.9282)), "161.93");
+        assert_eq!(price(dec!(40)), "40");
+        let v = WatchBoardView {
+            board: Some(WatchBoard {
+                as_of_ns: 0,
+                session_phase: None,
+                move_window_mins: 30,
+                rows: vec![
+                    row("NVDA", "constituent", None),
+                    row("SOXL", "fund", None),
+                    row("AMD", "constituent", None),
+                    row("INDEX", "composite", None),
+                ],
+                weights: Default::default(),
+                market: None,
+            }),
+            heartbeat: None,
+            updated_at_ns: None,
+        };
+        assert_eq!(filter_symbols(&v), vec!["AMD", "NVDA"]);
+    }
+
+    #[test]
+    fn a_minor_news_item_has_no_impact_badge() {
+        let n = WatchNews {
+            id: 5,
+            published_at_ns: 0,
+            publisher: None,
+            headline: "Analyst nudges a target".into(),
+            summary: None,
+            url: None,
+            symbols: vec!["MU".into()],
+            triage_state: "done".into(),
+            triage: Some(contracts::watch::NewsTriage {
+                sentiment: "positive".into(),
+                impact: "minor".into(),
+                note: String::new(),
+            }),
+            triage_error: None,
+        };
+        let html = crate::testing::render(NewsRow, NewsRowProps { item: n, now: 0 });
+        assert!(html.contains("positive"));
+        assert!(!html.contains("minor"), "{html}");
     }
 
     #[test]

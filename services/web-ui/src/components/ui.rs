@@ -218,6 +218,14 @@ fn eastern_offset_hours(utc_secs: i64) -> i64 {
     }
 }
 
+/// `ts_ns` moved onto US Eastern wall time: the instant whose UTC clock
+/// reads what New York's clock read at `ts_ns`. Only for a chart axis that
+/// labels in UTC and cannot be told a time zone; never for a stored time.
+pub fn et_wall_ns(ts_ns: i64) -> i64 {
+    let utc = ts_ns.div_euclid(1_000_000_000);
+    ts_ns + eastern_offset_hours(utc) * 3_600 * 1_000_000_000
+}
+
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];

@@ -98,7 +98,8 @@ With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
 - **Stance** by the design's table: risk ELEVATED+ → no new entries;
   direction ≥ `WATCH_DIRECTION_STRONG` (40) → consider an entry; ≤ −40 →
   stay flat; else wait. A new stance that holds `WATCH_STANCE_PERSIST_TICKS`
-  (2) ticks becomes a **recommendation** in the Notifications panel.
+  (2) ticks becomes a **recommendation** in the Recommendations panel
+  (called Notifications until 2026-12-04).
 
 Every recommendation is graded by core-api on the index composite at `1h`,
 `close`, `1d` and `5d`, from the constituents' prices at issue and at each
@@ -158,14 +159,32 @@ Revenue growth, margins and valuation for the index's stocks, for the
   weight given apart); each with its coverage of the index weight; the five
   heaviest names' own figures.
 
+## The page's layout (2026-12-04)
+
+`/watch` reads top to bottom: a jump bar that stays at the top as the page
+scrolls (one button per section, and the watch's freshness chip: last tick,
+session phase, news poll), the desk-read strip (the rules' stance, risk and
+direction, the only place the page states them), the board, the price
+charts, the desk read beside the recommendations and the LLM sweep, the
+daily brief folded to its headline and risk (click to read), the track
+record, the off-exchange prints, then events and news. Events and news show
+their latest 10 with "Show all"; three or more events of one kind and
+severity within ten minutes read as one row ("9 names: GAP DOWN AT THE
+OPEN") that opens to the events. A news item's impact badge shows only when
+it is major. The "Events and news for" picker, or a name on the board,
+narrows both lists to one stock. The brief and the sweep keep their own
+risk and action: theirs, and they can differ from the rules'.
+
 ## The price panel (DECISIONS 45, amended 2026-12-01)
 
-At the top of `/watch`: today's 1m candles for **SOXX** (standing in for the
+On `/watch`, under the board: today's 1m candles for **SOXX** (standing in for the
 ICE Semiconductor Index, which Alpaca does not serve: `ICESEMI` answers 403)
 and **SOXL**, side by side, each with the regular session's running VWAP
 from 09:30 ET, priced at each bar's (high + low + close) / 3. 1m or 5m
 candles; the figures are last price, change from the previous session's
-regular close, VWAP, and last against VWAP. Refreshes every minute.
+regular close, VWAP, and last against VWAP. Refreshes every minute. The
+axis reads New York time. The mouse wheel scrolls the page over a chart;
+Ctrl and the wheel zoom it, and dragging pans it.
 
 - **Display only.** web-ui's `watch_chart` reads the bars from TimescaleDB
   as the dashboard does; nothing reaches index-watch, a score, the sweep,
@@ -381,7 +400,7 @@ shows the day's spend.
 
 ## Checking it
 
-- `/watch` shows "Last tick … ago" under 3 minutes, the session phase, and
+- `/watch`'s jump bar shows "Last tick … ago" under 3 minutes, the session phase, and
   when news was last polled. "has not run on this host" means
   `INDEX_WATCH_ENABLED` is off; a red chip means the heartbeat is over 10
   minutes old (the phone says `INDEX WATCH NOT TICKING`).

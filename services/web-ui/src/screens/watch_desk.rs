@@ -84,58 +84,64 @@ pub fn grade_text(g: &Grade) -> String {
 /// A hit rate below this many graded calls is shown, but called too few.
 pub const MIN_GRADED: i64 = 30;
 
+/// Recommendations listed before "show all".
+pub const RECS_SHOWN: usize = 5;
+
+/// The one place the page states the desk's current read: the rules'
+/// stance, risk and direction, and when they were read. The sections below
+/// give the reasoning; the brief and the sweep keep their own calls, which
+/// are theirs and can differ.
+#[component]
+pub fn StatusStrip(
+    scores: Option<Result<crate::api::WatchScoresView, ServerFnError>>,
+    now: i64,
+) -> Element {
+    let body = match scores {
+        None => rsx! { span { class: "text-slate-500", "Loading the desk read…" } },
+        Some(Err(_)) => {
+            rsx! { span { class: "text-red-800", "Could not load the desk read. This is unknown, not all clear." } }
+        }
+        Some(Ok(v)) => match v.scores {
+            None => {
+                rsx! { span { class: "text-slate-500", "No desk read yet (WATCH_DESK_ENABLED is off, or the first tick has not run)." } }
+            }
+            Some(s) => {
+                let dir = s
+                    .direction
+                    .as_ref()
+                    .map(|d| format!("direction {} ({})", signed(d.value), d.horizon))
+                    .unwrap_or_else(|| "direction: too few inputs".into());
+                rsx! {
+                    span { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "Desk read" }
+                    span { class: chip_class(action_tone(&s.stance)), "{action_label(&s.stance)}" }
+                    span { class: chip_class(risk_tone(&s.risk.level)), "risk {s.risk.level}" }
+                    span { class: "font-mono text-sm text-slate-800", "{dir}" }
+                    span { class: "ml-auto text-xs text-slate-500", "rules · read {format_et_day_hm(s.as_of_ns, now)}" }
+                }
+            }
+        },
+    };
+    rsx! {
+        div { class: "mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm",
+            role: "status",
+            {body}
+        }
+    }
+}
+
+/// The desk's reasoning beside its recommendations.
 #[component]
 pub fn DeskSection(
     scores: Option<Result<crate::api::WatchScoresView, ServerFnError>>,
     recs: Option<Result<crate::api::WatchRecommendationsView, ServerFnError>>,
-    record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
     sweeps: Option<Result<crate::api::WatchSweepsView, ServerFnError>>,
-    morning: Option<Result<crate::api::WatchMorningView, ServerFnError>>,
     flows: Option<Result<crate::api::WatchFlowsView, ServerFnError>>,
     earnings: Option<Result<crate::api::WatchEarningsView, ServerFnError>>,
     now: i64,
 ) -> Element {
+    let all_recs = use_signal(|| false);
     rsx! {
-        section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
-            div { class: "mb-1 flex items-center gap-2",
-                h2 { class: "text-sm font-semibold text-slate-800", "Daily brief" }
-                span { class: "text-xs text-slate-500", "A report on what the desk saw, written before the open. It makes no call of its own." }
-            }
-            match morning {
-                None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
-                Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the brief." } },
-                Some(Ok(v)) if !v.enabled && v.briefs.is_empty() => rsx! {
-                    p { class: "text-sm text-slate-500", "Off (WATCH_MORNING_ENABLED)." }
-                },
-                Some(Ok(v)) => rsx! { MorningView { briefs: v.briefs, hour_pt: v.hour_pt, now } },
-            }
-        }
-        section { class: "mb-6 grid gap-4 lg:grid-cols-3",
-            div { class: "rounded-xl border border-slate-200 bg-white p-4 lg:col-span-2",
-                div { class: "mb-2 flex items-center gap-2",
-                    h2 { class: "text-sm font-semibold text-slate-800", "Notifications" }
-                    span { class: chip_class(Tone::Warn), title: "Not tested: every recommendation is graded against what SOXL did afterwards; see the track record",
-                        "unvalidated"
-                    }
-                }
-                p { class: "mb-2 text-xs text-slate-500",
-                    "Recommendations only. Nothing here places an order, and none of it has a proven record yet. Long-only: never SOXS."
-                }
-                match recs {
-                    None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
-                    Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load recommendations." } },
-                    Some(Ok(v)) if v.recommendations.is_empty() => rsx! {
-                        p { class: "text-sm text-slate-500", "No recommendations yet. One is sent when the desk's stance changes and holds." }
-                    },
-                    Some(Ok(v)) => rsx! {
-                        ul { class: "divide-y divide-slate-100",
-                            for r in v.recommendations.iter().cloned() {
-                                RecRow { key: "{r.id}", rec: r, now }
-                            }
-                        }
-                    },
-                }
-            }
+        section { id: "desk", class: "mb-6 grid scroll-mt-16 gap-4 lg:grid-cols-3",
             div { class: "rounded-xl border border-slate-200 bg-white p-4",
                 h2 { class: "mb-2 text-sm font-semibold text-slate-800", "Desk read" }
                 match scores {
@@ -171,9 +177,45 @@ pub fn DeskSection(
                         },
                     }
                 }
-                div { class: "mt-4 border-t border-slate-100 pt-3",
+            }
+            div { class: "flex flex-col gap-4 lg:col-span-2",
+                div { class: "rounded-xl border border-slate-200 bg-white p-4",
+                    div { class: "mb-2 flex items-center gap-2",
+                        h2 { class: "text-sm font-semibold text-slate-800", "Recommendations" }
+                        span { class: chip_class(Tone::Warn), title: "Not tested: every recommendation is graded against what SOXL did afterwards; see the track record",
+                            "unvalidated"
+                        }
+                    }
+                    p { class: "mb-2 text-xs text-slate-500",
+                        "Nothing here places an order, and none of it has a proven record yet. Long-only: never SOXS. One is sent only when the desk's stance changes and holds, so an old newest entry means the stance has held, not that the desk stopped."
+                    }
+                    match recs {
+                        None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                        Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load recommendations." } },
+                        Some(Ok(v)) if v.recommendations.is_empty() => rsx! {
+                            p { class: "text-sm text-slate-500", "No recommendations yet. One is sent when the desk's stance changes and holds." }
+                        },
+                        Some(Ok(v)) => {
+                            let total = v.recommendations.len();
+                            let newest = v.recommendations.iter().map(|r| r.issued_at_ns).max().unwrap_or_default();
+                            let shown = if all_recs() { total } else { total.min(RECS_SHOWN) };
+                            rsx! {
+                                p { class: "mb-1 text-xs font-semibold text-slate-700", "Unchanged since {format_et_day_hm(newest, now)}" }
+                                ul { class: "divide-y divide-slate-100",
+                                    for r in v.recommendations.iter().take(shown).cloned() {
+                                        RecRow { key: "{r.id}", rec: r, now }
+                                    }
+                                }
+                                if total > RECS_SHOWN {
+                                    ShowMore { all: all_recs, total, shown: RECS_SHOWN }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "rounded-xl border border-slate-200 bg-white p-4",
                     div { class: "mb-1 flex items-center gap-2",
-                        h3 { class: "text-sm font-semibold text-slate-800", "LLM sweep" }
+                        h2 { class: "text-sm font-semibold text-slate-800", "LLM sweep" }
                         span { class: chip_class(Tone::Warn), title: "A model's read of the snapshot, graded like every recommendation", "unvalidated" }
                     }
                     match sweeps {
@@ -187,10 +229,56 @@ pub fn DeskSection(
                 }
             }
         }
-        section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
+    }
+}
+
+/// "Show all N" / "Show fewer", under a list cut to its first few.
+#[component]
+pub fn ShowMore(all: Signal<bool>, total: usize, shown: usize) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "mt-2 rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100",
+            "aria-expanded": if all() { "true" } else { "false" },
+            onclick: move |_| all.set(!all()),
+            if all() { "Show the first {shown}" } else { "Show all {total}" }
+        }
+    }
+}
+
+/// The daily brief, folded to its headline and risk.
+#[component]
+pub fn BriefSection(
+    morning: Option<Result<crate::api::WatchMorningView, ServerFnError>>,
+    now: i64,
+) -> Element {
+    rsx! {
+        section { id: "brief", class: "mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4",
+            div { class: "mb-1 flex items-center gap-2",
+                h2 { class: "text-sm font-semibold text-slate-800", "Daily brief" }
+                span { class: "text-xs text-slate-500", "A report on what the desk saw, written before the open. It makes no call of its own." }
+            }
+            match morning {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the brief." } },
+                Some(Ok(v)) if !v.enabled && v.briefs.is_empty() => rsx! {
+                    p { class: "text-sm text-slate-500", "Off (WATCH_MORNING_ENABLED)." }
+                },
+                Some(Ok(v)) => rsx! { MorningView { briefs: v.briefs, hour_pt: v.hour_pt, now } },
+            }
+        }
+    }
+}
+
+#[component]
+pub fn RecordSection(
+    record: Option<Result<crate::api::WatchRecordView, ServerFnError>>,
+) -> Element {
+    rsx! {
+        section { id: "record", class: "mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4",
             h2 { class: "mb-1 text-sm font-semibold text-slate-800", "Track record" }
             p { class: "mb-2 text-xs text-slate-500",
-                "Each recommendation graded on the index composite (the constituents at the index weights) from the moment it was sent: an hour later, at the close, and one and five sessions on. Right means the composite rose after a consider, or did not rise after a stay flat or no new entries. SOXL's move is shown beside it for reference. Under {MIN_GRADED} graded calls is too few to mean anything."
+                "Each recommendation graded on the index composite (the constituents at the index weights) from the moment it was sent. Right means the composite rose after a consider, or did not rise after a stay flat or no new entries. A cell gives the count graded, the share right once there are {MIN_GRADED}, and the composite's mean move after, SOXL's beside it for reference."
             }
             match record {
                 None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
@@ -207,12 +295,9 @@ fn ScoresView(scores: DeskScores, now: i64) -> Element {
     let s = scores;
     let dir = s.direction.clone();
     rsx! {
-        div { class: "mb-2 flex flex-wrap items-center gap-2",
-            span { class: chip_class(action_tone(&s.stance)), "{action_label(&s.stance)}" }
-            span { class: chip_class(risk_tone(&s.risk.level)), "risk {s.risk.level}" }
-            span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(s.as_of_ns, now)}" }
+        p { class: "mb-3 text-sm text-slate-800", "{s.why}"
+            span { class: "ml-1 text-xs text-slate-500", "({format_et_day_hm(s.as_of_ns, now)})" }
         }
-        p { class: "mb-3 text-sm text-slate-800", "{s.why}" }
         div { class: "mb-3",
             div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500",
                 match &dir {
@@ -394,19 +479,22 @@ fn MorningView(briefs: Vec<MorningBrief>, hour_pt: u32, now: i64) -> Element {
         match brief.and_then(|b| b.output.clone().map(|o| (b.clone(), o))) {
             None => rsx! { p { class: "text-sm text-slate-500", "No brief yet. The next is written from {hour_pt}:00 Pacific." } },
             Some((b, o)) => rsx! {
-                div { class: "flex flex-wrap items-center gap-2",
-                    span { class: chip_class(risk_tone(&o.risk_level)), "Risk {o.risk_level}" }
-                    span { class: "text-sm font-semibold text-slate-900", "{o.headline}" }
-                    span { class: "ml-auto text-xs text-slate-500", "{b.day}" }
-                }
-                p { class: "mt-1 text-sm text-slate-800", "{o.summary}" }
-                div { class: "mt-2 grid gap-3 text-xs text-slate-600 md:grid-cols-3",
-                    {section("Overnight", o.overnight.clone())}
-                    {section("Watch today", o.watch_today.clone())}
-                    {section("Risks", o.risks.clone())}
-                }
-                p { class: "mt-2 text-xs text-slate-500",
-                    "{format_et_day_hm(b.created_at_ns, now)} · {b.model.clone().unwrap_or_default()} · ${b.cost_usd.round_dp(4)}"
+                details { class: "group",
+                    summary { class: "flex cursor-pointer list-none flex-wrap items-center gap-2",
+                        span { class: chip_class(risk_tone(&o.risk_level)), "Risk {o.risk_level}" }
+                        span { class: "text-sm font-semibold text-slate-900", "{o.headline}" }
+                        span { class: "ml-auto text-xs text-slate-500", "{b.day}" }
+                        span { class: "w-full text-xs text-brand-strong group-open:hidden", "Read the brief" }
+                    }
+                    p { class: "mt-1 text-sm text-slate-800", "{o.summary}" }
+                    div { class: "mt-2 grid gap-3 text-xs text-slate-600 md:grid-cols-3",
+                        {section("Overnight", o.overnight.clone())}
+                        {section("Watch today", o.watch_today.clone())}
+                        {section("Risks", o.risks.clone())}
+                    }
+                    p { class: "mt-2 text-xs text-slate-500",
+                        "{format_et_day_hm(b.created_at_ns, now)} · {b.model.clone().unwrap_or_default()} · ${b.cost_usd.round_dp(4)}"
+                    }
                 }
             },
         }
@@ -494,8 +582,62 @@ fn RecRow(rec: Recommendation, now: i64) -> Element {
     }
 }
 
+/// The horizons in the order they come due.
+const HORIZON_ORDER: [&str; 4] = ["1h", "close", "1d", "5d"];
+
+/// One row of the pivoted record: source, recommendation, a cell per horizon.
+pub type RecordLine = (String, String, Vec<Option<RecordRow>>);
+
+/// The record as one row per source and recommendation, its horizons as
+/// columns: (source, action, one cell per horizon in `horizons`).
+pub fn pivot_record(rows: &[RecordRow]) -> (Vec<String>, Vec<RecordLine>) {
+    let mut horizons: Vec<String> = HORIZON_ORDER
+        .iter()
+        .filter(|h| rows.iter().any(|r| r.horizon == **h))
+        .map(|h| h.to_string())
+        .collect();
+    for r in rows {
+        if !horizons.contains(&r.horizon) {
+            horizons.push(r.horizon.clone());
+        }
+    }
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for r in rows {
+        let k = (r.source.clone(), r.action.clone());
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let table = keys
+        .into_iter()
+        .map(|(source, action)| {
+            let cells = horizons
+                .iter()
+                .map(|h| {
+                    rows.iter()
+                        .find(|r| r.source == source && r.action == action && &r.horizon == h)
+                        .cloned()
+                })
+                .collect();
+            (source, action, cells)
+        })
+        .collect();
+    (horizons, table)
+}
+
+/// A cell's first line: how many were graded and, from [`MIN_GRADED`] on,
+/// the share right. A call that cannot be right or wrong says so.
+pub fn record_count(r: &RecordRow) -> String {
+    match r.hit_rate_pct {
+        None => format!("no call · n={}", r.graded),
+        Some(_) if r.graded < MIN_GRADED => format!("n={}", r.graded),
+        Some(h) => format!("{h}% right · n={}", r.graded),
+    }
+}
+
 #[component]
 fn RecordTable(rows: Vec<RecordRow>) -> Element {
+    let (horizons, table) = pivot_record(&rows);
     rsx! {
         div { class: "overflow-x-auto",
             table { class: "w-full text-sm",
@@ -503,32 +645,33 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                     tr {
                         th { class: "px-2 py-1", "Source" }
                         th { class: "px-2 py-1", "Recommendation" }
-                        th { class: "px-2 py-1", "Horizon" }
-                        th { class: "px-2 py-1 text-right", "Graded" }
-                        th { class: "px-2 py-1 text-right", "Right" }
-                        th { class: "px-2 py-1 text-right", "Index after, mean" }
-                        th { class: "px-2 py-1 text-right text-slate-400", "SOXL after, mean" }
+                        for h in horizons.iter() {
+                            th { key: "{h}", class: "px-2 py-1 text-right", "{h}" }
+                        }
                     }
                 }
-                tbody { class: "divide-y divide-slate-100 font-mono",
-                    for r in rows {
-                        tr { key: "{r.source}-{r.action}-{r.horizon}",
-                            td { class: "px-2 py-1 font-sans", "{source_label(&r.source)}" }
-                            td { class: "px-2 py-1 font-sans", "{action_label(&r.action)}" }
-                            td { class: "px-2 py-1", "{r.horizon}" }
-                            td { class: "px-2 py-1 text-right", "{r.graded}" }
-                            td { class: "px-2 py-1 text-right",
-                                {match r.hit_rate_pct {
-                                    Some(h) if r.graded < MIN_GRADED => format!("{h}% (too few)"),
-                                    Some(h) => format!("{h}%"),
-                                    None => "no call".into(),
-                                }}
-                            }
-                            td { class: "px-2 py-1 text-right",
-                                {r.mean_composite_return_pct.map(pct).unwrap_or_else(|| "—".into())}
-                            }
-                            td { class: "px-2 py-1 text-right text-slate-400",
-                                {r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into())}
+                tbody { class: "divide-y divide-slate-100",
+                    for (source, action, cells) in table {
+                        tr { key: "{source}-{action}",
+                            td { class: "px-2 py-1.5 align-top", "{source_label(&source)}" }
+                            td { class: "px-2 py-1.5 align-top", "{action_label(&action)}" }
+                            for (i, c) in cells.into_iter().enumerate() {
+                                td { key: "{i}", class: "px-2 py-1.5 text-right align-top font-mono text-xs",
+                                    match c {
+                                        None => rsx! { span { class: "text-slate-400", "—" } },
+                                        Some(r) => rsx! {
+                                            div { class: "whitespace-nowrap text-slate-700", "{record_count(&r)}" }
+                                            div { class: "whitespace-nowrap",
+                                                span { class: crate::screens::watch::sign_class(r.mean_composite_return_pct),
+                                                    {r.mean_composite_return_pct.map(pct).unwrap_or_else(|| "—".into())}
+                                                }
+                                                span { class: "ml-1 text-slate-400", title: "SOXL's mean move after, for reference",
+                                                    {format!("(SOXL {})", r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into()))}
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
                             }
                         }
                     }
@@ -596,6 +739,60 @@ mod tests {
         assert!(html.contains("Direction falls under +20"));
         assert!(html.contains("1h index +0.80% ✓ (SOXL +2.50%)"));
         assert!(html.contains("SOXL 40"));
+    }
+
+    fn rec_row(
+        source: &str,
+        action: &str,
+        horizon: &str,
+        graded: i64,
+        hit: Option<Decimal>,
+    ) -> RecordRow {
+        RecordRow {
+            source: source.into(),
+            action: action.into(),
+            horizon: horizon.into(),
+            graded,
+            hits: 0,
+            hit_rate_pct: hit,
+            mean_return_pct: Some(dec!(-0.76)),
+            mean_composite_return_pct: Some(dec!(-0.28)),
+        }
+    }
+
+    #[test]
+    fn the_record_pivots_to_one_row_per_call_with_horizons_due_in_order() {
+        let rows = vec![
+            rec_row("rules", "no_new_entries", "1d", 1, Some(dec!(0))),
+            rec_row("rules", "no_new_entries", "1h", 1, Some(dec!(100))),
+            rec_row("rules", "wait", "1h", 1, None),
+            rec_row("sweep", "no_new_entries", "close", 1, Some(dec!(100))),
+        ];
+        let (horizons, table) = pivot_record(&rows);
+        assert_eq!(horizons, vec!["1h", "close", "1d"]);
+        assert_eq!(table.len(), 3);
+        assert_eq!(
+            (table[0].0.as_str(), table[0].1.as_str()),
+            ("rules", "no_new_entries")
+        );
+        assert!(table[0].2[0].is_some() && table[0].2[1].is_none() && table[0].2[2].is_some());
+        assert_eq!(table[2].0, "sweep");
+    }
+
+    #[test]
+    fn a_record_cell_counts_first_and_names_a_share_only_from_thirty() {
+        assert_eq!(
+            record_count(&rec_row("rules", "wait", "1h", 1, None)),
+            "no call · n=1"
+        );
+        assert_eq!(
+            record_count(&rec_row("rules", "x", "1h", 1, Some(dec!(100)))),
+            "n=1"
+        );
+        assert_eq!(
+            record_count(&rec_row("rules", "x", "1h", 30, Some(dec!(56.7)))),
+            "56.7% right · n=30"
+        );
     }
 
     #[test]
