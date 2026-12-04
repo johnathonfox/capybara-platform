@@ -661,13 +661,11 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                                         None => rsx! { span { class: "text-slate-400", "—" } },
                                         Some(r) => rsx! {
                                             div { class: "whitespace-nowrap text-slate-700", "{record_count(&r)}" }
-                                            div { class: "whitespace-nowrap",
-                                                span { class: crate::screens::watch::sign_class(r.mean_composite_return_pct),
-                                                    {r.mean_composite_return_pct.map(pct).unwrap_or_else(|| "—".into())}
-                                                }
-                                                span { class: "ml-1 text-slate-400", title: "SOXL's mean move after, for reference",
-                                                    {format!("(SOXL {})", r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into()))}
-                                                }
+                                            div { class: "whitespace-nowrap {crate::screens::watch::sign_class(r.mean_composite_return_pct)}",
+                                                {r.mean_composite_return_pct.map(pct).unwrap_or_else(|| "—".into())}
+                                            }
+                                            div { class: "whitespace-nowrap text-slate-400", title: "SOXL's mean move after, for reference",
+                                                {format!("SOXL {}", r.mean_return_pct.map(pct).unwrap_or_else(|| "—".into()))}
                                             }
                                         },
                                     }

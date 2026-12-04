@@ -200,14 +200,37 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("news", "News"),
 ];
 
-/// An event's title with its symbol and its figures taken out:
-/// `CBRS GAP DOWN 10.8% AT THE OPEN` reads `GAP DOWN AT THE OPEN`.
+/// An event's title with its symbol taken out and each figure an
+/// ellipsis: `CBRS GAP DOWN 10.8% AT THE OPEN` reads
+/// `GAP DOWN … AT THE OPEN`, `SOXL VOLUME 3.2X ITS PACE` reads
+/// `VOLUME … ITS PACE`.
 pub fn event_pattern(e: &WatchEvent) -> String {
     let t = e.title.strip_prefix(e.symbol.as_str()).unwrap_or(&e.title);
-    t.split_whitespace()
-        .filter(|w| !w.chars().any(|c| c.is_ascii_digit()))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out: Vec<&str> = Vec::new();
+    for w in t.split_whitespace() {
+        let w = if w.chars().any(|c| c.is_ascii_digit()) {
+            "…"
+        } else {
+            w
+        };
+        if !(w == "…" && out.last() == Some(&"…")) {
+            out.push(w);
+        }
+    }
+    out.join(" ")
+}
+
+/// A group's headline: how many names, and how many events when a name
+/// has more than one (a gap that widened pages again).
+pub fn group_label(events: &[WatchEvent], pattern: &str) -> String {
+    let mut names: Vec<&str> = events.iter().map(|e| e.symbol.as_str()).collect();
+    names.sort();
+    names.dedup();
+    if names.len() == events.len() {
+        format!("{} names: {pattern}", names.len())
+    } else {
+        format!("{} names, {} events: {pattern}", names.len(), events.len())
+    }
 }
 
 /// One row of the events list: an event, or several of one kind and
@@ -591,12 +614,14 @@ fn EventRow(event: WatchEvent, now: i64) -> Element {
 
 #[component]
 fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
-    let n = events.len();
-    let names = events
-        .iter()
-        .map(|e| e.symbol.clone())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let label = group_label(&events, &pattern);
+    let mut seen: Vec<String> = Vec::new();
+    for e in events.iter() {
+        if !seen.contains(&e.symbol) {
+            seen.push(e.symbol.clone());
+        }
+    }
+    let names = seen.join(", ");
     let latest = events
         .iter()
         .map(|e| e.observed_at_ns)
@@ -607,7 +632,7 @@ fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i
             details {
                 summary { class: "flex cursor-pointer list-none flex-wrap items-center gap-2",
                     span { class: chip_class(severity_tone(&severity)), "{severity}" }
-                    span { class: "text-sm font-semibold text-slate-900", "{n} names: {pattern}" }
+                    span { class: "text-sm font-semibold text-slate-900", "{label}" }
                     span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(latest, now)}" }
                     span { class: "w-full text-xs text-slate-600", "{names}" }
                 }
@@ -838,7 +863,20 @@ mod tests {
     #[test]
     fn an_event_pattern_drops_the_symbol_and_the_figures() {
         let e = ev(1, "CBRS", "page", "CBRS GAP DOWN 10.8% AT THE OPEN", 0);
-        assert_eq!(event_pattern(&e), "GAP DOWN AT THE OPEN");
+        assert_eq!(event_pattern(&e), "GAP DOWN … AT THE OPEN");
+        let v = ev(2, "SOXL", "info", "SOXL VOLUME 3.2X ITS PACE", 0);
+        assert_eq!(event_pattern(&v), "VOLUME … ITS PACE");
+        let a = ev(3, "CBRS", "page", "CBRS GAP DOWN 12.1% AT THE OPEN", 0);
+        let b = ev(4, "AMD", "page", "AMD GAP DOWN 8.4% AT THE OPEN", 0);
+        let pat = event_pattern(&a);
+        assert_eq!(
+            group_label(&[a.clone(), b.clone()], &pat),
+            "2 names: GAP DOWN … AT THE OPEN"
+        );
+        assert_eq!(
+            group_label(&[a, b, e], &pat),
+            "2 names, 3 events: GAP DOWN … AT THE OPEN"
+        );
     }
 
     #[test]
@@ -868,7 +906,7 @@ mod tests {
                 events,
             } => {
                 assert_eq!(severity, "page");
-                assert_eq!(pattern, "GAP DOWN AT THE OPEN");
+                assert_eq!(pattern, "GAP DOWN … AT THE OPEN");
                 let ids: Vec<i64> = events.iter().map(|e| e.id).collect();
                 assert_eq!(ids, vec![1, 2, 4]);
             }

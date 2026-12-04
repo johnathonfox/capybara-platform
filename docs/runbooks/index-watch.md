@@ -169,8 +169,8 @@ charts, the desk read beside the recommendations and the LLM sweep, the
 daily brief folded to its headline and risk (click to read), the track
 record, the off-exchange prints, then events and news. Events and news show
 their latest 10 with "Show all"; three or more events of one kind and
-severity within ten minutes read as one row ("9 names: GAP DOWN AT THE
-OPEN") that opens to the events. A news item's impact badge shows only when
+severity within ten minutes read as one row ("9 names: GAP DOWN … AT THE
+OPEN"; "names, events" when a name paged twice) that opens to the events. A news item's impact badge shows only when
 it is major. The "Events and news for" picker, or a name on the board,
 narrows both lists to one stock. The brief and the sweep keep their own
 risk and action: theirs, and they can differ from the rules'.
