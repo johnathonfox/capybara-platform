@@ -802,6 +802,15 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       news watches, and a dedicated dashboard showing news, trends and events
       for the underlying stocks in the index"). (2026-11-29)
 
+    - **Amended 2026-12-04: a tick a minute.** `WATCH_TICK_SECS` 60 (was
+      120), so the board's prices and the desk's direction, risk and stance
+      refresh every minute (operator: "can we also have the index watch
+      update the pricing and direction on ticks once per minute"). One
+      Alpaca snapshot call and one news call a minute, about 2,900 a day,
+      inside the pacing rules. `WATCH_STANCE_PERSIST_TICKS` goes to 4 so a
+      new stance still has to hold four minutes before it is recommended;
+      the rules record is not split for it.
+
 45. **The desk's features run on the watch, and its recommendations go only
     to a notification area, each graded against what SOXL did next.** The
     operator (2026-11-30: "can we build the desk features into watch and have

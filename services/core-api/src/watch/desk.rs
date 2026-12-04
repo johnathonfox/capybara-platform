@@ -76,7 +76,7 @@ pub async fn latest_scores(pool: &PgPool) -> Result<Option<serde_json::Value>, s
 }
 
 /// One point per score row inside the window, oldest first: thin enough to
-/// chart (a tick every two minutes is 720 rows a day).
+/// chart (a tick a minute is 1,440 rows a day).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ScorePoint {
     pub at_ns: i64,

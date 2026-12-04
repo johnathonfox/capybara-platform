@@ -8,7 +8,7 @@ and SOXL around the clock and tells the operator when something goes wrong.
 
 | Piece | What it does |
 |---|---|
-| `services/index-watch` | A batch job (vendor access through `context-sources`, never a model). Every `WATCH_TICK_SECS` (120): core-api's session phase, one Alpaca snapshot call for every name, one news call for the whole set, and once a New York day 60 daily bars a name. Detects moves, gaps and heavy volume against each name's 14-session ATR, posts them and the news to core-api, and replaces the board. |
+| `services/index-watch` | A batch job (vendor access through `context-sources`, never a model). Every `WATCH_TICK_SECS` (60; 120 until 2026-12-04): core-api's session phase, one Alpaca snapshot call for every name, one news call for the whole set, and once a New York day 60 daily bars a name. Detects moves, gaps and heavy volume against each name's 14-session ATR, posts them and the news to core-api, and replaces the board. |
 | core-api `/watch/*` | Stores events (`watch_events`), news and its triage queue (`watch_news`), and the board (`watch_board`), migration 0031. Turns a triage into an event by its own rule over the closed labels. Holds the triage day's spend against `WATCH_TRIAGE_DAILY_COST_CAP_USD`. |
 | agent-runner triage worker | Claims one fresh item at a time, paraphrases it through the guardrail, labels it on the cheap tier (sentiment, impact, a one-line note), and reports the labels and their cost. Per-item cap `TRIAGE_RUN_CAP_USD`. |
 | telegram-bot | Sends each notifying event once (`watch:<id>` in the message), and `watch:stale` when the watch's heartbeat is older than `TELEGRAM_WATCH_STALE_MINS` (10). |
@@ -98,7 +98,8 @@ With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:
 - **Stance** by the design's table: risk ELEVATED+ → no new entries;
   direction ≥ `WATCH_DIRECTION_STRONG` (40) → consider an entry; ≤ −40 →
   stay flat; else wait. A new stance that holds `WATCH_STANCE_PERSIST_TICKS`
-  (2) ticks becomes a **recommendation** in the Recommendations panel
+  (4, four minutes at the one-minute tick; 2 ticks of two minutes until
+  2026-12-04) ticks becomes a **recommendation** in the Recommendations panel
   (called Notifications until 2026-12-04).
 
 Every recommendation is graded by core-api on the index composite at `1h`,
@@ -140,7 +141,7 @@ Revenue growth, margins and valuation for the index's stocks, for the
 
 - **Source:** Finnhub's basic financials (`/stock/metric?metric=all`),
   every constituent once a New York day, `WATCH_FUNDAMENTALS_PER_TICK` (5)
-  names a tick, so the whole index takes about six ticks (12 minutes). A
+  names a tick, so the whole index takes about six ticks (6 minutes). A
   failed name is retried next tick. Needs the earnings config (Finnhub's
   key); 0 turns it off.
 - **Stored:** `watch_fundamentals`, one row per symbol (migration 0038),
