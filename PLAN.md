@@ -2862,7 +2862,7 @@ recommendations to a notification area only, each graded against SOXL.
       run log): "Earnings by next session", the weight reporting today (not
       out) or the next session, 5/15/25% for normal/elevated/extreme; sweep
       version 8. Ticks when the paper host's scores show the input.
-- [ ] W11. **Backlog (earnings came first).** Revenue growth, margins and
+- [x] W11. **Backlog (earnings came first).** Revenue growth, margins and
       valuation for the stocks, index-weighted, from Finnhub's basic
       financials (the client already has `basic_financials`), into the
       daily brief only, as background: they move quarterly and say little
@@ -2872,6 +2872,12 @@ recommendations to a notification area only, each graded against SOXL.
       when the paper host stores all 29 names and Finnhub's raw keys match
       the ones read; then a golden frame of `/stock/metric` is saved from a
       stored `raw`.
+      **Verified 2026-12-04 on the paper host:** all 29 names stored, every
+      key read present in Finnhub's frame (NVDA: 131 numeric metrics),
+      coverage 99.4% of the weight (P/E 91%: INTC has none); the brief's
+      section reads index revenue growth 55.6% TTM, gross margin 59.2%,
+      P/E 27.6, P/S 8.5. NVDA's frame saved as the golden fixture
+      (`services/index-watch/tests/fixtures/finnhub/`).
 - [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
       Live off-exchange trades in the index's stocks: the share of each
       stock's volume printed off-exchange today, and block prints in the

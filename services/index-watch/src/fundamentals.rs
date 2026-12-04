@@ -64,8 +64,8 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()
     }
 
-    // Shape only: the key names are proven against Finnhub's own frame on
-    // the paper host (W11's record), not by this test.
+    // Shape only (the fallback order); the key names themselves are tested
+    // on the captured frame below.
     #[test]
     fn the_first_key_found_wins_and_numbers_stay_decimal() {
         let m = json!({
@@ -83,6 +83,23 @@ mod tests {
         assert_eq!(f.revenue_growth_ttm_yoy, Some(Decimal::from(120)));
         assert_eq!(f.ps_ttm, None);
         assert!(f.raw.is_some());
+    }
+
+    // A captured frame (tests/fixtures/finnhub/PROVENANCE.md): every key
+    // read is one Finnhub sends, and each figure is the frame's own.
+    #[test]
+    fn the_captured_nvda_frame_maps_every_figure() {
+        let raw = include_str!("../tests/fixtures/finnhub/metric_nvda_2026-12-04.json");
+        let m: Map<String, Value> = serde_json::from_str(raw).unwrap();
+        let f = map("NVDA", d(), Some(m));
+        let dec = |s: &str| Some(Decimal::from_str(s).unwrap());
+        assert_eq!(f.revenue_growth_ttm_yoy, dec("93.33"));
+        assert_eq!(f.revenue_growth_quarterly_yoy, dec("103.21"));
+        assert_eq!(f.gross_margin_ttm, dec("74.92"));
+        assert_eq!(f.operating_margin_ttm, dec("65.53"));
+        assert_eq!(f.net_margin_ttm, dec("62.53"));
+        assert_eq!(f.pe_ttm, dec("16.1607"));
+        assert_eq!(f.ps_ttm, dec("10.1061"));
     }
 
     #[test]
