@@ -104,7 +104,7 @@ pub fn PriceCharts() -> Element {
                     }
                 }
             }
-            div { class: "grid gap-4 lg:grid-cols-2",
+            div { class: "grid grid-cols-1 gap-4 lg:grid-cols-2",
                 ChartCard {
                     title: "ICE Semi (SOXX)",
                     note: "SOXX tracks the ICE Semiconductor Index, which Alpaca does not serve.",
@@ -171,8 +171,11 @@ fn ChartCard(
             }
         }
     };
+    // min-w-0: a grid item is otherwise as wide as its content, and the
+    // chart's canvas keeps the width it was drawn at, so a narrowing window
+    // never shrinks the card and the page scrolls sideways.
     rsx! {
-        div {
+        div { class: "min-w-0",
             div { class: "mb-1 flex items-baseline gap-2",
                 h3 { class: "text-sm font-semibold text-slate-900", "{title}" }
                 span { class: "text-xs text-slate-500", "{note}" }
