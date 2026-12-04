@@ -287,6 +287,11 @@ pub struct BoardRow {
     /// (signed).
     #[serde(default)]
     pub move_window_atr: Option<Decimal>,
+    /// Last price against the oldest sample in the last five minutes, in
+    /// ATRs (signed). Shown on the board only: nothing alerts or scores on
+    /// it (operator 2026-12-04).
+    #[serde(default)]
+    pub move_5m_atr: Option<Decimal>,
     /// Today's volume against the 20-session average, paced by how much of
     /// the session has passed.
     #[serde(default)]

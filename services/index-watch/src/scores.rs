@@ -650,6 +650,7 @@ mod tests {
             atr14: None,
             atr_pct: Some(dec!(2)),
             move_window_atr: None,
+            move_5m_atr: None,
             rel_volume: None,
             closes: vec![],
         }

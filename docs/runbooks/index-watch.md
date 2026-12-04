@@ -173,7 +173,10 @@ their latest 10 with "Show all"; three or more events of one kind and
 severity within ten minutes read as one row ("9 names: GAP DOWN … AT THE
 OPEN"; "names, events" when a name paged twice) that opens to the events. A news item's impact badge shows only when
 it is major. The "Events and news for" picker, or a name on the board,
-narrows both lists to one stock. The brief and the sweep keep their own
+narrows both lists to one stock. The board's "5 min (ATR)" column (2026-12-04) is
+the last price against the oldest sample in the last five minutes, in the
+name's ATRs, beside the 30-minute one; it is shown only: nothing alerts,
+scores or reaches the sweep from it. The brief and the sweep keep their own
 risk and action: theirs, and they can differ from the rules'.
 
 ## The price panel (DECISIONS 45, amended 2026-12-01)
