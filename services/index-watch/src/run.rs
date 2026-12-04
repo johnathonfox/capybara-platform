@@ -168,7 +168,7 @@ impl Watch {
                 .unwrap_or_default();
             let reference: Option<Reference> = board::reference(&done);
             let snap = snapshots.get(sym);
-            let (mut mw, mut rv) = (None, None);
+            let (mut mw, mut m5, mut rv) = (None, None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
                 ticks.insert(sym.clone(), t.clone());
                 let o = self.detector.observe(
@@ -185,18 +185,13 @@ impl Watch {
                     events.extend(o.events.into_iter().filter(|e| e.kind == kind::VOLUME));
                 } else {
                     mw = o.move_window_atr;
+                    m5 = o.move_5m_atr;
                     events.extend(o.events);
                 }
             }
-            rows.push(board::row(
-                sym,
-                role,
-                snap,
-                &done,
-                reference.as_ref(),
-                mw,
-                rv,
-            ));
+            let mut row = board::row(sym, role, snap, &done, reference.as_ref(), mw, rv);
+            row.move_5m_atr = m5;
+            rows.push(row);
         }
 
         // The index composite, from the constituents at the index weights.
@@ -209,6 +204,7 @@ impl Watch {
                     self.detector
                         .observe(&t, Some(&ix_ref), true, &clock, &self.cfg.thresholds);
                 row.move_window_atr = o.move_window_atr;
+                row.move_5m_atr = o.move_5m_atr;
                 events.extend(o.events);
             }
             rows.insert(0, row);
@@ -635,6 +631,7 @@ impl Watch {
             atr14: Some(atr.round_dp(4)),
             atr_pct: Some((atr / last_close * Decimal::ONE_HUNDRED).round_dp(2)),
             move_window_atr: None,
+            move_5m_atr: None,
             rel_volume: None,
             closes: closes
                 .iter()

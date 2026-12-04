@@ -516,6 +516,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                         th { class: "sticky left-0 z-10 bg-slate-50 px-3 py-2", "Name" }
                         th { class: "px-3 py-2 text-right", "Last" }
                         th { class: "px-3 py-2 text-right", "Day" }
+                        th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last 5 minutes, in ATRs. Shown only: nothing alerts on it", "5 min (ATR)" }
                         th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
                         th { class: "px-3 py-2 text-right", "5 days" }
                         th { class: "px-3 py-2 text-right", "20 days" }
@@ -558,6 +559,9 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                 {r.last.map(price).unwrap_or_else(|| "—".into())}
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
+                            td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
+                                {r.move_5m_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                            }
                             td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
                                 {r.move_window_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
                             }
@@ -701,6 +705,7 @@ mod tests {
             atr14: None,
             atr_pct: None,
             move_window_atr: None,
+            move_5m_atr: None,
             rel_volume: None,
             closes: vec![],
         }

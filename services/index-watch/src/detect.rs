@@ -111,8 +111,14 @@ pub struct Detector {
 pub struct Observed {
     pub events: Vec<NewWatchEvent>,
     pub move_window_atr: Option<Decimal>,
+    /// The same against the oldest sample in the last five minutes: the
+    /// board's short column, never judged.
+    pub move_5m_atr: Option<Decimal>,
     pub rel_volume: Option<Decimal>,
 }
+
+/// The board's short window.
+pub const SHORT_WINDOW_NS: i64 = 5 * 60_000_000_000;
 
 fn pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {
@@ -169,6 +175,17 @@ impl Detector {
             return out;
         };
         let judging = today_trade && clock.phase != Phase::Closed;
+
+        // The board's five-minute figure: the oldest sample inside it.
+        if today_trade {
+            if let Some(&(_, start)) = self
+                .samples
+                .get(&tick.symbol)
+                .and_then(|q| q.iter().find(|(t, _)| *t >= clock.now_ns - SHORT_WINDOW_NS))
+            {
+                out.move_5m_atr = Some(((tick.price - start) / r.atr).round_dp(2));
+            }
+        }
 
         // Move.
         if let Some(&(_, oldest)) = self.samples.get(&tick.symbol).and_then(|q| q.front()) {
@@ -321,6 +338,20 @@ mod tests {
     }
 
     const NOON: u32 = 12 * 60;
+
+    #[test]
+    fn the_five_minute_figure_reads_from_the_oldest_sample_inside_five_minutes() {
+        let mut d = Detector::new();
+        run(&mut d, NOON, dec!(100), Phase::Regular);
+        run(&mut d, NOON + 16, dec!(101), Phase::Regular);
+        let o = run(&mut d, NOON + 20, dec!(102), Phase::Regular);
+        // 30-minute window from 100, five-minute from 101 (at +16), ATR 2.
+        assert_eq!(o.move_window_atr, Some(dec!(1)));
+        assert_eq!(o.move_5m_atr, Some(dec!(0.5)));
+        // Nothing older than the tick inside five minutes: no move yet.
+        let o = run(&mut d, NOON + 40, dec!(103), Phase::Regular);
+        assert_eq!(o.move_5m_atr, Some(dec!(0)));
+    }
 
     #[test]
     fn a_fall_of_the_threshold_inside_the_window_warns_and_notifies_once() {

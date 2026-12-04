@@ -118,6 +118,7 @@ pub fn row(
         atr14: reference.map(|r| r.atr.round_dp(4)),
         atr_pct: reference.and_then(|r| pct(r.ref_close, r.ref_close + r.atr)),
         move_window_atr,
+        move_5m_atr: None,
         rel_volume,
         closes: done
             .iter()
