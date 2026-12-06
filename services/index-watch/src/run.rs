@@ -377,12 +377,27 @@ impl Watch {
         };
         let overnight: BTreeMap<String, Snapshot>;
         let prices = if window == Window::Overnight {
-            overnight = self
+            // Each name's fresher trade of the two overnight tapes: Alpaca's
+            // overnight feed (the ATS) and, from 2026-12-06, the SIP's night
+            // session (Nasdaq, NYSE Arca and others, 21:00–04:00 ET), which
+            // the platform snapshots already read this tick carry. Neither
+            // feed includes the other.
+            let ats: BTreeMap<String, Snapshot> = self
                 .alpaca
                 .overnight_snapshots(&self.cfg.constituents)
                 .await?
                 .into_iter()
                 .map(|s| (s.symbol.clone(), s))
+                .collect();
+            overnight = self
+                .cfg
+                .constituents
+                .iter()
+                .filter_map(|sym| {
+                    let (a, r) = (ats.get(sym), regular.get(sym));
+                    let pick = if board::fresher(r, a) { r } else { a };
+                    pick.map(|s| (sym.clone(), s.clone()))
+                })
                 .collect();
             &overnight
         } else {

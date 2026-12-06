@@ -144,7 +144,10 @@ pub enum EquityTape {
     /// arrive (an extended-session bot trades on them), but thin names can
     /// go minutes without a trade.
     Extended,
-    /// Overnight and weekends: no trades, so no bars.
+    /// Overnight and weekends. From 2026-12-06 the SIP carries a night
+    /// session (21:00–04:00 ET, Sunday to Thursday evenings), so bars can
+    /// arrive here, but trading is thin and a quiet feed is not judged
+    /// stale.
     Closed,
 }
 

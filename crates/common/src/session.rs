@@ -146,6 +146,32 @@ pub fn us_session_date(ts_ns: i64) -> Option<i32> {
     Some(et.date_naive().num_days_from_ce())
 }
 
+/// The trading date a print at `ts_ns` belongs to, as days from CE (the
+/// same key as [`us_session_date`]). From 2026-12-06 Nasdaq and NYSE Arca
+/// trade a night session, 21:00–04:00 Eastern from Sunday evening, carried
+/// on the SIP; a print at or after 20:00 Eastern belongs to the next
+/// weekday's session, and a weekend's to Monday's. [`us_session_date`]
+/// would file Sunday 21:30 under Sunday and Monday 22:00 under Monday.
+///
+/// Knows weekends, not holidays: a night print before a holiday is filed
+/// under the holiday. `None` out of range, failing closed as
+/// [`us_session_date`] does.
+pub fn us_trade_date(ts_ns: i64) -> Option<i32> {
+    let utc = DateTime::from_timestamp(
+        ts_ns.div_euclid(1_000_000_000),
+        ts_ns.rem_euclid(1_000_000_000) as u32,
+    )?;
+    let et = New_York.from_utc_datetime(&utc.naive_utc());
+    let mut d = et.date_naive();
+    if et.hour() * 60 + et.minute() >= EXTENDED_CLOSE_MINUTES {
+        d = d.succ_opt()?;
+    }
+    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        d = d.succ_opt()?;
+    }
+    Some(d.num_days_from_ce())
+}
+
 /// Whether `ts_ns` falls inside the US equity extended session — pre-market
 /// 04:00 through after-hours 20:00 Eastern, weekdays.
 ///
@@ -701,5 +727,58 @@ mod session_date_tests {
         assert!(us_session_date(i64::MAX).is_some());
         assert!(us_session_date(i64::MIN).is_some());
         assert!(us_session_date(0).is_some());
+    }
+
+    #[test]
+    fn a_night_print_belongs_to_the_next_weekday_session() {
+        let ns = |s: &str| {
+            s.parse::<DateTime<chrono::Utc>>()
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap()
+        };
+        let day = |y, m, d| {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .num_days_from_ce()
+        };
+        // Sunday 2026-12-06 21:30 ET (EST, UTC-5) is Monday's session.
+        assert_eq!(
+            us_trade_date(ns("2026-12-07T02:30:00Z")),
+            Some(day(2026, 12, 7))
+        );
+        // Monday 03:00 ET, the same night: Monday.
+        assert_eq!(
+            us_trade_date(ns("2026-12-07T08:00:00Z")),
+            Some(day(2026, 12, 7))
+        );
+        // Monday 15:00 ET and 19:59 ET: Monday.
+        assert_eq!(
+            us_trade_date(ns("2026-12-07T20:00:00Z")),
+            Some(day(2026, 12, 7))
+        );
+        assert_eq!(
+            us_trade_date(ns("2026-12-08T00:59:00Z")),
+            Some(day(2026, 12, 7))
+        );
+        // Monday 22:00 ET: Tuesday.
+        assert_eq!(
+            us_trade_date(ns("2026-12-08T03:00:00Z")),
+            Some(day(2026, 12, 8))
+        );
+        // Friday 21:00 ET and Saturday noon: Monday.
+        assert_eq!(
+            us_trade_date(ns("2026-12-12T02:00:00Z")),
+            Some(day(2026, 12, 14))
+        );
+        assert_eq!(
+            us_trade_date(ns("2026-12-12T17:00:00Z")),
+            Some(day(2026, 12, 14))
+        );
+        // The calendar day is unchanged for the old key.
+        assert_eq!(
+            us_session_date(ns("2026-12-07T02:30:00Z")),
+            Some(day(2026, 12, 6))
+        );
     }
 }
