@@ -176,7 +176,19 @@ it is major. The "Events and news for" picker, or a name on the board,
 narrows both lists to one stock. The board's "5 min (ATR)" column (2026-12-04) is
 the last price against the oldest sample in the last five minutes, in the
 name's ATRs, beside the 30-minute one; it is shown only: nothing alerts,
-scores or reaches the sweep from it. The brief and the sweep keep their own
+scores or reaches the sweep from it.
+
+**Market markers (2026-12-06).** `WATCH_MARKET_SYMBOLS` (QQQ and SMH on the
+paper host, operator: "qqq isn't the worst marker and smh") puts rows on the
+board marked "marker", after the funds. They are for the operator's eyes
+only: no alert, score, breadth, composite, sweep, brief, page take or grade
+reads them, and no news or short-sale data is fetched for them. While the
+market is closed and `WATCH_GAP_OVERNIGHT` is on, their last price comes from
+Alpaca's overnight feed whenever that trade is fresher than the regular
+feed's, tagged "overnight" under the price; the day figure is then the move
+since the last regular close. In practice that starts Sunday 20:00 ET (17:00
+Pacific). Nasdaq futures open two hours earlier; these are a stand-in, and
+overnight trading is thin. The brief and the sweep keep their own
 risk and action: theirs, and they can differ from the rules'.
 
 ## The price panel (DECISIONS 45, amended 2026-12-01)

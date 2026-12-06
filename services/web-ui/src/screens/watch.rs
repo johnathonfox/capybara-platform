@@ -18,7 +18,8 @@ use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone
 use crate::screens::net_worth::chart_points;
 
 /// Rows in board order: the index composite, then the fund and the inverse
-/// fund (flows only), then the constituents worst day first (a name with no change yet
+/// fund (flows only), the market markers (QQQ, SMH), then the constituents
+/// worst day first (a name with no change yet
 /// last), ties by symbol.
 pub fn sort_rows(rows: &[BoardRow]) -> Vec<BoardRow> {
     let mut v = rows.to_vec();
@@ -27,7 +28,8 @@ pub fn sort_rows(rows: &[BoardRow]) -> Vec<BoardRow> {
             "composite" => 0,
             "fund" => 1,
             "inverse" => 2,
-            _ => 3,
+            "market" => 3,
+            _ => 4,
         };
         rank(a)
             .cmp(&rank(b))
@@ -554,9 +556,15 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
                                 if r.role == "composite" {
                                     span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "The constituents at the index weights (SOXX holdings), chained from 100", "index composite" }
                                 }
+                                if r.role == "market" {
+                                    span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "A market marker for your eyes only: no alert, score, sweep or grade reads it", "marker" }
+                                }
                             }
                             td { class: "px-3 py-1.5 text-right",
                                 {r.last.map(price).unwrap_or_else(|| "—".into())}
+                                if r.last_source.as_deref() == Some("overnight") {
+                                    div { class: "text-[10px] uppercase text-slate-500", title: "Alpaca's overnight feed (20:00–04:00 ET), where trading is thin; the change is against the last regular close", "overnight" }
+                                }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
                             td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
@@ -706,6 +714,7 @@ mod tests {
             atr_pct: None,
             move_window_atr: None,
             move_5m_atr: None,
+            last_source: None,
             rel_volume: None,
             closes: vec![],
         }
@@ -950,6 +959,23 @@ mod tests {
             updated_at_ns: None,
         };
         assert_eq!(filter_symbols(&v), vec!["AMD", "NVDA"]);
+    }
+
+    #[test]
+    fn markers_sort_after_the_funds_and_show_an_overnight_price() {
+        let mut q = row("QQQ", "market", Some(dec!(0.4)));
+        q.last = Some(dec!(512.3456));
+        q.last_source = Some("overnight".into());
+        let rows = vec![
+            row("AMD", "constituent", Some(dec!(-1))),
+            q,
+            row("SOXL", "fund", Some(dec!(-6))),
+            row("INDEX", "composite", Some(dec!(-2))),
+        ];
+        let order: Vec<String> = sort_rows(&rows).into_iter().map(|r| r.symbol).collect();
+        assert_eq!(order, vec!["INDEX", "SOXL", "QQQ", "AMD"]);
+        let (up, down, _, _) = breadth(&rows);
+        assert_eq!((up, down), (0, 1), "a marker is not in the breadth");
     }
 
     #[test]

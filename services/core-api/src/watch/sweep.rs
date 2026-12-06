@@ -364,7 +364,9 @@ pub(crate) fn board_rows(board: &WatchBoard) -> Vec<Value> {
     board
         .rows
         .iter()
-        .filter(|r| r.role != "fund" && r.role != "inverse")
+        // Constituents and the composite only: never a fund's price, nor a
+        // market marker (QQQ, SMH: shown on the board for the operator alone).
+        .filter(|r| r.role == "constituent" || r.role == "composite")
         .map(|r| {
             json!({
                 "symbol": r.symbol,
@@ -816,6 +818,7 @@ mod tests {
             atr_pct: None,
             move_window_atr: None,
             move_5m_atr: None,
+            last_source: None,
             rel_volume: None,
             closes: vec![],
         };
@@ -863,5 +866,38 @@ mod tests {
         let rows = board_rows(&board);
         assert_eq!(rows.len(), 2, "the fund's row is left out");
         assert!(rows.iter().all(|r| r["symbol"] != "SOXL"));
+    }
+
+    #[test]
+    fn the_snapshot_takes_the_index_and_its_stocks_never_a_fund_or_a_marker() {
+        let row = |s: &str, role: &str| -> contracts::watch::BoardRow {
+            serde_json::from_value(serde_json::json!({
+                "symbol": s, "role": role, "last": null, "last_trade_ns": null,
+                "prev_close": null, "change_pct": null, "change_5d_pct": null,
+                "change_20d_pct": null, "atr14": null, "atr_pct": null,
+                "rel_volume": null, "closes": []
+            }))
+            .unwrap()
+        };
+        let board = WatchBoard {
+            as_of_ns: 0,
+            session_phase: None,
+            move_window_mins: 30,
+            rows: vec![
+                row("INDEX", "composite"),
+                row("SOXL", "fund"),
+                row("SOXS", "inverse"),
+                row("QQQ", "market"),
+                row("SMH", "market"),
+                row("NVDA", "constituent"),
+            ],
+            weights: Default::default(),
+            market: None,
+        };
+        let syms: Vec<String> = board_rows(&board)
+            .iter()
+            .map(|v| v["symbol"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(syms, vec!["INDEX", "NVDA"]);
     }
 }

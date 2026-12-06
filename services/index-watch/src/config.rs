@@ -77,6 +77,13 @@ pub struct WatchConfig {
     /// (`WATCH_INVERSE_SYMBOLS`, none by default; SOXS on the paper host):
     /// volume and short-sale volume, never price. Never recommended.
     pub inverse: Vec<String>,
+    /// Market markers shown on the board for the operator's eyes only
+    /// (`WATCH_MARKET_SYMBOLS`, none by default; QQQ and SMH on the paper
+    /// host, operator 2026-12-06: "qqq isn't the worst marker and smh"): no
+    /// alert, no score, no sweep, no grade. Outside the sessions their last
+    /// price comes from Alpaca's overnight feed when that is fresher, so a
+    /// Sunday evening shows where they trade before the week opens.
+    pub market: Vec<String>,
     /// FINRA's daily short-sale volume (`WATCH_SHORT_VOLUME_ENABLED`).
     pub short_volume: Option<ShortVolumeConfig>,
     /// The constituents' earnings from Finnhub's calendar
@@ -127,6 +134,7 @@ impl WatchConfig {
         let mut v = self.constituents.clone();
         v.extend(self.funds.iter().cloned());
         v.extend(self.inverse.iter().cloned());
+        v.extend(self.market.iter().cloned());
         v
     }
 
@@ -134,12 +142,15 @@ impl WatchConfig {
         self.funds.iter().any(|f| f == symbol)
     }
 
-    /// A name's role on the board: `fund`, `inverse` or `constituent`.
+    /// A name's role on the board: `fund`, `inverse`, `market` or
+    /// `constituent`.
     pub fn role(&self, symbol: &str) -> &'static str {
         if self.is_fund(symbol) {
             "fund"
         } else if self.inverse.iter().any(|f| f == symbol) {
             "inverse"
+        } else if self.market.iter().any(|f| f == symbol) {
+            "market"
         } else {
             "constituent"
         }
@@ -167,6 +178,13 @@ impl WatchConfig {
             .find(|s| funds.contains(s) || constituents.contains(s))
         {
             bail!("WATCH_INVERSE_SYMBOLS: {both} is also a fund or a constituent");
+        }
+        let market = symbols(get("WATCH_MARKET_SYMBOLS").as_deref());
+        if let Some(both) = market
+            .iter()
+            .find(|s| funds.contains(s) || inverse.contains(s) || constituents.contains(s))
+        {
+            bail!("WATCH_MARKET_SYMBOLS: {both} is also a fund, an inverse fund or a constituent");
         }
         let earnings = if get("WATCH_EARNINGS_ENABLED")
             .unwrap_or_default()
@@ -292,6 +310,7 @@ impl WatchConfig {
             constituents,
             funds,
             inverse,
+            market,
             short_volume,
             earnings,
             weights,
@@ -415,6 +434,24 @@ mod tests {
     }
 
     #[test]
+    fn market_markers_are_their_own_role_and_never_a_watched_name_twice() {
+        let mut armed = ARMED.to_vec();
+        armed.push(("WATCH_MARKET_SYMBOLS", "qqq, smh"));
+        let c = WatchConfig::resolve(env(&armed)).unwrap().unwrap();
+        assert_eq!(c.all_symbols(), vec!["NVDA", "AMD", "SOXL", "QQQ", "SMH"]);
+        assert_eq!(c.role("QQQ"), "market");
+        assert_eq!(c.role("SMH"), "market");
+        assert!(WatchConfig::resolve(env(ARMED))
+            .unwrap()
+            .unwrap()
+            .market
+            .is_empty());
+        let mut clash = ARMED.to_vec();
+        clash.push(("WATCH_MARKET_SYMBOLS", "NVDA"));
+        assert!(WatchConfig::resolve(env(&clash)).is_err());
+    }
+
+    #[test]
     fn the_inverse_fund_is_its_own_role_and_short_volume_is_opt_in() {
         let mut armed = ARMED.to_vec();
         armed.push(("WATCH_INVERSE_SYMBOLS", "soxs"));
@@ -422,6 +459,7 @@ mod tests {
         assert_eq!(c.all_symbols(), vec!["NVDA", "AMD", "SOXL", "SOXS"]);
         assert_eq!(c.role("SOXS"), "inverse");
         assert_eq!(c.role("SOXL"), "fund");
+        assert_eq!(c.role("AMD"), "constituent");
         assert_eq!(c.role("NVDA"), "constituent");
         assert!(!c.is_fund("SOXS"), "never taken for SOXL's reference price");
         assert!(c.short_volume.is_none());
