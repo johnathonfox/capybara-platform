@@ -292,6 +292,10 @@ pub struct BoardRow {
     /// it (operator 2026-12-04).
     #[serde(default)]
     pub move_5m_atr: Option<Decimal>,
+    /// Where `last` came from when it is not the platform feed: `overnight`
+    /// for a market marker read on Alpaca's overnight feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<String>,
     /// Today's volume against the 20-session average, paced by how much of
     /// the session has passed.
     #[serde(default)]

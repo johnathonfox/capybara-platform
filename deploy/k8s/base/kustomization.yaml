@@ -145,6 +145,10 @@ configMapGenerator:
       # short-sale volume file (off-exchange trades only) each evening.
       # Both OFF here.
       - WATCH_INVERSE_SYMBOLS=
+      # Market markers on the board, for the operator's eyes only (no alert,
+      # score, sweep or grade); overnight-feed prices outside the sessions.
+      # None here.
+      - WATCH_MARKET_SYMBOLS=
       - WATCH_SHORT_VOLUME_ENABLED=false
       # The constituents' earnings (operator 2026-11-30: "1 and backlog 2"):
       # index-watch reads Finnhub's calendar every WATCH_EARNINGS_REFRESH_MINS

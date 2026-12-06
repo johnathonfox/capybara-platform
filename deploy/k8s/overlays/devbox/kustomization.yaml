@@ -222,6 +222,10 @@ configMapGenerator:
       # The funds' flows (operator 2026-11-30): SOXS on the board for its
       # volume, and FINRA's short-sale volume each evening after 18:15 ET.
       - WATCH_INVERSE_SYMBOLS=SOXS
+      # Operator 2026-12-06 ("qqq isn't the worst marker and smh"): QQQ and
+      # SMH on the board, display only, their Sunday-evening price from
+      # Alpaca's overnight feed (one more call a minute while closed).
+      - WATCH_MARKET_SYMBOLS=QQQ,SMH
       - WATCH_SHORT_VOLUME_ENABLED=true
       # The constituents' earnings from Finnhub (operator 2026-11-30).
       - WATCH_EARNINGS_ENABLED=true

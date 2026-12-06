@@ -59,7 +59,12 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(cfg: WatchConfig, core: CoreApi, alpaca: Alpaca) -> Self {
-        let watched = cfg.all_symbols().into_iter().collect();
+        // The market markers are shown, never read for news or short sales.
+        let watched = cfg
+            .all_symbols()
+            .into_iter()
+            .filter(|s| !cfg.market.contains(s))
+            .collect();
         Self {
             cfg,
             core,
@@ -155,6 +160,21 @@ impl Watch {
             phase,
             session_elapsed: board::session_elapsed(minute),
         };
+        // The market markers outside the sessions: Alpaca's overnight feed,
+        // used for a marker only when its trade is fresher than the
+        // platform feed's (Sunday 20:00 ET on; Saturday it is older).
+        let overnight_market: BTreeMap<String, Snapshot> =
+            if phase == Phase::Closed && self.cfg.gaps.overnight && !self.cfg.market.is_empty() {
+                match self.alpaca.overnight_snapshots(&self.cfg.market).await {
+                    Ok(v) => v.into_iter().map(|s| (s.symbol.clone(), s)).collect(),
+                    Err(e) => {
+                        errors.push(format!("overnight markers: {e}"));
+                        BTreeMap::new()
+                    }
+                }
+            } else {
+                BTreeMap::new()
+            };
         let mut events: Vec<NewWatchEvent> = Vec::new();
         let mut rows = Vec::with_capacity(symbols.len());
         let mut ticks: BTreeMap<String, crate::detect::Tick> = BTreeMap::new();
@@ -167,7 +187,16 @@ impl Watch {
                 .map(|b| board::completed(b, today))
                 .unwrap_or_default();
             let reference: Option<Reference> = board::reference(&done);
-            let snap = snapshots.get(sym);
+            let mut snap = snapshots.get(sym);
+            let mut from_overnight = false;
+            if role == "market" {
+                if let Some(o) = overnight_market.get(sym) {
+                    if crate::board::fresher(Some(o), snap) {
+                        snap = Some(o);
+                        from_overnight = true;
+                    }
+                }
+            }
             let (mut mw, mut m5, mut rv) = (None, None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
                 ticks.insert(sym.clone(), t.clone());
@@ -179,7 +208,11 @@ impl Watch {
                     &self.cfg.thresholds,
                 );
                 rv = o.rel_volume;
-                if flows_only {
+                if role == "market" {
+                    // QQQ and SMH: shown, never alerted on.
+                    mw = o.move_window_atr;
+                    m5 = o.move_5m_atr;
+                } else if flows_only {
                     // SOXL and SOXS: their flows are read, their price never
                     // judged (operator 2026-11-30). Volume alerts only.
                     events.extend(o.events.into_iter().filter(|e| e.kind == kind::VOLUME));
@@ -191,6 +224,9 @@ impl Watch {
             }
             let mut row = board::row(sym, role, snap, &done, reference.as_ref(), mw, rv);
             row.move_5m_atr = m5;
+            if from_overnight {
+                row.last_source = Some("overnight".into());
+            }
             rows.push(row);
         }
 
@@ -228,7 +264,13 @@ impl Watch {
             }
         }
 
-        // News, for the whole set in one call.
+        // News, for the whole set in one call (not the market markers: an
+        // ETF's tag would crowd the page with articles nobody reads here).
+        let news_symbols: Vec<String> = symbols
+            .iter()
+            .filter(|s| self.watched.contains(*s))
+            .cloned()
+            .collect();
         let (since, until) = news::window(
             self.news_until,
             now,
@@ -237,7 +279,7 @@ impl Watch {
         );
         match self
             .alpaca
-            .news_for_symbols(&symbols, since, until, 200)
+            .news_for_symbols(&news_symbols, since, until, 200)
             .await
         {
             Ok(items) => {
@@ -632,6 +674,7 @@ impl Watch {
             atr_pct: Some((atr / last_close * Decimal::ONE_HUNDRED).round_dp(2)),
             move_window_atr: None,
             move_5m_atr: None,
+            last_source: None,
             rel_volume: None,
             closes: closes
                 .iter()

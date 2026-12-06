@@ -83,6 +83,17 @@ fn pct(from: Decimal, to: Decimal) -> Option<Decimal> {
     (!from.is_zero()).then(|| ((to - from) / from * dec!(100)).round_dp(2))
 }
 
+/// Whether `a`'s last trade is later than `b`'s (a missing trade is never
+/// fresher; anything beats nothing).
+pub fn fresher(a: Option<&Snapshot>, b: Option<&Snapshot>) -> bool {
+    let at = |s: Option<&Snapshot>| s.and_then(|s| s.last_trade.as_ref()).map(|t| t.at);
+    match (at(a), at(b)) {
+        (Some(x), Some(y)) => x > y,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 /// One board row from what is known about a name this tick.
 pub fn row(
     symbol: &str,
@@ -119,6 +130,7 @@ pub fn row(
         atr_pct: reference.and_then(|r| pct(r.ref_close, r.ref_close + r.atr)),
         move_window_atr,
         move_5m_atr: None,
+        last_source: None,
         rel_volume,
         closes: done
             .iter()
@@ -161,6 +173,26 @@ mod tests {
         // Every true range is 2 (high-low 2, one-point steps inside it).
         assert_eq!(r.atr, dec!(2));
         assert_eq!(r.avg_volume20, Some(dec!(1000)));
+    }
+
+    #[test]
+    fn the_fresher_trade_wins_and_nothing_never_does() {
+        let snap = |secs: i64| Snapshot {
+            symbol: "QQQ".into(),
+            last_trade: Some(TradeFacts {
+                price: dec!(500),
+                size: dec!(1),
+                at: Utc.timestamp_opt(secs, 0).unwrap(),
+            }),
+            quote: None,
+            daily: None,
+            prev_daily: None,
+        };
+        let (old, new) = (snap(100), snap(200));
+        assert!(fresher(Some(&new), Some(&old)));
+        assert!(!fresher(Some(&old), Some(&new)));
+        assert!(fresher(Some(&old), None));
+        assert!(!fresher(None, Some(&old)));
     }
 
     #[test]
