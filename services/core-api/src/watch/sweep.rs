@@ -36,8 +36,11 @@ pub const CHEAP: &str = "cheap";
 /// percent, both directions, every 15 minutes outside regular hours with
 /// the overnight session, and earnings results among the events; 8 the
 /// rules' risk score's new input, the weight reporting by the next session
-/// (W10), among the scores it reads.
-pub const VERSION: i32 = 8;
+/// (W10), among the scores it reads; 9 the board's change named
+/// `since_last_close_pct` instead of `day_pct` while the market is closed
+/// before a session (weekends, holidays, before 04:00 ET), and no
+/// recommendation from a sweep while the market is closed (2026-12-06).
+pub const VERSION: i32 = 9;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]
@@ -356,11 +359,54 @@ pub(crate) fn fund_symbol(board: Option<&WatchBoard>) -> String {
         .unwrap_or_else(|| "SOXL".to_string())
 }
 
+/// Whether the board's change figure is a move since the last regular close
+/// rather than a session's change: the market closed and today's session
+/// not begun (a weekend or a holiday, or a weekday before 04:00 ET). Then
+/// the figure is mostly after-hours trading against the last close, and
+/// the model is told so by its name (operator 2026-12-06: a Sunday sweep
+/// read Friday's after-hours -1.95% as the session's drop, which was about
+/// -8%).
+pub(crate) fn since_last_close(board: &WatchBoard) -> bool {
+    if board.session_phase.as_deref() != Some("closed") {
+        return false;
+    }
+    let Some(m) = board.market.as_ref() else {
+        return false;
+    };
+    let Some(day) = m.today_session.as_ref() else {
+        return true;
+    };
+    let et = DateTime::<Utc>::from_timestamp_nanos(board.as_of_ns)
+        .with_timezone(&chrono_tz::America::New_York)
+        .format("%H:%M")
+        .to_string();
+    day.date == m.today && et.as_str() < day.open.as_str()
+}
+
+/// Whether today has no session at all (a weekend or a holiday, by the
+/// broker's calendar) and the market is closed: a sweep then still runs and
+/// shows on `/watch`, but its answer is never a recommendation (operator
+/// 2026-12-06: the sweep sent "stay flat" and "no new entries" by turns
+/// every two to three hours over a weekend, when nothing could be done).
+/// An unread calendar never suppresses.
+pub(crate) fn no_session_today(board: &WatchBoard) -> bool {
+    board.session_phase.as_deref() == Some("closed")
+        && board
+            .market
+            .as_ref()
+            .is_some_and(|m| m.today_session.is_none())
+}
+
 /// The board as the model reads it: the composite and the constituents, no
 /// closes. The funds' rows are left out: every read comes from the index's
 /// stocks, never a fund's price (operator 2026-11-30); their flows come
 /// separately, without price ([`flows`]).
 pub(crate) fn board_rows(board: &WatchBoard) -> Vec<Value> {
+    let key = if since_last_close(board) {
+        "since_last_close_pct"
+    } else {
+        "day_pct"
+    };
     board
         .rows
         .iter()
@@ -368,16 +414,17 @@ pub(crate) fn board_rows(board: &WatchBoard) -> Vec<Value> {
         // market marker (QQQ, SMH: shown on the board for the operator alone).
         .filter(|r| r.role == "constituent" || r.role == "composite")
         .map(|r| {
-            json!({
+            let mut v = json!({
                 "symbol": r.symbol,
                 "role": r.role,
-                "day_pct": r.change_pct,
                 "5d_pct": r.change_5d_pct,
                 "20d_pct": r.change_20d_pct,
                 "window_move_atr": r.move_window_atr,
                 "atr_pct": r.atr_pct,
                 "rel_volume": r.rel_volume,
-            })
+            });
+            v[key] = json!(r.change_pct);
+            v
         })
         .collect()
 }
@@ -643,7 +690,8 @@ pub fn recommendation(
 }
 
 /// Record a claimed sweep's answer; when its action differs from the last
-/// done sweep's, it becomes a recommendation. Returns the recommendation's
+/// done sweep's, it becomes a recommendation, except on a day with no
+/// session ([`no_session_today`]). Returns the recommendation's
 /// id, if one was made.
 pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<i64>, SweepError> {
     rep.output.check().map_err(SweepError::Bad)?;
@@ -685,6 +733,14 @@ pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<
     let board = db::get_board(pool)
         .await?
         .and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok());
+    if board.as_ref().is_some_and(no_session_today) {
+        tracing::info!(
+            sweep = id,
+            action = %out.action,
+            "sweep: action changed on a day with no session; shown, not recommended"
+        );
+        return Ok(None);
+    }
     let Some(rec) = recommendation(id, &out, board.as_ref(), rep.model.as_deref(), Utc::now())
     else {
         tracing::warn!(
@@ -899,5 +955,45 @@ mod tests {
             .map(|v| v["symbol"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(syms, vec!["INDEX", "NVDA"]);
+    }
+
+    #[test]
+    fn a_closed_day_names_the_change_since_the_close_and_makes_no_recommendation() {
+        use contracts::watch::{MarketDay, WatchMarket};
+        let board_at = |utc: &str, phase: &str, today: &str, session: bool| WatchBoard {
+            as_of_ns: ts_ns(utc.parse::<DateTime<Utc>>().unwrap()),
+            session_phase: Some(phase.into()),
+            move_window_mins: 30,
+            rows: vec![],
+            weights: Default::default(),
+            market: Some(WatchMarket {
+                today: today.into(),
+                today_session: session.then(|| MarketDay {
+                    date: today.into(),
+                    open: "09:30".into(),
+                    close: "16:00".into(),
+                }),
+                next_session: None,
+            }),
+        };
+        // Sunday afternoon: no session today.
+        let sun = board_at("2026-12-06T22:00:00Z", "closed", "2026-12-06", false);
+        assert!(since_last_close(&sun));
+        assert!(no_session_today(&sun));
+        // Monday 03:00 ET, before pre-market: a move since Friday's close,
+        // but Monday has a session, so a changed answer is recommended.
+        let mon_early = board_at("2026-12-07T08:00:00Z", "closed", "2026-12-07", true);
+        assert!(since_last_close(&mon_early));
+        assert!(!no_session_today(&mon_early));
+        // Monday 22:00 ET, after the close: the session's change.
+        let mon_night = board_at("2026-12-08T03:00:00Z", "closed", "2026-12-07", true);
+        assert!(!since_last_close(&mon_night));
+        // Pre-market and regular hours are never "since the close".
+        let pre = board_at("2026-12-07T12:00:00Z", "pre_market", "2026-12-07", true);
+        assert!(!since_last_close(&pre) && !no_session_today(&pre));
+        // An unread calendar never suppresses or renames.
+        let mut unread = sun.clone();
+        unread.market = None;
+        assert!(!since_last_close(&unread) && !no_session_today(&unread));
     }
 }

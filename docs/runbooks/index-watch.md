@@ -274,6 +274,14 @@ hedging.
 
 ## The 30-minute sweep (DECISIONS 45, W5)
 
+**Closed days (version 9, 2026-12-06).** While the market is closed and
+today's session has not begun (weekends, holidays, before 04:00 ET), the
+board's change reaches the model as `since_last_close_pct`: the move since
+the last regular close, mostly after-hours trading, not a session's change.
+On a day with no session at all, a sweep still runs and shows on `/watch`,
+but a changed action is never a recommendation, so nothing reaches the
+phone over a weekend from the sweep.
+
 With `WATCH_SWEEP_ENABLED=true` (core-api) and `SWEEP_WORKER_ENABLED=true`
 (agent-runner), a model gives the desk a read: risk level, action
 (long-only), horizon, a thesis, evidence for and against, what would make it
