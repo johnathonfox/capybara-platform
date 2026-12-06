@@ -17,7 +17,10 @@ it.
   the rules' current stance.
 - board: the composite and each stock: change on the last session, over 5
   and 20 sessions, ATR as a percent of price, relative volume, and each
-  stock's index weight in the scores' reasons.
+  stock's index weight in the scores' reasons. A row with
+  since_last_close_pct instead of day_pct was read while the market was
+  closed before a session: the move since the last regular close, mostly
+  after-hours trading, not that session's change.
 - other_events_last_6h: what else the watch flagged.
 - news_last_6h: news labels and a one-line note from a triage model.
 - earnings: reports due soon and how the last ones landed.
