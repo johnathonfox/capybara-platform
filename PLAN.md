@@ -2784,13 +2784,16 @@ analysis, stay where they are.
       the operator's numeric user id in the capybara-paper environment
       (`docs/runbooks/telegram-bot.md`). Until then events are on `/watch`
       only.
-- [ ] W3. Phase 2, *not started:* a frontier second opinion on a major item,
+- [x] W3. Phase 2, *not started:* a frontier second opinion on a major item,
       and the 30-minute sweep of 42 over what the watch has seen.
       The sweep half became W5. The second opinion built 2026-12-03 as a
       take on each page (operator: "Review on page alerts"; migration 0039,
       core-api and agent-runner `watch/review.rs`, `prompts/watch_review.md`,
       the bot's `review:` feed). Ticks when a page's take reaches the phone
       from the paper host.
+      **Done 2026-12-04:** six page takes on Opus 5.5 (~$0.05 each) for
+      the open's gap pages, and the operator confirmed they reach the
+      phone (2026-12-06).
 
 The desk's features on the watch (DECISIONS 45, operator 2026-11-30):
 recommendations to a notification area only, each graded against SOXL.
@@ -2839,22 +2842,25 @@ recommendations to a notification area only, each graded against SOXL.
       Finnhub's calendar into the sweep, the brief, the page and a
       heads-up on the phone the weekday before a heavy name reports (sweep
       source version 5). Not the rules' scores.
-- [ ] W12. Earnings results on the phone (operator 2026-12-01: "can we add
+- [x] W12. Earnings results on the phone (operator 2026-12-01: "can we add
       support so i get notifications after the reports"). An `earnings`
       event once Finnhub has a report's actuals (dated today or the previous
       session): beat, miss or met on EPS, with EPS and revenue surprises
       recomputed. Same notify weight as the heads-up. Built; ticks when the
       first heavy report's result reaches the phone on the paper host.
-- [ ] W13. Price panel on `/watch` (operator 2026-12-01): SOXX (the ICE
+      **Done:** Marvell's result reached the phone (operator, 2026-12-03).
+- [x] W13. Price panel on `/watch` (operator 2026-12-01): SOXX (the ICE
       Semiconductor Index's stand-in) and SOXL, 1m/5m candles with the
       session VWAP, display only. Built; ticks when both charts draw on the
       paper host with SOXX's bars arriving.
+      **Done 2026-12-04:** both charts drew in the operator's browser
+      with SOXX's bars, checked again after #350 and #352.
 - [x] W14. Gap alerts every 15 minutes, up and down, 2% steps from the
       last regular close, overnight included (operator 2026-12-02).
       Verified on the paper host 2026-12-03: overnight checks 15 minutes
       apart, the second sent one alert, and it reached the phone
       (`docs/verification/2026-12-03-w14-gap-checks.md`).
-- [ ] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
+- [x] W10. **Backlog (operator 2026-11-30).** Earnings in the rules' risk
       score: risk raised when heavy names report within the horizon. It
       changes the rules' definition, so it starts a new `rules` version,
       pre-registered first.
@@ -2862,6 +2868,8 @@ recommendations to a notification area only, each graded against SOXL.
       run log): "Earnings by next session", the weight reporting today (not
       out) or the next session, 5/15/25% for normal/elevated/extreme; sweep
       version 8. Ticks when the paper host's scores show the input.
+      **Done 2026-12-04:** the paper host's desk read shows "Earnings by
+      next session" among the risk inputs.
 - [x] W11. **Backlog (earnings came first).** Revenue growth, margins and
       valuation for the stocks, index-weighted, from Finnhub's basic
       financials (the client already has `basic_financials`), into the
@@ -2878,7 +2886,7 @@ recommendations to a notification area only, each graded against SOXL.
       section reads index revenue growth 55.6% TTM, gross margin 59.2%,
       P/E 27.6, P/S 8.5. NVDA's frame saved as the golden fixture
       (`services/index-watch/tests/fixtures/finnhub/`).
-- [ ] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
+- [x] W8. **Backlog (operator 2026-11-30: "lets do a first and backlog b").**
       Live off-exchange trades in the index's stocks: the share of each
       stock's volume printed off-exchange today, and block prints in the
       heavy names, from the SIP trade feed (trades reported to FINRA's
@@ -2892,6 +2900,9 @@ recommendations to a notification area only, each graded against SOXL.
       `GET /watch/prints`, the panel on `/watch`. Not an input to anything.
       Ticks when the paper host's panel fills through a regular session
       without new reconnects.
+      **Done 2026-12-04:** the panel counted all 29 names from 07:45 ET
+      through the whole regular session without a restart (paper-run
+      `watch-status`, 2026-12-06).
 
 ### 1. Evidence first (DECISIONS 36)
 
