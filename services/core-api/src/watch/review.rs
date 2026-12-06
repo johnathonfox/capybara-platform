@@ -9,6 +9,12 @@
 //! and neither the sweep nor the rules read it. As in the sweep, no fund
 //! price and no vendor headline reaches the model.
 //!
+//! One take a wave (2026-12-06): a page is taken up once it is
+//! `settle_mins` old, with every other page from the `wave_mins` after it,
+//! so a market-wide gap paging a dozen names is one take, not the day's
+//! allowance; the pages a take covered are never taken up again. Each
+//! stock's row carries its index weight.
+//!
 //! Limits: one review at a time; at most two attempts a page, five minutes
 //! apart; pages older than `max_age_mins` are not taken up; `daily_max` a
 //! New York day; its spend counts against the desk's daily cap and, within
@@ -42,8 +48,23 @@ pub struct ReviewConfig {
     /// A page older than this is not taken up (`WATCH_REVIEW_MAX_AGE_MINS`,
     /// 60): a take an hour late is history.
     pub max_age_mins: i64,
+    /// A page and every other page this many minutes after it are one take
+    /// (`WATCH_REVIEW_WAVE_MINS`, 10).
+    pub wave_mins: i64,
+    /// A page waits this long before it is taken up, so the rest of its
+    /// check's pages are in (`WATCH_REVIEW_SETTLE_MINS`, 2).
+    pub settle_mins: i64,
     pub lease_secs: i64,
 }
+
+/// What a page must be to be taken up: a page that notifies, young enough,
+/// settled, never a fund's, and covered by no done or running take.
+const ELIGIBLE: &str = "e.severity = 'page' AND e.notify \
+            AND e.observed_at > $1 AND NOT (e.symbol = ANY($2)) \
+            AND e.created_at <= $5 \
+            AND NOT EXISTS (SELECT 1 FROM watch_reviews r \
+                             WHERE r.state IN ('done', 'claimed') \
+                               AND (r.event_id = e.id OR e.id = ANY(r.wave_event_ids)))";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewError {
@@ -114,22 +135,20 @@ pub async fn claim(
     let funds = flow_symbols(board.as_ref());
     // The oldest page not yet reviewed, young enough, with an attempt left
     // and no attempt in the last few minutes. Never a fund's own page.
-    let page = sqlx::query(
+    let page = sqlx::query(&format!(
         "SELECT e.id, e.kind, e.symbol, e.severity, e.title, e.detail, e.observed_at \
-           FROM watch_events e \
-          WHERE e.severity = 'page' AND e.notify \
-            AND e.observed_at > $1 AND NOT (e.symbol = ANY($2)) \
-            AND NOT EXISTS (SELECT 1 FROM watch_reviews r \
-                             WHERE r.event_id = e.id AND r.state = 'done') \
-            AND (SELECT COUNT(*) FROM watch_reviews r WHERE r.event_id = e.id) < $3 \
-            AND NOT EXISTS (SELECT 1 FROM watch_reviews r WHERE r.event_id = e.id \
-                             AND r.created_at > $4) \
-          ORDER BY e.id LIMIT 1",
-    )
+               FROM watch_events e \
+              WHERE {ELIGIBLE} \
+                AND (SELECT COUNT(*) FROM watch_reviews r WHERE r.event_id = e.id) < $3 \
+                AND NOT EXISTS (SELECT 1 FROM watch_reviews r WHERE r.event_id = e.id \
+                                 AND r.created_at > $4) \
+              ORDER BY e.observed_at, e.id LIMIT 1"
+    ))
     .bind(now - Duration::minutes(cfg.max_age_mins))
     .bind(&funds)
     .bind(MAX_ATTEMPTS)
     .bind(now - Duration::minutes(RETRY_MINS))
+    .bind(now - Duration::minutes(cfg.settle_mins))
     .fetch_optional(&mut *tx)
     .await?;
     let Some(page) = page else {
@@ -154,23 +173,42 @@ pub async fn claim(
         });
     }
     let event_id: i64 = page.try_get("id")?;
-    let event = json!({
-        "kind": page.try_get::<String, _>("kind")?,
-        "symbol": page.try_get::<String, _>("symbol")?,
-        "severity": page.try_get::<String, _>("severity")?,
-        "title": page.try_get::<String, _>("title")?,
-        "detail": page.try_get::<String, _>("detail")?,
-        "at": iso(page.try_get("observed_at")?),
-    });
-    let input = build_input(&mut tx, event, event_id, board, &funds, now).await?;
+    let event = page_json(&page)?;
+    let first_at: DateTime<Utc> = page.try_get("observed_at")?;
+    // The rest of the wave: every other eligible page from the
+    // `wave_mins` after the first, oldest first, a dozen at most.
+    let others = sqlx::query(&format!(
+        "SELECT e.id, e.kind, e.symbol, e.severity, e.title, e.detail, e.observed_at \
+           FROM watch_events e \
+          WHERE {ELIGIBLE} AND e.id <> $3 \
+            AND e.observed_at >= $4 AND e.observed_at <= $6 \
+          ORDER BY e.observed_at, e.id LIMIT 12"
+    ))
+    .bind(now - Duration::minutes(cfg.max_age_mins))
+    .bind(&funds)
+    .bind(event_id)
+    .bind(first_at)
+    .bind(now - Duration::minutes(cfg.settle_mins))
+    .bind(first_at + Duration::minutes(cfg.wave_mins))
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut wave_ids = vec![event_id];
+    let mut wave = Vec::with_capacity(others.len());
+    for p in &others {
+        wave_ids.push(p.try_get("id")?);
+        wave.push(page_json(p)?);
+    }
+    let input = build_input(&mut tx, event, wave, &wave_ids, board, &funds, now).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO watch_reviews (event_id, state, input, lease_until, run_cap_usd) \
-         VALUES ($1, 'claimed', $2, now() + make_interval(secs => $3), $4) RETURNING id",
+        "INSERT INTO watch_reviews (event_id, state, input, lease_until, run_cap_usd, \
+                                    wave_event_ids) \
+         VALUES ($1, 'claimed', $2, now() + make_interval(secs => $3), $4, $5) RETURNING id",
     )
     .bind(event_id)
     .bind(serde_json::to_value(&input).unwrap_or(Value::Null))
     .bind(cfg.lease_secs as f64)
     .bind(run_cap)
+    .bind(&wave_ids)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -181,10 +219,42 @@ pub async fn claim(
     })))
 }
 
+fn page_json(page: &sqlx::postgres::PgRow) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "kind": page.try_get::<String, _>("kind")?,
+        "symbol": page.try_get::<String, _>("symbol")?,
+        "severity": page.try_get::<String, _>("severity")?,
+        "title": page.try_get::<String, _>("title")?,
+        "detail": page.try_get::<String, _>("detail")?,
+        "at": iso(page.try_get("observed_at")?),
+    }))
+}
+
+/// The board's rows as the sweep reads them, each stock's with its index
+/// weight, percent (the take asks how heavy the name is; Friday's six said
+/// the weight was not in the snapshot).
+pub(crate) fn weighted_rows(board: &WatchBoard) -> Vec<Value> {
+    board_rows(board)
+        .into_iter()
+        .map(|mut v| {
+            let w = v["symbol"]
+                .as_str()
+                .and_then(|s| board.weights.get(s))
+                .copied();
+            if let Some(w) = w {
+                v["index_weight_pct"] = json!(w);
+            }
+            v
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_input(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     event: Value,
-    event_id: i64,
+    wave: Vec<Value>,
+    wave_ids: &[i64],
     board: Option<WatchBoard>,
     funds: &[String],
     now: DateTime<Utc>,
@@ -207,15 +277,16 @@ async fn build_input(
         None => None,
     };
     let market = board.as_ref().and_then(|b| b.market.clone());
-    let board = board.map(|b| board_rows(&b)).unwrap_or_default();
+    let board = board.map(|b| weighted_rows(&b)).unwrap_or_default();
     // The funds' events only for their volume, as in the sweep.
     let events = sqlx::query(
         "SELECT kind, symbol, severity, title, observed_at FROM watch_events \
-          WHERE observed_at > $1 AND id <> $2 AND (kind = 'volume' OR NOT (symbol = ANY($3))) \
+          WHERE observed_at > $1 AND NOT (id = ANY($2)) \
+            AND (kind = 'volume' OR NOT (symbol = ANY($3))) \
           ORDER BY id DESC LIMIT 30",
     )
     .bind(since)
-    .bind(event_id)
+    .bind(wave_ids)
     .bind(funds)
     .fetch_all(&mut **tx)
     .await?
@@ -252,6 +323,7 @@ async fn build_input(
     Ok(ReviewInput {
         as_of_ns: ts_ns(now),
         event,
+        wave,
         scores,
         board,
         events,
@@ -338,7 +410,9 @@ pub async fn list_done(
         Some(after) => {
             sqlx::query(
                 "SELECT r.id, r.event_id, e.symbol, e.title, r.created_at, r.output, \
-                        r.cost_usd, r.model \
+                        r.cost_usd, r.model, \
+                        ARRAY(SELECT w.symbol FROM unnest(r.wave_event_ids) WITH ORDINALITY u(id, n) \
+                                JOIN watch_events w ON w.id = u.id ORDER BY u.n) AS wave_symbols \
                    FROM watch_reviews r JOIN watch_events e ON e.id = r.event_id \
                   WHERE r.state = 'done' AND r.id > $1 ORDER BY r.id LIMIT $2",
             )
@@ -350,7 +424,9 @@ pub async fn list_done(
         None => {
             let mut v = sqlx::query(
                 "SELECT r.id, r.event_id, e.symbol, e.title, r.created_at, r.output, \
-                        r.cost_usd, r.model \
+                        r.cost_usd, r.model, \
+                        ARRAY(SELECT w.symbol FROM unnest(r.wave_event_ids) WITH ORDINALITY u(id, n) \
+                                JOIN watch_events w ON w.id = u.id ORDER BY u.n) AS wave_symbols \
                    FROM watch_reviews r JOIN watch_events e ON e.id = r.event_id \
                   WHERE r.state = 'done' ORDER BY r.id DESC LIMIT $1",
             )
@@ -370,6 +446,7 @@ pub async fn list_done(
                 event_id: r.try_get("event_id").ok()?,
                 symbol: r.try_get("symbol").ok()?,
                 event_title: r.try_get("title").ok()?,
+                wave_symbols: r.try_get("wave_symbols").ok()?,
                 created_at_ns: ts_ns(r.try_get("created_at").ok()?),
                 output,
                 cost_usd: r.try_get("cost_usd").ok()?,
@@ -382,6 +459,35 @@ pub async fn list_done(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_stock_row_carries_its_index_weight() {
+        let row = |s: &str, role: &str| -> contracts::watch::BoardRow {
+            serde_json::from_value(json!({
+                "symbol": s, "role": role, "last": null, "last_trade_ns": null,
+                "prev_close": null, "change_pct": null, "change_5d_pct": null,
+                "change_20d_pct": null, "atr14": null, "atr_pct": null,
+                "rel_volume": null, "closes": []
+            }))
+            .unwrap()
+        };
+        let board = WatchBoard {
+            as_of_ns: 0,
+            session_phase: None,
+            move_window_mins: 30,
+            rows: vec![row("INDEX", "composite"), row("NVDA", "constituent")],
+            weights: [("NVDA".to_string(), Decimal::new(821, 2))]
+                .into_iter()
+                .collect(),
+            market: None,
+        };
+        let rows = weighted_rows(&board);
+        assert_eq!(rows[1]["index_weight_pct"], json!(Decimal::new(821, 2)));
+        assert!(
+            rows[0].get("index_weight_pct").is_none(),
+            "the composite has none"
+        );
+    }
 
     #[test]
     fn output_is_cut_and_blank_items_dropped() {

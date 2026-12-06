@@ -1002,6 +1002,10 @@ pub struct ReviewInput {
     pub as_of_ns: i64,
     /// The page: kind, symbol, severity, title, detail, when.
     pub event: serde_json::Value,
+    /// The other pages of the same wave (within `WATCH_REVIEW_WAVE_MINS`
+    /// of it), each as `event` is: one take covers them all.
+    #[serde(default)]
+    pub wave: Vec<serde_json::Value>,
     #[serde(default)]
     pub scores: Option<serde_json::Value>,
     #[serde(default)]
@@ -1062,6 +1066,9 @@ pub struct WatchReview {
     pub symbol: String,
     /// The page's own title.
     pub event_title: String,
+    /// Every page the take covers, the first one's included, in order.
+    #[serde(default)]
+    pub wave_symbols: Vec<String>,
     pub created_at_ns: i64,
     pub output: ReviewOutput,
     pub cost_usd: Decimal,
