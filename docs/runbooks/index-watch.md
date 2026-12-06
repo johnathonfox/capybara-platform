@@ -50,8 +50,11 @@ every 15 minutes"; "price change greater than 2%". `services/index-watch/src/gap
   old. Pre-market, the open and after hours read the platform's SIP
   snapshots (SIP has trades 04:00–20:00 ET). Overnight (20:00–04:00 ET,
   Sunday to Thursday nights) reads **Alpaca's overnight feed**, one extra
-  call per check, `WATCH_GAP_OVERNIGHT` (true). On weekends and holidays
-  its trades are stale and nothing is judged.
+  call per check, `WATCH_GAP_OVERNIGHT` (true), and from 2026-12-06 takes
+  each name's fresher trade of that feed (the ATS) and the SIP's night
+  session (Nasdaq, NYSE Arca and others, 21:00–04:00 ET, 23/5), which
+  neither feed carries for the other. On weekends and holidays its trades
+  are stale and nothing is judged.
 - **Overnight guard:** overnight trading is thin, so a step there must be
   reached at two checks in a row (15 minutes apart) before it alerts.
 - **The composite** is the constituents' gaps at the index weights, with

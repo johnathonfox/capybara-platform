@@ -237,7 +237,7 @@ pub fn readings(
         latest_ns = latest_ns.max(at_ns);
         let at = t.at.with_timezone(&New_York).format("%-I:%M %p ET");
         let source = if window == Window::Overnight {
-            " on Alpaca's overnight feed, where trading is thin; held at two checks"
+            " in the overnight session, where trading is thin; held at two checks"
         } else {
             ""
         };
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(rs[0].pct, dec!(2.16));
         assert_eq!(
             rs[0].detail,
-            "157.25 at 8:51 PM ET on Alpaca's overnight feed, where trading is thin; \
+            "157.25 at 8:51 PM ET in the overnight session, where trading is thin; \
              held at two checks, against the 2026-12-02 close of 153.92 (+2.16%)."
         );
         assert_eq!(rs[1].pct, dec!(-0.86));

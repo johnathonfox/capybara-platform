@@ -62,8 +62,11 @@ impl PrintBook {
     }
 
     /// Count one decoded trade (`symbol` from [`PrintBook::watched`]). A
-    /// trade from a later New York date starts a new day; one from an earlier
-    /// date (a late print around midnight) is not counted.
+    /// trade from a later trading date starts a new day; one from an earlier
+    /// date (a late print) is not counted. The trading date, not the
+    /// calendar one: from 2026-12-06 the SIP carries the night session
+    /// (21:00–04:00 ET), whose prints belong to the next session
+    /// ([`common::session::us_trade_date`]).
     pub fn observe(&self, symbol: &str, trade: &Trade) {
         let (Ok(price), Ok(size)) = (
             Decimal::from_str(&trade.price),
@@ -71,7 +74,7 @@ impl PrintBook {
         ) else {
             return;
         };
-        let Some(date) = common::session::us_session_date(trade.ts_event_ns) else {
+        let Some(date) = common::session::us_trade_date(trade.ts_event_ns) else {
             return;
         };
         let mut d = self.day.lock().unwrap_or_else(|p| p.into_inner());
@@ -216,6 +219,36 @@ mod tests {
         assert_eq!(r.day.as_deref(), Some("2026-12-04"));
         assert_eq!(r.symbols[0].volume, Decimal::from(5));
         assert_eq!(r.symbols[0].off_exchange_volume, Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_night_session_print_counts_toward_the_next_session() {
+        let ns = |s: &str| {
+            s.parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap()
+        };
+        let b = book();
+        // Thursday 2026-12-03 15:00 ET, then 22:00 ET (the night session).
+        count(
+            &b,
+            &trade("AMD", "D", "200", "10", ns("2026-12-03T20:00:00Z")),
+        );
+        count(
+            &b,
+            &trade("AMD", "V", "200", "5", ns("2026-12-04T03:00:00Z")),
+        );
+        let r = b.report(ns("2026-12-04T03:00:01Z"));
+        assert_eq!(r.day.as_deref(), Some("2026-12-04"), "Friday's session");
+        assert_eq!(r.symbols[0].volume, Decimal::from(5));
+        // Sunday 21:30 ET is Monday's.
+        count(
+            &b,
+            &trade("AMD", "V", "200", "7", ns("2026-12-07T02:30:00Z")),
+        );
+        let r = b.report(ns("2026-12-07T02:30:01Z"));
+        assert_eq!(r.day.as_deref(), Some("2026-12-07"));
     }
 
     #[test]

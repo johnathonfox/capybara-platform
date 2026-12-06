@@ -904,12 +904,16 @@ const WATCH_CHART_DAYS: i64 = 5;
 /// anything else is refused rather than read.
 pub const WATCH_CHART_INSTRUMENTS: [&str; 2] = ["SOXX.US", "SOXL.US"];
 
-/// Builds the chart from `bars` (oldest first): the latest session's bars,
+/// Builds the chart from `bars` (oldest first): the latest trading
+/// session's bars (night-session bars from the evening before included),
 /// its regular-hours running VWAP, and the previous session's last regular
 /// close. Pure, so the session and VWAP rules are tested without a database.
 #[cfg(feature = "server")]
 pub fn build_watch_chart(instrument_id: &str, bars: &[spec_engine::Bar]) -> WatchChartView {
-    use common::session::{is_us_regular_hours, us_session_date};
+    // The trading date, so a night-session bar (21:00–04:00 ET, on the SIP
+    // from 2026-12-06) joins the session it trades into, not the evening
+    // it printed on.
+    use common::session::{is_us_regular_hours, us_trade_date as us_session_date};
     let latest = bars.iter().filter_map(|b| us_session_date(b.ts_ns)).max();
     let Some(latest) = latest else {
         return WatchChartView {
@@ -5061,6 +5065,26 @@ mod watch_chart_tests {
         assert_eq!(v.vwap[0].vwap, "10");
         assert_eq!(v.vwap[1].vwap, "12.25");
         assert_eq!(v.vwap[1].ts_ns, 1_796_135_460_000_000_000);
+        assert_eq!(v.prev_close.as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn a_night_session_bar_joins_the_session_it_trades_into() {
+        let bars = vec![
+            // Monday 2026-11-30 15:59 ET, the last regular bar.
+            bar(1_796_072_340_000_000_000, "50.5", "49.5", "50", "100"),
+            // Monday 21:30 ET, the night session: Tuesday's.
+            bar(1_796_092_200_000_000_000, "50", "49", "49.5", "5"),
+            // Tuesday 09:30 ET.
+            bar(1_796_135_400_000_000_000, "11", "9", "10", "100"),
+        ];
+        let v = build_watch_chart("SOXL.US", &bars);
+        assert_eq!(v.session.as_deref(), Some("2026-12-01"));
+        assert_eq!(v.bars.len(), 2, "the night bar and the open");
+        assert_eq!(v.prev_close.as_deref(), Some("50"));
+        // Before Tuesday's open, the night bar alone is Tuesday's chart.
+        let v = build_watch_chart("SOXL.US", &bars[..2]);
+        assert_eq!(v.session.as_deref(), Some("2026-12-01"));
         assert_eq!(v.prev_close.as_deref(), Some("50"));
     }
 
