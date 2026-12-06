@@ -155,8 +155,21 @@ pub fn watch_recommendation(r: &Value, mode: Option<&str>) -> String {
 pub fn watch_review(r: &Value, mode: Option<&str>) -> String {
     let tag = mode_tag(mode);
     let o = &r["output"];
+    let wave: Vec<&str> = r["wave_symbols"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let more = if wave.len() > 1 {
+        format!(
+            " (one take on {} pages: {})",
+            wave.len(),
+            esc(&wave.join(", "))
+        )
+    } else {
+        String::new()
+    };
     let mut t = format!(
-        "<b>TAKE</b>  {tag}\nOn: {}\n{}",
+        "<b>TAKE</b>  {tag}\nOn: {}{more}\n{}",
         esc(r["event_title"].as_str().unwrap_or("")),
         esc(o["take"].as_str().unwrap_or(""))
     );
@@ -701,5 +714,22 @@ mod tests {
             "{t}"
         );
         assert!(status(None, None, None, &[], &[]).contains("Nothing is firing"));
+    }
+
+    #[test]
+    fn a_take_on_a_wave_names_its_pages() {
+        let r = serde_json::json!({
+            "id": 9, "model": "claude-opus-5-5",
+            "event_title": "CBRS GAP DOWN 10.8% AT THE OPEN",
+            "wave_symbols": ["CBRS", "CRDO", "ALAB"],
+            "output": {"take": "Market-wide.", "confirms": [], "undoes": []}
+        });
+        let t = watch_review(&r, None);
+        assert!(t.contains("one take on 3 pages: CBRS, CRDO, ALAB"), "{t}");
+        let one = serde_json::json!({
+            "id": 9, "event_title": "NVDA GAP DOWN", "wave_symbols": ["NVDA"],
+            "output": {"take": "x"}
+        });
+        assert!(!watch_review(&one, None).contains("one take on"));
     }
 }

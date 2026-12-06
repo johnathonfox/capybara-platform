@@ -363,6 +363,14 @@ things that would confirm it, and up to three that would undo it.
   `WATCH_REVIEW_DAILY_MAX` (6) a New York day. The snapshot: the page, the
   scores, the board (no fund price), the last six hours' other events and
   triaged news, earnings, the calendar.
+- **One take a wave (2026-12-06):** a page is taken up once it is
+  `WATCH_REVIEW_SETTLE_MINS` (2) old, together with every other page from
+  the `WATCH_REVIEW_WAVE_MINS` (10) after it (a dozen at most); the take
+  covers them all and the phone message names them ("one take on 5 pages:
+  …"). A page a take covered is never taken up again. On 2026-12-04 the
+  six takes, the whole day's allowance, went on one market-wide gap by
+  06:37 PT. Each stock's row now carries `index_weight_pct`: those six
+  takes all said the weight was not in the snapshot.
 - **Who writes:** agent-runner's review worker (`watch/review.rs`,
   `prompts/watch_review.md`), the frontier tier, one strict retry, polling
   every 20 seconds (`REVIEW_WORKER_POLL_MS`).

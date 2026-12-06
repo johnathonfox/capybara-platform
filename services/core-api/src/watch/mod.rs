@@ -91,6 +91,10 @@ impl WatchConfig {
                 daily_cap_usd: dec_env("WATCH_REVIEW_DAILY_COST_CAP_USD", Decimal::new(2, 0)),
                 max_age_mins: common::config::env_parse::<i64>("WATCH_REVIEW_MAX_AGE_MINS", 60)
                     .clamp(5, 24 * 60),
+                wave_mins: common::config::env_parse::<i64>("WATCH_REVIEW_WAVE_MINS", 10)
+                    .clamp(0, 120),
+                settle_mins: common::config::env_parse::<i64>("WATCH_REVIEW_SETTLE_MINS", 2)
+                    .clamp(0, 30),
                 lease_secs: common::config::env_parse::<i64>("WATCH_REVIEW_LEASE_SECS", 300)
                     .clamp(30, 1800),
             },

@@ -1195,7 +1195,7 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
 
 #[tokio::test]
 #[ignore]
-async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
+async fn a_wave_of_pages_is_one_take_and_a_later_page_its_own() {
     use core_api::watch::review::{self, Claim, ReviewConfig};
     let pool = pool().await;
     let cfg = ReviewConfig {
@@ -1203,26 +1203,41 @@ async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
         daily_max: 6,
         daily_cap_usd: d("2"),
         max_age_mins: 60,
+        wave_mins: 10,
+        settle_mins: 0,
         lease_secs: 300,
     };
-    let page = |key: &str, sym: &str| NewWatchEvent {
+    let page = |key: &str, sym: &str, ago_mins: i64| NewWatchEvent {
         severity: "page".into(),
         kind: "gap".into(),
         symbol: sym.into(),
         title: format!("{sym} GAP DOWN 4.2% AFTER HOURS"),
+        observed_at_ns: (Utc::now() - Duration::minutes(ago_mins))
+            .timestamp_nanos_opt()
+            .unwrap(),
         ..ev(key, true)
     };
     // A warning is not reviewed; nothing to do yet.
     db::insert_events(&pool, &[ev("w", true)]).await.unwrap();
     let claim = || review::claim(&pool, &cfg, d("0.50"), d("10"), day_start(), Utc::now());
     assert!(matches!(claim().await.unwrap(), Claim::NotDue));
-    db::insert_events(&pool, &[page("p1", "NVDA"), page("p2", "AMD")])
-        .await
-        .unwrap();
+    // A wave at 30 and 25 minutes ago, and a separate page 5 minutes ago.
+    db::insert_events(
+        &pool,
+        &[
+            page("p1", "NVDA", 30),
+            page("p2", "AMD", 25),
+            page("p3", "MU", 5),
+        ],
+    )
+    .await
+    .unwrap();
     let Claim::Work(c) = claim().await.unwrap() else {
         panic!("the oldest page is due")
     };
     assert_eq!(c.input.event["symbol"], "NVDA");
+    assert_eq!(c.input.wave.len(), 1, "AMD rides with it");
+    assert_eq!(c.input.wave[0]["symbol"], "AMD");
     // One at a time.
     assert!(matches!(claim().await.unwrap(), Claim::NotDue));
     review::report(
@@ -1230,8 +1245,8 @@ async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
         c.id,
         &contracts::watch::ReviewReport {
             output: contracts::watch::ReviewOutput {
-                take: "A heavy name down after hours.".into(),
-                confirms: vec!["It holds at the open".into()],
+                take: "Two heavy names down after hours.".into(),
+                confirms: vec!["They hold at the open".into()],
                 undoes: vec![],
             },
             cost_usd: d("0.07"),
@@ -1240,11 +1255,12 @@ async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
     )
     .await
     .unwrap();
-    // The next page, and never the reviewed one again.
+    // The later page is its own take; AMD is never taken up again.
     let Claim::Work(c2) = claim().await.unwrap() else {
-        panic!("the second page is due")
+        panic!("the later page is due")
     };
-    assert_eq!(c2.input.event["symbol"], "AMD");
+    assert_eq!(c2.input.event["symbol"], "MU");
+    assert!(c2.input.wave.is_empty());
     review::fail(&pool, c2.id, d("0.01"), "unparseable")
         .await
         .unwrap();
@@ -1254,6 +1270,7 @@ async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].symbol, "NVDA");
     assert_eq!(done[0].event_title, "NVDA GAP DOWN 4.2% AFTER HOURS");
+    assert_eq!(done[0].wave_symbols, vec!["NVDA", "AMD"]);
     assert!(review::list_done(&pool, Some(done[0].id), 20)
         .await
         .unwrap()
@@ -1261,6 +1278,36 @@ async fn a_page_is_reviewed_once_and_the_rest_wait_their_turn() {
     // The desk's spend counts the reviews.
     let (spent, _, _) = db::budget(&pool, day_start()).await.unwrap();
     assert_eq!(spent, d("0.08"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_page_waits_to_settle_before_it_is_taken_up() {
+    use core_api::watch::review::{self, Claim, ReviewConfig};
+    let pool = pool().await;
+    let cfg = ReviewConfig {
+        enabled: true,
+        daily_max: 6,
+        daily_cap_usd: d("2"),
+        max_age_mins: 60,
+        wave_mins: 10,
+        settle_mins: 2,
+        lease_secs: 300,
+    };
+    let page = NewWatchEvent {
+        severity: "page".into(),
+        ..ev("p", true)
+    };
+    db::insert_events(&pool, &[page]).await.unwrap();
+    let r = review::claim(&pool, &cfg, d("0.50"), d("10"), day_start(), Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(r, Claim::NotDue), "just written: not settled");
+    let later = Utc::now() + Duration::minutes(3);
+    let r = review::claim(&pool, &cfg, d("0.50"), d("10"), day_start(), later)
+        .await
+        .unwrap();
+    assert!(matches!(r, Claim::Work(_)), "{r:?}");
 }
 
 #[tokio::test]
@@ -1273,6 +1320,8 @@ async fn reviews_stop_at_their_own_daily_cap() {
         daily_max: 6,
         daily_cap_usd: d("0.40"),
         max_age_mins: 60,
+        wave_mins: 10,
+        settle_mins: 0,
         lease_secs: 300,
     };
     let page = NewWatchEvent {

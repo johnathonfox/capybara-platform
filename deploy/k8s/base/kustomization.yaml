@@ -198,6 +198,10 @@ configMapGenerator:
       - WATCH_REVIEW_ENABLED=false
       - REVIEW_WORKER_ENABLED=false
       - WATCH_REVIEW_DAILY_MAX=6
+      # One take a wave: a page settles this long, then takes every other
+      # page from the minutes after it with it (operator 2026-12-06).
+      - WATCH_REVIEW_SETTLE_MINS=2
+      - WATCH_REVIEW_WAVE_MINS=10
       - WATCH_REVIEW_DAILY_COST_CAP_USD=2
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080

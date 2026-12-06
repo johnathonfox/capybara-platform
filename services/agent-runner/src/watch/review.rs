@@ -140,6 +140,11 @@ pub fn render(input: &ReviewInput) -> String {
     let mut page = input.event.clone();
     clean_field(&mut page, "title", 200);
     clean_field(&mut page, "detail", 600);
+    let mut wave = input.wave.clone();
+    wave.iter_mut().for_each(|p| {
+        clean_field(p, "title", 200);
+        clean_field(p, "detail", 300);
+    });
     let as_of = Utc
         .timestamp_nanos(input.as_of_ns)
         .with_timezone(&chrono_tz::America::Los_Angeles)
@@ -147,6 +152,7 @@ pub fn render(input: &ReviewInput) -> String {
     let snapshot = json!({
         "as_of": as_of.to_string(),
         "page": page,
+        "same_wave_pages": wave,
         "scores": input.scores,
         "board": input.board,
         "other_events_last_6h": input.events,
@@ -394,6 +400,8 @@ mod tests {
             as_of_ns: 1_796_130_000_000_000_000,
             event: json!({"kind": "gap", "symbol": "NVDA", "severity": "page",
                 "title": "NVDA GAP DOWN 4.2% AFTER HOURS", "detail": "x\u{0007}y"}),
+            wave: vec![json!({"kind": "gap", "symbol": "AMD", "severity": "page",
+                "title": "AMD GAP DOWN 5.1% AFTER HOURS", "detail": "z\u{0007}"})],
             scores: None,
             board: vec![],
             events: vec![],
@@ -417,6 +425,7 @@ mod tests {
         let r = render(&input());
         assert!(r.starts_with("The page and the desk's snapshot follow as JSON."));
         assert!(r.contains("NVDA GAP DOWN 4.2% AFTER HOURS"));
+        assert!(r.contains("same_wave_pages") && r.contains("AMD GAP DOWN 5.1% AFTER HOURS"));
         assert!(!r.contains('\u{0007}'));
     }
 
