@@ -5,7 +5,7 @@
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use chrono_tz::America::New_York;
 use context_sources::{DailyBar, Snapshot};
-use contracts::watch::BoardRow;
+use contracts::watch::{BoardRow, TrendBar};
 use indicators::Ohlc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -17,6 +17,9 @@ pub const ATR_PERIOD: usize = 14;
 /// periods, and the board shows 20 closes.
 pub const BARS: u32 = 60;
 const SPARK: usize = 20;
+/// Sessions on the fund's trend chart: about nine months, enough for a
+/// 50-session average to cover most of it. Display only (DECISIONS 45).
+pub const TREND_BARS: u32 = 180;
 
 /// Bars from sessions before `today`, oldest first: today's partial bar
 /// never feeds a reference.
@@ -142,6 +145,32 @@ pub fn row(
     }
 }
 
+/// The fund's trend chart: its stored daily bars up to `today`, with the
+/// snapshot's session bar laid over them (today's, still trading, or the
+/// session the stored bars already end on, which it replaces), oldest
+/// first. A bar dated after `today` is dropped.
+pub fn trend(bars: &[DailyBar], session: Option<&DailyBar>, today: NaiveDate) -> Vec<TrendBar> {
+    let mut by_day: std::collections::BTreeMap<NaiveDate, &DailyBar> = bars
+        .iter()
+        .filter(|b| b.session <= today)
+        .map(|b| (b.session, b))
+        .collect();
+    if let Some(s) = session.filter(|s| s.session <= today) {
+        by_day.insert(s.session, s);
+    }
+    by_day
+        .values()
+        .map(|b| TrendBar {
+            session: b.session.format("%Y-%m-%d").to_string(),
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +222,29 @@ mod tests {
         assert!(!fresher(Some(&old), Some(&new)));
         assert!(fresher(Some(&old), None));
         assert!(!fresher(None, Some(&old)));
+    }
+
+    #[test]
+    fn the_trend_lays_the_session_bar_over_the_stored_ones() {
+        let bars: Vec<DailyBar> = (0..5).map(|d| bar(d, Decimal::from(100 + d))).collect();
+        let today = bars[4].session + chrono::Days::new(1);
+        // Today's bar, still trading, is appended.
+        let live = bar(5, dec!(110));
+        let t = trend(&bars, Some(&live), today);
+        assert_eq!(t.len(), 6);
+        assert_eq!(t.last().unwrap().close, dec!(110));
+        assert_eq!(t.first().unwrap().session, "2026-10-01");
+        // Before the open the snapshot's bar is the last stored session: it
+        // replaces it rather than doubling it.
+        let mut last = bar(4, dec!(104));
+        last.close = dec!(105);
+        let t = trend(&bars, Some(&last), today);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t.last().unwrap().close, dec!(105));
+        // Nothing after today.
+        let ahead = bar(9, dec!(1));
+        assert_eq!(trend(&bars, Some(&ahead), today).len(), 5);
+        assert!(trend(&[], None, today).is_empty());
     }
 
     #[test]

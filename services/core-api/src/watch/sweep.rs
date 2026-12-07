@@ -893,6 +893,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            trend: Vec::new(),
             market: None,
         };
         let o = SweepOutput {
@@ -948,6 +949,7 @@ mod tests {
                 row("NVDA", "constituent"),
             ],
             weights: Default::default(),
+            trend: Vec::new(),
             market: None,
         };
         let syms: Vec<String> = board_rows(&board)
@@ -966,6 +968,7 @@ mod tests {
             move_window_mins: 30,
             rows: vec![],
             weights: Default::default(),
+            trend: Vec::new(),
             market: Some(WatchMarket {
                 today: today.into(),
                 today_session: session.then(|| MarketDay {

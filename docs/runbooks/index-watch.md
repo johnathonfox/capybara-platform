@@ -171,6 +171,16 @@ trade), for the operator's eyes only; and the board is two tables, the
 index (the composite and its stocks) and "Outside the index" (SOXL, SOXS
 and the market markers, QQQ and SMH).
 
+Since 2026-12-07 the SOXL card carries a daily trend chart: candles over
+about nine months of sessions (3M, 6M and 9M views, 6M first) with its 20-
+and 50-day simple averages, the averages run over the whole history so the
+50-day line spans a 3-month view. index-watch reads the fund's 180 daily
+bars once a New York day (`trend bars` in the tick's errors if that read
+fails; it retries next tick) and lays the snapshot's session bar over them,
+so the last candle is today's while it trades; the board carries them as
+`trend`. Display only: the sweep, the brief and the grader read the
+board's rows, never `trend` (DECISIONS 45).
+
 `/watch` reads top to bottom: a jump bar that stays at the top as the page
 scrolls (one button per section, and the watch's freshness chip: last tick,
 session phase, news poll), the desk-read strip (the rules' stance, risk and

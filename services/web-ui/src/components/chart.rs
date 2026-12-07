@@ -287,6 +287,81 @@ pub fn CandleVwapChart(candles: Vec<Candle>, vwap: Vec<(i64, f64)>) -> Element {
     }
 }
 
+/// One line over a chart: its title, its colour, and `(ts_ns, value)`
+/// points (chart-render values, as [`Candle`]).
+pub type ChartLine = (String, String, Vec<(i64, f64)>);
+
+/// [`watch_chart_options`] for daily bars: dates on the axis, no clock.
+pub fn trend_chart_options() -> trading_charts_dioxus::data::options::ChartOptions {
+    use trading_charts_dioxus::data::options::TimeScaleOptions;
+    watch_chart_options().with_time_scale(
+        TimeScaleOptions::new()
+            .with_time_visible(false)
+            .with_border_color("rgba(135, 144, 160, 0.3)".to_string()),
+    )
+}
+
+/// Daily candles with moving-average lines over them, for the fund's trend
+/// at the top of /watch. Each line is `(title, colour, points)`, points
+/// `(ts_ns, value)` at the session's UTC midnight like the candles. Drawn in
+/// the browser only, as [`DailyChart`] is, with the page's wheel guarded as
+/// in [`CandleVwapChart`].
+#[component]
+pub fn TrendChart(candles: Vec<Candle>, lines: Vec<ChartLine>) -> Element {
+    use_effect(|| {
+        if cfg!(target_arch = "wasm32") {
+            dioxus::document::eval(WHEEL_GUARD_JS);
+        }
+    });
+    if candles.is_empty() {
+        return rsx! {
+            div { class: "flex h-56 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-400",
+                "No daily bars yet"
+            }
+        };
+    }
+    if cfg!(not(target_arch = "wasm32")) {
+        return rsx! {
+            div { class: "flex h-56 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-400",
+                "Loading chart…"
+            }
+        };
+    }
+    let data: Vec<Candlestick> = candles.iter().map(to_candlestick).collect();
+    let series: Vec<(Vec<ValueData>, LineSeriesOptions)> = lines
+        .iter()
+        .map(|(title, colour, pts)| {
+            let d = pts
+                .iter()
+                .map(|(ts, v)| {
+                    ValueData::new(
+                        UTCTimestamp::from_value(*ts / 1_000_000).unwrap_or_default(),
+                        *v,
+                    )
+                })
+                .collect();
+            (
+                d,
+                LineSeriesOptions::new()
+                    .with_title(title.clone())
+                    .with_color(colour.clone()),
+            )
+        })
+        .collect();
+    rsx! {
+        div { "data-wheel-guard": "true", title: "Drag to pan; Ctrl and the wheel to zoom",
+            Chart {
+                class: "h-56 w-full sm:h-64",
+                options: Some(trend_chart_options()),
+                CandleStickSeries { data, markers: vec![] }
+                for (d, o) in series {
+                    LineSeries { data: d, markers: vec![], options: Some(o) }
+                }
+            }
+        }
+    }
+}
+
 /// Installed once per page: a wheel over a `data-wheel-guard` element
 /// without Ctrl never reaches the chart inside it, so the page scrolls on.
 /// The listener runs in the capture phase on the document, before the
@@ -315,6 +390,14 @@ mod tests {
         assert_eq!(o["leftPriceScale"]["visible"], false);
         assert_eq!(o["rightPriceScale"]["visible"], true);
         assert_eq!(o["layout"]["background"]["color"], "rgba(0, 0, 0, 0)");
+    }
+
+    #[test]
+    fn the_trend_chart_reads_dates_not_minutes() {
+        let o = serde_json::to_value(trend_chart_options()).unwrap();
+        assert_eq!(o["timeScale"]["timeVisible"], false);
+        assert_eq!(o["autoSize"], true);
+        assert_eq!(o["leftPriceScale"]["visible"], false);
     }
 
     #[test]

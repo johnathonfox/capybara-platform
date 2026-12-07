@@ -322,6 +322,24 @@ pub struct WatchBoard {
     /// the calendar could not be read (then nothing may assume a holiday).
     #[serde(default)]
     pub market: Option<WatchMarket>,
+    /// The fund's daily sessions, oldest first, for the trend chart at the
+    /// top of /watch; the last may be today's, still trading. Display only:
+    /// DECISIONS 45 never scores, grades or recommends from the fund's
+    /// price, and nothing that feeds a model reads this.
+    #[serde(default)]
+    pub trend: Vec<TrendBar>,
+}
+
+/// One session of the fund's daily chart (see [`WatchBoard::trend`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrendBar {
+    /// The New York session date, YYYY-MM-DD.
+    pub session: String,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    pub volume: Decimal,
 }
 
 /// The watch's own report of itself, stored with the board.
