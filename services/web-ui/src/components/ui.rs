@@ -226,6 +226,13 @@ pub fn et_wall_ns(ts_ns: i64) -> i64 {
     ts_ns + eastern_offset_hours(utc) * 3_600 * 1_000_000_000
 }
 
+/// New York's wall-clock hour and minute at `ts_ns`.
+pub fn et_hour_minute(ts_ns: i64) -> (i64, i64) {
+    let secs = et_wall_ns(ts_ns).div_euclid(1_000_000_000);
+    let day = secs.rem_euclid(86_400);
+    (day / 3_600, (day % 3_600) / 60)
+}
+
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
