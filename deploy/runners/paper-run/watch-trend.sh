@@ -1,10 +1,10 @@
-# After #361: does the board carry SOXL's daily trend? Read-only GET.
+# Does today's trend candle follow after-hours prints? Compare the SOXL row's
+# last with the trend's last close. Read-only GET.
 # paper-run-deadline: 60
 core GET "/watch/board"
 expect 200 "board"
-echo "== trend sessions: $(grep -o '"session":"[0-9-]*"' /tmp/body | wc -l)"
-echo "== first: $(grep -o '"session":"[0-9-]*"' /tmp/body | head -1)"
-echo "== last 3:"; grep -o '{"session":"[0-9-]*"[^}]*}' /tmp/body | tail -3
-echo "== heartbeat errors:"; grep -o '"errors":\[[^]]*\]' /tmp/body | head -3
+echo "== soxl row: $(grep -o '{[^{}]*"symbol":"SOXL"[^{}]*}' /tmp/body | grep -o '"last[a-z_]*":[^,]*' | tr '\n' ' ')"
+echo "== trend last: $(grep -o '"trend":\[[^]]*\]' /tmp/body | grep -o '{[^}]*}' | tail -1)"
+echo "== phase: $(grep -o '"session_phase":"[a-z_]*"' /tmp/body)"
 echo "RESULT failures=$failures"
 [ "$failures" -eq 0 ]
