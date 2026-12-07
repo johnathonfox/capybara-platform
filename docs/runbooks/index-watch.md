@@ -165,6 +165,12 @@ Revenue growth, margins and valuation for the index's stocks, for the
 
 ## The page's layout (2026-12-04)
 
+Since 2026-12-06: SOXL's price leads the page (its last price, the change
+today or, before a session, since the last close, 5 and 20 days, the last
+trade), for the operator's eyes only; and the board is two tables, the
+index (the composite and its stocks) and "Outside the index" (SOXL, SOXS
+and the market markers, QQQ and SMH).
+
 `/watch` reads top to bottom: a jump bar that stays at the top as the page
 scrolls (one button per section, and the watch's freshness chip: last tick,
 session phase, news poll), the desk-read strip (the rules' stance, risk and

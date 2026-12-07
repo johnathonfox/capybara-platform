@@ -359,6 +359,9 @@ pub fn Watch() -> Element {
                 p { class: "mb-3 text-sm text-slate-600",
                     "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record."
                 }
+                if let Some(b) = board_view.as_ref().and_then(|v| v.board.clone()) {
+                    SoxlHero { board: b, now }
+                }
                 nav { class: "sticky top-0 z-20 -mx-6 mb-4 flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-slate-200 bg-slate-50 px-6 py-2",
                     "aria-label": "Sections",
                     for (id, label) in SECTIONS {
@@ -497,9 +500,14 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
         let (tone, status) = watch_status(&view, now);
         return rsx! { p { class: chip_class(tone), "{status}" } };
     };
-    let rows = sort_rows(&board.rows);
+    let (index_rows, outside) = split_rows(&board.rows);
     let (up, down, other, median) = breadth(&board.rows);
     let mins = board.move_window_mins;
+    let since = if since_last_close(&board) {
+        "since the last close"
+    } else {
+        "on the day"
+    };
     rsx! {
         p { class: "mb-2 text-sm text-slate-700",
             "Constituents: "
@@ -509,8 +517,94 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
             if other > 0 { ", {other} flat or no trade yet" }
             " · median "
             span { class: sign_class(median), "{pct(median)}" }
-            " on the day"
+            " {since}"
         }
+        BoardTable { rows: index_rows, mins, now, selected }
+        if !outside.is_empty() {
+            h3 { class: "mt-4 mb-1 text-sm font-semibold text-slate-800", "Outside the index" }
+            p { class: "mb-2 text-xs text-slate-500",
+                "The funds and the market markers: not in the composite, the breadth or the scores. The funds are read as flows (volume and short sales), never their price; the markers are for your eyes only."
+            }
+            BoardTable { rows: outside, mins, now, selected }
+        }
+    }
+}
+
+/// The index's rows (the composite, then the stocks, worst day first) and
+/// the rest (the fund, the inverse fund, the market markers), each in board
+/// order.
+pub fn split_rows(rows: &[BoardRow]) -> (Vec<BoardRow>, Vec<BoardRow>) {
+    sort_rows(rows)
+        .into_iter()
+        .partition(|r| r.role == "composite" || r.role == "constituent")
+}
+
+/// Whether the board's change is a move since the last regular close
+/// rather than a session's: the market closed and today's session not
+/// begun (a weekend or a holiday, or before 04:00 ET). The same test as
+/// core-api's snapshot for the sweep.
+pub fn since_last_close(board: &contracts::watch::WatchBoard) -> bool {
+    if board.session_phase.as_deref() != Some("closed") {
+        return false;
+    }
+    let Some(m) = board.market.as_ref() else {
+        return false;
+    };
+    let Some(day) = m.today_session.as_ref() else {
+        return true;
+    };
+    let (h, mi) = crate::components::ui::et_hour_minute(board.as_of_ns);
+    day.date == m.today && format!("{h:02}:{mi:02}") < day.open
+}
+
+/// SOXL's price at the top of the page, for the operator's eyes: what the
+/// board's fund row reads (its price is never scored, graded or
+/// recommended from, DECISIONS 45).
+#[component]
+pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
+    let Some(r) = board.rows.iter().find(|r| r.role == "fund").cloned() else {
+        return rsx! {};
+    };
+    let since = if since_last_close(&board) {
+        "since the last close"
+    } else {
+        "today"
+    };
+    rsx! {
+        div { class: "mb-4 flex flex-wrap items-end gap-x-6 gap-y-1 rounded-xl border border-slate-200 bg-white px-5 py-4",
+            div {
+                div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "{r.symbol}" }
+                div { class: "font-mono text-4xl font-bold text-slate-900",
+                    {r.last.map(price).unwrap_or_else(|| "—".into())}
+                }
+            }
+            div { class: "pb-1",
+                div { class: "font-mono text-xl font-semibold {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
+                div { class: "text-xs text-slate-500", "{since}" }
+            }
+            div { class: "pb-1 text-xs text-slate-500",
+                div { "5 days " span { class: "font-mono {sign_class(r.change_5d_pct)}", "{pct(r.change_5d_pct)}" } }
+                div { "20 days " span { class: "font-mono {sign_class(r.change_20d_pct)}", "{pct(r.change_20d_pct)}" } }
+            }
+            div { class: "ml-auto pb-1 text-right text-xs text-slate-500",
+                div {
+                    "last trade "
+                    {r.last_trade_ns.map(|t| ago(now, t)).unwrap_or_else(|| "—".into())}
+                }
+                div { title: "Never scored, graded or recommended from (DECISIONS 45)", "for your eyes only" }
+            }
+        }
+    }
+}
+
+#[component]
+fn BoardTable(
+    rows: Vec<BoardRow>,
+    mins: i64,
+    now: i64,
+    selected: Signal<Option<String>>,
+) -> Element {
+    rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
                 thead { class: "bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500",
@@ -976,6 +1070,78 @@ mod tests {
         assert_eq!(order, vec!["INDEX", "SOXL", "QQQ", "AMD"]);
         let (up, down, _, _) = breadth(&rows);
         assert_eq!((up, down), (0, 1), "a marker is not in the breadth");
+    }
+
+    fn board_with(rows: Vec<BoardRow>, phase: &str, session: bool, as_of_ns: i64) -> WatchBoard {
+        WatchBoard {
+            as_of_ns,
+            session_phase: Some(phase.into()),
+            move_window_mins: 30,
+            rows,
+            weights: Default::default(),
+            market: Some(contracts::watch::WatchMarket {
+                today: "2026-12-06".into(),
+                today_session: session.then(|| contracts::watch::MarketDay {
+                    date: "2026-12-06".into(),
+                    open: "09:30".into(),
+                    close: "16:00".into(),
+                }),
+                next_session: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_funds_and_markers_get_their_own_table() {
+        let rows = vec![
+            row("AMD", "constituent", Some(dec!(-1))),
+            row("QQQ", "market", Some(dec!(0.4))),
+            row("SOXS", "inverse", Some(dec!(6))),
+            row("SOXL", "fund", Some(dec!(-6))),
+            row("INDEX", "composite", Some(dec!(-2))),
+        ];
+        let (index, outside) = split_rows(&rows);
+        let syms = |v: &[BoardRow]| v.iter().map(|r| r.symbol.clone()).collect::<Vec<_>>();
+        assert_eq!(syms(&index), vec!["INDEX", "AMD"]);
+        assert_eq!(syms(&outside), vec!["SOXL", "SOXS", "QQQ"]);
+    }
+
+    #[test]
+    fn the_soxl_hero_reads_the_fund_row_and_names_a_closed_day_change() {
+        let mut soxl = row("SOXL", "fund", Some(dec!(-0.84)));
+        soxl.last = Some(dec!(37.8812));
+        // Sunday 2026-12-06 18:00 PT (02:00Z Monday): no session today.
+        let sunday = board_with(
+            vec![soxl.clone(), row("AMD", "constituent", None)],
+            "closed",
+            false,
+            1_796_608_800_000_000_000,
+        );
+        assert!(since_last_close(&sunday));
+        let html = crate::testing::render(
+            SoxlHero,
+            SoxlHeroProps {
+                board: sunday,
+                now: 1_796_608_800_000_000_000,
+            },
+        );
+        assert!(html.contains("37.88"), "{html}");
+        assert!(html.contains("since the last close"));
+        // A session day in pre-market reads as today's change.
+        let pre = board_with(vec![soxl], "pre_market", true, 1_796_608_800_000_000_000);
+        assert!(!since_last_close(&pre));
+        let html = crate::testing::render(SoxlHero, SoxlHeroProps { board: pre, now: 0 });
+        assert!(html.contains("today"));
+        // No fund on the board: no hero.
+        let none = board_with(vec![row("AMD", "constituent", None)], "regular", true, 0);
+        let html = crate::testing::render(
+            SoxlHero,
+            SoxlHeroProps {
+                board: none,
+                now: 0,
+            },
+        );
+        assert!(!html.contains("for your eyes only"));
     }
 
     #[test]
