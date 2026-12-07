@@ -32,6 +32,10 @@ pub struct Watch {
     gaps: crate::gaps::GapWatch,
     bars: BTreeMap<String, Vec<DailyBar>>,
     bars_day: Option<NaiveDate>,
+    /// The fund's longer daily history for the trend chart (display only,
+    /// DECISIONS 45), read once per New York day like `bars`.
+    trend_bars: Vec<DailyBar>,
+    trend_day: Option<NaiveDate>,
     news_until: Option<DateTime<Utc>>,
     last_news_poll_ns: Option<i64>,
     watched: HashSet<String>,
@@ -73,6 +77,8 @@ impl Watch {
             gaps: crate::gaps::GapWatch::new(),
             bars: BTreeMap::new(),
             bars_day: None,
+            trend_bars: Vec::new(),
+            trend_day: None,
             news_until: None,
             last_news_poll_ns: None,
             watched,
@@ -143,6 +149,23 @@ impl Watch {
                     }
                 }
                 Err(e) => errors.push(format!("bars: {e}")),
+            }
+        }
+
+        // The fund's trend chart, once a New York day (and again until it
+        // arrives). Shown on /watch, never scored (DECISIONS 45).
+        let fund = self.cfg.funds.first().cloned();
+        if let Some(fund) = fund.as_ref().filter(|_| self.trend_day != Some(today)) {
+            match self
+                .alpaca
+                .daily_bars_many(std::slice::from_ref(fund), board::TREND_BARS, today)
+                .await
+            {
+                Ok(mut b) => {
+                    self.trend_bars = b.remove(fund).unwrap_or_default();
+                    self.trend_day = Some(today);
+                }
+                Err(e) => errors.push(format!("trend bars: {e}")),
             }
         }
 
@@ -330,6 +353,13 @@ impl Watch {
             rows,
             weights: self.cfg.weights.clone(),
             market: self.cal().map(|c| c.market(today)),
+            trend: board::trend(
+                &self.trend_bars,
+                fund.as_ref()
+                    .and_then(|f| snapshots.get(f))
+                    .and_then(|s| s.daily.as_ref()),
+                today,
+            ),
         };
         if !errors.is_empty() {
             metrics::counter!("index_watch_errors_total").increment(errors.len() as u64);

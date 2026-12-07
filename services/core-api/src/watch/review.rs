@@ -479,6 +479,7 @@ mod tests {
             weights: [("NVDA".to_string(), Decimal::new(821, 2))]
                 .into_iter()
                 .collect(),
+            trend: Vec::new(),
             market: None,
         };
         let rows = weighted_rows(&board);

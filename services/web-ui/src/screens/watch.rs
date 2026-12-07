@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use contracts::watch::{BoardRow, WatchEvent, WatchNews};
 
 use crate::api::{WatchBoardView, WatchBudgetView};
+use crate::components::chart::TrendChart;
 use crate::components::idea_status::ago;
 use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone};
 use crate::screens::net_worth::chart_points;
@@ -562,6 +563,8 @@ pub fn since_last_close(board: &contracts::watch::WatchBoard) -> bool {
 /// recommended from, DECISIONS 45).
 #[component]
 pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
+    // Before the early return: a hook's place must not depend on the data.
+    let mut range = use_signal(|| TREND_RANGES[1].1);
     let Some(r) = board.rows.iter().find(|r| r.role == "fund").cloned() else {
         return rsx! {};
     };
@@ -570,8 +573,11 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
     } else {
         "today"
     };
+    let view = trend_view(&board.trend, range());
+    let avg = |v: Option<Decimal>| v.map(price).unwrap_or_else(|| "—".into());
     rsx! {
-        div { class: "mb-4 flex flex-wrap items-end gap-x-6 gap-y-1 rounded-xl border border-slate-200 bg-white px-5 py-4",
+        div { class: "mb-4 rounded-xl border border-slate-200 bg-white px-5 py-4",
+        div { class: "flex flex-wrap items-end gap-x-6 gap-y-1",
             div {
                 div { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "{r.symbol}" }
                 div { class: "font-mono text-4xl font-bold text-slate-900",
@@ -594,6 +600,110 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
                 div { title: "Never scored, graded or recommended from (DECISIONS 45)", "for your eyes only" }
             }
         }
+        div { class: "mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500",
+            div { role: "group", "aria-label": "Trend range", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
+                for (label, n) in TREND_RANGES {
+                    button {
+                        key: "{label}",
+                        r#type: "button",
+                        "aria-pressed": if range() == n { "true" } else { "false" },
+                        class: if range() == n { "min-h-7 rounded bg-white px-2.5 font-mono text-xs font-semibold text-slate-900 shadow-sm" } else { "min-h-7 rounded px-2.5 font-mono text-xs text-slate-600 hover:text-slate-900" },
+                        onclick: move |_| range.set(n),
+                        "{label}"
+                    }
+                }
+            }
+            span {
+                span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA20_COLOUR}" }
+                "20-day average "
+                span { class: "font-mono text-slate-700", {avg(view.sma20_last)} }
+            }
+            span {
+                span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA50_COLOUR}" }
+                "50-day average "
+                span { class: "font-mono text-slate-700", {avg(view.sma50_last)} }
+            }
+            span { class: "ml-auto", "Daily bars, split-adjusted; the last is today's while it trades" }
+        }
+        div { class: "mt-2",
+            TrendChart { candles: view.candles, lines: view.lines }
+        }
+        }
+    }
+}
+
+/// The trend chart's ranges, in sessions.
+pub const TREND_RANGES: [(&str, usize); 3] = [("3M", 63), ("6M", 126), ("9M", 180)];
+const SMA20_COLOUR: &str = "#d97706";
+const SMA50_COLOUR: &str = "#2563eb";
+
+/// What the trend chart draws for the last `sessions` sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrendView {
+    pub candles: Vec<crate::components::chart::Candle>,
+    /// `(title, colour, points)` for the chart's lines.
+    pub lines: Vec<crate::components::chart::ChartLine>,
+    /// The averages at the last session, in decimal, for the legend.
+    pub sma20_last: Option<Decimal>,
+    pub sma50_last: Option<Decimal>,
+}
+
+/// The simple moving average of `closes` over `n`, one value per close
+/// from the `n`-th on (`None` before it), in decimal.
+pub fn sma(closes: &[Decimal], n: usize) -> Vec<Option<Decimal>> {
+    let mut out = Vec::with_capacity(closes.len());
+    let mut sum = Decimal::ZERO;
+    for (i, c) in closes.iter().enumerate() {
+        sum += *c;
+        if i >= n {
+            sum -= closes[i - n];
+        }
+        out.push((n > 0 && i + 1 >= n).then(|| sum / Decimal::from(n as u64)));
+    }
+    out
+}
+
+/// The averages run over the whole history, so a 50-day line starts at the
+/// left edge of a 3- or 6-month view; then the view keeps its last
+/// `sessions`. A bar whose date does not parse is left out.
+pub fn trend_view(bars: &[contracts::watch::TrendBar], sessions: usize) -> TrendView {
+    use crate::ideas::market::session_ts_ns;
+    use rust_decimal::prelude::ToPrimitive;
+    let bars: Vec<(i64, &contracts::watch::TrendBar)> = bars
+        .iter()
+        .filter_map(|b| Some((session_ts_ns(&b.session)?, b)))
+        .collect();
+    let closes: Vec<Decimal> = bars.iter().map(|(_, b)| b.close).collect();
+    let (s20, s50) = (sma(&closes, 20), sma(&closes, 50));
+    let skip = bars.len().saturating_sub(sessions);
+    let f = |d: Decimal| d.to_f64();
+    let candles = bars[skip..]
+        .iter()
+        .filter_map(|(ts, b)| {
+            Some(crate::components::chart::Candle {
+                ts_ns: *ts,
+                open: f(b.open)?,
+                high: f(b.high)?,
+                low: f(b.low)?,
+                close: f(b.close)?,
+            })
+        })
+        .collect();
+    let line = |s: &[Option<Decimal>]| -> Vec<(i64, f64)> {
+        bars.iter()
+            .zip(s)
+            .skip(skip)
+            .filter_map(|((ts, _), v)| Some((*ts, f((*v)?)?)))
+            .collect()
+    };
+    TrendView {
+        candles,
+        lines: vec![
+            ("20-day".into(), SMA20_COLOUR.into(), line(&s20)),
+            ("50-day".into(), SMA50_COLOUR.into(), line(&s50)),
+        ],
+        sma20_last: s20.last().copied().flatten().map(|d| d.round_dp(2)),
+        sma50_last: s50.last().copied().flatten().map(|d| d.round_dp(2)),
     }
 }
 
@@ -868,6 +978,7 @@ mod tests {
                 move_window_mins: 30,
                 rows: vec![],
                 weights: Default::default(),
+                trend: Vec::new(),
                 market: None,
             }),
             heartbeat: Some(WatchHeartbeat {
@@ -1047,6 +1158,7 @@ mod tests {
                     row("INDEX", "composite", None),
                 ],
                 weights: Default::default(),
+                trend: Vec::new(),
                 market: None,
             }),
             heartbeat: None,
@@ -1079,6 +1191,7 @@ mod tests {
             move_window_mins: 30,
             rows,
             weights: Default::default(),
+            trend: Vec::new(),
             market: Some(contracts::watch::WatchMarket {
                 today: "2026-12-06".into(),
                 today_session: session.then(|| contracts::watch::MarketDay {
@@ -1142,6 +1255,65 @@ mod tests {
             },
         );
         assert!(!html.contains("for your eyes only"));
+    }
+
+    fn tbar(day: u32, close: Decimal) -> contracts::watch::TrendBar {
+        // 28-day months keep the dates valid and in order.
+        contracts::watch::TrendBar {
+            session: format!("2026-{:02}-{:02}", 1 + day / 28, 1 + day % 28),
+            open: close,
+            high: close + dec!(1),
+            low: close - dec!(1),
+            close,
+            volume: dec!(1000),
+        }
+    }
+
+    #[test]
+    fn the_moving_average_starts_at_its_nth_close() {
+        let c = [dec!(1), dec!(2), dec!(3), dec!(4)];
+        assert_eq!(
+            sma(&c, 2),
+            vec![None, Some(dec!(1.5)), Some(dec!(2.5)), Some(dec!(3.5))]
+        );
+        assert_eq!(sma(&c, 5), vec![None; 4]);
+        assert_eq!(sma(&c, 0), vec![None; 4]);
+    }
+
+    #[test]
+    fn the_trend_view_averages_the_whole_history_then_keeps_the_range() {
+        let bars: Vec<_> = (0..180).map(|d| tbar(d, Decimal::from(100 + d))).collect();
+        let v = trend_view(&bars, 63);
+        assert_eq!(v.candles.len(), 63);
+        // The 50-day line covers the whole 63-session view, not just its
+        // last 14 sessions.
+        assert_eq!(v.lines[1].2.len(), 63);
+        assert_eq!(v.lines[1].2.first().unwrap().0, v.candles[0].ts_ns);
+        // Closes 230..=279 average 254.5; 260..=279 average 269.5.
+        assert_eq!(v.sma50_last, Some(dec!(254.5)));
+        assert_eq!(v.sma20_last, Some(dec!(269.5)));
+        // Too short a history: no average, still candles.
+        let v = trend_view(&bars[..10], 126);
+        assert_eq!(v.candles.len(), 10);
+        assert!(v.lines.iter().all(|l| l.2.is_empty()));
+        assert_eq!(v.sma20_last, None);
+        // A bad date is left out.
+        let mut bad = tbar(0, dec!(5));
+        bad.session = "2026-13-01".into();
+        assert!(trend_view(&[bad], 63).candles.is_empty());
+    }
+
+    #[test]
+    fn the_hero_carries_the_trend_and_its_averages() {
+        let mut soxl = row("SOXL", "fund", Some(dec!(1)));
+        soxl.last = Some(dec!(40));
+        let mut b = board_with(vec![soxl], "regular", true, 0);
+        b.trend = (0..60).map(|d| tbar(d, Decimal::from(100 + d))).collect();
+        let html = crate::testing::render(SoxlHero, SoxlHeroProps { board: b, now: 0 });
+        assert!(html.contains("20-day average"), "{html}");
+        // Closes 140..=159 average 149.5.
+        assert!(html.contains("149.50"), "{html}");
+        assert!(html.contains("6M"));
     }
 
     #[test]
