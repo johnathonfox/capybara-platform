@@ -87,6 +87,16 @@ jobs:
       - run: python3 -m unittest scripts/test_bootstrap_secrets.py
       # F-15: DATA_SOURCE is valid in every overlay; each live label in one.
       - run: python3 -m unittest scripts/test_check_overlay_policy.py
+      # Operator 2026-12-08: every armed CronJob that mounts a Secret declares
+      # the keys its binary needs (`capybara/requires-secret-keys`), so the
+      # deploy's "secret keys are present" step can refuse a missing one.
+      - run: python3 -m unittest scripts/test_check_required_secrets.py
+      - run: |
+          set -euo pipefail
+          for o in local ci devbox livebox prod; do
+            echo "== $o"
+            kubectl kustomize "deploy/k8s/overlays/$o" | python3 scripts/check_required_secrets.py --lint
+          done
 
   # The Postgres-gated integration suite. These ~40 tests are `#[ignore]`d, so
   # `cargo test --workspace` — the gate the `rust` job runs, and the one every
@@ -702,6 +712,24 @@ jobs:
           # Pods read envFrom only at start: a replaced token needs a restart.
           if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
           echo "telegram credentials in place"
+
+      # Operator 2026-12-08, after universe-facts shipped with
+      # `SEC_USER_AGENT: absent`: the deploy stops HERE, before anything is
+      # applied, when an armed workload needs a secret key the host lacks.
+      # Required = each armed workload's non-optional secretKeyRefs plus the
+      # keys its manifest declares (`capybara/requires-secret-keys`; envFrom
+      # mounts a whole Secret, so only the job can say which keys it needs).
+      # Flag-gated keys stay with the credentials steps above. Only key NAMES
+      # leave the cluster here (non-empty ones); no value is read.
+      - name: Every armed workload's secret keys are present
+        if: steps.guard.outputs.deploy == 'true'
+        run: |
+          set -euo pipefail
+          kubectl -n trading get secrets -o go-template='{{range .items}}{{$n := .metadata.name}}{{range $k, $v := .data}}{{if $v}}{{$n}}/{{$k}}{{"\n"}}{{end}}{{end}}{{end}}' \
+            > "$RUNNER_TEMP/present-keys"
+          kubectl kustomize deploy/k8s/overlays/devbox \
+            | kubectl create --dry-run=client -o json -f - \
+            | python3 scripts/check_required_secrets.py --present "$RUNNER_TEMP/present-keys"
 
       # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
       # risk check, the protective sweep and the ticket read; ALPACA_DATA_FEED

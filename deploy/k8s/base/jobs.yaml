@@ -39,6 +39,11 @@ kind: CronJob
 metadata:
   name: gap-stats
   labels: { app: gap-stats }
+  annotations:
+    # The keys the binary refuses to run without, beyond secretKeyRefs.
+    # scripts/check_required_secrets.py fails the deploy when one is absent
+    # while this job is armed (backfill reads Alpaca).
+    capybara/requires-secret-keys: "trading-secrets/ALPACA_KEY_ID trading-secrets/ALPACA_SECRET_KEY"
 spec:
   suspend: true
   schedule: "40 20 * * 1-5"
@@ -140,6 +145,11 @@ kind: CronJob
 metadata:
   name: history-loader
   labels: { app: history-loader }
+  annotations:
+    # The keys the binary refuses to run without, beyond secretKeyRefs.
+    # scripts/check_required_secrets.py fails the deploy when one is absent
+    # while this job is armed (backfill reads Alpaca).
+    capybara/requires-secret-keys: "trading-secrets/ALPACA_KEY_ID trading-secrets/ALPACA_SECRET_KEY"
 spec:
   suspend: true
   schedule: "*/10 * * * *"
@@ -224,6 +234,11 @@ kind: CronJob
 metadata:
   name: universe-facts
   labels: { app: universe-facts }
+  annotations:
+    # The keys the binary refuses to run without, beyond secretKeyRefs.
+    # scripts/check_required_secrets.py fails the deploy when one is absent
+    # while this job is armed (Alpaca, and SEC's fair-access contact).
+    capybara/requires-secret-keys: "trading-secrets/ALPACA_KEY_ID trading-secrets/ALPACA_SECRET_KEY trading-secrets/SEC_USER_AGENT"
 spec:
   suspend: true
   schedule: "15 20 * * 1-5"
