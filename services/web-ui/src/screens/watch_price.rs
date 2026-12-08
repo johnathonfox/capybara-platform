@@ -21,6 +21,10 @@ use crate::screens::dashboard::{bars_to_candles, roll_up};
 
 /// Candle widths the panel offers, in minutes.
 pub const WIDTHS: [i64; 2] = [1, 5];
+/// Candle widths for SOXL's day at the top of the page (operator
+/// 2026-12-07: five-minute bars by default, one and fifteen beside them).
+pub const DAY_WIDTHS: [i64; 3] = [1, 5, 15];
+pub const DAY_DEFAULT_WIDTH: i64 = 5;
 
 /// The VWAP line at a candle width: one point per candle, the running VWAP
 /// as of that candle's last minute, stamped with the candle's start so it
@@ -120,6 +124,47 @@ pub fn PriceCharts() -> Element {
             }
             p { class: "mt-2 text-xs text-slate-500",
                 "For your eyes only: these prices feed no score, sweep, brief or grade. 1m bars, pre-market and after-hours included; VWAP is the regular session's from 09:30 ET, priced at each bar's (high + low + close) / 3. Refreshes every minute."
+            }
+        }
+    }
+}
+
+/// SOXL's trading day for the card at the top of the page: its 1m bars
+/// across every hour it trades, rolled to `minutes`, with the regular
+/// session's VWAP, re-read every minute. Display only (DECISIONS 45).
+#[component]
+pub fn SoxlDay(minutes: i64) -> Element {
+    let mut view = use_resource(|| crate::api::watch_chart("SOXL.US".to_string()));
+    let tick = use_tick(60_000);
+    let mut first = use_signal(|| true);
+    use_effect(move || {
+        let _ = tick();
+        if *first.peek() {
+            first.set(false);
+            return;
+        }
+        view.restart();
+    });
+    match view() {
+        None => rsx! {
+            div { class: "flex h-56 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-400",
+                "Loading chart…"
+            }
+        },
+        Some(Err(_)) => rsx! {
+            div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                "Could not load today's chart. This is unknown, not flat."
+            }
+        },
+        Some(Ok(v)) => {
+            let candles = roll_up(&bars_to_candles(v.bars.clone()), minutes);
+            let vwap = vwap_at_width(&v.vwap, minutes);
+            let session = v.session.clone().unwrap_or_else(|| "no session".into());
+            rsx! {
+                div { class: "min-w-0",
+                    div { class: "mb-1 font-mono text-xs text-slate-500", "Trading day {session}" }
+                    CandleVwapChart { candles, vwap }
+                }
             }
         }
     }
