@@ -32,6 +32,7 @@ use serde::Serialize;
 
 pub mod config;
 pub mod facts;
+pub mod halts;
 pub mod massive;
 pub mod publish;
 pub mod rank;

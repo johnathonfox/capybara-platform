@@ -85,6 +85,12 @@ pub struct ScanDocument {
     /// was never written, or could not be read. The oldest if they differ,
     /// which they do not: the job replaces the whole hash at once.
     pub facts_as_of: Option<NaiveDate>,
+    /// When this pass read the halts feed (#233), or `None` when it is off
+    /// (`SCANNER_HALTS_URL` unset) or the read failed: no halt on a row then
+    /// means "not checked", not "not halted".
+    pub halts_read_at_ns: Option<i64>,
+    /// Symbols the feed showed halted at that read, board or not.
+    pub halted_now: Option<usize>,
     pub rows: Vec<ScanRow>,
 }
 
@@ -120,6 +126,8 @@ mod tests {
             unrankable: 41,
             dropped_non_equity: 905,
             facts_as_of: NaiveDate::from_ymd_opt(2026, 10, 16),
+            halts_read_at_ns: None,
+            halted_now: None,
             rows: Vec::new(),
         }
     }

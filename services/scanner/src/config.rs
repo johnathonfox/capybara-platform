@@ -189,6 +189,17 @@ fn env_num<T: std::str::FromStr>(key: &str) -> Option<T> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
+/// The trading-halts feed the board reads each pass (#233), from
+/// `SCANNER_HALTS_URL`; unset leaves halts off. Nasdaq Trader's public RSS
+/// (DECISIONS 46) is set in the overlay, not here: no URL is a constant in
+/// code.
+pub fn halts_url_from_env() -> Option<String> {
+    std::env::var("SCANNER_HALTS_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

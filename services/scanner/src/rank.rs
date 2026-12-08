@@ -266,6 +266,10 @@ pub struct ScanRow {
     pub cap_tier: Option<String>,
     /// The sector its SIC code maps to ([`crate::sector::sector_of`]).
     pub sector: Option<String>,
+    /// A halt today or one still open (#233); absent otherwise, and on every
+    /// row when the document's `halts_read_at_ns` is null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halt: Option<crate::halts::HaltView>,
     pub reference: Reference,
     /// The split taking effect today that `prev_close` was put on today's
     /// share basis for, as `new:old` (`"1:60"`; F-41). Absent on every row
@@ -379,6 +383,7 @@ pub fn row_from(f: &SnapshotFacts, window: Window, opens: u32) -> Option<ScanRow
         market_cap_usd: None,
         cap_tier: None,
         sector: None,
+        halt: None,
         reference,
         split: f.split.map(|s| s.to_string()),
         reference_volume,

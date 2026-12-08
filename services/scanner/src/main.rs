@@ -116,6 +116,8 @@ struct Runner {
     /// Massive's all-tickers snapshot (#228), only where
     /// `SCANNER_MASSIVE_SNAPSHOT=true` and a key is set.
     massive: Option<MassiveClient>,
+    /// The halts feed (#233): its URL and a plain HTTP client, when armed.
+    halts: Option<(String, reqwest::Client)>,
     redis: redis::aio::MultiplexedConnection,
     /// Both caches are keyed by ET date so they refresh once a day without a
     /// separate timer, and a date rollover invalidates them for free.
@@ -340,6 +342,25 @@ impl Runner {
         };
         let with_adv20 = ranked.iter().filter(|r| r.adv20.is_some()).count();
 
+        // Halts (#233), contained like the facts: a failed read costs the
+        // halt column, and the document says so.
+        let (halts_read_at_ns, halted_now) = match &self.halts {
+            Some((url, client)) => match scanner::halts::fetch(client, url).await {
+                Ok(halts) => {
+                    let now = common::time::now_unix_ns();
+                    for row in ranked.iter_mut() {
+                        row.halt = scanner::halts::view_for(&halts, &row.symbol, now);
+                    }
+                    (Some(now), Some(scanner::halts::halted_now(&halts, now)))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, window = window.as_str(), "halts feed unreadable; publishing without halts");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+
         let doc = ScanDocument {
             window,
             generated_at_ns: common::time::now_unix_ns(),
@@ -351,6 +372,8 @@ impl Runner {
             unrankable,
             dropped_non_equity: universe.dropped.total(),
             facts_as_of,
+            halts_read_at_ns,
+            halted_now,
             rows: ranked,
         };
         publish(&mut self.redis, &doc, self.cfg.ttl).await?;
@@ -424,6 +447,8 @@ async fn main() -> anyhow::Result<()> {
                 data: DataClient::new(&cfg, creds.clone())?,
                 trading: TradingClient::new(&cfg, creds)?,
                 massive,
+                halts: scanner::config::halts_url_from_env()
+                    .map(|url| (url, reqwest::Client::new())),
                 redis,
                 universe: None,
                 session: None,
