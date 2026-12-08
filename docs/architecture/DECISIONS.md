@@ -973,3 +973,36 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       recommended or graded from it, and it needs no pre-registration. It
       runs every day, weekends included, and says so when the snapshot is
       thin. Paper host only. (2026-11-30)
+46. **The scanner's new data comes from Alpaca or free public sources
+    first.** After reviewing Signal8's scanner (2026-12-07), the operator
+    chose (2026-12-07: "lets use free datasources/alpaca for what we can")
+    to fill F-39's gaps from what Algo Trader Plus already includes and
+    from free public sources, before any paid one. A paid vendor (Massive)
+    is read only where neither has the fact, and each such read is named in
+    the runbook so it can be swapped out.
+    - **Halts (#233):** Nasdaq Trader's public trading-halts RSS, which the
+      paper host reaches (2026-12-07: 209 halts). The whole-market
+      `statuses`/`lulds` subscription on Alpaca's stream is not added yet:
+      Alpaca allows one stock-data connection per account (406 on a
+      second), feed-handlers holds it for the live trade stream, so that
+      subscription is a change to the live feed, measured on its own when
+      the high-of-day and time-of-day RVOL work starts.
+    - **High and low of day, time-of-day RVOL (#231 stage 2):** Alpaca
+      minute bars, whole market, when that work starts; not Massive
+      Advanced (#228's upgrade is not needed for them).
+    - **Short interest:** FINRA's bi-monthly short-interest data first;
+      Massive's endpoint (one call returns the whole settlement date, 5
+      calls a minute on our key) only if FINRA's cannot be read from the
+      host.
+    - **Float:** no free source carries free float. Massive's float is read
+      with a guard: a float above the shares outstanding in
+      `universe_facts`, or one dated before a split, shows as not measured
+      (2026-12-07: FFAI's was 344M, dated 2026-06-17, about 27 times the
+      12.7M its price and cap imply). ETFs have none.
+    - **Filings (#232):** SEC EDGAR (filings index, XBRL company facts),
+      Nasdaq's published noncompliant and pending-delisting lists, and the
+      exchanges' daily Reg SHO threshold files, all free.
+    - **No source, not bought:** biotech event dates (PDUFA, AdComm,
+      readouts) and social spikes.
+    Evidence: `docs/verification/2026-12-07-scanner-data-probe.md`.
+    (2026-12-07)

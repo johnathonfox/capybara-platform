@@ -2492,8 +2492,15 @@ source adds to.
 - [ ] #231 stage 2: time-of-day RVOL from a per-symbol cumulative-volume
       curve (the only figure that may be labelled RVOL).
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
-- [ ] #233 Trading halts feed; halted/resumed state per row.
-- [ ] #234 Short interest, float, days-to-cover, squeeze score.
+- [ ] #233 Trading halts feed; halted/resumed state per row. Source
+      (DECISIONS 46): Nasdaq Trader's public halts RSS, reachable from the
+      paper host (2026-12-07, 209 halts); Alpaca's `statuses`/`lulds` only
+      once feed-handlers' whole-market subscription is measured.
+- [ ] #234 Short interest, float, days-to-cover, squeeze score. Source
+      (DECISIONS 46): FINRA's short-interest data first, Massive's only if
+      that cannot be read; float from Massive with the stale-float guard
+      (FFAI 344M vs about 12.7M). Probe:
+      `docs/verification/2026-12-07-scanner-data-probe.md`.
 - [ ] #235 idea-scout reads `universe_facts` and the scanner boards (last).
 
 ### Strategies on any US stock, epic #254 (operator request 2026-10-17, DECISIONS 23)
