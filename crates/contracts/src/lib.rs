@@ -51,6 +51,7 @@ pub mod idea;
 pub mod idea_ops;
 pub mod levels_ask;
 pub mod registry;
+pub mod scan;
 pub mod spec;
 pub mod watch;
 pub mod ws;

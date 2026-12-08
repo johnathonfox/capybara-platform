@@ -11,10 +11,11 @@ use std::collections::{HashMap, HashSet};
 use chrono::{NaiveDate, Utc};
 use chrono_tz::America::New_York;
 
+use contracts::scan::{self, ScanSpec};
 use scanner::config::{Credentials, MassiveKey, MassiveSnapshotConfig, ScannerConfig};
 use scanner::facts::read_facts;
 use scanner::massive::{self, check_real_time, MassiveClient};
-use scanner::publish::{publish, FactsSource, ScanDocument};
+use scanner::publish::{publish, FactsSource, ScanDocument, SpecInfo};
 use scanner::rank::{
     apply_adv20, apply_profile, apply_splits, apply_window_volume, rank, row_from, traded_since,
     SnapshotFacts, Split,
@@ -289,42 +290,17 @@ impl Runner {
         // The part of `unrankable` with no trade since the window opened, so
         // the log says how much of the count is that rather than missing data.
         let no_window_trade = facts.iter().filter(|f| !traded_since(f, opens)).count();
-        let mut ranked = rank(rows, self.cfg.top_n);
+        let mut rows = rows;
 
-        // The window's traded volume, for the rows that will actually be
-        // shown. Not redundant with the snapshot: Alpaca's `dailyBar` stays on
-        // YESTERDAY until the 09:30 open, and once rolled its volume is the
-        // whole day from 04:00, never one window's. Asking only for the ranked
-        // rows keeps it to one or two small requests where the universe would
-        // paginate.
-        //
-        // Contained: a failure here costs the volume column, not the board.
-        // The moves are already computed and are the reason anyone opened the
-        // screen.
-        let shown: Vec<String> = ranked.iter().map(|r| r.symbol.clone()).collect();
-        let spans = volume_spans(today, &hours, window, now_min);
-        match self.data.window_volumes(&shown, &spans).await {
-            Ok(volumes) => {
-                for row in ranked.iter_mut() {
-                    if let Some(v) = volumes.get(&row.symbol) {
-                        apply_window_volume(row, *v);
-                    }
-                }
-            }
-            Err(e) => tracing::warn!(
-                error = %e,
-                window = window.as_str(),
-                "window volumes unavailable; publishing the board without a volume column"
-            ),
-        }
-
-        // The same rows' 20-session average volume, from the nightly
-        // universe facts (#226), for `vol_x_adv20` (#231). One HMGET on the
-        // Redis the board is published to. Contained like the volumes: a
-        // failure costs the ratio column, not the board.
-        let facts_as_of = match read_facts(&mut self.redis, &shown).await {
+        // Universe facts (#226) and halts (#233) for EVERY rankable row, not
+        // only the shown ones: the spec boards (#229) filter on cap, sector
+        // and halt across the whole universe. Facts are a few HMGETs on the
+        // board's own Redis; halts are one GET joined in memory. Each is
+        // contained: a failure costs its columns, and the document says so.
+        let all: Vec<String> = rows.iter().map(|r| r.symbol.clone()).collect();
+        let facts_as_of = match read_facts(&mut self.redis, &all).await {
             Ok(facts) => {
-                for row in ranked.iter_mut() {
+                for row in rows.iter_mut() {
                     let fact = facts.get(&row.symbol);
                     apply_adv20(row, fact.and_then(|f| f.adv20));
                     apply_profile(row, fact);
@@ -335,20 +311,16 @@ impl Runner {
                 tracing::warn!(
                     error = %e,
                     window = window.as_str(),
-                    "universe facts unavailable; publishing the board without vol_x_adv20"
+                    "universe facts unavailable; publishing without cap, sector or vol_x_adv20"
                 );
                 None
             }
         };
-        let with_adv20 = ranked.iter().filter(|r| r.adv20.is_some()).count();
-
-        // Halts (#233), contained like the facts: a failed read costs the
-        // halt column, and the document says so.
         let (halts_read_at_ns, halted_now) = match &self.halts {
             Some((url, client)) => match scanner::halts::fetch(client, url).await {
                 Ok(halts) => {
                     let now = common::time::now_unix_ns();
-                    for row in ranked.iter_mut() {
+                    for row in rows.iter_mut() {
                         row.halt = scanner::halts::view_for(&halts, &row.symbol, now);
                     }
                     (Some(now), Some(scanner::halts::halted_now(&halts, now)))
@@ -360,6 +332,50 @@ impl Runner {
             },
             None => (None, None),
         };
+
+        // The window's traded volume, for a bounded set: the default board's
+        // rows and each spec's leading candidates
+        // (`scanner::specs::volume_candidates`). Not redundant with the
+        // snapshot: Alpaca's `dailyBar` stays on YESTERDAY until the 09:30
+        // open, and once rolled its volume is the whole day from 04:00, never
+        // one window's. Rows outside the set keep no volume, so a spec's
+        // volume predicate counts them unmeasured rather than passing or
+        // failing them.
+        //
+        // Contained: a failure here costs the volume column, not the board.
+        let specs: Vec<ScanSpec> = scan::presets()
+            .into_iter()
+            .filter(|s| s.runs_in(window.as_str()))
+            .collect();
+        let default_board: Vec<String> = rank(rows.clone(), self.cfg.top_n)
+            .iter()
+            .map(|r| r.symbol.clone())
+            .collect();
+        let wanted = scanner::specs::volume_candidates(&specs, &rows, &default_board);
+        let spans = volume_spans(today, &hours, window, now_min);
+        let mut volume_read = 0usize;
+        for chunk in wanted.chunks(scanner::specs::VOLUME_CHUNK) {
+            match self.data.window_volumes(chunk, &spans).await {
+                Ok(volumes) => {
+                    volume_read += chunk.len();
+                    for row in rows.iter_mut() {
+                        if let Some(v) = volumes.get(&row.symbol) {
+                            apply_window_volume(row, *v);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        window = window.as_str(),
+                        "window volumes unavailable; publishing without them for the rest"
+                    );
+                    break;
+                }
+            }
+        }
+        let ranked = rank(rows.clone(), self.cfg.top_n);
+        let with_adv20 = ranked.iter().filter(|r| r.adv20.is_some()).count();
 
         let doc = ScanDocument {
             window,
@@ -374,9 +390,33 @@ impl Runner {
             facts_as_of,
             halts_read_at_ns,
             halted_now,
+            spec: None,
             rows: ranked,
         };
         publish(&mut self.redis, &doc, self.cfg.ttl).await?;
+
+        // One bounded board per spec (#229), cut from the same enriched rows.
+        // A spec board that fails to publish is logged and skipped: the
+        // default board above is already out.
+        for spec in &specs {
+            let out = scan::evaluate(spec, &rows);
+            let spec_doc = ScanDocument {
+                ranked: out.rows.len(),
+                spec: Some(SpecInfo {
+                    name: spec.name.clone(),
+                    title: spec.title.clone(),
+                    description: spec.description.clone(),
+                    matched: out.matched,
+                    unmeasured: out.unmeasured,
+                    volume_read_for: volume_read,
+                }),
+                rows: out.rows,
+                ..doc.clone()
+            };
+            if let Err(e) = publish(&mut self.redis, &spec_doc, self.cfg.ttl).await {
+                tracing::warn!(error = %e, spec = %spec.name, "spec board not published");
+            }
+        }
 
         let label = window.as_str();
         metrics::gauge!("scanner_rows_ranked", "window" => label).set(doc.ranked as f64);

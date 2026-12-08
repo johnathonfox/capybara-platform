@@ -489,6 +489,12 @@ mod opt_dec_str {
     }
 }
 
+/// Test fixtures other modules' tests share.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    pub(crate) use super::tests::rolled;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,7 +526,7 @@ mod tests {
 
     /// A symbol whose daily bar HAS rolled to today: 100.00 yesterday,
     /// trading 110.00 pre-market, 1M of a normal 50M day done.
-    fn rolled() -> SnapshotFacts {
+    pub(crate) fn rolled() -> SnapshotFacts {
         SnapshotFacts {
             symbol: "ABCD".to_string(),
             last: Some(dec("110.00")),

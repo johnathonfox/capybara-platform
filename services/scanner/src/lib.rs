@@ -37,6 +37,7 @@ pub mod massive;
 pub mod publish;
 pub mod rank;
 pub mod sector;
+pub mod specs;
 pub mod universe;
 pub mod vendor;
 

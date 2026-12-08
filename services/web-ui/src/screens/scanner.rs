@@ -29,7 +29,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
-use crate::api::{scan_board, ScanDocument, ScanHalt, ScanRow};
+use crate::api::{scan_board, scan_spec_board, ScanDocument, ScanHalt, ScanRow};
 use crate::ideas::AnalyzeNext;
 
 /// One board. The scanner service publishes each under its own key, and
@@ -530,6 +530,15 @@ pub fn sectors_on(rows: &[ScanRow]) -> Vec<String> {
     v
 }
 
+/// A screen pill's classes.
+fn screen_class(on: bool) -> &'static str {
+    if on {
+        "rounded-full border border-slate-800 bg-slate-800 px-3 py-1 font-semibold text-white"
+    } else {
+        "rounded-full border border-slate-300 bg-white px-3 py-1 text-slate-700 hover:border-slate-500"
+    }
+}
+
 /// A segmented-control button's classes.
 fn chip_class(on: bool) -> &'static str {
     if on {
@@ -581,9 +590,18 @@ pub fn Scanner() -> Element {
     // `crate::auth::RequireAuth`, which leaves the page permanently dead.
     // `window()` is read inside the future, so a tab click restarts it.
     let tick = use_refresh_tick();
+    // The screen (#229): `None` is the window's default board, the top rows
+    // by size of move; `Some(name)` is a compiled-in spec's board.
+    let mut screen = use_signal(|| Option::<String>::None);
     let scan = use_resource(move || async move {
         let _ = tick();
-        scan_board(window().name().to_string()).await
+        let w = window().name().to_string();
+        // A spec that does not run in this window reads the default board.
+        let spec = screen().filter(|s| contracts::scan::preset(s).is_some_and(|p| p.runs_in(&w)));
+        match spec {
+            Some(spec) => scan_spec_board(w, spec).await,
+            None => scan_board(w).await,
+        }
     });
 
     let mut min_gap = use_signal(String::new);
@@ -659,6 +677,38 @@ pub fn Scanner() -> Element {
                                 }
                             },
                             "{tab.label()}"
+                        }
+                    }
+                }
+
+                // The screens (#229): the default board, then each spec that
+                // runs in this window. Picking one reads that spec's board,
+                // which the scanner cut from the whole universe.
+                div { role: "group", aria_label: "Screen", class: "mb-2 flex flex-wrap items-center gap-1 text-xs",
+                    span { class: "mr-1 text-slate-500", "Screen" }
+                    button {
+                        r#type: "button",
+                        aria_pressed: "{screen().is_none()}",
+                        class: screen_class(screen().is_none()),
+                        title: "The window's default board: the top rows by size of move",
+                        onclick: move |_| screen.set(None),
+                        "All movers"
+                    }
+                    for spec in contracts::scan::presets().into_iter().filter(|s| s.runs_in(w.name())) {
+                        {
+                            let on = screen().as_deref() == Some(spec.name.as_str());
+                            let name = spec.name.clone();
+                            rsx! {
+                                button {
+                                    key: "{spec.name}",
+                                    r#type: "button",
+                                    aria_pressed: "{on}",
+                                    class: screen_class(on),
+                                    title: "{spec.description}",
+                                    onclick: move |_| screen.set(Some(name.clone())),
+                                    "{spec.title}"
+                                }
+                            }
                         }
                     }
                 }
@@ -918,7 +968,21 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                     "{hidden_unknown} hidden: cap or sector not known"
                 }
             }
-            span { title: "Filters apply to the board the scanner publishes: its top rows by the size of the move", "Filters apply to the top {doc.ranked} movers" }
+            match &doc.spec {
+                Some(spec) => rsx! {
+                    span { class: "font-medium text-slate-700", title: "{spec.description}", "{spec.title}" }
+                    span { title: "Rows the scan matched across the whole universe, before its limit", "Matched {spec.matched}" }
+                    span { title: "Rows a condition could not judge because a value was unknown (no volume read, no universe facts): neither matched nor rejected",
+                        "Unmeasured {spec.unmeasured}"
+                    }
+                    span { title: "The scanner reads window volume for a bounded set each pass; a volume condition counts the rest unmeasured",
+                        "Volume read for {spec.volume_read_for}"
+                    }
+                },
+                None => rsx! {
+                    span { title: "Filters apply to the board the scanner publishes: its top rows by the size of the move", "Filters apply to the top {doc.ranked} movers" }
+                },
+            }
             match (doc.halts_read_at_ns, doc.halted_now) {
                 (Some(t), Some(n)) => rsx! {
                     span { title: "Nasdaq Trader's public halts feed, read with this board",
@@ -1237,6 +1301,31 @@ mod tests {
             resumes_at_ns: Some(1_796_656_500_000_000_000),
             halts_today: today,
         }
+    }
+
+    /// A spec board (#229) reads with its counts; a default board has none.
+    #[test]
+    fn a_spec_board_carries_its_counts() {
+        let doc: ScanDocument = serde_json::from_str(
+            r#"{"window":"regular","generated_at_ns":1,"feed":"sip","full_tape":true,"scanned":12000,"ranked":1,"unrankable":3,
+                "spec":{"name":"top-movers","title":"Top movers","description":"d","matched":40,"unmeasured":9,"volume_read_for":1200},
+                "rows":[{"symbol":"A","last":"5","prev_close":"4","gap_pct":"25","reference":"prev_daily"}]}"#,
+        )
+        .unwrap();
+        let spec = doc.spec.unwrap();
+        assert_eq!(
+            (spec.matched, spec.unmeasured, spec.volume_read_for),
+            (40, 9, 1200)
+        );
+        let plain: ScanDocument = serde_json::from_str(
+            r#"{"window":"regular","generated_at_ns":1,"feed":"sip","full_tape":true,"scanned":1,"ranked":0,"unrankable":0,"rows":[]}"#,
+        )
+        .unwrap();
+        assert!(plain.spec.is_none());
+        // Every preset the screen lists runs somewhere and has a title.
+        assert!(contracts::scan::presets()
+            .iter()
+            .all(|p| !p.windows.is_empty() && !p.title.is_empty()));
     }
 
     #[test]

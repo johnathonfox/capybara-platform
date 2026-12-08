@@ -43,6 +43,18 @@ pub fn window_key(window: &str) -> Option<&'static str> {
     }
 }
 
+/// The key the scanner publishes spec `spec`'s board for `window` under
+/// (`scanner::publish::spec_key`), or `None` unless both are known: the
+/// window one of three, the spec a compiled-in preset (#229). Caller input
+/// never chooses a key by itself.
+pub fn spec_key(window: &str, spec: &str) -> Option<String> {
+    window_key(window)?;
+    let preset = contracts::scan::preset(spec)?;
+    preset
+        .runs_in(window)
+        .then(|| format!("scan:{window}:spec:{}", preset.name))
+}
+
 #[derive(Clone)]
 pub struct ScannerState {
     /// `None` when Redis was never reachable at boot. Every request then
@@ -63,7 +75,9 @@ struct ScanError {
 
 pub fn router(state: ScannerState) -> Router {
     Router::new()
+        .route("/scanner/specs", get(specs))
         .route("/scanner/{window}", get(scan))
+        .route("/scanner/{window}/{spec}", get(spec_scan))
         .with_state(state)
 }
 
@@ -84,6 +98,10 @@ pub async fn scan(State(st): State<ScannerState>, Path(window): Path<String>) ->
         )
             .into_response();
     };
+    read_board(st, key).await
+}
+
+async fn read_board(st: ScannerState, key: &str) -> Response {
     let Some(mut conn) = st.redis else {
         return unavailable("scanner cache unavailable");
     };
@@ -107,6 +125,47 @@ pub async fn scan(State(st): State<ScannerState>, Path(window): Path<String>) ->
             unavailable("scanner cache unreachable")
         }
     }
+}
+
+#[derive(Serialize)]
+struct SpecSummary {
+    name: String,
+    title: String,
+    description: String,
+    windows: Vec<String>,
+}
+
+/// The compiled-in scan presets (#229), in their order.
+pub async fn specs() -> Response {
+    let list: Vec<SpecSummary> = contracts::scan::presets()
+        .into_iter()
+        .map(|s| SpecSummary {
+            name: s.name,
+            title: s.title,
+            description: s.description,
+            windows: s.windows,
+        })
+        .collect();
+    Json(serde_json::json!({ "specs": list })).into_response()
+}
+
+/// The last published board of spec `spec` in `window`, if one is current:
+/// the same answers as [`scan`] (200 with null when none, 503 when the cache
+/// cannot be read), and 404 for a window or spec that is not known.
+pub async fn spec_scan(
+    State(st): State<ScannerState>,
+    Path((window, spec)): Path<(String, String)>,
+) -> Response {
+    let Some(key) = spec_key(&window, &spec) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ScanError {
+                error: "unknown scanner window or spec",
+            }),
+        )
+            .into_response();
+    };
+    read_board(st, &key).await
 }
 
 fn unavailable(error: &'static str) -> Response {
@@ -152,6 +211,48 @@ mod tests {
         for w in ["premarket", "regular", "afterhours"] {
             assert_eq!(status(w).await, StatusCode::SERVICE_UNAVAILABLE, "{w}");
         }
+    }
+
+    /// A spec board's key exists only for a known window and a preset that
+    /// runs in it; caller input never composes a key on its own.
+    #[test]
+    fn a_spec_key_needs_a_known_window_and_preset() {
+        assert_eq!(
+            spec_key("regular", "top-movers").as_deref(),
+            Some("scan:regular:spec:top-movers")
+        );
+        assert_eq!(spec_key("overnight", "top-movers"), None);
+        assert_eq!(spec_key("regular", "nope"), None);
+        assert_eq!(spec_key("regular", "../latest"), None);
+        assert_eq!(spec_key("regular", "TOP-MOVERS"), None);
+    }
+
+    #[tokio::test]
+    async fn spec_routes_answer_404_503_and_the_list() {
+        let st = || State(ScannerState { redis: None });
+        let p = |w: &str, s: &str| Path((w.to_string(), s.to_string()));
+        assert_eq!(
+            spec_scan(st(), p("regular", "nope")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            spec_scan(st(), p("regular", "top-movers")).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let list = specs().await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(list.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = v["specs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names[0], "top-movers");
+        assert!(names.contains(&"halted"));
     }
 
     /// The distinction the route exists to preserve. A caller must be able to

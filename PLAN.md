@@ -2455,6 +2455,22 @@ source adds to.
       3. `SCANNER_MASSIVE_SNAPSHOT=true` in devbox. Read the scanner's log
          for `facts_source=massive`, and compare a board row for row with an
          Alpaca pass in the same minute.
+- [x] #229 code (operator 2026-12-07, "do b"): `ScanSpec` v0.1
+      (`contracts/schemas/scan_spec_v0.1.schema.json`, CI-validated
+      presets under `contracts/scans/`, parsed strictly and evaluated in
+      `contracts::scan`). Six presets: top movers, gappers up and down,
+      volume surge, mid and large caps moving, halted. The scanner now
+      enriches every rankable row (universe facts and halts for the whole
+      universe), reads window volume for at most 1,500 symbols a pass (the
+      default board's, then each volume-reading spec's leading candidates,
+      300 a request), and publishes one bounded board per spec and window
+      (`scan:<window>:spec:<name>`) with its matched and unmeasured counts;
+      a predicate on an unknown value excludes and counts the row. core-api
+      serves `GET /scanner/specs` and `GET /scanner/{window}/{spec}`
+      (pass-through, 404 unless both are known); the screen gets a row of
+      screens above the filter bar. Specs saved from the page: not yet.
+- [ ] #229 paper host: a regular pass publishes every spec board, and one
+      spec's rows and counts are checked against the default board by hand.
 - [ ] #229 `ScanSpec`: named, versioned presets published as bounded boards.
 - [x] #230 code: a scanner row pre-fills the order ticket (`SYM.US`).
       - Each row of a board gets Buy and Sell links to
