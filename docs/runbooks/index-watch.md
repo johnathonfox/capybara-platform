@@ -171,8 +171,15 @@ trade), for the operator's eyes only; and the board is two tables, the
 index (the composite and its stocks) and "Outside the index" (SOXL, SOXS
 and the market markers, QQQ and SMH).
 
-Since 2026-12-07 the SOXL card carries a daily trend chart: candles over
-about nine months of sessions (3M, 6M and 9M views, 6M first) with its 20-
+Since 2026-12-07 the SOXL card opens on its trading day ("1D"): the 1m
+bars of the latest trading day across every hour it trades (the night
+session dates to the day it trades into, then pre-market, regular and
+after-hours), as 5-minute candles by default (1m and 15m beside), with the
+regular session's VWAP, re-read every minute. The other views are daily:
+Alpaca's daily bars count extended-hours trades (condition codes T and U)
+in volume only, so a daily candle is the regular session's. The card's
+daily trend chart: candles over
+about nine months of sessions (3M, 6M and 9M views) with its 20-
 and 50-day simple averages, the averages run over the whole history so the
 50-day line spans a 3-month view. index-watch reads the fund's 180 daily
 bars once a New York day (`trend bars` in the tick's errors if that read

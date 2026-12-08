@@ -564,7 +564,8 @@ pub fn since_last_close(board: &contracts::watch::WatchBoard) -> bool {
 #[component]
 pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
     // Before the early return: a hook's place must not depend on the data.
-    let mut range = use_signal(|| TREND_RANGES[1].1);
+    let mut range = use_signal(|| TREND_RANGES[0].1);
+    let mut width = use_signal(|| crate::screens::watch_price::DAY_DEFAULT_WIDTH);
     let Some(r) = board.rows.iter().find(|r| r.role == "fund").cloned() else {
         return rsx! {};
     };
@@ -613,27 +614,53 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
                     }
                 }
             }
-            span {
-                span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA20_COLOUR}" }
-                "20-day average "
-                span { class: "font-mono text-slate-700", {avg(view.sma20_last)} }
+            if range() == DAY {
+                div { role: "group", "aria-label": "Candle width", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
+                    for m in crate::screens::watch_price::DAY_WIDTHS {
+                        button {
+                            key: "{m}",
+                            r#type: "button",
+                            "aria-pressed": if width() == m { "true" } else { "false" },
+                            class: if width() == m { "min-h-7 rounded bg-white px-2.5 font-mono text-xs font-semibold text-slate-900 shadow-sm" } else { "min-h-7 rounded px-2.5 font-mono text-xs text-slate-600 hover:text-slate-900" },
+                            onclick: move |_| width.set(m),
+                            "{m}m"
+                        }
+                    }
+                }
+                span { class: "ml-auto",
+                    "Today's trading day, every hour it trades (night, pre-market, regular, after-hours); VWAP from 09:30 ET. Refreshes every minute."
+                }
+            } else {
+                span {
+                    span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA20_COLOUR}" }
+                    "20-day average "
+                    span { class: "font-mono text-slate-700", {avg(view.sma20_last)} }
+                }
+                span {
+                    span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA50_COLOUR}" }
+                    "50-day average "
+                    span { class: "font-mono text-slate-700", {avg(view.sma50_last)} }
+                }
+                span { class: "ml-auto", "Daily bars, split-adjusted, regular hours; the last is today's while it trades" }
             }
-            span {
-                span { class: "mr-1 inline-block h-0.5 w-3 align-middle", style: "background:{SMA50_COLOUR}" }
-                "50-day average "
-                span { class: "font-mono text-slate-700", {avg(view.sma50_last)} }
-            }
-            span { class: "ml-auto", "Daily bars, split-adjusted; the last is today's while it trades" }
         }
         div { class: "mt-2",
-            TrendChart { candles: view.candles, lines: view.lines }
+            if range() == DAY {
+                crate::screens::watch_price::SoxlDay { minutes: width() }
+            } else {
+                TrendChart { candles: view.candles, lines: view.lines }
+            }
         }
         }
     }
 }
 
 /// The trend chart's ranges, in sessions.
-pub const TREND_RANGES: [(&str, usize); 3] = [("3M", 63), ("6M", 126), ("9M", 180)];
+/// "1D" ([`DAY`]) is today's intraday chart, the default; the rest are daily
+/// candles over that many sessions.
+pub const TREND_RANGES: [(&str, usize); 4] = [("1D", DAY), ("3M", 63), ("6M", 126), ("9M", 180)];
+/// The intraday range in [`TREND_RANGES`].
+pub const DAY: usize = 0;
 const SMA20_COLOUR: &str = "#d97706";
 const SMA50_COLOUR: &str = "#2563eb";
 
@@ -1309,11 +1336,22 @@ mod tests {
         soxl.last = Some(dec!(40));
         let mut b = board_with(vec![soxl], "regular", true, 0);
         b.trend = (0..60).map(|d| tbar(d, Decimal::from(100 + d))).collect();
-        let html = crate::testing::render(SoxlHero, SoxlHeroProps { board: b, now: 0 });
-        assert!(html.contains("20-day average"), "{html}");
-        // Closes 140..=159 average 149.5.
-        assert!(html.contains("149.50"), "{html}");
-        assert!(html.contains("6M"));
+        let html = crate::testing::render(
+            SoxlHero,
+            SoxlHeroProps {
+                board: b.clone(),
+                now: 0,
+            },
+        );
+        // The day opens first, at five-minute candles, with 1m and 15m beside.
+        assert_eq!(TREND_RANGES[0], ("1D", DAY));
+        assert!(html.contains("trading day, every hour it trades"), "{html}");
+        for w in ["1m", "5m", "15m", "6M"] {
+            assert!(html.contains(w), "{w}: {html}");
+        }
+        assert!(!html.contains("20-day average"), "{html}");
+        // The daily view's averages: closes 140..=159 average 149.5.
+        assert_eq!(trend_view(&b.trend, 126).sma20_last, Some(dec!(149.50)));
     }
 
     #[test]
