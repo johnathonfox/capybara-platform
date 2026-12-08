@@ -1623,3 +1623,24 @@ fn nasdaqtrader_symbol_directory() {
     assert_eq!(class("SOXL"), "ETF");
     assert_eq!(class("AIIA.R"), "RIGHT");
 }
+
+#[test]
+fn sec_company_tickers() {
+    // Captured with the operator's SEC_USER_AGENT (paper-run f50b-tickers);
+    // `fields` follows `data` in this body, so columns are found by name.
+    let rows =
+        cs::edgar::map_company_tickers(&bytes("sec/company_tickers_exchange_2026-12-08.json"))
+            .unwrap();
+    assert_eq!(rows.len(), 10_341);
+    let get = |t: &str| rows.iter().find(|r| r.ticker == t).unwrap();
+    assert_eq!(
+        (get("AAPL").cik, get("AAPL").exchange.as_deref()),
+        (320_193, Some("Nasdaq"))
+    );
+    // Both listed classes name one filer, spelled with SEC's dash.
+    assert_eq!(get("BRK-A").cik, get("BRK-B").cik);
+    assert_eq!(get("GOOG").cik, 1_652_044);
+    assert_eq!(get("GOOGL").cik, 1_652_044);
+    // 153 rows state no exchange; they still map their filer.
+    assert_eq!(rows.iter().filter(|r| r.exchange.is_none()).count(), 153);
+}

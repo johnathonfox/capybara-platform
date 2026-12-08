@@ -313,6 +313,21 @@ Observations worth knowing:
   answered 404. A frame period not yet open is a 404.
 - `www.sec.gov/files/company_tickers_exchange.json` answered 403 to the
   generic client name the same day; it is captured separately with the
-  operator's contact.
+  operator's contact (below).
 - Alpaca's asset list in the same run spells punctuated symbols `ABR.PRD`,
   `BRK.B`, `CLBR.U`, `NE.WS`, `NE.WSA` (500 of 13,202 universe symbols).
+
+### SEC's ticker map, captured 2026-12-08 with the operator's contact
+
+Paper-run `f50b-tickers`
+([run 48159586564](https://github.com/johnathonfox/capybara-platform/actions/runs/48159586564)),
+20:57:08Z, after the deploy wrote `SEC_USER_AGENT` into trading-secrets. The
+User-Agent reached curl through `--variable`/`--expand-user-agent`, never argv
+or the log. Same gzip+base64, sha256 and byte-count check as above.
+
+| File | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|
+| `sec/company_tickers_exchange_2026-12-08.json` | `GET https://www.sec.gov/files/company_tickers_exchange.json` | 200 | 518861 | `a64333df…789d9b5a` |
+
+10,341 rows; `data` comes before `fields` in the body; 153 rows have a null
+exchange. SEC spells classes and preferreds with a dash (`BRK-B`, `BAC-PL`).
