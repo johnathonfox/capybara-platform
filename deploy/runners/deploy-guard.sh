@@ -66,9 +66,20 @@ main() {
   local candidate=${1:?usage: deploy-guard.sh <candidate-commit-sha>}
   local image deployed verdict reason out mainline
 
-  # The mainline ref the rollback rule is judged against. `fetch-depth: 0` gives
-  # CI every branch, but fall back rather than fail if it is somehow absent.
-  mainline=${MAIN_REF:-origin/main}
+  # The mainline ref the rollback rule is judged against: main's tip AS IT
+  # STANDS NOW, fetched fresh. Not the checkout's `origin/main`: on a push run
+  # actions/checkout points that ref at THIS run's commit, so a newer main
+  # commit already deployed read as "not on main" (a branch deploy) and the
+  # older run reclaimed the host. Measured 2026-12-08: #364's run (bf1928b)
+  # deployed after #366's (da46a58) and rolled the devbox back. Fall back to
+  # the checkout's ref only if the fetch fails, and say so.
+  if [ -z "${MAIN_REF:-}" ] && git fetch --quiet --no-tags origin \
+    +refs/heads/main:refs/remotes/origin/guard-main 2>/dev/null; then
+    mainline=origin/guard-main
+  else
+    mainline=${MAIN_REF:-origin/main}
+    [ -z "${MAIN_REF:-}" ] && echo "::warning::deploy guard could not fetch main; judging against the checkout's $mainline"
+  fi
   git rev-parse --verify --quiet "${mainline}^{commit}" >/dev/null || mainline=main
 
   image=$(kubectl -n trading get deploy core-api \
