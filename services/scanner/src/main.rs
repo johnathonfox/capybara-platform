@@ -16,8 +16,8 @@ use scanner::facts::read_facts;
 use scanner::massive::{self, check_real_time, MassiveClient};
 use scanner::publish::{publish, FactsSource, ScanDocument};
 use scanner::rank::{
-    apply_adv20, apply_splits, apply_window_volume, rank, row_from, traded_since, SnapshotFacts,
-    Split,
+    apply_adv20, apply_profile, apply_splits, apply_window_volume, rank, row_from, traded_since,
+    SnapshotFacts, Split,
 };
 use scanner::universe::{batches, scannable, Universe};
 use scanner::vendor::{volume_spans, DataClient, TradingClient};
@@ -323,7 +323,9 @@ impl Runner {
         let facts_as_of = match read_facts(&mut self.redis, &shown).await {
             Ok(facts) => {
                 for row in ranked.iter_mut() {
-                    apply_adv20(row, facts.get(&row.symbol).and_then(|f| f.adv20));
+                    let fact = facts.get(&row.symbol);
+                    apply_adv20(row, fact.and_then(|f| f.adv20));
+                    apply_profile(row, fact);
                 }
                 facts.values().map(|f| f.as_of).min()
             }

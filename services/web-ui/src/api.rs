@@ -659,6 +659,19 @@ pub struct ScanRow {
     pub vol_x_adv20: Option<String>,
     #[serde(default)]
     pub spread_pct: Option<String>,
+    /// Dollars traded in the window so far, estimated as window volume ×
+    /// last price (the filter bar, 2026-12-07).
+    #[serde(default)]
+    pub dollar_vol: Option<String>,
+    /// Market cap at the universe facts' close.
+    #[serde(default)]
+    pub market_cap_usd: Option<String>,
+    /// `nano` / `micro` / `small` / `mid` / `large`.
+    #[serde(default)]
+    pub cap_tier: Option<String>,
+    /// The sector its SIC code maps to.
+    #[serde(default)]
+    pub sector: Option<String>,
     /// Which bar the reference close came from (`prev_daily` or `daily`).
     #[serde(default)]
     pub reference: String,

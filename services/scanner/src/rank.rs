@@ -252,6 +252,20 @@ pub struct ScanRow {
     pub vol_x_adv20: Option<Decimal>,
     #[serde(with = "opt_dec_str")]
     pub spread_pct: Option<Decimal>,
+    /// `window_vol × last`: dollars traded in this window so far, rounded
+    /// to the dollar. An estimate (every share at the last price), labelled
+    /// so on the page; `None` when the window's volume is unknown.
+    #[serde(with = "opt_dec_str")]
+    pub dollar_vol: Option<Decimal>,
+    /// Market cap in dollars at the facts' close (#226), for the filter
+    /// bar's cap buckets.
+    #[serde(with = "opt_dec_str")]
+    pub market_cap_usd: Option<Decimal>,
+    /// `nano` / `micro` / `small` / `mid` / `large`, as universe-facts
+    /// banded the cap. `None` when the cap is unknown.
+    pub cap_tier: Option<String>,
+    /// The sector its SIC code maps to ([`crate::sector::sector_of`]).
+    pub sector: Option<String>,
     pub reference: Reference,
     /// The split taking effect today that `prev_close` was put on today's
     /// share basis for, as `new:old` (`"1:60"`; F-41). Absent on every row
@@ -361,6 +375,10 @@ pub fn row_from(f: &SnapshotFacts, window: Window, opens: u32) -> Option<ScanRow
         adv20: None,
         vol_x_adv20: None,
         spread_pct: spread_pct(f.bid, f.ask),
+        dollar_vol: None,
+        market_cap_usd: None,
+        cap_tier: None,
+        sector: None,
         reference,
         split: f.split.map(|s| s.to_string()),
         reference_volume,
@@ -388,8 +406,21 @@ pub fn apply_adv20(row: &mut ScanRow, adv20: Option<Decimal>) {
     refresh_volume_ratios(row);
 }
 
+/// Fill in what the filter bar reads from the universe facts: market cap,
+/// its band, and the sector from the SIC code. Absent facts leave all three
+/// `None`: an unknown cap is not a small one.
+pub fn apply_profile(row: &mut ScanRow, fact: Option<&crate::facts::UniverseFact>) {
+    row.market_cap_usd = fact.and_then(|f| f.market_cap_usd);
+    row.cap_tier = fact.and_then(|f| f.cap_tier.clone());
+    row.sector = fact
+        .and_then(|f| f.sic_code.as_deref())
+        .and_then(crate::sector::sector_of)
+        .map(str::to_string);
+}
+
 fn refresh_volume_ratios(row: &mut ScanRow) {
     let volume = row.window_vol.map(Decimal::from);
+    row.dollar_vol = volume.map(|v| (v * row.last).round_dp(0));
     row.vol_frac_prev_day = match (volume, row.reference_volume) {
         (Some(v), Some(base)) if base > 0 => Some(pct(v / Decimal::from(base))),
         _ => None,
@@ -1005,6 +1036,37 @@ mod tests {
 
     /// The hand-check the issue asks for: the ratio is the published window
     /// volume over the published ADV20.
+    /// The filter bar's fields: dollar volume from the window's shares at
+    /// the last price, and the cap, band and sector from the facts.
+    #[test]
+    fn the_profile_and_dollar_volume_fill_from_facts_and_volume() {
+        let mut row = pre(&rolled()).unwrap();
+        assert_eq!(row.dollar_vol, None, "no volume yet: unknown, not zero");
+        apply_window_volume(&mut row, 1_500);
+        assert_eq!(
+            row.dollar_vol,
+            Some((Decimal::from(1_500) * row.last).round_dp(0))
+        );
+
+        let fact = crate::facts::parse_fact(
+            r#"{"as_of":"2026-12-04","market_cap_usd":"4500000000","cap_tier":"mid","sic_code":"3674","adv20":"1000"}"#,
+        )
+        .unwrap();
+        apply_profile(&mut row, Some(&fact));
+        assert_eq!(row.market_cap_usd, Some(dec("4500000000")));
+        assert_eq!(row.cap_tier.as_deref(), Some("mid"));
+        assert_eq!(row.sector.as_deref(), Some("Technology"));
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains(r#""market_cap_usd":"4500000000""#), "{json}");
+        assert!(json.contains(r#""sector":"Technology""#), "{json}");
+
+        apply_profile(&mut row, None);
+        assert_eq!(
+            (row.market_cap_usd, row.cap_tier.clone(), row.sector.clone()),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn vol_x_adv20_is_the_window_volume_over_the_adv20() {
         let mut row = pre(&rolled()).unwrap();

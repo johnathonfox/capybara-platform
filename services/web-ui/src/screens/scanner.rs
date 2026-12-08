@@ -144,15 +144,72 @@ fn tab_class(active: bool) -> &'static str {
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
 const REFRESH_MS: u32 = 60_000;
 
+/// Which way the ranked move must point (the filter bar, operator
+/// 2026-12-07 after the Signal8 review).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Direction {
+    Up,
+    Down,
+    #[default]
+    Both,
+}
+
+impl Direction {
+    pub const ALL: [Direction; 3] = [Direction::Up, Direction::Down, Direction::Both];
+    fn label(self) -> &'static str {
+        match self {
+            Direction::Up => "Up",
+            Direction::Down => "Down",
+            Direction::Both => "Both",
+        }
+    }
+}
+
+/// The move presets, in percent ("Any" clears the box).
+pub const MOVE_PRESETS: [&str; 5] = ["2", "5", "10", "20", "50"];
+/// The cap bands universe-facts writes, with their ranges for the tooltip.
+pub const CAP_TIERS: [(&str, &str, &str); 5] = [
+    ("nano", "Nano", "Under $50M"),
+    ("micro", "Micro", "$50M to $300M"),
+    ("small", "Small", "$300M to $2B"),
+    ("mid", "Mid", "$2B to $10B"),
+    ("large", "Large", "$10B and up"),
+];
+/// The dollar-volume presets: (dollars, label).
+pub const DOLLAR_VOL_PRESETS: [(i64, &str); 3] =
+    [(100_000, "$100K"), (1_000_000, "$1M"), (10_000_000, "$10M")];
+
 /// The operator's thresholds. All optional: an empty box means "no bound",
 /// not zero.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filters {
     /// On the board's ranked move ([`ScanWindow::ranked_move`]).
     pub min_move_abs: Option<Decimal>,
+    pub direction: Direction,
     pub min_vol: Option<u64>,
     pub min_price: Option<Decimal>,
     pub max_price: Option<Decimal>,
+    /// Window dollar volume at least this.
+    pub min_dollar_vol: Option<Decimal>,
+    /// Cap bands to keep; empty keeps every row.
+    pub cap_tiers: Vec<String>,
+    /// The one sector to keep; `None` keeps every row.
+    pub sector: Option<String>,
+}
+
+impl Filters {
+    /// Whether a filter on a nightly fact (cap band, sector) is set. Those
+    /// filters drop a row whose fact is unknown, and the board counts them.
+    pub fn on_facts(&self) -> bool {
+        !self.cap_tiers.is_empty() || self.sector.is_some()
+    }
+}
+
+/// Whether the row's nightly facts are unknown for a filter that is set:
+/// the reason [`passes`] dropped it, counted under the table.
+pub fn dropped_for_unknown_fact(row: &ScanRow, f: &Filters) -> bool {
+    (!f.cap_tiers.is_empty() && row.cap_tier.is_none())
+        || (f.sector.is_some() && row.sector.is_none())
 }
 
 /// Parse a filter box. Blank or unparseable means "no bound" — a half-typed
@@ -182,6 +239,11 @@ fn vol_bound(raw: &str) -> Option<u64> {
 /// fields would make it invisible with nothing to say so; showing it puts the
 /// oddity in front of the operator, which is the legacy "optional upstream
 /// data fails open" lesson applied to a view.
+///
+/// The exception is a filter on a nightly fact (cap band, sector): a row
+/// whose fact is unknown does not pass it, because "Large" showing names of
+/// unknown size would answer a different question. The board says how many
+/// rows that hid ([`dropped_for_unknown_fact`]).
 pub fn passes(row: &ScanRow, f: &Filters, window: ScanWindow) -> bool {
     let moved = window
         .ranked_move(row)
@@ -189,6 +251,36 @@ pub fn passes(row: &ScanRow, f: &Filters, window: ScanWindow) -> bool {
     if let (Some(min), Some(moved)) = (f.min_move_abs, moved) {
         if moved.abs() < min {
             return false;
+        }
+    }
+    if let Some(moved) = moved {
+        match f.direction {
+            Direction::Up if moved <= Decimal::ZERO => return false,
+            Direction::Down if moved >= Decimal::ZERO => return false,
+            _ => {}
+        }
+    }
+    if !f.cap_tiers.is_empty() {
+        match &row.cap_tier {
+            Some(t) if f.cap_tiers.iter().any(|w| w == t) => {}
+            _ => return false,
+        }
+    }
+    if let Some(want) = &f.sector {
+        if row.sector.as_ref() != Some(want) {
+            return false;
+        }
+    }
+    if let Some(min) = f.min_dollar_vol {
+        // Unknown volume fails open, as the share-volume box does.
+        if let Some(v) = row
+            .dollar_vol
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v).ok())
+        {
+            if v < min {
+                return false;
+            }
         }
     }
     if let Some(min) = f.min_vol {
@@ -302,6 +394,49 @@ fn vol_cell(v: Option<u64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string())
 }
 
+/// A dollar figure as `$4.5B` / `$12.3M` / `$850K` / `$420`, for the cap and
+/// dollar-volume columns. Display only: the wire keeps the full decimal.
+/// Unknown is a dash, an unparseable value is shown as sent.
+pub fn compact_usd(v: &Option<String>) -> String {
+    let Some(raw) = v else {
+        return "—".to_string();
+    };
+    let Ok(d) = Decimal::from_str(raw) else {
+        return raw.clone();
+    };
+    let (scale, suffix) = if d.abs() >= Decimal::from(1_000_000_000_000_i64) {
+        (Decimal::from(1_000_000_000_000_i64), "T")
+    } else if d.abs() >= Decimal::from(1_000_000_000) {
+        (Decimal::from(1_000_000_000), "B")
+    } else if d.abs() >= Decimal::from(1_000_000) {
+        (Decimal::from(1_000_000), "M")
+    } else if d.abs() >= Decimal::from(1_000) {
+        (Decimal::from(1_000), "K")
+    } else {
+        return format!("${}", d.round_dp(0));
+    };
+    let x = d / scale;
+    let dp = if x.abs() >= Decimal::from(100) { 0 } else { 1 };
+    format!("${}{suffix}", x.round_dp(dp).normalize())
+}
+
+/// The sectors present on `rows`, sorted, for the sector picker.
+pub fn sectors_on(rows: &[ScanRow]) -> Vec<String> {
+    let mut v: Vec<String> = rows.iter().filter_map(|r| r.sector.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A segmented-control button's classes.
+fn chip_class(on: bool) -> &'static str {
+    if on {
+        "min-h-7 rounded bg-white px-2.5 text-xs font-semibold text-slate-900 shadow-sm"
+    } else {
+        "min-h-7 rounded px-2.5 text-xs text-slate-600 hover:text-slate-900"
+    }
+}
+
 /// A counter that advances every [`REFRESH_MS`], used to restart the fetch.
 ///
 /// Read *inside* the `use_resource` async block so `ReactiveContext` tracks it
@@ -353,13 +488,38 @@ pub fn Scanner() -> Element {
     let mut min_vol = use_signal(String::new);
     let mut min_price = use_signal(String::new);
     let mut max_price = use_signal(String::new);
+    let mut direction = use_signal(Direction::default);
+    let mut cap_tiers = use_signal(Vec::<String>::new);
+    let mut sector = use_signal(|| Option::<String>::None);
+    let mut min_dollar_vol = use_signal(|| Option::<i64>::None);
 
     let w = window();
     let filters = Filters {
         min_move_abs: bound(&min_gap()),
+        direction: direction(),
         min_vol: vol_bound(&min_vol()),
         min_price: bound(&min_price()),
         max_price: bound(&max_price()),
+        min_dollar_vol: min_dollar_vol().map(Decimal::from),
+        cap_tiers: cap_tiers(),
+        sector: sector(),
+    };
+    // The sector picker lists what this board holds (plus the one picked, so
+    // it stays selectable when a refresh drops its last row).
+    let mut sector_options = match scan() {
+        Some(Ok(r)) => r.scan.map(|d| sectors_on(&d.rows)).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if let Some(s) = sector() {
+        if !sector_options.contains(&s) {
+            sector_options.push(s);
+            sector_options.sort();
+        }
+    }
+    let move_label = if w == ScanWindow::AfterHours {
+        "Chg since close"
+    } else {
+        "Gap"
     };
 
     rsx! {
@@ -395,6 +555,99 @@ pub fn Scanner() -> Element {
                                 }
                             },
                             "{tab.label()}"
+                        }
+                    }
+                }
+
+                // The quick filter bar: one click each, stacking with the
+                // boxes below (operator 2026-12-07, after Signal8's).
+                div { class: "mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 text-xs",
+                    div { role: "group", aria_label: "Direction", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
+                        for d in Direction::ALL {
+                            button {
+                                key: "{d.label()}",
+                                r#type: "button",
+                                aria_pressed: "{direction() == d}",
+                                class: chip_class(direction() == d),
+                                onclick: move |_| direction.set(d),
+                                "{d.label()}"
+                            }
+                        }
+                    }
+                    div { role: "group", aria_label: "Minimum move", class: "flex items-center gap-1 rounded-md bg-slate-100 p-0.5",
+                        span { class: "px-1.5 text-slate-500", "{move_label}" }
+                        button {
+                            r#type: "button",
+                            aria_pressed: "{min_gap().trim().is_empty()}",
+                            class: chip_class(min_gap().trim().is_empty()),
+                            onclick: move |_| min_gap.set(String::new()),
+                            "Any"
+                        }
+                        for p in MOVE_PRESETS {
+                            button {
+                                key: "{p}",
+                                r#type: "button",
+                                aria_pressed: "{min_gap().trim() == p}",
+                                class: chip_class(min_gap().trim() == p),
+                                onclick: move |_| min_gap.set(p.to_string()),
+                                "≥ {p}%"
+                            }
+                        }
+                    }
+                    div { role: "group", aria_label: "Market cap", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
+                        for (key, label, range) in CAP_TIERS {
+                            button {
+                                key: "{key}",
+                                r#type: "button",
+                                title: "{label} caps: {range}. Several can be on; a name whose cap is unknown is hidden while any is on.",
+                                aria_pressed: "{cap_tiers().iter().any(|t| t == key)}",
+                                class: chip_class(cap_tiers().iter().any(|t| t == key)),
+                                onclick: move |_| {
+                                    let mut v = cap_tiers();
+                                    if let Some(i) = v.iter().position(|t| t == key) {
+                                        v.remove(i);
+                                    } else {
+                                        v.push(key.to_string());
+                                    }
+                                    cap_tiers.set(v);
+                                },
+                                "{label}"
+                            }
+                        }
+                    }
+                    div { role: "group", aria_label: "Dollar volume", class: "flex items-center gap-1 rounded-md bg-slate-100 p-0.5",
+                        span { class: "px-1.5 text-slate-500", title: "Dollars traded in this window, estimated as volume × last price", "$ Vol" }
+                        button {
+                            r#type: "button",
+                            aria_pressed: "{min_dollar_vol().is_none()}",
+                            class: chip_class(min_dollar_vol().is_none()),
+                            onclick: move |_| min_dollar_vol.set(None),
+                            "Any"
+                        }
+                        for (dollars, label) in DOLLAR_VOL_PRESETS {
+                            button {
+                                key: "{label}",
+                                r#type: "button",
+                                aria_pressed: "{min_dollar_vol() == Some(dollars)}",
+                                class: chip_class(min_dollar_vol() == Some(dollars)),
+                                onclick: move |_| min_dollar_vol.set(Some(dollars)),
+                                "≥ {label}"
+                            }
+                        }
+                    }
+                    label { class: "flex items-center gap-1 text-slate-500",
+                        "Sector"
+                        select {
+                            class: "rounded border border-slate-300 px-1.5 py-1 text-xs text-slate-800",
+                            title: "Sector from the SIC code (our mapping). A name with no SIC sector is hidden while one is picked.",
+                            onchange: move |e| {
+                                let v = e.value();
+                                sector.set(if v.is_empty() { None } else { Some(v) });
+                            },
+                            option { value: "", selected: sector().is_none(), "All" }
+                            for s in sector_options {
+                                option { key: "{s}", value: "{s}", selected: sector().as_deref() == Some(s.as_str()), "{s}" }
+                            }
                         }
                     }
                 }
@@ -499,6 +752,14 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
         .iter()
         .filter(|r| passes(r, &filters, window))
         .collect();
+    let hidden_unknown = if filters.on_facts() {
+        doc.rows
+            .iter()
+            .filter(|r| dropped_for_unknown_fact(r, &filters))
+            .count()
+    } else {
+        0
+    };
     let generated = utc_hms(doc.generated_at_ns);
     let after_hours = window == ScanWindow::AfterHours;
     let adv20_title = adv20_title(doc.facts_as_of.as_deref());
@@ -535,6 +796,12 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                 "Excluded {doc.dropped_non_equity} warrants, units, rights"
             }
             span { class: "font-medium text-slate-600", "Showing {shown.len()}" }
+            if hidden_unknown > 0 {
+                span { title: "A cap or sector filter is on, and these rows' cap or sector is not known (no universe facts for them)",
+                    "{hidden_unknown} hidden: cap or sector not known"
+                }
+            }
+            span { title: "Filters apply to the board the scanner publishes: its top rows by the size of the move", "Filters apply to the top {doc.ranked} movers" }
         }
 
         if shown.is_empty() {
@@ -558,6 +825,9 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             th { class: "px-4 py-2", "Vol / prev day" }
                             th { class: "px-4 py-2", title: "{adv20_title}", "Vol / ADV20" }
                             th { class: "px-4 py-2", "Spread %" }
+                            th { class: "px-4 py-2", title: "Dollars traded in this window, estimated as volume × last price", "$ Vol" }
+                            th { class: "px-4 py-2", title: "Market cap at the universe facts' close", "Mkt cap" }
+                            th { class: "px-4 py-2", title: "Sector from the SIC code (our mapping)", "Sector" }
                             th { class: "px-4 py-2", title: "Fill the order ticket with this row: a day limit at its last price. Nothing is sent.", "Ticket" }
                             th { class: "px-4 py-2", title: "Ask the agents for a trade idea on this symbol, as Analyze on the Ideas screen does. It uses one of today's analyses; nothing is sent to the broker.", "Idea" }
                         }
@@ -569,6 +839,9 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                 let frac = vol_multiple_cell(&row.vol_frac_prev_day);
                                 let x_adv20 = vol_multiple_cell(&row.vol_x_adv20);
                                 let spread = cell(&row.spread_pct);
+                                let dvol = compact_usd(&row.dollar_vol);
+                                let cap = compact_usd(&row.market_cap_usd);
+                                let sector = row.sector.clone().unwrap_or_else(|| "—".to_string());
                                 let close = cell(&row.session_close);
                                 let chg = cell(&row.chg_vs_close_pct);
                                 // The ranked column is the bold, coloured one.
@@ -597,6 +870,9 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                         td { class: "px-4 py-2 font-mono", "{frac}" }
                                         td { class: "px-4 py-2 font-mono", "{x_adv20}" }
                                         td { class: "px-4 py-2 font-mono", "{spread}" }
+                                        td { class: "px-4 py-2 font-mono", "{dvol}" }
+                                        td { class: "px-4 py-2 font-mono", "{cap}" }
+                                        td { class: "px-4 py-2 whitespace-nowrap text-xs", "{sector}" }
                                         td { class: "px-4 py-2 whitespace-nowrap text-xs",
                                             match crate::order::from_scan::instrument(&choices, &row.symbol) {
                                                 Ok(_) => rsx! {
@@ -799,9 +1075,118 @@ mod tests {
             adv20: None,
             vol_x_adv20: None,
             spread_pct: None,
+            dollar_vol: None,
+            market_cap_usd: None,
+            cap_tier: None,
+            sector: None,
             reference: "prev_daily".to_string(),
             split: None,
         }
+    }
+
+    #[test]
+    fn direction_keeps_the_side_of_the_ranked_move() {
+        let up = row("UP", "6", "106", None);
+        let down = row("DN", "-6", "94", None);
+        let f = |d| Filters {
+            direction: d,
+            ..Default::default()
+        };
+        assert!(passes(&up, &f(Direction::Up), PreMarket));
+        assert!(!passes(&down, &f(Direction::Up), PreMarket));
+        assert!(passes(&down, &f(Direction::Down), PreMarket));
+        assert!(!passes(&up, &f(Direction::Down), PreMarket));
+        assert!(
+            passes(&up, &f(Direction::Both), PreMarket)
+                && passes(&down, &f(Direction::Both), PreMarket)
+        );
+    }
+
+    #[test]
+    fn cap_and_sector_filters_drop_unknown_facts_and_count_them() {
+        let mut mid = row("MID", "6", "106", None);
+        mid.cap_tier = Some("mid".into());
+        mid.sector = Some("Technology".into());
+        let unknown = row("UNK", "6", "106", None);
+        let caps = Filters {
+            cap_tiers: vec!["mid".into(), "large".into()],
+            ..Default::default()
+        };
+        assert!(passes(&mid, &caps, PreMarket));
+        assert!(!passes(&unknown, &caps, PreMarket));
+        assert!(dropped_for_unknown_fact(&unknown, &caps));
+        assert!(!dropped_for_unknown_fact(&mid, &caps));
+        let small = Filters {
+            cap_tiers: vec!["small".into()],
+            ..Default::default()
+        };
+        assert!(!passes(&mid, &small, PreMarket));
+        assert!(
+            !dropped_for_unknown_fact(&mid, &small),
+            "known, just not small"
+        );
+
+        let tech = Filters {
+            sector: Some("Technology".into()),
+            ..Default::default()
+        };
+        assert!(passes(&mid, &tech, PreMarket));
+        assert!(!passes(&unknown, &tech, PreMarket));
+        let energy = Filters {
+            sector: Some("Energy".into()),
+            ..Default::default()
+        };
+        assert!(!passes(&mid, &energy, PreMarket));
+        // No fact filter on: nothing is dropped for being unknown.
+        assert!(passes(&unknown, &Filters::default(), PreMarket));
+        assert!(!Filters::default().on_facts());
+    }
+
+    #[test]
+    fn dollar_volume_filter_fails_open_on_unknown_volume() {
+        let mut big = row("BIG", "6", "106", Some(20_000));
+        big.dollar_vol = Some("2120000".into());
+        let mut small = row("SML", "6", "106", Some(100));
+        small.dollar_vol = Some("10600".into());
+        let quiet = row("QT", "6", "106", None);
+        let f = Filters {
+            min_dollar_vol: Some(Decimal::from(1_000_000)),
+            ..Default::default()
+        };
+        assert!(passes(&big, &f, PreMarket));
+        assert!(!passes(&small, &f, PreMarket));
+        assert!(
+            passes(&quiet, &f, PreMarket),
+            "unknown volume is not a small one"
+        );
+    }
+
+    #[test]
+    fn compact_usd_reads_like_a_scanner() {
+        let c = |v: &str| compact_usd(&Some(v.to_string()));
+        assert_eq!(c("4500000000"), "$4.5B");
+        assert_eq!(c("12345678"), "$12.3M");
+        assert_eq!(c("850000"), "$850K");
+        assert_eq!(c("420.4"), "$420");
+        assert_eq!(c("3900000000000"), "$3.9T");
+        assert_eq!(c("123456789012"), "$123B");
+        assert_eq!(compact_usd(&None), "—");
+        assert_eq!(c("lots"), "lots");
+    }
+
+    #[test]
+    fn the_sector_picker_lists_the_boards_sectors_once() {
+        let mut a = row("A", "6", "106", None);
+        a.sector = Some("Technology".into());
+        let mut b = row("B", "6", "106", None);
+        b.sector = Some("Energy".into());
+        let mut c = row("C", "6", "106", None);
+        c.sector = Some("Technology".into());
+        let d = row("D", "6", "106", None);
+        assert_eq!(
+            sectors_on(&[a, b, c, d]),
+            vec!["Energy".to_string(), "Technology".to_string()]
+        );
     }
 
     fn gap_at_least(v: &str) -> Filters {
