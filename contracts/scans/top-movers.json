@@ -1,0 +1,13 @@
+{
+  "spec_version": "0.1",
+  "name": "top-movers",
+  "title": "Top movers",
+  "description": "The biggest moves either way, at least $1 and $100K traded in this window.",
+  "windows": ["premarket", "regular", "afterhours"],
+  "where": [
+    { "field": "last", "op": "gte", "value": "1" },
+    { "field": "dollar_vol", "op": "gte", "value": "100000" }
+  ],
+  "sort": { "field": "abs_move_pct", "direction": "desc" },
+  "limit": 100
+}

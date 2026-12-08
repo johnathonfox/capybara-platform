@@ -91,13 +91,45 @@ pub struct ScanDocument {
     pub halts_read_at_ns: Option<i64>,
     /// Symbols the feed showed halted at that read, board or not.
     pub halted_now: Option<usize>,
+    /// Which spec cut this board (#229), or `None` for the window's default
+    /// board (the top rows by size of move).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<SpecInfo>,
     pub rows: Vec<ScanRow>,
+}
+
+/// A spec board's own counts, so "nothing matched" and "we could not tell"
+/// stay apart.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpecInfo {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// Rows that matched before the spec's limit.
+    pub matched: usize,
+    /// Rows a predicate could not judge (a value unknown): not matched, not
+    /// rejected.
+    pub unmeasured: usize,
+    /// How many symbols' window volume was read this pass. A volume
+    /// predicate counts the others unmeasured.
+    pub volume_read_for: usize,
+}
+
+/// The Redis key a spec's board for `window` is published under. core-api's
+/// `scanner::spec_key` builds the same string from a preset it knows; each
+/// side's tests pin the shape.
+pub fn spec_key(window: Window, spec: &str) -> String {
+    format!("scan:{}:spec:{spec}", window.as_str())
 }
 
 /// The key and the value a board is stored as: its own window's key, so the
 /// key and the document's `window` cannot disagree.
-pub fn encode(doc: &ScanDocument) -> serde_json::Result<(&'static str, String)> {
-    Ok((doc.window.key(), serde_json::to_string(doc)?))
+pub fn encode(doc: &ScanDocument) -> serde_json::Result<(String, String)> {
+    let key = match &doc.spec {
+        Some(s) => spec_key(doc.window, &s.name),
+        None => doc.window.key().to_string(),
+    };
+    Ok((key, serde_json::to_string(doc)?))
 }
 
 pub async fn publish(
@@ -128,6 +160,7 @@ mod tests {
             facts_as_of: NaiveDate::from_ymd_opt(2026, 10, 16),
             halts_read_at_ns: None,
             halted_now: None,
+            spec: None,
             rows: Vec::new(),
         }
     }
@@ -167,6 +200,31 @@ mod tests {
             assert_eq!(key, window.key());
             assert!(json.contains(&format!(r#""window":"{}""#, window.as_str())));
         }
+    }
+
+    /// A spec's board lands under its own key, beside the window's default
+    /// one, and carries its counts; the default board carries no `spec`.
+    #[test]
+    fn a_spec_board_is_stored_under_its_spec_key() {
+        let spec = SpecInfo {
+            name: "top-movers".into(),
+            title: "Top movers".into(),
+            description: "d".into(),
+            matched: 7,
+            unmeasured: 2,
+            volume_read_for: 450,
+        };
+        let (key, json) = encode(&ScanDocument {
+            window: Window::Regular,
+            spec: Some(spec),
+            ..doc()
+        })
+        .unwrap();
+        assert_eq!(key, "scan:regular:spec:top-movers");
+        assert!(json.contains(r#""spec":{"name":"top-movers""#), "{json}");
+        assert!(json.contains(r#""unmeasured":2"#), "{json}");
+        let (_, plain) = encode(&doc()).unwrap();
+        assert!(!plain.contains(r#""spec""#), "{plain}");
     }
 
     /// A nanosecond timestamp exceeds f64's integer precision, so it must not

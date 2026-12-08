@@ -1,0 +1,13 @@
+{
+  "spec_version": "0.1",
+  "name": "volume-surge",
+  "title": "Volume surge",
+  "description": "Already traded at least a whole average day's volume in this window (Vol / ADV20 of 1 or more), with at least $1M traded. Vol / ADV20 is not time-of-day RVOL.",
+  "windows": ["premarket", "regular", "afterhours"],
+  "where": [
+    { "field": "vol_x_adv20", "op": "gte", "value": "1" },
+    { "field": "dollar_vol", "op": "gte", "value": "1000000" }
+  ],
+  "sort": { "field": "vol_x_adv20", "direction": "desc" },
+  "limit": 100
+}

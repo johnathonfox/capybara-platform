@@ -1,0 +1,13 @@
+{
+  "spec_version": "0.1",
+  "name": "big-caps-moving",
+  "title": "Mid and large caps moving",
+  "description": "Mid and large caps ($2B and up) moving at least 2% either way.",
+  "windows": ["premarket", "regular", "afterhours"],
+  "where": [
+    { "field": "cap_tier", "op": "in", "values": ["mid", "large"] },
+    { "field": "abs_move_pct", "op": "gte", "value": "2" }
+  ],
+  "sort": { "field": "abs_move_pct", "direction": "desc" },
+  "limit": 100
+}

@@ -1,0 +1,14 @@
+{
+  "spec_version": "0.1",
+  "name": "gappers-down",
+  "title": "Gappers down",
+  "description": "Down at least 5% on the window's move, at least $1, with at least $250K traded.",
+  "windows": ["premarket", "regular", "afterhours"],
+  "where": [
+    { "field": "move_pct", "op": "lte", "value": "-5" },
+    { "field": "last", "op": "gte", "value": "1" },
+    { "field": "dollar_vol", "op": "gte", "value": "250000" }
+  ],
+  "sort": { "field": "move_pct", "direction": "asc" },
+  "limit": 100
+}

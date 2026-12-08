@@ -36,6 +36,24 @@ for example in sorted((ROOT / "contracts/schemas/examples/v0.2").glob("*.json"))
         print(f"FAIL: v0.2/{example.name}: {e.message}")
         fail = 1
 
+schema_scan = json.loads((ROOT / "contracts/schemas/scan_spec_v0.1.schema.json").read_text())
+jsonschema.Draft202012Validator.check_schema(schema_scan)
+print("ok: scan_spec_v0.1.schema.json is valid draft 2020-12")
+scan_names = set()
+for preset in sorted((ROOT / "contracts/scans").glob("*.json")):
+    spec = json.loads(preset.read_text())
+    try:
+        jsonschema.validate(spec, schema_scan, cls=jsonschema.Draft202012Validator)
+        if spec["name"] != preset.stem:
+            raise jsonschema.ValidationError(f"name {spec['name']!r} is not the file's stem")
+        if spec["name"] in scan_names:
+            raise jsonschema.ValidationError(f"duplicate scan name {spec['name']!r}")
+        scan_names.add(spec["name"])
+        print(f"ok: scan preset {preset.name} validates")
+    except jsonschema.ValidationError as e:
+        print(f"FAIL: scans/{preset.name}: {e.message}")
+        fail = 1
+
 schema_idea = json.loads((ROOT / "contracts/schemas/trade_idea_v0.1.schema.json").read_text())
 jsonschema.Draft202012Validator.check_schema(schema_idea)
 print("ok: trade_idea_v0.1.schema.json is valid draft 2020-12")

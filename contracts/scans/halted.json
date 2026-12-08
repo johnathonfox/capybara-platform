@@ -1,0 +1,12 @@
+{
+  "spec_version": "0.1",
+  "name": "halted",
+  "title": "Halted and resumed",
+  "description": "Halted now, or halted or resumed today, from Nasdaq Trader's halts feed; biggest move first.",
+  "windows": ["premarket", "regular", "afterhours"],
+  "where": [
+    { "field": "halt_state", "op": "exists" }
+  ],
+  "sort": { "field": "abs_move_pct", "direction": "desc" },
+  "limit": 100
+}

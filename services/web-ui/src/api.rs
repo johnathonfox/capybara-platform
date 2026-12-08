@@ -699,6 +699,20 @@ pub struct ScanHalt {
     pub halts_today: u32,
 }
 
+/// A spec board's own counts (#229).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanSpecInfo {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// Rows that matched before the spec's limit.
+    pub matched: usize,
+    /// Rows a predicate could not judge because a value was unknown.
+    pub unmeasured: usize,
+    /// Symbols whose window volume the scanner read this pass.
+    pub volume_read_for: usize,
+}
+
 /// A published board, with the provenance needed to judge it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScanDocument {
@@ -730,6 +744,10 @@ pub struct ScanDocument {
     /// Symbols the feed showed halted at that read.
     #[serde(default)]
     pub halted_now: Option<usize>,
+    /// The spec that cut this board (#229); `None` on a window's default
+    /// board.
+    #[serde(default)]
+    pub spec: Option<ScanSpecInfo>,
     pub rows: Vec<ScanRow>,
 }
 
@@ -760,6 +778,21 @@ pub async fn scan_board(window: String) -> Result<ScanResponse, ServerFnError> {
         _ => return Err(ServerFnError::new("unknown scanner window")),
     };
     forward_get_json(path, path, "scan", None).await
+}
+
+/// One spec's board (#229) for `window`. Both arguments come from the
+/// browser, so the path is built only from a known window and a compiled-in
+/// preset's own name.
+#[server]
+pub async fn scan_spec_board(window: String, spec: String) -> Result<ScanResponse, ServerFnError> {
+    if !matches!(window.as_str(), "premarket" | "regular" | "afterhours") {
+        return Err(ServerFnError::new("unknown scanner window"));
+    }
+    let Some(preset) = contracts::scan::preset(&spec).filter(|p| p.runs_in(&window)) else {
+        return Err(ServerFnError::new("unknown scan"));
+    };
+    let path = format!("/scanner/{window}/{}", preset.name);
+    forward_get_json(&path, "/scanner/{window}/{spec}", "scan", None).await
 }
 
 /// A historical 1m candle for the dashboard chart, read directly from

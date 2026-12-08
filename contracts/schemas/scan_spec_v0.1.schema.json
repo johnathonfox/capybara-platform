@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://capybara.local/contracts/scan_spec_v0.1.schema.json",
+  "title": "ScanSpec v0.1",
+  "description": "A named scanner screen (#229): predicates over a scanner row, a sort and a limit. The scanner evaluates every spec over the whole universe each pass and publishes one bounded board per spec and window. A predicate on a value the row does not have excludes the row and is counted, never treated as zero.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["spec_version", "name", "title", "description", "windows", "where", "sort", "limit"],
+  "properties": {
+    "spec_version": { "const": "0.1" },
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "windows": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["premarket", "regular", "afterhours"] }
+    },
+    "where": {
+      "type": "array",
+      "maxItems": 12,
+      "items": { "$ref": "#/$defs/predicate" }
+    },
+    "sort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "direction"],
+      "properties": {
+        "field": { "$ref": "#/$defs/numeric_field" },
+        "direction": { "enum": ["asc", "desc"] }
+      }
+    },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 300 }
+  },
+  "$defs": {
+    "numeric_field": {
+      "enum": ["move_pct", "abs_move_pct", "gap_pct", "last", "window_vol", "dollar_vol", "vol_x_adv20", "adv20", "spread_pct", "market_cap_usd", "halts_today"]
+    },
+    "text_field": { "enum": ["cap_tier", "sector", "halt_state"] },
+    "decimal": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+    "predicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field", "op", "value"],
+          "properties": {
+            "field": { "$ref": "#/$defs/numeric_field" },
+            "op": { "enum": ["gte", "gt", "lte", "lt"] },
+            "value": { "$ref": "#/$defs/decimal" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field", "op", "values"],
+          "properties": {
+            "field": { "$ref": "#/$defs/text_field" },
+            "op": { "const": "in" },
+            "values": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field", "op"],
+          "properties": {
+            "field": { "enum": ["move_pct", "abs_move_pct", "gap_pct", "last", "window_vol", "dollar_vol", "vol_x_adv20", "adv20", "spread_pct", "market_cap_usd", "halts_today", "cap_tier", "sector", "halt_state"] },
+            "op": { "const": "exists" }
+          }
+        }
+      ]
+    }
+  }
+}
