@@ -169,11 +169,23 @@ mod tests {
                 read,
                 Some(scanner::facts::UniverseFact {
                     as_of,
-                    adv20: adv20.map(|d| d.normalize())
+                    adv20: adv20.map(|d| d.normalize()),
+                    market_cap_usd: None,
+                    cap_tier: None,
+                    sic_code: None,
                 }),
                 "{adv20:?}"
             );
         }
+        // The filter bar's fields (2026-12-07): cap, its band and the SIC.
+        let mut full = fact("Y", None);
+        full.market_cap_usd = Some(dec!(4500000000.00));
+        full.cap_tier = Some(CapTier::Mid);
+        full.sic_code = Some("3674".into());
+        let read = scanner::facts::parse_fact(&value(&full, as_of)).unwrap();
+        assert_eq!(read.market_cap_usd, Some(dec!(4500000000)));
+        assert_eq!(read.cap_tier.as_deref(), Some("mid"));
+        assert_eq!(read.sic_code.as_deref(), Some("3674"));
     }
 
     /// idea-scout's swing funnel reads this hash too (F-44 D): its cap-tier,
