@@ -109,6 +109,33 @@ commit, or a deployment whose tag it cannot identify.
 executes that commit's workflow, which may predate the guard. To repair the
 host, re-run the NEWEST run, or push again.
 
+## Missing secret keys stop the deploy
+
+After the credentials steps write the `capybara-paper` environment's secrets
+into the cluster, and before anything is applied, "Every armed workload's
+secret keys are present" (`scripts/check_required_secrets.py`) fails the
+deploy if a workload the devbox overlay runs needs a key the host lacks. It
+prints each armed workload's keys, then one error line per missing key:
+
+    ::error::armed workload lacks a secret key -- CronJob/universe-facts: trading-secrets/SEC_USER_AGENT
+
+A workload needs:
+- every non-optional `secretKeyRef` in its pod spec; and
+- the keys its manifest declares in the annotation
+  `capybara/requires-secret-keys` (`secret/KEY` words). `envFrom` mounts a
+  whole Secret, so only the job can say which keys its binary refuses to run
+  without. CI (`--lint`) refuses an armed CronJob that mounts a Secret and
+  declares nothing.
+
+Keys gated by a ConfigMap flag (core-api's broker keys under
+`SUBMIT_ENABLED`, idea-scout's under `IDEA_SCOUT_ENABLED`, bank-sync's,
+telegram-bot's) are checked by the credentials steps, which know the flags.
+
+To clear it: add the key under GitHub → Settings → Environments →
+`capybara-paper` → Environment secrets and re-run the newest run, or disarm
+the workload in the overlay. Only key names are read; no value leaves the
+cluster.
+
 ## The equity feeds (`ALPACA_QUOTE_FEED`, `ALPACA_DATA_FEED`)
 
 Two settings pick an equity tape. On the paper host:
