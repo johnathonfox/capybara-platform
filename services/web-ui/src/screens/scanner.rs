@@ -29,7 +29,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
-use crate::api::{scan_board, ScanDocument, ScanRow};
+use crate::api::{scan_board, ScanDocument, ScanHalt, ScanRow};
 use crate::ideas::AnalyzeNext;
 
 /// One board. The scanner service publishes each under its own key, and
@@ -179,6 +179,101 @@ pub const CAP_TIERS: [(&str, &str, &str); 5] = [
 pub const DOLLAR_VOL_PRESETS: [(i64, &str); 3] =
     [(100_000, "$100K"), (1_000_000, "$1M"), (10_000_000, "$10M")];
 
+/// The halt filter (#233).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HaltFilter {
+    #[default]
+    Any,
+    /// Halted at the last read.
+    HaltedNow,
+    /// Halted now, or halted or resumed today.
+    Today,
+}
+
+impl HaltFilter {
+    pub const ALL: [HaltFilter; 3] = [HaltFilter::Any, HaltFilter::HaltedNow, HaltFilter::Today];
+    fn label(self) -> &'static str {
+        match self {
+            HaltFilter::Any => "Any",
+            HaltFilter::HaltedNow => "Halted now",
+            HaltFilter::Today => "Halted today",
+        }
+    }
+}
+
+/// What Nasdaq's common halt codes mean, for the cell's tooltip
+/// (nasdaqtrader.com Trader.aspx?id=TradeHaltCodes). Others show as sent.
+pub fn halt_code_meaning(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "LUDP" | "M" => "Volatility trading pause (LULD)",
+        "LUDS" => "Volatility trading pause, straddle condition",
+        "T1" => "News pending",
+        "T2" => "News released",
+        "T3" => "News and resumption times",
+        "T5" => "Single-stock trading pause",
+        "T6" => "Extraordinary market activity",
+        "T7" => "Quotes resumed, trading still paused",
+        "T8" => "ETF halt",
+        "T12" => "More information requested by Nasdaq",
+        "H4" => "Non-compliance",
+        "H9" => "Not current in required filings",
+        "H10" => "SEC trading suspension",
+        "H11" => "Regulatory concern",
+        "M1" => "Corporate action",
+        "M2" => "Quotation not available",
+        "IPO1" => "IPO not yet trading",
+        "MWC1" | "MWC2" | "MWC3" | "MWC0" => "Market-wide circuit breaker",
+        "D" => "Security deleted",
+        _ => return None,
+    })
+}
+
+/// A halt cell's text and tooltip: `HALTED 10:10 T1` while halted, or
+/// `RES LUDP ×2` once resumed (×N only for more than one halt today).
+pub fn halt_cell(h: &ScanHalt) -> (String, String) {
+    let hm = |t: i64| {
+        crate::components::ui::format_et_hm(t)
+            .trim_end_matches(" ET")
+            .to_string()
+    };
+    let at = hm(h.halted_at_ns);
+    let meaning = halt_code_meaning(&h.code).unwrap_or("reason as Nasdaq sent it");
+    let times = if h.halts_today > 1 {
+        format!(" ×{}", h.halts_today)
+    } else {
+        String::new()
+    };
+    let code = if h.code.is_empty() {
+        "—".to_string()
+    } else {
+        h.code.clone()
+    };
+    if h.state == "halted" {
+        let resume = h
+            .resumes_at_ns
+            .map(|t| format!(", trading due to resume {} ET", hm(t)))
+            .unwrap_or_default();
+        (
+            format!("HALTED {at} {code}"),
+            format!(
+                "Halted at {at} ET: {code}, {meaning}{resume}. From Nasdaq Trader's halts feed."
+            ),
+        )
+    } else {
+        let res = h
+            .resumes_at_ns
+            .map(|t| format!(", resumed {} ET", hm(t)))
+            .unwrap_or_default();
+        (
+            format!("RES {code}{times}"),
+            format!(
+                "Halted at {at} ET: {code}, {meaning}{res}; {} halt(s) today. From Nasdaq Trader's halts feed.",
+                h.halts_today
+            ),
+        )
+    }
+}
+
 /// The operator's thresholds. All optional: an empty box means "no bound",
 /// not zero.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -195,6 +290,7 @@ pub struct Filters {
     pub cap_tiers: Vec<String>,
     /// The one sector to keep; `None` keeps every row.
     pub sector: Option<String>,
+    pub halts: HaltFilter,
 }
 
 impl Filters {
@@ -270,6 +366,12 @@ pub fn passes(row: &ScanRow, f: &Filters, window: ScanWindow) -> bool {
         if row.sector.as_ref() != Some(want) {
             return false;
         }
+    }
+    match f.halts {
+        HaltFilter::Any => {}
+        HaltFilter::HaltedNow if row.halt.as_ref().is_some_and(|h| h.state == "halted") => {}
+        HaltFilter::Today if row.halt.is_some() => {}
+        _ => return false,
     }
     if let Some(min) = f.min_dollar_vol {
         // Unknown volume fails open, as the share-volume box does.
@@ -492,6 +594,7 @@ pub fn Scanner() -> Element {
     let mut cap_tiers = use_signal(Vec::<String>::new);
     let mut sector = use_signal(|| Option::<String>::None);
     let mut min_dollar_vol = use_signal(|| Option::<i64>::None);
+    let mut halts = use_signal(HaltFilter::default);
 
     let w = window();
     let filters = Filters {
@@ -503,6 +606,7 @@ pub fn Scanner() -> Element {
         min_dollar_vol: min_dollar_vol().map(Decimal::from),
         cap_tiers: cap_tiers(),
         sector: sector(),
+        halts: halts(),
     };
     // The sector picker lists what this board holds (plus the one picked, so
     // it stays selectable when a refresh drops its last row).
@@ -632,6 +736,19 @@ pub fn Scanner() -> Element {
                                 class: chip_class(min_dollar_vol() == Some(dollars)),
                                 onclick: move |_| min_dollar_vol.set(Some(dollars)),
                                 "≥ {label}"
+                            }
+                        }
+                    }
+                    div { role: "group", aria_label: "Halts", class: "flex items-center gap-1 rounded-md bg-slate-100 p-0.5",
+                        span { class: "px-1.5 text-slate-500", title: "Trading halts from Nasdaq Trader's public halts feed", "Halts" }
+                        for h in HaltFilter::ALL {
+                            button {
+                                key: "{h.label()}",
+                                r#type: "button",
+                                aria_pressed: "{halts() == h}",
+                                class: chip_class(halts() == h),
+                                onclick: move |_| halts.set(h),
+                                "{h.label()}"
                             }
                         }
                     }
@@ -802,6 +919,18 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                 }
             }
             span { title: "Filters apply to the board the scanner publishes: its top rows by the size of the move", "Filters apply to the top {doc.ranked} movers" }
+            match (doc.halts_read_at_ns, doc.halted_now) {
+                (Some(t), Some(n)) => rsx! {
+                    span { title: "Nasdaq Trader's public halts feed, read with this board",
+                        "Halts read {crate::components::ui::format_et_hm(t)}, {n} halted market-wide"
+                    }
+                },
+                _ => rsx! {
+                    span { class: "text-amber-700", title: "Halts are off on this host or the feed could not be read: a row with no halt was not checked",
+                        "Halts not read"
+                    }
+                },
+            }
         }
 
         if shown.is_empty() {
@@ -817,6 +946,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                             th { class: "px-4 py-2", "Last" }
                             th { class: "px-4 py-2", "Prev close" }
                             th { class: "px-4 py-2", "Gap %" }
+                            th { class: "px-4 py-2", title: "Trading halt today or still open, from Nasdaq Trader's halts feed", "Halt" }
                             if after_hours {
                                 th { class: "px-4 py-2", "Close" }
                                 th { class: "px-4 py-2", "Chg vs close %" }
@@ -862,6 +992,19 @@ fn ScanBoard(doc: ScanDocument, filters: Filters, window: ScanWindow) -> Element
                                         td { class: "px-4 py-2 font-mono", "{row.last}" }
                                         td { class: "px-4 py-2 font-mono", "{row.prev_close}" }
                                         td { class: gap_class, "{row.gap_pct}" }
+                                        td { class: "px-4 py-2 whitespace-nowrap",
+                                            if let Some(h) = &row.halt {
+                                                {
+                                                    let (text, title) = halt_cell(h);
+                                                    let class = if h.state == "halted" {
+                                                        "rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-900"
+                                                    } else {
+                                                        "rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-600"
+                                                    };
+                                                    rsx! { span { class, title: "{title}", "{text}" } }
+                                                }
+                                            }
+                                        }
                                         if after_hours {
                                             td { class: "px-4 py-2 font-mono", "{close}" }
                                             td { class: chg_class, "{chg}" }
@@ -1079,9 +1222,64 @@ mod tests {
             market_cap_usd: None,
             cap_tier: None,
             sector: None,
+            halt: None,
             reference: "prev_daily".to_string(),
             split: None,
         }
+    }
+
+    fn halt(state: &str, code: &str, today: u32) -> ScanHalt {
+        ScanHalt {
+            state: state.into(),
+            code: code.into(),
+            // 2026-12-07 10:10:00 ET (15:10Z).
+            halted_at_ns: 1_796_656_200_000_000_000,
+            resumes_at_ns: Some(1_796_656_500_000_000_000),
+            halts_today: today,
+        }
+    }
+
+    #[test]
+    fn the_halt_filter_keeps_halted_and_today() {
+        let mut open = row("OPN", "6", "106", None);
+        open.halt = Some(halt("halted", "T1", 1));
+        let mut res = row("RES", "6", "106", None);
+        res.halt = Some(halt("resumed", "LUDP", 2));
+        let none = row("NON", "6", "106", None);
+        let f = |h| Filters {
+            halts: h,
+            ..Default::default()
+        };
+        assert!([&open, &res, &none]
+            .iter()
+            .all(|r| passes(r, &f(HaltFilter::Any), PreMarket)));
+        assert!(passes(&open, &f(HaltFilter::HaltedNow), PreMarket));
+        assert!(!passes(&res, &f(HaltFilter::HaltedNow), PreMarket));
+        assert!(!passes(&none, &f(HaltFilter::HaltedNow), PreMarket));
+        assert!(passes(&open, &f(HaltFilter::Today), PreMarket));
+        assert!(passes(&res, &f(HaltFilter::Today), PreMarket));
+        assert!(!passes(&none, &f(HaltFilter::Today), PreMarket));
+    }
+
+    #[test]
+    fn a_halt_cell_reads_like_a_scanner() {
+        let (text, title) = halt_cell(&halt("halted", "T1", 1));
+        assert_eq!(text, "HALTED 10:10 T1");
+        assert!(title.contains("News pending"), "{title}");
+        assert!(title.contains("due to resume 10:15 ET"), "{title}");
+        let (text, title) = halt_cell(&halt("resumed", "LUDP", 2));
+        assert_eq!(text, "RES LUDP ×2");
+        assert!(title.contains("Volatility trading pause"), "{title}");
+        let (text, _) = halt_cell(&halt("resumed", "M", 1));
+        assert_eq!(text, "RES M", "no count for a single halt");
+        let mut odd = halt("halted", "ZZ9", 1);
+        odd.resumes_at_ns = None;
+        let (text, title) = halt_cell(&odd);
+        assert_eq!(text, "HALTED 10:10 ZZ9");
+        assert!(
+            title.contains("as Nasdaq sent it") && !title.contains("resume"),
+            "{title}"
+        );
     }
 
     #[test]
