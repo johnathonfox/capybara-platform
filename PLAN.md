@@ -2491,6 +2491,19 @@ source adds to.
       35.9935, AAME 144.1708, IRON 1.667), `facts_as_of` 2026-10-16.
 - [ ] #231 stage 2: time-of-day RVOL from a per-symbol cumulative-volume
       curve (the only figure that may be labelled RVOL).
+- [x] Filter bar (operator 2026-12-07, after the Signal8 review): the
+      scanner screen gains one-click filters for direction (up, down,
+      both), minimum move (2/5/10/20/50%), cap bands (nano to large,
+      several at once), window dollar volume ($100K/$1M/$10M) and sector,
+      over the published top rows. Rows gain `dollar_vol` (window volume ×
+      last, an estimate), `market_cap_usd`, `cap_tier` (from
+      `universe_facts`) and `sector`, mapped from the SIC code by our own
+      range table onto the eleven market sectors (the SEC's office grouping
+      files semiconductors under Manufacturing, so it is not used). A cap
+      or sector filter hides rows whose fact is unknown and the board
+      counts them; the volume filters fail open as before.
+- [ ] Filter bar, paper host: the regular board shows the new columns and
+      a cap and sector filter narrows it, checked on the page.
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
 - [ ] #233 Trading halts feed; halted/resumed state per row. Source
       (DECISIONS 46): Nasdaq Trader's public halts RSS, reachable from the

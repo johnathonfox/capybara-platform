@@ -7,7 +7,8 @@
 //! database-free. The hash carries a 5-day TTL, so if the job stops running
 //! the facts read as absent rather than quietly ageing.
 //!
-//! Only `adv20` and `as_of` are read today. The value is our own format, so
+//! The board reads `as_of`, `adv20` and, for the filter bar (operator
+//! 2026-12-07), `market_cap_usd`, `cap_tier` and `sic_code`. The value is our own format, so
 //! fields this reader does not know are ignored: the writer may add one
 //! without breaking the board. universe-facts' tests write a value with their
 //! own code and read it back with [`parse_fact`].
@@ -31,6 +32,13 @@ pub struct UniverseFact {
     /// Mean daily volume over the 20 sessions ending `as_of`. `None` when the
     /// symbol did not print in all 20, never zero for "unknown".
     pub adv20: Option<Decimal>,
+    /// Market cap in dollars at `as_of`'s close, as the vendor sent it.
+    pub market_cap_usd: Option<Decimal>,
+    /// `nano` / `micro` / `small` / `mid` / `large` (universe-facts'
+    /// `CapTier`: under $50M, $300M, $2B, $10B, and above).
+    pub cap_tier: Option<String>,
+    /// The four-digit SIC code.
+    pub sic_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +46,12 @@ struct Raw {
     as_of: String,
     #[serde(default)]
     adv20: Option<String>,
+    #[serde(default)]
+    market_cap_usd: Option<String>,
+    #[serde(default)]
+    cap_tier: Option<String>,
+    #[serde(default)]
+    sic_code: Option<String>,
 }
 
 /// One field's value, or `None` when it is not one we can read. A value we
@@ -48,7 +62,14 @@ pub fn parse_fact(json: &str) -> Option<UniverseFact> {
     let as_of = NaiveDate::from_str(&raw.as_of).ok()?;
     // An adv20 that will not parse is absent, not zero.
     let adv20 = raw.adv20.and_then(|s| Decimal::from_str(&s).ok());
-    Some(UniverseFact { as_of, adv20 })
+    let market_cap_usd = raw.market_cap_usd.and_then(|s| Decimal::from_str(&s).ok());
+    Some(UniverseFact {
+        as_of,
+        adv20,
+        market_cap_usd,
+        cap_tier: raw.cap_tier,
+        sic_code: raw.sic_code,
+    })
 }
 
 /// The facts for `symbols`, one `HMGET`. A symbol with no field (or an
@@ -91,6 +112,9 @@ mod tests {
             Some(UniverseFact {
                 as_of: NaiveDate::from_ymd_opt(2026, 10, 16).unwrap(),
                 adv20: Some(dec!(512345.5)),
+                market_cap_usd: Some(dec!(1809717338.96)),
+                cap_tier: Some("small".into()),
+                sic_code: Some("1311".into()),
             })
         );
     }
@@ -101,7 +125,11 @@ mod tests {
     fn a_null_adv20_is_absent_not_zero() {
         let bare = r#"{"as_of":"2026-10-16","exchange":"NYSE","asset_class":null,"market_cap_usd":null,"shares_outstanding":null,"cap_tier":null,"sic_code":null,"adv20":null}"#;
 
-        assert_eq!(parse_fact(bare).unwrap().adv20, None);
+        let f = parse_fact(bare).unwrap();
+        assert_eq!(f.adv20, None);
+        assert_eq!(f.market_cap_usd, None);
+        assert_eq!(f.cap_tier, None);
+        assert_eq!(f.sic_code, None);
     }
 
     /// The writer may add fields; the board must not break when it does.
