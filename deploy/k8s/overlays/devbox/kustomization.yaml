@@ -355,6 +355,10 @@ configMapGenerator:
       # an armed scanner would refuse it every pass and read Alpaca anyway.
       # Arming steps: PLAN, #228.
       - SCANNER_MASSIVE_SNAPSHOT=false
+      # Trading halts per row (#233, DECISIONS 46): Nasdaq Trader's public
+      # halts RSS, one GET a pass (~300 KB; the feed's ttl is a minute). No
+      # credentials. Unset leaves halts off.
+      - SCANNER_HALTS_URL=https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts
       # Strategy factory (agent-runner's scheduler): one cycle a day over
       # services/agent-runner/factory_schedule.yaml, one brief since
       # 2026-11-28 (DECISIONS 33: the SPY order-path exercise), through the

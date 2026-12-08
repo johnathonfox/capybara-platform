@@ -672,6 +672,9 @@ pub struct ScanRow {
     /// The sector its SIC code maps to.
     #[serde(default)]
     pub sector: Option<String>,
+    /// A halt today or one still open (#233).
+    #[serde(default)]
+    pub halt: Option<ScanHalt>,
     /// Which bar the reference close came from (`prev_daily` or `daily`).
     #[serde(default)]
     pub reference: String,
@@ -679,6 +682,21 @@ pub struct ScanRow {
     /// scanner put `prev_close` on today's share basis for it (F-41).
     #[serde(default)]
     pub split: Option<String>,
+}
+
+/// A row's trading halt, from Nasdaq Trader's halts feed (#233).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanHalt {
+    /// `halted` or `resumed`.
+    pub state: String,
+    /// Nasdaq's reason code (`LUDP`, `M`, `T1`, `H11`, ...); empty when none.
+    #[serde(default)]
+    pub code: String,
+    pub halted_at_ns: i64,
+    #[serde(default)]
+    pub resumes_at_ns: Option<i64>,
+    #[serde(default)]
+    pub halts_today: u32,
 }
 
 /// A published board, with the provenance needed to judge it.
@@ -705,6 +723,13 @@ pub struct ScanDocument {
     /// universe facts were read (#231).
     #[serde(default)]
     pub facts_as_of: Option<String>,
+    /// When the scanner read the halts feed this pass; `None` when halts are
+    /// off or the read failed, so a row without a halt was not checked.
+    #[serde(default)]
+    pub halts_read_at_ns: Option<i64>,
+    /// Symbols the feed showed halted at that read.
+    #[serde(default)]
+    pub halted_now: Option<usize>,
     pub rows: Vec<ScanRow>,
 }
 
