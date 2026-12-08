@@ -1,34 +1,28 @@
-# Pre-market 2026-12-08 on 51e05f7: the default board and every spec board.
-# Read only: core-api GETs.
-# paper-run-deadline: 120
-# paper-run-logs: scanner
-# The boards run to hundreds of KB on one line; lib's `core` prints the
-# body, which the job log cannot carry. Read them quietly instead.
-qcore() {
-  code=$(curl -sS -m 90 -o /tmp/body -w '%{http_code}' \
-    --variable %BOT_SERVICE_TOKEN \
-    --expand-header 'Authorization: Bearer {{BOT_SERVICE_TOKEN}}' \
-    "$CORE$1") || code=000
-  echo "-- core GET $1 HTTP $code bytes=$(wc -c < /tmp/body)"
-}
-qcore "/scanner/premarket"
-expect 200 "default board"
-echo "== DEFAULT $(grep -o '"ranked":[0-9]*' /tmp/body) $(grep -o '"scanned":[0-9]*' /tmp/body) $(grep -o '"halts_read_at_ns":[0-9a-z]*' /tmp/body) $(grep -o '"halted_now":[0-9a-z]*' /tmp/body) $(grep -o '"facts_as_of":"[^"]*"' /tmp/body)"
-echo "== DEFAULT fields: cap=$(grep -o '"cap_tier":"[a-z]*"' /tmp/body | wc -l) sector=$(grep -o '"sector":"[^"]*"' /tmp/body | wc -l) dvol=$(grep -o '"dollar_vol":"[0-9]*"' /tmp/body | wc -l) halt=$(grep -o '"halt":{' /tmp/body | wc -l)"
-echo "== DEFAULT halts: $(grep -o '"symbol":"[A-Z.]*"[^{}]*"halt":{[^}]*}' /tmp/body | sed 's/"last.*"halt"/ halt/' | head -5 | tr '\n' ' ')"
-echo "== FACTS $(grep -o '"facts_as_of":[^,]*' /tmp/body) $(grep -o '"facts":[^,]*' /tmp/body | head -1) adv20=$(grep -o '"adv20":"[0-9.]*"' /tmp/body | wc -l) vxa=$(grep -o '"vol_x_adv20":"[0-9.]*"' /tmp/body | wc -l)"
-for s in top-movers gappers-up gappers-down volume-surge big-caps-moving halted; do
-  qcore "/scanner/premarket/$s"
-  expect 200 "spec $s"
-  echo "== SPEC $s $(grep -o '"matched":[0-9]*,"unmeasured":[0-9]*,"volume_read_for":[0-9]*' /tmp/body) rows=$(grep -o '"symbol":' /tmp/body | wc -l)"
-  if [ "$s" = big-caps-moving ]; then
-    echo "== BIG tiers: $(grep -o '"cap_tier":"[a-z]*"' /tmp/body | sort | uniq -c | tr '\n' ' ')"
-    echo "== BIG gaps: $(grep -o '"gap_pct":"-\{0,1\}[0-9.]*"' /tmp/body | head -8 | tr '\n' ' ')"
-    echo "== BIG sample: $(grep -o '"symbol":"[A-Z.]*"' /tmp/body | head -8 | tr '\n' ' ')"
-  fi
-  if [ "$s" = halted ]; then
-    echo "== HALTED sample: $(grep -o '"symbol":"[A-Z.]*"' /tmp/body | head -8 | tr '\n' ' ') states: $(grep -o '"state":"[a-z]*"' /tmp/body | sort | uniq -c | tr '\n' ' ')"
-  fi
+# F-50 option B (operator 2026-12-08, "go with b"): can the paper host read
+# the free sources that replace Massive in universe-facts? SEC EDGAR (tickers
+# with exchange, XBRL frames for shares outstanding, submissions for SIC) and
+# Nasdaq Trader's symbol directory (ETF flag, security names). Read only.
+# A generic client name for the probe; the job's contact is the operator's
+# to set.
+# paper-run-deadline: 180
+NEEDS_OPEN=0
+UA='Capybara-platform research probe'
+g() { code=$(curl -sS -m 60 -A "$UA" -H 'Accept-Encoding: gzip' --compressed -o /tmp/b -w '%{http_code} %{time_total}s' "$1") || code="000"; echo "== $2 HTTP $code bytes=$(wc -c < /tmp/b)"; }
+g https://www.sec.gov/files/company_tickers_exchange.json TICKERS
+echo "== TICKERS head: $(head -c 300 /tmp/b)"
+echo "== TICKERS rows: $(grep -o '\],\[' /tmp/b | wc -l) AAPL: $(grep -o '\[[0-9]*,"Apple Inc[^]]*\]' /tmp/b | head -1) BRK: $(grep -o '\[[0-9]*,"BERKSHIRE[^]]*\]' /tmp/b | head -2 | tr '\n' ' ')"
+for p in CY2026Q3I CY2026Q2I; do
+  g "https://data.sec.gov/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/$p.json" "FRAME-$p"
+  echo "== FRAME-$p entities=$(grep -o '"cik":' /tmp/b | wc -l) head: $(head -c 400 /tmp/b)"
+  echo "== FRAME-$p AAPL: $(grep -o '{[^{}]*"cik":320193[^{}]*}' /tmp/b) GOOGL: $(grep -o '{[^{}]*"cik":1652044[^{}]*}' /tmp/b)"
 done
+g "https://data.sec.gov/api/xbrl/frames/us-gaap/WeightedAverageNumberOfSharesOutstandingBasic/shares/CY2026Q3.json" "FRAME-WASO"
+echo "== FRAME-WASO entities=$(grep -o '"cik":' /tmp/b | wc -l) GOOGL: $(grep -o '{[^{}]*"cik":1652044[^{}]*}' /tmp/b)"
+g "https://data.sec.gov/submissions/CIK0000320193.json" SUBMISSIONS-AAPL
+echo "== SUB AAPL: $(grep -o '"sic":"[0-9]*","sicDescription":"[^"]*"' /tmp/b) $(grep -o '"tickers":\[[^]]*\]' /tmp/b) $(grep -o '"exchanges":\[[^]]*\]' /tmp/b)"
+g https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt NASDAQLISTED
+echo "== NL head: $(head -3 /tmp/b | tr '\n' '|') lines=$(wc -l < /tmp/b) etf=$(awk -F'|' '$7=="Y"' /tmp/b | wc -l)"
+g https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt OTHERLISTED
+echo "== OL head: $(head -3 /tmp/b | tr '\n' '|') lines=$(wc -l < /tmp/b) etf=$(awk -F'|' '$5=="Y"' /tmp/b | wc -l)"
+echo "== OL samples: $(grep -iE 'warrant|unit|right|preferred|depositary' /tmp/b | head -6 | cut -d'|' -f1-3 | tr '\n' ';')"
 echo "RESULT failures=$failures"
-[ "$failures" -eq 0 ]
