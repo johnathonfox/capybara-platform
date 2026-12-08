@@ -515,6 +515,11 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # F-50 option B (DECISIONS 46): universe-facts reads SEC EDGAR, whose
+          # fair-access rule wants a contact in the User-Agent. The operator's
+          # own string ("Capybara-platform <contact>"), set as an environment
+          # secret; it never appears in code, manifests or logs.
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           # This host's OWN Alpaca PAPER account (a different account from the
           # k3d cluster's, operator 2026-10-03). Since the host is armed for
           # orders, core-api, feed-handlers and bot-runtime need them as
@@ -528,7 +533,7 @@ jobs:
             python3 -c 'import json,sys; print(json.dumps({"stringData": {sys.argv[1]: sys.stdin.read().rstrip("\n")}}))' "$1" <<<"$2" \
               | kubectl -n trading patch secret trading-secrets --type merge --patch-file /dev/stdin >/dev/null
           }
-          for k in MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY ANTHROPIC_API_KEY; do
+          for k in MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY ANTHROPIC_API_KEY SEC_USER_AGENT; do
             if [ -n "${!k:-}" ]; then put "$k" "${!k}"; echo "$k: written from the capybara-paper environment"
             elif [ -n "$(stored "$k")" ]; then echo "$k: kept (already on the host)"
             else echo "$k: absent"; fi
