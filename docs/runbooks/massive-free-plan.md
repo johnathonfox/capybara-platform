@@ -1,9 +1,12 @@
 # Massive (Polygon) on the free plan: what breaks, and what to do
 
-**Status: a plan, not a change.** Written 2026-12-01 from a read-only audit.
-Nothing in code or config has changed. Apply it if the paid Massive plan is not
-renewed. If it is renewed, this file is only a record of what depends on the
-paid plan (BACKLOG `F-50`).
+**Status: rows 1–3 are resolved by leaving Massive.** Written 2026-12-01 from
+a read-only audit. The plan did lapse: universe-facts failed with 429s from
+2026-12-03 and `facts:universe` expired. Per F-50 option B (operator
+2026-12-08, DECISIONS 46), universe-facts now reads Nasdaq Trader's symbol
+directory, SEC EDGAR and Alpaca's daily bars, and calls Massive not at all;
+see `universe-facts.md`. Rows 4–8 (idea-scout and the research tools) still
+read Massive and still stand as written (BACKLOG `F-50`).
 
 ## The plan change
 

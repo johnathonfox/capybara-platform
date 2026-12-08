@@ -1,46 +1,49 @@
 //! Build `universe_facts` (#226): one run, then exit. The CronJob in
 //! deploy/k8s/base/jobs.yaml runs it each weekday evening after the close.
 //!
-//! Steps, in order:
+//! Free sources since F-50 option B (DECISIONS 46); Massive's plan refused
+//! the job with 429s from 2026-12-03. Steps, in order:
 //! 1. Alpaca's active US equities, narrowed to the scanner's venues.
-//! 2. Massive's reference list: every active stock ticker and its type.
-//! 3. Massive's grouped daily bars, walking back from the newest day that can
-//!    be final (today after the 20:00 ET extended close, else yesterday)
-//!    until [`ADV_SESSIONS`] sessions are found. The newest is the run's
-//!    `as_of`. A weekday with no bars is a holiday.
-//! 4. Massive's ticker details for each universe symbol its list knows: cap,
-//!    shares, SIC. About 13k paced calls, the bulk of the run (~1 h at the
-//!    default 250 ms).
+//! 2. Nasdaq Trader's symbol directory: each symbol's type.
+//! 3. Alpaca's daily bars for the universe, in chunks, up to the newest day
+//!    that can be final (today after the 20:00 ET extended close, else
+//!    yesterday): the 20-session volume baseline and each symbol's close.
+//!    The newest session is the run's `as_of`.
+//! 4. SEC EDGAR: ticker -> filer, the cover-page share count (else the
+//!    weighted basic count) over the last four quarters' frames, and each
+//!    filer's SIC code. About 7k paced calls for the SICs, the bulk of the
+//!    run (~15 min at the default 125 ms; SEC allows ten a second).
 //! 5. Join, then replace the Postgres table and the Redis hash.
 //!
-//! Nothing is written unless every step got its data. A key or plan refusal
-//! stops the run, and so do more failed detail calls than the bound allows.
-//! Last night's rows then stay in place, stamped with their own `as_of`,
-//! rather than being overwritten by a night of NULLs.
+//! Nothing is written unless every step got its data. A refusal stops the
+//! run, and so do more failed SIC calls than the bound allows. Last night's
+//! rows then stay in place, stamped with their own `as_of`, rather than being
+//! overwritten by a night of NULLs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, Utc, Weekday};
+use chrono::Utc;
 use common::config::{env_or, env_parse};
 use context_sources::alpaca::{Alpaca, AlpacaConfig, Feed};
-use context_sources::massive::{Massive, MassiveConfig};
-use context_sources::{
-    AssetListSource, FailureKind, GroupedDailySource, TextLimits, TickerFactsSource,
-    TickerListSource,
-};
+use context_sources::edgar::{self, Edgar, EdgarConfig};
+use context_sources::symdir::{SymbolDirectory, SymbolDirectoryConfig};
+use context_sources::{AssetListSource, FailureKind, MultiDailyBarSource, SourceError, TextLimits};
 use universe_facts::{
-    build, cache, newest_final_day, store, summarize, universe, VolumeBaseline, ADV_SESSIONS,
+    baseline, build, cache, ciks, classes, newest_final_day, store, summarize, universe, Sources,
+    ADV_SESSIONS,
 };
 
-/// Weekdays walked back for the baseline: twenty sessions plus room for the
-/// holidays a month can hold. A bound on the walk, not a tuning knob.
-const MAX_WEEKDAYS_BACK: usize = ADV_SESSIONS + 10;
-// No 30-weekday window holds more than three US equity holidays.
-const _: () = assert!(MAX_WEEKDAYS_BACK >= ADV_SESSIONS + 3);
+/// Daily bars asked per symbol: twenty sessions plus room for symbols that
+/// missed a few, inside the adapter's calendar window for it.
+const BARS_PER_SYMBOL: u32 = ADV_SESSIONS as u32 + 5;
 
-/// How often the detail loop logs its progress, in calls.
+/// Quarters of SEC frames read before the current one: a share count up to
+/// about a year old (an annual filer's cover page).
+const FRAME_QUARTERS_BACK: usize = 3;
+
+/// How often the SIC loop logs its progress, in calls.
 const PROGRESS_EVERY: usize = 1_000;
 
 fn secret(key: &str) -> Result<String> {
@@ -55,10 +58,15 @@ fn ms(key: &str, default: u64) -> Duration {
     Duration::from_millis(env_parse(key, default))
 }
 
+fn refused(e: &SourceError) -> bool {
+    e.kind == FailureKind::Refused
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     common::telemetry::init();
 
+    let timeout = Duration::from_secs(env_parse("VENDOR_HTTP_TIMEOUT_SECS", 30));
     // This job reads no free text, but the adapters take limits.
     let text = TextLimits {
         headline_chars: 200,
@@ -76,20 +84,33 @@ async fn main() -> Result<()> {
         ),
         feed: Feed::Sip,
         min_interval: ms("ALPACA_MIN_INTERVAL_MS", 300),
-        timeout: Duration::from_secs(env_parse("VENDOR_HTTP_TIMEOUT_SECS", 30)),
+        timeout,
         connect_timeout: Duration::from_secs(env_parse("VENDOR_CONNECT_TIMEOUT_SECS", 10)),
         text,
     })
     .context("alpaca client")?;
-    let massive = Massive::new(&MassiveConfig {
-        api_key: secret("MASSIVE_API_KEY")?,
-        base_url: std::env::var("MASSIVE_BASE_URL").ok(),
-        min_interval: ms("MASSIVE_MIN_INTERVAL_MS", 250),
-        text,
+    // The operator's declared client and contact (SEC fair access). Checked
+    // before any call, so a missing one costs nothing.
+    let sec = Edgar::new(&EdgarConfig {
+        user_agent: secret("SEC_USER_AGENT")?,
+        www_base_url: env_or("SEC_WWW_URL", "https://www.sec.gov"),
+        data_base_url: env_or("SEC_DATA_URL", "https://data.sec.gov"),
+        min_interval: ms("SEC_MIN_INTERVAL_MS", 125),
+        timeout,
     })
-    .context("massive client")?;
+    .context("sec client")?;
+    let symdir = SymbolDirectory::new(&SymbolDirectoryConfig {
+        base_url: env_or(
+            "SYMBOL_DIRECTORY_URL",
+            "https://www.nasdaqtrader.com/dynamic/SymDir",
+        ),
+        min_interval: ms("SYMBOL_DIRECTORY_MIN_INTERVAL_MS", 1_000),
+        timeout,
+    })
+    .context("symbol directory client")?;
     let max_failure_pct: usize = env_parse("UNIVERSE_FACTS_MAX_DETAIL_FAILURE_PCT", 5);
     let ttl_secs: u64 = env_parse("UNIVERSE_FACTS_REDIS_TTL_SECS", 5 * 24 * 3600);
+    let chunk: usize = env_parse("UNIVERSE_FACTS_BARS_CHUNK", 200usize).max(1);
 
     // 1. The universe.
     let assets = alpaca.assets().await.context("alpaca assets")?;
@@ -107,51 +128,49 @@ async fn main() -> Result<()> {
     );
 
     // 2. Types.
-    let types: HashMap<String, _> = massive
-        .tickers()
-        .await
-        .context("massive ticker list")?
-        .into_iter()
-        .map(|t| (t.symbol.clone(), t))
-        .collect();
-    let unlisted: Vec<&str> = universe
+    let listings = symdir.listings().await.context("symbol directory")?;
+    let classes = classes(&universe, &listings);
+    let untyped: Vec<&str> = universe
         .iter()
         .map(|a| a.symbol.as_str())
-        .filter(|s| !types.contains_key(*s))
+        .filter(|s| !classes.contains_key(*s))
         .collect();
     tracing::info!(
-        tickers = types.len(),
-        universe_not_in_list = unlisted.len(),
-        sample = %unlisted.iter().take(20).copied().collect::<Vec<_>>().join(" "),
-        "massive ticker list read; symbols it lacks get no type and no details"
+        listings = listings.len(),
+        typed = classes.len(),
+        untyped = untyped.len(),
+        sample = %untyped.iter().take(20).copied().collect::<Vec<_>>().join(" "),
+        "symbol directory read; a symbol it does not list gets no type"
     );
 
-    // 3. The volume baseline, and the run's session.
-    let mut volume = VolumeBaseline::default();
+    // 3. The volume baseline and closes, and the run's session.
     let now = Utc::now();
     let phase =
         common::session::us_session_phase(now.timestamp_nanos_opt().context("clock out of range")?);
-    let mut day = newest_final_day(
+    let until = newest_final_day(
         now.with_timezone(&chrono_tz::America::New_York)
             .date_naive(),
         phase,
     );
-    let mut tried = 0usize;
-    while volume.sessions().len() < ADV_SESSIONS && tried < MAX_WEEKDAYS_BACK {
-        if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
-            tried += 1;
-            let bars = massive
-                .grouped_daily(day)
-                .await
-                .with_context(|| format!("massive grouped daily {day}"))?;
-            if !bars.is_empty() {
-                volume.add_session(day, &bars);
+    let symbols: Vec<String> = universe.iter().map(|a| a.symbol.clone()).collect();
+    let mut bars = BTreeMap::new();
+    for (i, part) in symbols.chunks(chunk).enumerate() {
+        let got = match alpaca.daily_bars_many(part, BARS_PER_SYMBOL, until).await {
+            Ok(b) => b,
+            Err(e) if refused(&e) => bail!("alpaca refused daily bars ({e})"),
+            Err(e) => {
+                tracing::warn!(chunk = i, error = %e, "daily bars failed; retrying once");
+                alpaca
+                    .daily_bars_many(part, BARS_PER_SYMBOL, until)
+                    .await
+                    .with_context(|| format!("alpaca daily bars, chunk {i} ({})", part[0]))?
             }
-        }
-        day = day.pred_opt().context("calendar underflow")?;
+        };
+        bars.extend(got);
     }
+    let (volume, closes) = baseline(&bars);
     let Some(&as_of) = volume.sessions().first() else {
-        bail!("no grouped daily session in the last {MAX_WEEKDAYS_BACK} weekdays");
+        bail!("alpaca returned no daily bars up to {until}");
     };
     if volume.sessions().len() < ADV_SESSIONS {
         tracing::warn!(
@@ -163,42 +182,91 @@ async fn main() -> Result<()> {
         %as_of,
         oldest = %volume.sessions().last().copied().unwrap_or(as_of),
         sessions = volume.sessions().len(),
+        with_bars = bars.len(),
+        with_close = closes.len(),
         "volume baseline read"
     );
 
-    // 4. Details for every universe symbol the list knows.
-    let wanted: Vec<&str> = universe
-        .iter()
-        .map(|a| a.symbol.as_str())
-        .filter(|s| types.contains_key(*s))
-        .collect();
-    let mut details = HashMap::with_capacity(wanted.len());
+    // 4. SEC: filers, share counts, SICs.
+    let tickers = sec.company_tickers().await.context("sec company tickers")?;
+    let ciks = ciks(&universe, &tickers);
+    tracing::info!(
+        sec_tickers = tickers.len(),
+        matched = ciks.len(),
+        "sec ticker map read; a symbol SEC does not map gets no cap and no SIC"
+    );
+    let mut cover = Vec::new();
+    let mut weighted = Vec::new();
+    for q in edgar::quarters_back(as_of, FRAME_QUARTERS_BACK) {
+        let instant = format!("{q}I");
+        match sec
+            .frame("dei", "EntityCommonStockSharesOutstanding", &instant)
+            .await
+            .with_context(|| format!("sec frame dei {instant}"))?
+        {
+            Some(rows) => {
+                tracing::info!(period = %instant, rows = rows.len(), "cover-page share frame");
+                cover.push(rows);
+            }
+            None => tracing::info!(period = %instant, "no cover-page frame yet"),
+        }
+        match sec
+            .frame(
+                "us-gaap",
+                "WeightedAverageNumberOfSharesOutstandingBasic",
+                &q,
+            )
+            .await
+            .with_context(|| format!("sec frame us-gaap {q}"))?
+        {
+            Some(rows) => {
+                tracing::info!(period = %q, rows = rows.len(), "weighted share frame");
+                weighted.push(rows);
+            }
+            None => tracing::info!(period = %q, "no weighted frame yet"),
+        }
+    }
+    if cover.is_empty() {
+        bail!(
+            "sec served no cover-page share frame in the last {} quarters",
+            FRAME_QUARTERS_BACK + 1
+        );
+    }
+    let cover = edgar::newest_per_cik(&cover);
+    let weighted = edgar::newest_per_cik(&weighted);
+    let mut shares: HashMap<u64, u64> = weighted.into_iter().map(|(c, v)| (c, v.shares)).collect();
+    let from_weighted = shares.len();
+    shares.extend(cover.into_iter().map(|(c, v)| (c, v.shares)));
+
+    let mut filers: Vec<u64> = ciks.values().copied().collect();
+    filers.sort_unstable();
+    filers.dedup();
+    let mut sics = HashMap::with_capacity(filers.len());
     let mut failed: Vec<String> = Vec::new();
-    for (i, symbol) in wanted.iter().enumerate() {
-        match massive.ticker_facts(symbol).await {
-            Ok(f) => {
-                details.insert((*symbol).to_string(), f);
+    for (i, cik) in filers.iter().enumerate() {
+        match sec.sic(*cik).await {
+            Ok(Some(sic)) => {
+                sics.insert(*cik, sic);
             }
-            Err(e) if e.kind == FailureKind::Refused => {
-                bail!("massive refused ticker details ({e}); the key or the plan changed");
-            }
-            Err(e) => failed.push(format!("{symbol}: {e}")),
+            Ok(None) => {}
+            Err(e) if refused(&e) => bail!("sec refused submissions ({e}); check SEC_USER_AGENT"),
+            Err(e) => failed.push(format!("{cik}: {e}")),
         }
         if (i + 1) % PROGRESS_EVERY == 0 {
             tracing::info!(
                 done = i + 1,
-                of = wanted.len(),
+                of = filers.len(),
                 failed = failed.len(),
-                "details"
+                "sics"
             );
         }
     }
-    let max_failed = wanted.len() * max_failure_pct / 100;
+    let max_failed = filers.len() * max_failure_pct / 100;
     if failed.len() > max_failed {
         bail!(
-            "{} of {} detail calls failed (bound {max_failed}); first: {}",
+            "{} of {} SIC calls failed (bound {max_failed}); first: {}",
             failed.len(),
-            wanted.len(),
+            filers.len(),
             failed
                 .iter()
                 .take(5)
@@ -207,20 +275,26 @@ async fn main() -> Result<()> {
                 .join("; ")
         );
     }
-    let other_market = details
-        .values()
-        .filter(|d| !universe_facts::describes_listing(d))
-        .count();
     tracing::info!(
-        fetched = details.len(),
+        filers = filers.len(),
+        with_sic = sics.len(),
         failed = failed.len(),
-        other_market,
+        share_counts = shares.len(),
+        weighted_counts = from_weighted,
         first_failures = %failed.iter().take(5).cloned().collect::<Vec<_>>().join("; "),
-        "details read; a record from another market (an OTC line) is not used"
+        "sec read"
     );
 
     // 5. Join and write.
-    let facts = build(&universe, &types, &details, &volume);
+    let src = Sources {
+        classes,
+        ciks,
+        shares,
+        sics,
+        closes,
+        volume,
+    };
+    let facts = build(&universe, &src);
     let summary = summarize(&facts);
     tracing::info!(
         %as_of,

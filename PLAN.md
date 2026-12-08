@@ -2520,6 +2520,20 @@ source adds to.
       counts them; the volume filters fail open as before.
 - [ ] Filter bar, paper host: the regular board shows the new columns and
       a cap and sector filter narrows it, checked on the page.
+- [x] F-50 option B code (operator 2026-12-08: "go with b"): universe-facts
+      reads no Massive. Type from Nasdaq Trader's symbol directory, share
+      count (cover page, else weighted basic) and SIC from SEC EDGAR, ADV20
+      and closes from Alpaca's daily bars; cap = shares × close for common
+      lines only. `SEC_USER_AGENT` (the operator's contact) reaches the host
+      through trading-secrets (#368). Golden: the directory, two SEC frames
+      and four submissions captured 2026-12-08.
+- [ ] F-50 option B, golden: SEC's `company_tickers_exchange.json` captured
+      with the operator's `SEC_USER_AGENT` (www.sec.gov refuses a generic
+      client).
+- [ ] F-50 option B, paper host: a run writes `universe_facts` and
+      `facts:universe` with caps, SICs and ADV20; the scanner's cap and
+      sector filters and the big-caps-moving and volume-surge screens read
+      them again.
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
 - [x] #233 code: the scanner reads Nasdaq Trader's public halts RSS each
       pass (`SCANNER_HALTS_URL`, devbox only) and puts the latest halt on a

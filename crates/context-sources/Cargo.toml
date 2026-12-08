@@ -13,6 +13,9 @@ massive-rs = { workspace = true }
 finnhub-client-rs = { workspace = true }
 fred-client-rs = { workspace = true }
 common = { path = "../common" }
+# F-50 option B: SEC EDGAR and Nasdaq Trader's symbol directory are plain
+# HTTPS files with no vendor client. gzip: SEC serves its frames compressed.
+reqwest = { workspace = true, features = ["gzip"] }
 rust_decimal = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }

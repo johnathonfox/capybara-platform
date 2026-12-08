@@ -35,12 +35,14 @@
 //! the batch jobs idea-scout, universe-facts and the scanner on this crate.
 
 pub mod alpaca;
+pub mod edgar;
 pub mod finnhub;
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
 pub mod fred;
 pub mod massive;
 mod pace;
+pub mod symdir;
 pub mod text;
 pub mod types;
 
@@ -60,6 +62,10 @@ pub enum Vendor {
     Massive,
     Finnhub,
     Fred,
+    /// SEC EDGAR (F-50 option B).
+    Sec,
+    /// Nasdaq Trader's symbol directory (F-50 option B).
+    NasdaqTrader,
 }
 
 impl Vendor {
@@ -69,6 +75,8 @@ impl Vendor {
             Vendor::Massive => "massive",
             Vendor::Finnhub => "finnhub",
             Vendor::Fred => "fred",
+            Vendor::Sec => "sec",
+            Vendor::NasdaqTrader => "nasdaqtrader",
         }
     }
 }
