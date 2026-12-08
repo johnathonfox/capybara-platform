@@ -1004,5 +1004,13 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       exchanges' daily Reg SHO threshold files, all free.
     - **No source, not bought:** biotech event dates (PDUFA, AdComm,
       readouts) and social spikes.
+    - **Universe facts (F-50 option B, operator 2026-12-08: "go with b"):**
+      Massive's plan refused the nightly job with 429s from 2026-12-03, so
+      `universe-facts` left Massive entirely. Type comes from Nasdaq
+      Trader's symbol directory, the company's share count and SIC from SEC
+      EDGAR, ADV20 and the closes that price a cap from Alpaca's daily bars.
+      A cap is sized only for a common line, and not for share classes far
+      apart in price (BRK.A/BRK.B). SEC asks for a declared contact; it is
+      the operator's, set as the `SEC_USER_AGENT` secret, never in code.
     Evidence: `docs/verification/2026-12-07-scanner-data-probe.md`.
-    (2026-12-07)
+    (2026-12-07; universe facts 2026-12-08)

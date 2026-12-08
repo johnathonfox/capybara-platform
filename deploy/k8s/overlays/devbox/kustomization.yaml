@@ -412,9 +412,10 @@ configMapGenerator:
 # To stop it, delete this patch: the base keeps it suspended.
 # universe-facts ON here too (#226, operator request 2026-10-17: "start work
 # on the tickets for the scanner"). Weekdays at 20:15 ET it rebuilds
-# `universe_facts` and `facts:universe` with this host's Massive and Alpaca
-# keys; deploy/k8s/base/jobs.yaml has what it runs and what it costs. The
-# deploy job starts its first run too.
+# `universe_facts` and `facts:universe` with this host's Alpaca keys and the
+# operator's SEC_USER_AGENT (F-50 option B; Massive until 2026-12);
+# deploy/k8s/base/jobs.yaml has what it runs and what it costs. The deploy
+# job starts its first run too.
 # history-loader ON here too (DECISIONS 23, #257, operator approval
 # 2026-10-17). Every 10 minutes it loads the history of each newly followed
 # equity with this host's Alpaca keys; a run with nothing followed and missing

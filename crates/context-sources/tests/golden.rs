@@ -1539,3 +1539,87 @@ fn massive_market_snapshot_prev_day_is_split_adjusted() {
     assert_eq!(prev.close, dec!(0.4979) * dec!(60));
     assert_eq!(prev.volume, dec!(5683.315495));
 }
+
+// ---------------- F-50 option B: SEC EDGAR and Nasdaq Trader ----------------
+//
+// Captured from the paper host on 2026-12-08 by paper-run `f50b-capture`
+// (see fixtures/PROVENANCE.md). Read as bytes: these sources have no vendor
+// client, so the adapter's own parse is the decode.
+
+fn bytes(path: &str) -> Vec<u8> {
+    let full = format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&full).unwrap_or_else(|e| panic!("read {full}: {e}"))
+}
+
+#[test]
+fn sec_cover_page_share_frame() {
+    let rows =
+        cs::edgar::map_frame(&bytes("sec/frame_dei_shares_CY2026Q3I_2026-12-08.json")).unwrap();
+    // 4,218 rows; 19 fractional and 33 non-positive values are not counts.
+    assert_eq!(rows.len(), 4_166);
+    let aapl = rows.iter().find(|r| r.cik == 320_193).unwrap();
+    assert_eq!((aapl.shares, aapl.end), (14_532_182_000, d(2026, 10, 23)));
+    // Alphabet states its count per class, so the frame leaves it out.
+    assert!(rows.iter().all(|r| r.cik != 1_652_044));
+}
+
+#[test]
+fn sec_weighted_share_frame() {
+    let rows =
+        cs::edgar::map_frame(&bytes("sec/frame_waso_basic_CY2026Q3_2026-12-08.json")).unwrap();
+    // McDonald's 706.6 (millions, misscaled by the filer) is dropped.
+    assert_eq!(rows.len(), 4_211);
+    assert!(rows.iter().all(|r| r.cik != 63_908));
+    let googl = rows.iter().find(|r| r.cik == 1_652_044).unwrap();
+    assert_eq!((googl.shares, googl.end), (12_256_000_000, d(2026, 9, 30)));
+}
+
+#[test]
+fn sec_submissions_sic() {
+    for (cik, sic) in [
+        ("0000320193", "3571"),
+        ("0001652044", "7370"),
+        ("0001067983", "6331"),
+        ("0001046179", "3674"),
+    ] {
+        let got = cs::edgar::map_submissions_sic(&bytes(&format!(
+            "sec/submissions_CIK{cik}_2026-12-08.json"
+        )))
+        .unwrap();
+        assert_eq!(got.as_deref(), Some(sic), "{cik}");
+    }
+}
+
+#[test]
+fn nasdaqtrader_symbol_directory() {
+    let text = |p: &str| String::from_utf8(bytes(p)).unwrap();
+    let nasdaq =
+        cs::symdir::parse_nasdaq_listed(&text("nasdaqtrader/nasdaqlisted_2026-12-08.txt")).unwrap();
+    let other =
+        cs::symdir::parse_other_listed(&text("nasdaqtrader/otherlisted_2026-12-08.txt")).unwrap();
+    // Test issues (ZZZTX and kin) are dropped, and so is the trailer.
+    assert_eq!((nasdaq.len(), other.len()), (5_593, 7_681));
+    assert!(nasdaq
+        .iter()
+        .chain(&other)
+        .all(|l| !l.symbol.starts_with("File")));
+
+    let all: Vec<_> = nasdaq.iter().chain(&other).cloned().collect();
+    let index = cs::symdir::index(&all);
+    let class = |alpaca: &str| {
+        let l = index
+            .get(&cs::symdir::key(alpaca))
+            .unwrap_or_else(|| panic!("{alpaca} not in the directory"));
+        cs::symdir::classify(&l.name, l.etf)
+    };
+    // Alpaca's spellings (its asset list, same capture) against the
+    // directory's ACT and CQS spellings.
+    assert_eq!(class("AAPL"), "CS");
+    assert_eq!(class("BRK.B"), "CS");
+    assert_eq!(class("ABR.PRD"), "PFD");
+    assert_eq!(class("CLBR.U"), "UNIT");
+    assert_eq!(class("NE.WS"), "WARRANT");
+    assert_eq!(class("NE.WSA"), "WARRANT");
+    assert_eq!(class("SOXL"), "ETF");
+    assert_eq!(class("AIIA.R"), "RIGHT");
+}

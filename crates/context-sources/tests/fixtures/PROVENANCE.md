@@ -280,3 +280,39 @@ are not per-request capture times, which were not logged.
   (2026-10-24, above). It is a $99/month add-on per dataset.
 - **Everything else answered 200** on the operator's plans, Alpaca SIP included.
   Massive serves DELAYED aggregates on this plan.
+
+## SEC EDGAR and Nasdaq Trader (F-50 option B), captured 2026-12-08
+
+Captured on the paper host for universe-facts' move off Massive (DECISIONS
+46) by paper-run `f50b-capture`
+([run 48133395117](https://github.com/johnathonfox/capybara-platform/actions/runs/48133395117)),
+starting 18:42:28Z. curl ran with `--compressed`, so each body is the decoded
+bytes a gzip-aware client hands its parser. Each was printed gzip+base64 with
+the sha256 and byte count of those bytes; each file below was decoded from the
+log and matched both before it was committed. No key: these sources take
+none. data.sec.gov was sent the generic client name `Capybara-platform
+research probe`; the job sends the operator's `SEC_USER_AGENT`.
+
+| File | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|
+| `nasdaqtrader/nasdaqlisted_2026-12-08.txt` | `GET https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt` | 200 | 347459 | `39bb0b73…6149c6fd4c` |
+| `nasdaqtrader/otherlisted_2026-12-08.txt` | `GET https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt` | 200 | 545166 | `f4697781…4c4880a77b` |
+| `sec/frame_dei_shares_CY2026Q3I_2026-12-08.json` | `GET https://data.sec.gov/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/CY2026Q3I.json` | 200 | 558555 | `dee9e5b5…a88cb185ce` |
+| `sec/frame_waso_basic_CY2026Q3_2026-12-08.json` | `GET https://data.sec.gov/api/xbrl/frames/us-gaap/WeightedAverageNumberOfSharesOutstandingBasic/shares/CY2026Q3.json` | 200 | 645124 | `e5ce9855…ed7fa` |
+| `sec/submissions_CIK0000320193_2026-12-08.json` | `GET https://data.sec.gov/submissions/CIK0000320193.json` (Apple) | 200 | 163708 | `ca5b426d…bfa780a` |
+| `sec/submissions_CIK0001652044_2026-12-08.json` | the same, Alphabet | 200 | 152467 | `a94971a8…ae592414` |
+| `sec/submissions_CIK0001067983_2026-12-08.json` | the same, Berkshire Hathaway | 200 | 164079 | `a606a971…e091e` |
+| `sec/submissions_CIK0001046179_2026-12-08.json` | the same, TSMC (a 20-F filer) | 200 | 162088 | `b5bf2962…99b54` |
+
+Observations worth knowing:
+- The cover-page frame leaves out a company that states its count per share
+  class (Alphabet); the weighted basic frame has it (12,256,000,000).
+- Some values are not share counts: 19 fractional (`935.51`) in the cover
+  frame, and McDonald's `706.6` (millions) in the weighted one.
+- `CY2026Q4I` already answered 200 with 441 filers; `us-gaap` `CY2026Q4`
+  answered 404. A frame period not yet open is a 404.
+- `www.sec.gov/files/company_tickers_exchange.json` answered 403 to the
+  generic client name the same day; it is captured separately with the
+  operator's contact.
+- Alpaca's asset list in the same run spells punctuated symbols `ABR.PRD`,
+  `BRK.B`, `CLBR.U`, `NE.WS`, `NE.WSA` (500 of 13,202 universe symbols).

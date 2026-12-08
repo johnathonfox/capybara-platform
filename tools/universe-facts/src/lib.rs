@@ -1,23 +1,26 @@
 //! `universe-facts` (#226): nightly reference data for the scanner's universe.
 //!
 //! One row per symbol the scanner may scan (tradable on one of its major
-//! exchanges, by Alpaca's list), with what the vendors say about it:
-//! - Massive's security type (`CS`, `ETF`, `ADRC`, `UNIT`, ...);
-//! - its market cap, the share class's shares outstanding, and the SIC code;
+//! exchanges, by Alpaca's list), with what free sources say about it (F-50
+//! option B, DECISIONS 46; Massive until 2026-12):
+//! - its security type (`CS`, `ETF`, `ADRC`, `UNIT`, ...), read from Nasdaq
+//!   Trader's symbol directory;
+//! - its market cap (the company's shares outstanding from SEC EDGAR times
+//!   this line's close), that share count, and the SIC code from EDGAR;
 //! - a cap tier derived from the cap;
-//! - a 20-session average daily volume from Massive's whole-market grouped
-//!   daily bars.
+//! - a 20-session average daily volume from Alpaca's daily bars.
 //!
-//! A fact a vendor does not send is `None` (NULL), never zero or a default. A
-//! missing cap is not a nano-cap, and a fund with no cap is not unranked by
-//! size.
+//! A fact a source does not give is `None` (NULL), never zero or a default.
+//! A missing cap is not a nano-cap, and a fund with no cap is not unranked by
+//! size. Where a cap cannot be sized honestly (an ADR, two share classes far
+//! apart in price) it is absent rather than guessed; see [`build`].
 //!
-//! The type is stored as the vendor sends it, not as a verdict. Massive types
-//! partnership units (MNR, a $1.8B partnership) `UNIT` just like SPAC units
-//! (ZKPU); the SIC code (6770, blank checks) is what tells them apart. Which
-//! types a board shows is the consumer's call (#229).
+//! The type uses Massive's codes, so every consumer reads it unchanged. A
+//! SPAC's units are `UNIT` and its SIC (6770, blank checks) says so twice; a
+//! partnership's common units are its equity, `CS`. Which types a board shows
+//! is the consumer's call (#229).
 //!
-//! This file is the pure core. `main.rs` makes the vendor calls, [`store`]
+//! This file is the pure core. `main.rs` makes the source calls, [`store`]
 //! writes the Postgres table, and [`cache`] writes the Redis hash the scanner
 //! reads.
 
@@ -28,7 +31,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
 use common::session::UsSessionPhase;
-use context_sources::{DailyBar, ListedAsset, ListedTicker, TickerFacts};
+use context_sources::edgar::CompanyTicker;
+use context_sources::symdir;
+use context_sources::{DailyBar, ListedAsset};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -142,10 +147,11 @@ pub struct Fact {
     pub symbol: String,
     /// Alpaca's venue (`NASDAQ`, `NYSE`, ...), the same one the scanner reads.
     pub exchange: String,
-    /// Massive's security type, as sent.
+    /// The security type ([`context_sources::symdir::classify`]).
     pub asset_class: Option<String>,
     pub market_cap_usd: Option<Decimal>,
-    /// The share class's own count (BRK.B's, not Berkshire's).
+    /// The company's shares outstanding the cap was sized from (across
+    /// classes when SEC states no per-class count); `None` when no cap was.
     pub shares_outstanding: Option<u64>,
     pub cap_tier: Option<CapTier>,
     pub sic_code: Option<String>,
@@ -166,35 +172,160 @@ pub fn universe(assets: &[ListedAsset]) -> Vec<&ListedAsset> {
     out
 }
 
-/// Whether a details record describes the listing asked about. Massive
-/// answers some listed symbols with an OTC record (`ET` on 2026-10-17), and
-/// that record's figures belong to another line, so only a `stocks` record
-/// is used.
-pub fn describes_listing(d: &TickerFacts) -> bool {
-    d.market.as_deref() == Some("stocks")
+/// The fewest shares a listed common line can have: the exchanges' continued
+/// listing floor (Nasdaq 500,000 publicly held, NYSE 600,000). A smaller
+/// count is a filer's scaling slip (McDonald's 706.6 in SEC's 2026-Q3 frame
+/// is millions), and multiplied by a price it would mint a false nano-cap.
+pub const MIN_LISTED_SHARES: u64 = 500_000;
+
+/// How far apart, as a ratio of highest to lowest close, a company's listed
+/// common lines may trade for one company-wide share count to size each of
+/// them: GOOGL and GOOG (within 1%) yes, BRK.A and BRK.B (1,500x) no.
+pub const MAX_CLASS_PRICE_RATIO: Decimal = Decimal::from_parts(105, 0, 0, false, 2);
+
+/// Every universe symbol's security type, from Nasdaq Trader's directory,
+/// matched through [`symdir::key`]. A symbol the directory does not list
+/// (or lists ambiguously) has none.
+pub fn classes(
+    universe: &[&ListedAsset],
+    listings: &[symdir::Listing],
+) -> HashMap<String, &'static str> {
+    let index = symdir::index(listings);
+    universe
+        .iter()
+        .filter_map(|a| {
+            let l = index.get(&symdir::key(&a.symbol))?;
+            Some((a.symbol.clone(), symdir::classify(&l.name, l.etf)))
+        })
+        .collect()
 }
 
-/// Join the universe to the vendor facts, one [`Fact`] per symbol.
-pub fn build(
-    universe: &[&ListedAsset],
-    types: &HashMap<String, ListedTicker>,
-    details: &HashMap<String, TickerFacts>,
-    volume: &VolumeBaseline,
-) -> Vec<Fact> {
+/// Every universe symbol's SEC filer, matched through [`symdir::key`]
+/// (Alpaca's `BRK.B`, SEC's `BRK-B`). A key SEC gives two filers is no
+/// match.
+pub fn ciks(universe: &[&ListedAsset], tickers: &[CompanyTicker]) -> HashMap<String, u64> {
+    let mut by_key: HashMap<String, Option<u64>> = HashMap::new();
+    for t in tickers {
+        by_key
+            .entry(symdir::key(&t.ticker))
+            .and_modify(|c| {
+                if *c != Some(t.cik) {
+                    *c = None;
+                }
+            })
+            .or_insert(Some(t.cik));
+    }
+    universe
+        .iter()
+        .filter_map(|a| Some((a.symbol.clone(), (*by_key.get(&symdir::key(&a.symbol))?)?)))
+        .collect()
+}
+
+/// The 20-session baseline and each symbol's newest close, from per-symbol
+/// daily bars. The sessions are the newest [`ADV_SESSIONS`] any symbol
+/// printed in, so a symbol that missed one of them has no baseline, as with
+/// the whole-market grouped bars this replaces.
+pub fn baseline(
+    bars: &BTreeMap<String, Vec<DailyBar>>,
+) -> (VolumeBaseline, HashMap<String, Decimal>) {
+    let mut sessions: Vec<NaiveDate> = bars.values().flatten().map(|b| b.session).collect();
+    sessions.sort_by(|a, b| b.cmp(a));
+    sessions.dedup();
+    sessions.truncate(ADV_SESSIONS);
+    let mut per_session: BTreeMap<NaiveDate, Vec<DailyBar>> = BTreeMap::new();
+    let mut closes = HashMap::new();
+    for (symbol, list) in bars {
+        for b in list {
+            if sessions.contains(&b.session) {
+                per_session.entry(b.session).or_default().push(b.clone());
+            }
+        }
+        if let Some(newest) = list.iter().max_by_key(|b| b.session) {
+            if sessions.contains(&newest.session) {
+                closes.insert(symbol.clone(), newest.close);
+            }
+        }
+    }
+    let mut volume = VolumeBaseline::default();
+    for (session, list) in &per_session {
+        volume.add_session(*session, list);
+    }
+    (volume, closes)
+}
+
+/// What [`build`] joins, each keyed as its source keys it.
+#[derive(Debug, Default)]
+pub struct Sources<'a> {
+    /// Universe symbol -> type ([`classes`]).
+    pub classes: HashMap<String, &'a str>,
+    /// Universe symbol -> SEC filer ([`ciks`]).
+    pub ciks: HashMap<String, u64>,
+    /// Filer -> shares outstanding, company-wide (cover page, else the
+    /// weighted basic count).
+    pub shares: HashMap<u64, u64>,
+    /// Filer -> SIC code.
+    pub sics: HashMap<u64, String>,
+    /// Universe symbol -> newest close ([`baseline`]).
+    pub closes: HashMap<String, Decimal>,
+    pub volume: VolumeBaseline,
+}
+
+/// Join the universe to the sources, one [`Fact`] per symbol.
+///
+/// A market cap is the company's shares times this line's close, and only
+/// for a common line (`CS`): a warrant, unit or preferred of the same filer
+/// is not sized by the common's count, an ADR's ratio is unknown, and a fund
+/// has no cap. A filer with several listed common lines is sized only when
+/// they trade within [`MAX_CLASS_PRICE_RATIO`] of each other; otherwise the
+/// count cannot be split between them and the cap is absent.
+pub fn build(universe: &[&ListedAsset], src: &Sources) -> Vec<Fact> {
+    let mut common_lines: HashMap<u64, Vec<&str>> = HashMap::new();
+    for a in universe {
+        if let (Some(&"CS"), Some(cik)) = (src.classes.get(&a.symbol), src.ciks.get(&a.symbol)) {
+            common_lines
+                .entry(*cik)
+                .or_default()
+                .push(a.symbol.as_str());
+        }
+    }
+    let sized = |cik: u64| -> bool {
+        let lines = &common_lines[&cik];
+        if lines.len() == 1 {
+            return true;
+        }
+        let px: Option<Vec<Decimal>> = lines.iter().map(|s| src.closes.get(*s).copied()).collect();
+        let Some(px) = px else { return false };
+        let (lo, hi) = px.iter().fold((Decimal::MAX, Decimal::MIN), |(lo, hi), p| {
+            (lo.min(*p), hi.max(*p))
+        });
+        lo > Decimal::ZERO && hi / lo <= MAX_CLASS_PRICE_RATIO
+    };
     universe
         .iter()
         .map(|a| {
-            let d = details.get(&a.symbol).filter(|d| describes_listing(d));
-            let market_cap_usd = d.and_then(|d| d.market_cap_usd);
+            let class = src.classes.get(&a.symbol).copied();
+            let cik = src.ciks.get(&a.symbol).copied();
+            let shares = match (class, cik) {
+                (Some("CS"), Some(cik)) => src
+                    .shares
+                    .get(&cik)
+                    .copied()
+                    .filter(|&n| n >= MIN_LISTED_SHARES && sized(cik)),
+                _ => None,
+            };
+            let market_cap_usd = shares
+                .zip(src.closes.get(&a.symbol))
+                .filter(|(_, px)| **px > Decimal::ZERO)
+                .map(|(n, px)| Decimal::from(n) * *px);
             Fact {
                 symbol: a.symbol.clone(),
                 exchange: a.exchange.clone(),
-                asset_class: types.get(&a.symbol).and_then(|t| t.security_type.clone()),
+                asset_class: class.map(str::to_string),
                 market_cap_usd,
-                shares_outstanding: d.and_then(|d| d.share_class_shares_outstanding),
+                shares_outstanding: market_cap_usd.and(shares),
                 cap_tier: market_cap_usd.map(CapTier::of),
-                sic_code: d.and_then(|d| d.sic_code.clone()),
-                adv20: volume.adv20(&a.symbol),
+                sic_code: cik.and_then(|c| src.sics.get(&c).cloned()),
+                adv20: src.volume.adv20(&a.symbol),
             }
         })
         .collect()
@@ -204,8 +335,7 @@ pub fn build(
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Summary {
     pub rows: usize,
-    /// Rows the vendor's type list knew (the rest are spelled differently
-    /// there: NYSE preferreds and rights, mostly).
+    /// Rows the symbol directory typed.
     pub typed: usize,
     pub with_cap: usize,
     pub with_shares: usize,
@@ -319,7 +449,7 @@ mod tests {
     fn adv20_is_the_mean_over_twenty_sessions_the_symbol_printed_in() {
         let mut v = VolumeBaseline::default();
         for (i, s) in sessions(ADV_SESSIONS).into_iter().enumerate() {
-            // Fractional, as Massive sends them.
+            // Fractional volumes add up exactly.
             let vol = Decimal::from(1_000 * (i as i64 + 1)) + dec!(0.5);
             v.add_session(s, &[bar("AAA", s, vol)]);
         }
@@ -383,93 +513,185 @@ mod tests {
         assert_eq!(u, vec!["AAPL", "BRK.B", "CDIOW", "SOXL", "ZM"]);
     }
 
-    fn details(symbol: &str, market: &str, cap: Option<Decimal>) -> TickerFacts {
-        TickerFacts {
-            symbol: symbol.to_string(),
-            market: Some(market.to_string()),
-            security_type: Some("CS".to_string()),
-            market_cap_usd: cap,
-            share_class_shares_outstanding: cap.map(|_| 1_000),
-            weighted_shares_outstanding: None,
-            sic_code: Some("3571".to_string()),
+    fn sources(rows: &[(&str, &'static str, Option<u64>, Option<Decimal>)]) -> Sources<'static> {
+        let mut src = Sources::default();
+        for (symbol, class, cik, close) in rows {
+            src.classes.insert(symbol.to_string(), class);
+            if let Some(c) = cik {
+                src.ciks.insert(symbol.to_string(), *c);
+            }
+            if let Some(px) = close {
+                src.closes.insert(symbol.to_string(), *px);
+            }
         }
+        src
     }
 
     #[test]
-    fn facts_absent_from_the_vendor_are_absent_never_defaulted() {
+    fn a_sole_common_line_is_sized_by_the_companys_count() {
+        let assets = vec![asset("AAPL", "NASDAQ", true)];
+        let u = universe(&assets);
+        let mut src = sources(&[("AAPL", "CS", Some(320_193), Some(dec!(277.5)))]);
+        // The captured cover-page count and SIC (2026-12-08).
+        src.shares.insert(320_193, 14_532_182_000);
+        src.sics.insert(320_193, "3571".into());
+        let f = &build(&u, &src)[0];
+        assert_eq!(f.market_cap_usd, Some(dec!(4032680505000.0)));
+        assert_eq!(f.cap_tier, Some(CapTier::Large));
+        assert_eq!(f.shares_outstanding, Some(14_532_182_000));
+        assert_eq!(f.sic_code.as_deref(), Some("3571"));
+        assert_eq!(f.asset_class.as_deref(), Some("CS"));
+        assert_eq!(f.adv20, None, "no sessions added");
+    }
+
+    #[test]
+    fn classes_far_apart_in_price_are_not_sized_by_one_count() {
         let assets = vec![
-            asset("AAPL", "NASDAQ", true),
-            asset("SOXL", "ARCA", true),
-            asset("BAC.PRL", "NYSE", true),
+            asset("BRK.A", "NYSE", true),
+            asset("BRK.B", "NYSE", true),
+            asset("GOOG", "NASDAQ", true),
+            asset("GOOGL", "NASDAQ", true),
         ];
         let u = universe(&assets);
-        let types: HashMap<String, ListedTicker> = [("AAPL", "CS"), ("SOXL", "ETF")]
-            .into_iter()
-            .map(|(s, t)| {
-                (
-                    s.to_string(),
-                    ListedTicker {
-                        symbol: s.to_string(),
-                        security_type: Some(t.to_string()),
-                        primary_exchange: None,
-                    },
-                )
-            })
-            .collect();
-        let mut det = HashMap::new();
-        det.insert(
-            "AAPL".to_string(),
-            details("AAPL", "stocks", Some(dec!(4991209560000))),
-        );
-        det.insert("SOXL".to_string(), details("SOXL", "stocks", None));
-        let facts = build(&u, &types, &det, &VolumeBaseline::default());
-
-        let aapl = &facts[0];
-        assert_eq!(aapl.symbol, "AAPL");
-        assert_eq!(aapl.asset_class.as_deref(), Some("CS"));
-        assert_eq!(aapl.cap_tier, Some(CapTier::Large));
-        assert_eq!(aapl.shares_outstanding, Some(1_000));
-        assert_eq!(aapl.adv20, None, "no sessions added");
-
-        // BAC.PRL: in Alpaca's list, not in Massive's (spelled differently).
-        let pfd = &facts[1];
-        assert_eq!(pfd.symbol, "BAC.PRL");
-        assert_eq!(pfd.exchange, "NYSE");
+        let mut src = sources(&[
+            ("BRK.A", "CS", Some(1_067_983), Some(dec!(720000))),
+            ("BRK.B", "CS", Some(1_067_983), Some(dec!(480))),
+            ("GOOG", "CS", Some(1_652_044), Some(dec!(301.2))),
+            ("GOOGL", "CS", Some(1_652_044), Some(dec!(300.1))),
+        ]);
+        src.shares.insert(1_067_983, 1_440_000);
+        src.shares.insert(1_652_044, 12_256_000_000);
+        let f = build(&u, &src);
         assert_eq!(
-            (
-                &pfd.asset_class,
-                pfd.market_cap_usd,
-                pfd.cap_tier,
-                &pfd.sic_code
-            ),
-            (&None, None, None, &None)
+            (f[0].market_cap_usd, f[1].market_cap_usd),
+            (None, None),
+            "BRK"
         );
-
-        // SOXL: an ETF with no cap has no tier, not a nano tier.
-        let soxl = &facts[2];
-        assert_eq!(soxl.asset_class.as_deref(), Some("ETF"));
-        assert_eq!((soxl.market_cap_usd, soxl.cap_tier), (None, None));
+        assert_eq!(f[2].market_cap_usd, Some(dec!(12256000000) * dec!(301.2)));
+        assert_eq!(f[3].market_cap_usd, Some(dec!(12256000000) * dec!(300.1)));
     }
 
     #[test]
-    fn a_details_record_from_another_market_is_not_used() {
-        let assets = vec![asset("ET", "NYSE", true)];
+    fn only_a_common_line_is_sized() {
+        let assets = vec![
+            asset("CLBR", "NYSE", true),
+            asset("CLBR.U", "NYSE", true),
+            asset("CLBR.WS", "NYSE", true),
+            asset("ZLAB", "NASDAQ", true),
+            asset("SOXL", "ARCA", true),
+        ];
         let u = universe(&assets);
-        let mut det = HashMap::new();
-        det.insert(
-            "ET".to_string(),
-            details("ET", "otc", Some(dec!(60_000_000_000))),
+        let mut src = sources(&[
+            ("CLBR", "CS", Some(7), Some(dec!(10.2))),
+            ("CLBR.U", "UNIT", Some(7), Some(dec!(10.5))),
+            ("CLBR.WS", "WARRANT", Some(7), Some(dec!(0.4))),
+            ("ZLAB", "ADRC", Some(9), Some(dec!(30))),
+            ("SOXL", "ETF", None, Some(dec!(40))),
+        ]);
+        src.shares.insert(7, 25_000_000);
+        src.shares.insert(9, 1_000_000_000);
+        src.sics.insert(7, "6770".into());
+        let f = build(&u, &src);
+        assert_eq!(f[0].market_cap_usd, Some(dec!(255000000.0)), "the common");
+        for x in &f[1..] {
+            assert_eq!(
+                (x.market_cap_usd, x.cap_tier, x.shares_outstanding),
+                (None, None, None),
+                "{}",
+                x.symbol
+            );
+        }
+        assert_eq!(
+            f[1].sic_code.as_deref(),
+            Some("6770"),
+            "a unit keeps its filer's SIC"
         );
-        let et = &build(&u, &HashMap::new(), &det, &VolumeBaseline::default())[0];
+    }
+
+    #[test]
+    fn a_misscaled_count_mints_no_nano_cap() {
+        let assets = vec![asset("MCD", "NYSE", true)];
+        let u = universe(&assets);
+        let mut src = sources(&[("MCD", "CS", Some(63_908), Some(dec!(300)))]);
+        src.shares.insert(63_908, 707);
+        assert_eq!(build(&u, &src)[0].market_cap_usd, None);
+    }
+
+    #[test]
+    fn facts_absent_from_the_sources_are_absent_never_defaulted() {
+        let assets = vec![asset("BAC.PRL", "NYSE", true)];
+        let u = universe(&assets);
+        let f = &build(&u, &Sources::default())[0];
+        assert_eq!(f.exchange, "NYSE");
         assert_eq!(
             (
-                et.market_cap_usd,
-                et.cap_tier,
-                et.shares_outstanding,
-                &et.sic_code
+                &f.asset_class,
+                f.market_cap_usd,
+                f.cap_tier,
+                &f.sic_code,
+                f.adv20
             ),
-            (None, None, None, &None)
+            (&None, None, None, &None, None)
         );
+    }
+
+    #[test]
+    fn a_ticker_two_filers_claim_matches_neither() {
+        let assets = vec![asset("BRK.B", "NYSE", true), asset("DUP", "NYSE", true)];
+        let u = universe(&assets);
+        let t = |ticker: &str, cik| CompanyTicker {
+            ticker: ticker.into(),
+            cik,
+            exchange: Some("NYSE".into()),
+        };
+        let got = ciks(&u, &[t("BRK-B", 1_067_983), t("DUP", 1), t("DUP", 2)]);
+        assert_eq!(got.get("BRK.B"), Some(&1_067_983));
+        assert_eq!(got.get("DUP"), None);
+    }
+
+    #[test]
+    fn the_baseline_is_the_newest_twenty_sessions_any_symbol_printed_in() {
+        let all = sessions(ADV_SESSIONS + 3);
+        let mut bars = BTreeMap::new();
+        bars.insert(
+            "FULL".to_string(),
+            all.iter()
+                .map(|&s| bar("FULL", s, dec!(100)))
+                .collect::<Vec<_>>(),
+        );
+        // Missed one of the newest twenty: no baseline, but its close stands.
+        bars.insert(
+            "GAP".to_string(),
+            all.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 10)
+                .map(|(_, &s)| bar("GAP", s, dec!(100)))
+                .collect::<Vec<_>>(),
+        );
+        // Stopped printing before the window: no close either.
+        bars.insert("OLD".to_string(), vec![bar("OLD", all[0], dec!(5))]);
+        let (v, closes) = baseline(&bars);
+        assert_eq!(v.sessions().len(), ADV_SESSIONS);
+        assert_eq!(v.sessions()[0], *all.last().unwrap());
+        assert_eq!(v.adv20("FULL"), Some(dec!(100)));
+        assert_eq!(v.adv20("GAP"), None);
+        assert_eq!(closes.get("GAP"), Some(&dec!(1)));
+        assert_eq!(closes.get("OLD"), None);
+    }
+
+    #[test]
+    fn the_directory_types_alpacas_spellings() {
+        let assets = vec![asset("ABR.PRD", "NYSE", true), asset("NOPE", "NYSE", true)];
+        let u = universe(&assets);
+        let l = symdir::Listing {
+            symbol: "ABR$D".into(),
+            cqs_symbol: Some("ABRpD".into()),
+            name: "Arbor Realty Trust 6.375% Series D Cumulative Redeemable Preferred Stock".into(),
+            etf: false,
+        };
+        let c = classes(&u, &[l]);
+        assert_eq!(c.get("ABR.PRD"), Some(&"PFD"));
+        assert_eq!(c.get("NOPE"), None);
     }
 
     #[test]
