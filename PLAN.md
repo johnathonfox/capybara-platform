@@ -2505,6 +2505,17 @@ source adds to.
 - [ ] Filter bar, paper host: the regular board shows the new columns and
       a cap and sector filter narrows it, checked on the page.
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
+- [x] #233 code: the scanner reads Nasdaq Trader's public halts RSS each
+      pass (`SCANNER_HALTS_URL`, devbox only) and puts the latest halt on a
+      row (`halted` while no resumption has passed, shown however old;
+      `resumed` only on the day it halted or resumed), with the day's halt
+      count; the document carries `halts_read_at_ns` (null when off or
+      unread, so no halt means "not checked") and `halted_now`. The screen
+      shows a Halt column (`HALTED 10:10 T1`, `RES LUDP ×2`, the code's
+      meaning in the tooltip) and a Halts filter (any, halted now, halted
+      today). Golden: 51 items of the 2026-12-08 01:03Z/01:05Z reads.
+- [ ] #233 paper host: during a session, a row's halt matches the feed and
+      the "Halts read" line shows.
 - [ ] #233 Trading halts feed; halted/resumed state per row. Source
       (DECISIONS 46): Nasdaq Trader's public halts RSS, reachable from the
       paper host (2026-12-07, 209 halts); Alpaca's `statuses`/`lulds` only
