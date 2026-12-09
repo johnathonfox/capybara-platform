@@ -149,14 +149,20 @@ pub fn classify(name: &str, etf_flag: bool) -> &'static str {
 }
 
 /// A symbol in one spelling every source can be reduced to: upper case, with
-/// the CQS suffix letters spelled out (`p` preferred -> `PR`, `r` rights ->
-/// `R`) and every separator dropped. Alpaca's `ABR.PRD`, the directory's
-/// `ABRpD` and SEC's `BRK-B` reduce to `ABRPRD` and `BRKB`.
+/// the preferred markers spelled out (CQS `p`, ACT `$` -> `PR`), Alpaca's
+/// rights suffix `.RT` read as CQS's `r`, and every separator dropped.
+/// Alpaca's `ABR.PRD`, the directory's `ABRpD`/`ABR$D` and SEC's `BRK-B`
+/// reduce to `ABRPRD` and `BRKB`; Alpaca's `AIIA.RT` and CQS's `AIIAr` to
+/// `AIIAR`.
 pub fn key(symbol: &str) -> String {
+    let symbol = match symbol.strip_suffix(".RT") {
+        Some(root) => format!("{root}r"),
+        None => symbol.to_string(),
+    };
     let mut out = String::with_capacity(symbol.len() + 2);
     for c in symbol.chars() {
         match c {
-            'p' => out.push_str("PR"),
+            'p' | '$' => out.push_str("PR"),
             c if c.is_ascii_alphanumeric() => out.push(c.to_ascii_uppercase()),
             _ => {}
         }
@@ -164,28 +170,42 @@ pub fn key(symbol: &str) -> String {
     out
 }
 
-/// Every listing, indexed by [`key`] of each of its spellings. A key two
-/// different listings reduce to is dropped: an ambiguous match is no match.
+/// Every listing, indexed by [`key`]. Alpaca spells other venues' symbols
+/// the CQS way (`NE.WSA` for CQS `NE.WS.A`), so a listing's CQS spelling is
+/// its key; its ACT spelling (`NE.A`) is a fallback only where no listing
+/// claims that key outright. Before this rule the 2026-12-08 run lost META,
+/// GLD, BWA and 29 other common lines to ACT preferred and warrant spellings
+/// that reduced to the same letters (`MET$A`, `GL$D`, `BW$A`, `NE.A`).
+/// A key two listings claim at the same rank is dropped: an ambiguous match
+/// is no match.
 pub fn index(listings: &[Listing]) -> HashMap<String, &Listing> {
-    let mut seen: HashMap<String, Option<&Listing>> = HashMap::new();
+    fn claim<'a>(seen: &mut HashMap<String, Option<&'a Listing>>, k: String, l: &'a Listing) {
+        seen.entry(k)
+            .and_modify(|e| {
+                if e.is_some_and(|x| x != l) {
+                    *e = None;
+                }
+            })
+            .or_insert(Some(l));
+    }
+    let mut primary: HashMap<String, Option<&Listing>> = HashMap::new();
     for l in listings {
-        let mut keys = vec![key(&l.symbol)];
-        if let Some(c) = &l.cqs_symbol {
-            keys.push(key(c));
-        }
-        keys.sort();
-        keys.dedup();
-        for k in keys {
-            seen.entry(k)
-                .and_modify(|e| {
-                    if e.is_some_and(|x| x != l) {
-                        *e = None;
-                    }
-                })
-                .or_insert(Some(l));
+        claim(
+            &mut primary,
+            key(l.cqs_symbol.as_deref().unwrap_or(&l.symbol)),
+            l,
+        );
+    }
+    let mut fallback: HashMap<String, Option<&Listing>> = HashMap::new();
+    for l in listings.iter().filter(|l| l.cqs_symbol.is_some()) {
+        let k = key(&l.symbol);
+        if !primary.contains_key(&k) {
+            claim(&mut fallback, k, l);
         }
     }
-    seen.into_iter()
+    primary
+        .into_iter()
+        .chain(fallback)
         .filter_map(|(k, l)| l.map(|l| (k, l)))
         .collect()
 }
@@ -282,5 +302,8 @@ mod tests {
         assert_eq!(key("NE.WSA"), key("NE.WS.A"));
         assert_eq!(key("CLBR.U"), key("CLBR.U"));
         assert_ne!(key("ABR.PRD"), key("ABR.D"));
+        assert_eq!(key("ABR.PRD"), key("ABR$D"));
+        assert_ne!(key("META"), key("MET$A"));
+        assert_eq!(key("AIIA.RT"), key("AIIAr"));
     }
 }
