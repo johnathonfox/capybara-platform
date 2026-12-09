@@ -2530,10 +2530,13 @@ source adds to.
 - [x] F-50 option B, golden: SEC's `company_tickers_exchange.json` captured
       with the operator's `SEC_USER_AGENT` (www.sec.gov refuses a generic
       client): paper-run run 48159586564, 10,341 rows.
-- [ ] F-50 option B, paper host: a run writes `universe_facts` and
+- [x] F-50 option B, paper host: a run writes `universe_facts` and
       `facts:universe` with caps, SICs and ADV20; the scanner's cap and
       sector filters and the big-caps-moving and volume-surge screens read
       them again.
+      Done 2026-12-09: `docs/verification/2026-12-09-universe-facts-free-sources.md`
+      (with_cap 4,091 vs Massive's 5,887; META/GLD/BWA typed from the next
+      run, #372).
 - [ ] #232 EDGAR facts: dilution, delist watch, distress, recent filings.
 - [x] #233 code: the scanner reads Nasdaq Trader's public halts RSS each
       pass (`SCANNER_HALTS_URL`, devbox only) and puts the latest halt on a
