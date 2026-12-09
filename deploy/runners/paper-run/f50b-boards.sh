@@ -21,7 +21,7 @@ done
 core GET "/scanner/specs" > /dev/null
 echo "== specs HTTP $code: $(head -c 800 /tmp/body)"
 for s in top-movers gappers-up gappers-down big-caps-moving volume-surge halted; do
-  core GET "/scanner/regular/$s" > /dev/null
-  echo "spec regular/$s HTTP $code head: $(tr -d '\n' < /tmp/body | sed 's/"rows":\[.*//' | head -c 400) rows=$(grep -o '"symbol":' /tmp/body | wc -l)"
+  core GET "/scanner/premarket/$s" > /dev/null
+  echo "spec premarket/$s HTTP $code head: $(tr -d '\n' < /tmp/body | sed 's/"rows":\[.*//' | head -c 400) rows=$(grep -o '"symbol":' /tmp/body | wc -l)"
 done
 echo "RESULT failures=$failures"
