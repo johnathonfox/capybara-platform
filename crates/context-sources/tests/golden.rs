@@ -1621,7 +1621,26 @@ fn nasdaqtrader_symbol_directory() {
     assert_eq!(class("NE.WS"), "WARRANT");
     assert_eq!(class("NE.WSA"), "WARRANT");
     assert_eq!(class("SOXL"), "ETF");
-    assert_eq!(class("AIIA.R"), "RIGHT");
+    assert_eq!(class("AIIA.RT"), "RIGHT");
+    // The 2026-12-09 run's untyped sample: common lines whose letters an ACT
+    // preferred or warrant spelling also reduced to (MET$A, GL$D, BW$A, F$B).
+    for (sym, want) in [
+        ("META", "CS"),
+        ("GLD", "ETF"),
+        ("BWA", "CS"),
+        ("F.PRB", "NOTE"),
+        ("MET.PRA", "PFD"),
+        ("NEA", "CS"),
+    ] {
+        assert_eq!(class(sym), want, "{sym}");
+    }
+    let name = |alpaca: &str| index[&cs::symdir::key(alpaca)].name.clone();
+    assert!(
+        name("META").starts_with("Meta Platforms"),
+        "{}",
+        name("META")
+    );
+    assert!(name("BWA").starts_with("BorgWarner"), "{}", name("BWA"));
 }
 
 #[test]
