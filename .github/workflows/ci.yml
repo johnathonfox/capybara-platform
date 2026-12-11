@@ -15,6 +15,11 @@ jobs:
     # `self-hosted` (DECISIONS 47; docs/runbooks/ci-runner.md). Never
     # `capybara-paper`: see the integration job's note (#115).
     runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     env:
       # Debug info is the bulk of a Rust `target/`, and nothing in CI opens a
       # debugger. This job compiles the workspace four times over (clippy,
@@ -83,15 +88,25 @@ jobs:
     # `self-hosted` (DECISIONS 47; docs/runbooks/ci-runner.md). Never
     # `capybara-paper`: see the integration job's note (#115).
     runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+      # setup-python has builds for Ubuntu only; on the CI VM (Fedora) the
+      # system python3 and its dnf packages serve instead
+      # (docs/runbooks/ci-runner.md).
       - uses: actions/setup-python@v5
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.x"
       # protoc + protobuf back the additive-only wire-schema check
       - if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: python -m pip install jsonschema pyyaml protobuf
+      - if: runner.environment == 'github-hosted'
+        run: python -m pip install jsonschema pyyaml protobuf
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
       # #96: every overlay must judge strategies by the same promotion gate.
@@ -158,6 +173,11 @@ jobs:
     # 47): the services below bind fixed host ports, so only one runner per
     # VM may run this job.
     runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci-db"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16

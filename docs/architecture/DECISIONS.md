@@ -1032,6 +1032,12 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       - The VM host's firewall gives it no route to either trading host.
       - It is in the `docker` group, which is root on that VM. It is
         acceptable only because the VM holds nothing.
+      - The three jobs' tokens are read-only (`permissions: contents:
+        read`): runners persist between jobs, so a later push run's token
+        must not be able to write. A pull request could still leave
+        something that makes a later run's tests pass falsely. Nothing
+        built on the VM is deployed, and only write-access collaborators
+        open pull requests, so that risk is accepted.
     - **What it changes:**
       - The hosted-only steps (the disk reclaim, `apt-get`, `rust-cache`)
         are skipped there.
