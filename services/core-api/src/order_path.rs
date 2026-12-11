@@ -86,7 +86,11 @@ pub fn classify_reconcile(
         ReconcileKind::ProtectionFailing
     } else if !p.fetch_ok {
         ReconcileKind::FetchFailing
-    } else if p.produce_errors > 0 || p.pending_read_failed || p.pending_write_errors > 0 {
+    } else if p.produce_errors > 0
+        || p.pending_read_failed
+        || p.pending_write_errors > 0
+        || p.pending_unconfirmed > 0
+    {
         ReconcileKind::RecoveryFailing
     } else {
         ReconcileKind::Running
@@ -233,6 +237,8 @@ async fn order_path(State(st): State<OrderPathState>) -> axum::response::Respons
             "last_produce_errors": last.map(|p| p.produce_errors),
             "last_pending_read_failed": last.map(|p| p.pending_read_failed),
             "last_pending_write_errors": last.map(|p| p.pending_write_errors),
+            "last_page_truncated": last.map(|p| p.page_truncated),
+            "last_pending_unconfirmed": last.map(|p| p.pending_unconfirmed),
             "kind": kind,
         },
         "broker_updates": {
@@ -264,6 +270,8 @@ mod tests {
             produce_errors: 0,
             pending_read_failed: false,
             pending_write_errors: 0,
+            page_truncated: false,
+            pending_unconfirmed: 0,
         })
     }
 
@@ -331,6 +339,15 @@ mod tests {
             with(&|p| p.pending_write_errors = 1),
             ReconcileKind::RecoveryFailing
         );
+        // A row the full page could not resolve and the per-key read did not
+        // either is unrecovered, not merely noted.
+        assert_eq!(
+            with(&|p| p.pending_unconfirmed = 1),
+            ReconcileKind::RecoveryFailing
+        );
+        // A full page on its own is not a failure: every row it held was
+        // resolved and every row it did not hold was confirmed by key.
+        assert_eq!(with(&|p| p.page_truncated = true), ReconcileKind::Running);
         // A failed fetch outranks a recovery failure: nothing was fetched.
         assert_eq!(
             with(&|p| {

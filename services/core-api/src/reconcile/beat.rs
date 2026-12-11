@@ -26,6 +26,11 @@ pub struct PassRecord {
     pub pending_read_failed: bool,
     /// Pending rows whose resolution could not be written.
     pub pending_write_errors: u64,
+    /// The order fetch filled its page: orders past the cut were not seen.
+    pub page_truncated: bool,
+    /// Pending rows a full page could not resolve and the per-key read did
+    /// not either: still pending, fate unknown.
+    pub pending_unconfirmed: u64,
 }
 
 #[derive(Debug)]
@@ -60,6 +65,11 @@ impl ReconcileBeat {
                 .reconcile
                 .as_ref()
                 .map_or(0, |r| r.pending_write_errors),
+            page_truncated: stats.reconcile.as_ref().is_some_and(|r| r.page_truncated),
+            pending_unconfirmed: stats
+                .reconcile
+                .as_ref()
+                .map_or(0, |r| r.pending_unconfirmed),
         };
         // A poisoned lock still holds a usable record: recording must never
         // fail the loop.
@@ -93,12 +103,16 @@ mod tests {
                 produce_errors: 0,
                 pending_read_failed: false,
                 pending_write_errors: 0,
+                page_truncated: false,
+                pending_unconfirmed: 0,
             })
         );
         stats.reconcile = Some(SweepStats {
             produce_errors: 3,
             pending_read_failed: true,
             pending_write_errors: 2,
+            page_truncated: true,
+            pending_unconfirmed: 1,
             ..Default::default()
         });
         stats.protect.failed = 2;
@@ -119,5 +133,7 @@ mod tests {
         assert_eq!(s.produce_errors, 3);
         assert!(s.pending_read_failed);
         assert_eq!(s.pending_write_errors, 2);
+        assert!(s.page_truncated);
+        assert_eq!(s.pending_unconfirmed, 1);
     }
 }

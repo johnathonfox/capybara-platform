@@ -614,10 +614,13 @@ async fn a_limit_order_is_priced_at_its_limit() {
     let st = state(pool.clone(), base, md);
     let limit0 = priced("limit");
     let limit = |qty: &str, px: &str| {
-        json!({
-            "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
-            "qty": qty, "limit_price": px, "time_in_force": "day",
-        })
+        with_stop(
+            json!({
+                "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
+                "qty": qty, "limit_price": px, "time_in_force": "day",
+            }),
+            "95",
+        )
     };
 
     let (status, body, _) = post_as_bot(&st, limit("120", "106")).await;
@@ -921,6 +924,16 @@ fn market(side: &str, qty: &str) -> Value {
     })
 }
 
+/// The same order as a bot's ENTRY: an OTO with its stop leg. A service
+/// principal's sized entry must name broker-held protection (`place`, step
+/// 3b), so every bot order below that opens or adds is sent in this shape;
+/// only the bare reducing sells stay bare, because that rule exempts them.
+fn with_stop(mut body: Value, stop: &str) -> Value {
+    body["order_class"] = json!("oto");
+    body["stop_loss"] = json!({ "stop_price": stop });
+    body
+}
+
 /// The ledger holds a filled buy of `qty` SOXL, as the order stream records
 /// one.
 async fn hold_soxl(pool: &sqlx::PgPool, qty: i64) {
@@ -963,7 +976,7 @@ async fn a_reducing_sell_of_an_over_budget_long_is_placed_and_counted() {
     assert_eq!(refused(), refused0, "not counted as refused");
 
     // (b) Adding one share is an over-budget entry (2,313.45): refused.
-    let (status, body, coid) = post_as_bot(&st, market("buy", "1")).await;
+    let (status, body, coid) = post_as_bot(&st, with_stop(market("buy", "1"), "95")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let msg = body["error"].as_str().unwrap_or_default();
     assert!(
@@ -974,8 +987,9 @@ async fn a_reducing_sell_of_an_over_budget_long_is_placed_and_counted() {
 
     // (c) A flip is not a reduction, even to a SMALLER position: selling 290
     // leaves a short of 140, which the upside tail (11.2%) prices at
-    // 1,663.65, over budget. Refused like any entry.
-    let (status, body, coid) = post_as_bot(&st, market("sell", "290")).await;
+    // 1,663.65, over budget. Refused like any entry. (A flip is an entry to
+    // the protection rule too, so it carries a short's stop, above the market.)
+    let (status, body, coid) = post_as_bot(&st, with_stop(market("sell", "290"), "120")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let msg = body["error"].as_str().unwrap_or_default();
     assert!(
@@ -1016,10 +1030,13 @@ async fn a_deep_buy_limit_beside_a_held_position_values_the_held_at_the_market()
 
     let (status, body, coid) = post_as_bot(
         &st,
-        json!({
-            "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
-            "qty": "10", "limit_price": "50", "time_in_force": "day",
-        }),
+        with_stop(
+            json!({
+                "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
+                "qty": "10", "limit_price": "50", "time_in_force": "day",
+            }),
+            "45",
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

@@ -71,6 +71,26 @@ pub struct SubmissionRow {
     pub client_order_id: String,
     pub status: String,
     pub broker_order_id: Option<String>,
+    /// The `RequestEcho` the row was written with, so a same-key replay can
+    /// be judged against the order it claims to repeat (`same_request`).
+    /// `None` only for a row whose echo could not be serialized at write time.
+    pub request: Option<serde_json::Value>,
+}
+
+/// The audit echo of a request, as `write_ahead` stores it and `same_request`
+/// compares it. One function so the two can never drift.
+pub fn request_echo(req: &OrderRequest) -> serde_json::Value {
+    serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null)
+}
+
+/// Whether `req` is the order `row` was written for. `serde_json::Value`
+/// equality: key order does not matter, every value does, and a row with no
+/// echo matches nothing — it cannot vouch for what it does not hold.
+pub fn same_request(row: &SubmissionRow, req: &OrderRequest) -> bool {
+    match row.request.as_ref() {
+        Some(stored) if !stored.is_null() => *stored == request_echo(req),
+        _ => false,
+    }
 }
 
 pub enum WriteAhead {
@@ -96,7 +116,7 @@ pub async fn write_ahead(
     strategy_id: Option<&str>,
     strategy_version: Option<i32>,
 ) -> Result<WriteAhead, sqlx::Error> {
-    let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
+    let request = request_echo(req);
     // R-BL9: the post-fill protective stop LEVEL, read straight off the request
     // rather than passed in as yet another parameter. It is already validated
     // as a decimal at the boundary (`submit::http`), so an unparseable value
@@ -129,7 +149,7 @@ pub async fn write_ahead(
         return Ok(WriteAhead::Inserted);
     }
     let row = sqlx::query(
-        "SELECT client_order_id, status, broker_order_id FROM order_submissions WHERE client_order_id=$1",
+        "SELECT client_order_id, status, broker_order_id, request FROM order_submissions WHERE client_order_id=$1",
     )
     .bind(client_order_id)
     .fetch_one(pool)
@@ -138,6 +158,7 @@ pub async fn write_ahead(
         client_order_id: row.get("client_order_id"),
         status: row.get("status"),
         broker_order_id: row.get("broker_order_id"),
+        request: row.get("request"),
     }))
 }
 
@@ -193,7 +214,7 @@ pub async fn submission_status(
     client_order_id: &str,
 ) -> Result<Option<SubmissionRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT client_order_id, status, broker_order_id FROM order_submissions WHERE client_order_id=$1",
+        "SELECT client_order_id, status, broker_order_id, request FROM order_submissions WHERE client_order_id=$1",
     )
     .bind(client_order_id)
     .fetch_optional(pool)
@@ -202,6 +223,7 @@ pub async fn submission_status(
         client_order_id: row.get("client_order_id"),
         status: row.get("status"),
         broker_order_id: row.get("broker_order_id"),
+        request: row.get("request"),
     }))
 }
 
