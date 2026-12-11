@@ -73,11 +73,20 @@ async fn boot(cfg: TelegramConfig, health: Arc<Health>) -> anyhow::Result<axum::
     let token = cfg.bot_token.clone().expect("checked by missing()");
     let bearer = cfg.core_api_token.clone().expect("checked by missing()");
     let tg = bot::new_bot(&token);
-    // getMe validates the token before anything else happens.
-    let me = tg
-        .get_me()
-        .await
-        .map_err(|e| anyhow::anyhow!("telegram getMe failed: {e}"))?;
+    // getMe validates the token before anything else happens. It waits out a
+    // network that is not up yet (a host reboot starts this pod before DNS
+    // answers) and fails only on a token Telegram rejects; see
+    // `bot::get_me_failure_is_final`. The wait costs readiness, nothing else:
+    // `/healthz` and `/livez` are served throughout (common::startup, O-3a).
+    let me = common::startup::connect_until_ready("telegram", || async {
+        match tg.get_me().await {
+            Ok(me) => Ok(Ok(me)),
+            Err(e) if bot::get_me_failure_is_final(&e) => Ok(Err(e)),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("telegram getMe failed: {e}"))?;
     tracing::info!(bot = %me.username(), "telegram token accepted");
     bot::set_commands(&tg).await;
 

@@ -361,6 +361,16 @@ pub async fn run_dispatcher(bot: Tg, deps: Deps) {
     }
 }
 
+/// Whether a failed getMe at boot is final. Only a token Telegram rejects
+/// is: waiting does not fix a bad credential, so boot fails and the pod says
+/// why. Anything else (DNS not up yet, a refused connection, a Telegram 5xx,
+/// a rate limit) is the network not being there yet, and boot keeps waiting
+/// for it (2026-12-10: the paper host rebooted, the bot started before DNS
+/// answered, gave up on one failed getMe and sat health-only for 13 hours).
+pub fn get_me_failure_is_final(e: &RequestError) -> bool {
+    matches!(e, RequestError::Api(ApiError::InvalidToken))
+}
+
 /// Register the command list with Telegram so the client offers it.
 pub async fn set_commands(bot: &Tg) {
     if let Err(e) = bot.set_my_commands(Cmd::bot_commands()).await {
@@ -391,6 +401,26 @@ pub fn router(health: Arc<Health>) -> axum::Router {
     axum::Router::new()
         .route("/livez", get(livez))
         .with_state(health)
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_rejected_token_ends_the_boot_wait() {
+        assert!(get_me_failure_is_final(&RequestError::Api(
+            ApiError::InvalidToken
+        )));
+        let dns = std::io::Error::other("failed to lookup address information");
+        assert!(!get_me_failure_is_final(&RequestError::Io(Arc::new(dns))));
+        assert!(!get_me_failure_is_final(&RequestError::RetryAfter(
+            teloxide::types::Seconds::from_seconds(5)
+        )));
+        assert!(!get_me_failure_is_final(&RequestError::Api(
+            ApiError::Unknown("Bad Gateway".into())
+        )));
+    }
 }
 
 #[cfg(test)]

@@ -84,8 +84,11 @@ core-api's own; the bot computes nothing.
    everywhere until slice 2.
 5. **Deploy**. The "Telegram credentials" step writes the Secret and refuses
    to arm the overlay without both values. The pod validates the token with
-   `getMe` at boot; a bad token keeps it health-only and never ready, so the
-   rollout wait fails rather than a silent bot.
+   `getMe` at boot. A token Telegram rejects keeps it health-only and never
+   ready, so the rollout wait fails rather than a silent bot. A network that
+   is not up yet (DNS after a host reboot, Telegram unreachable) is waited
+   out with backoff, never given up on (2026-12-10: one failed getMe after a
+   reboot left the bot health-only for 13 hours).
 6. Within a minute of the rollout the start-up line arrives (build, mode,
    what is firing or could not be checked). `/help` returns the command
    list. If the line never comes, the chat did not exist at boot: send
@@ -108,8 +111,9 @@ different conversation.
   named variables" names a missing `TELEGRAM_BOT_TOKEN`,
   `TELEGRAM_OPERATOR_USER_ID` or `CORE_API_TOKEN`, or a malformed
   `TELEGRAM_READYZ_TARGETS` entry (never a value); "telegram getMe failed"
-  is the token, or the egress policy if Telegram moved outside the pinned
-  subnets (widen the list in `deploy/k8s/base/networkpolicy.yaml`, never to
+  is the token. Repeated "dependency unreachable; retrying" with
+  `dependency=telegram` is the network: DNS, or the egress policy if
+  Telegram moved outside the pinned subnets (widen the list in `deploy/k8s/base/networkpolicy.yaml`, never to
   `0.0.0.0/0`; the deploy's egress probe fails first and says so). Only
   `TELEGRAM_ENABLED=false` is a ready pod that sends nothing: that host
   chose not to run it.
