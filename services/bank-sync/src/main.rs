@@ -29,12 +29,17 @@ async fn main() -> anyhow::Result<()> {
     };
     describe_metrics();
     common::server::run_service_deferred("bank-sync", move || async move {
-        db::ensure_database(&cfg.pg)
-            .await
-            .context("ensure banking database")?;
-        let pool = db::connect(&cfg.pg)
-            .await
-            .context("connect banking database")?;
+        // Postgres may come up after this pod on a host reboot: wait for it
+        // rather than boot health-only for good (O-3, common::startup).
+        let pool = common::startup::connect_until_ready("postgres", || async {
+            db::ensure_database(&cfg.pg)
+                .await
+                .context("ensure banking database")?;
+            db::connect(&cfg.pg)
+                .await
+                .context("connect banking database")
+        })
+        .await;
         db::migrate(&pool).await.context("banking migrations")?;
         let syncer = Syncer {
             pool,
