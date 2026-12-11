@@ -1014,3 +1014,33 @@ allowed but requires updating this file and CLAUDE.md in the same change.
       the operator's, set as the `SEC_USER_AGENT` secret, never in code.
     Evidence: `docs/verification/2026-12-07-scanner-data-probe.md`.
     (2026-12-07; universe facts 2026-12-08)
+
+47. **CI's test jobs may run on a dedicated, unprivileged CI VM.** `rust`,
+    `contracts` and `integration` run on GitHub's hosted runners, or, when the
+    repo variable `CI_RUNNER` is `self-hosted`, on runners labelled
+    `capybara-ci` on a separate VM on the operator's VM host
+    (`docs/runbooks/ci-runner.md`). Only the runner that also carries
+    `capybara-ci-db` runs `integration`.
+    - **What stands:** #115.
+      - Pull-request code never runs on `capybara-paper` or `capybara-live`.
+      - Those hosts take only push-only jobs (`images-host`,
+        `deploy-devbox`, `paper-run`) and dispatch-only ones
+        (`live-readiness`, `devbox-diagnostics`).
+    - **What the CI VM must be:** a separate VM.
+      - Its runner user has no sudo.
+      - It holds no secret and no kubeconfig.
+      - The VM host's firewall gives it no route to either trading host.
+      - It is in the `docker` group, which is root on that VM. It is
+        acceptable only because the VM holds nothing.
+    - **What it changes:**
+      - The hosted-only steps (the disk reclaim, `apt-get`, `rust-cache`)
+        are skipped there.
+      - A per-runner cargo build directory outside the checkout persists
+        between runs.
+      - Unsetting the variable returns every job to the hosted runners with
+        no other change.
+    - **Rationale:** the operator asked to "reduce costs and increase speed"
+      with spare capacity on the VM host (2026-12-11). Moving the jobs onto
+      `capybara-paper` was ruled out: it would run PR code beside the
+      paper order path and its keys (#115), and it would load the trading
+      host. (2026-12-11)

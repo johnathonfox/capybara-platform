@@ -3234,6 +3234,18 @@ and its clock restarts when its model or prompt changes.
 - [ ] Partial exits and trims as separate brackets placed at entry, and
       moving the broker's stop (tighten only). After D15.
 
+## CI on a dedicated VM (operator 2026-12-11: "reduce costs and increase speed", DECISIONS 47)
+
+- [x] `ci.yml`: `rust`, `contracts` and `integration` follow the repo
+      variable `CI_RUNNER` (`self-hosted` puts them on the `capybara-ci` VM).
+      The hosted-only steps are skipped there, and a per-runner build
+      directory persists. Unset, nothing changes.
+- [x] Runbook: `docs/runbooks/ci-runner.md` (Fedora Server, two runners,
+      isolation, housekeeping, switch on and back).
+- [ ] The operator builds the VM and registers both runners.
+- [ ] `gh variable set CI_RUNNER --body self-hosted`; compare a warm run's
+      job times with the hosted ones, and record them.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
