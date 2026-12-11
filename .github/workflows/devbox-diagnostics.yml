@@ -29,6 +29,10 @@ on:
         description: "Space-separated INSTRUMENT@YYYY-MM-DDTHH:MM (up to 8, e.g. SOXS.US@2026-10-15T13:39): every print md_trades holds for that minute, and its stored bar (F-36). Empty = skip."
         required: false
         default: ""
+      idea_gate:
+        description: "FROM..TO (YYYY-MM-DD..YYYY-MM-DD, at most 31 days): each day's idea scan, the daily-scan setting's history, and every scan idea's verdict and committee outcome (F-44 D live gate). Empty = skip."
+        required: false
+        default: ""
       bots:
         description: "yes = every registered strategy (newest version, timeframe, gate result), which are active, their runners' heartbeats, and the orders and refusals each strategy produced over 30 days. Empty = skip."
         required: false
@@ -49,6 +53,7 @@ jobs:
       BARS_DAY: ${{ inputs.bars_day }}
       BOTS: ${{ inputs.bots }}
       PRINTS: ${{ inputs.prints }}
+      IDEA_GATE: ${{ inputs.idea_gate }}
     steps:
       - name: Validate inputs
         run: |
@@ -62,6 +67,13 @@ jobs:
             echo "::error::bars_day must be YYYY-MM-DD"; exit 1
           fi
           case "$BOTS" in ""|yes) ;; *) echo "::error::bots must be empty or yes"; exit 1 ;; esac
+          if [ -n "$IDEA_GATE" ]; then
+            printf '%s' "$IDEA_GATE" | grep -qxE '[0-9]{4}-[0-9]{2}-[0-9]{2}\.\.[0-9]{4}-[0-9]{2}-[0-9]{2}' \
+              || { echo "::error::idea_gate must be YYYY-MM-DD..YYYY-MM-DD"; exit 1; }
+            f="${IDEA_GATE%%..*}"; t="${IDEA_GATE##*..}"
+            d=$(( ( $(date -ud "$t" +%s) - $(date -ud "$f" +%s) ) / 86400 ))
+            [ "$d" -ge 0 ] && [ "$d" -le 31 ] || { echo "::error::idea_gate spans 0 to 31 days"; exit 1; }
+          fi
           n=0
           for m in $PRINTS; do
             printf '%s' "$m" | grep -qxE '[A-Z0-9-]{1,16}\.(US|X)@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}' \
@@ -306,6 +318,45 @@ jobs:
                     to_char(max(created_at) AT TIME ZONE 'UTC', 'MM-DD HH24:MI')
                FROM order_rejections WHERE created_at > now() - interval '30 days'
               GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20"
+          echo "::endgroup::"
+
+      - name: The idea scans and their scan ideas (F-44 D live gate)
+        if: ${{ inputs.idea_gate != '' }}
+        run: |
+          set -u
+          # SELECTs only, bounded to the validated FROM..TO window (UTC
+          # dates). Who changed the setting is printed as a role, not an
+          # address.
+          f="${IDEA_GATE%%..*}"; t="${IDEA_GATE##*..}"
+          q() { kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d trading -At -F ' | ' -c "$1" 2>&1 || true; }
+          echo "::group::idea scans (session | started UTC | finished UTC | universe | ranked | inserted | dropped and degraded)"
+          q "SELECT session_date, to_char(started_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
+                    coalesce(to_char(finished_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), '-'),
+                    universe, ranked, inserted, dropped
+               FROM idea_scans WHERE started_at >= '$f'::date AND started_at < '$t'::date + 1 ORDER BY started_at"
+          echo "::endgroup::"
+          echo "::group::daily-scan setting history (changed UTC | old | new | by)"
+          q "SELECT to_char(changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), value_old, value_new,
+                    CASE WHEN changed_by LIKE '%@%' THEN 'admin' ELSE changed_by END
+               FROM admin_setting_history WHERE key = 'idea_daily_scan' ORDER BY id"
+          echo "::endgroup::"
+          echo "::group::scan ideas (created UTC | scan_date | symbol | hint | status | decided UTC | expires UTC | verdict | violations | flags | rating | reason)"
+          q "SELECT to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), scan_date, symbol,
+                    coalesce(direction_hint, '-'), status,
+                    coalesce(to_char(decided_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), '-'),
+                    to_char(expires_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
+                    coalesce(gate->>'verdict', '-'), coalesce(gate->>'violations', '-'),
+                    coalesce(gate->>'flags', '-'), coalesce(rating, '-'),
+                    left(regexp_replace(coalesce(status_reason, '-'), '[[:space:]]+', ' ', 'g'), 300)
+               FROM trade_ideas WHERE origin = 'scan'
+                AND created_at >= '$f'::date AND created_at < '$t'::date + 1 ORDER BY created_at, symbol"
+          echo "::endgroup::"
+          echo "::group::committee runs on scan ideas by day (day UTC | runs | outcomes | cost USD)"
+          q "SELECT to_char(r.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'), count(*),
+                    string_agg(DISTINCT coalesce(r.outcome, 'open'), ','), round(sum(r.cost_usd), 4)
+               FROM idea_runs r JOIN trade_ideas i ON i.id = r.idea_id
+              WHERE i.origin = 'scan' AND r.started_at >= '$f'::date AND r.started_at < '$t'::date + 1
+              GROUP BY 1 ORDER BY 1"
           echo "::endgroup::"
 
       - name: HTTP path (host -> Traefik -> web-ui)
