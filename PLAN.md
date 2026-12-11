@@ -2027,7 +2027,7 @@ change what idea-scout hands the committee, as its own PR.
       failed: Anthropic credit balance too low.
 - [ ] A live run after the fix records reads on the bear, the manager and
       the risk manager. Needs Anthropic credit.
-- [ ] idea-scout: rank swing setups rather than top movers, and leave out
+- [x] idea-scout: rank swing setups rather than top movers, and leave out
       corporate-action repricings, non-shortable names as shorts and sub-$5
       frenzies (with #235). Design 2026-10-23, from a three-design panel:
       `docs/superpowers/specs/2026-10-23-f44d-scout-swing-funnel-design.md`.
@@ -2093,7 +2093,7 @@ change what idea-scout hands the committee, as its own PR.
               `F-46`, the movers funnel posted SKYD's spin-off ex-date as a
               +52% move (it was −24%). G0's way forward is the operator's
               call.
-  - [ ] 4. Go-live on devbox; five live sessions against the live gate;
+  - [x] 4. Go-live on devbox; five live sessions against the live gate;
         the live record. Operator decision 2026-10-24, "option 2, breakout
         setups only": G0 is overridden (DECISIONS 21's addendum) and only
         the breakout family is armed, at 5 per family so a scan still posts
@@ -2112,7 +2112,7 @@ change what idea-scout hands the committee, as its own PR.
               - G4: 25.0% long, 28.6% short, inside the movers sets' bands.
 
               Recorded as a section of the dry-run record.
-        - [ ] Five live scan days, 2026-10-26 to 2026-10-30, against the
+        - [x] Five live scan days, 2026-10-26 to 2026-10-30, against the
               live gate (a day the scout skipped for the pause, or a scan
               day whose idea expired unjudged after the pause held it, moves
               the window later; see the runbook). The committee needs
@@ -2134,10 +2134,12 @@ change what idea-scout hands the committee, as its own PR.
               funnel's blackout skips reports already out**: from the 10-29
               scan on. **The change stays in for the rest of the gate**
               (operator decision 2026-11-02: "keep the earnings change");
-              the live record says so. Gate days so far: 10-26, then 10-29
-              on (the 10-29 scan itself not yet read back).
-        - [ ] The live record, `docs/verification/<date>-f44d-scan-live.md`;
-              then F-44's box above and a #235 comment.
+              the live record says so. **The five days: 10-26, 10-29,
+              10-30, 11-02, 11-03. The gate passed:** 24 of 25 scan ideas
+              approved, no clause broken.
+        - [x] The live record, `docs/verification/2026-11-03-f44d-scan-live.md`
+              (written 2026-12-11 from devbox-diagnostics run 48805553817);
+              F-44's box above; a #235 comment.
 
 ### Reported earnings are a past catalyst, not upcoming risk (operator request 2026-10-28: "if it's issued read the sentiment and allow the trade")
 
