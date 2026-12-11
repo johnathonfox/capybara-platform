@@ -105,6 +105,7 @@ async fn pending_sweep_marks_present_submitted_and_absent_failed() {
             &row.client_order_id,
             row.ts_submitted,
             &present,
+            true,
             0,
             i64::MAX,
         ) {
@@ -119,6 +120,8 @@ async fn pending_sweep_marks_present_submitted_and_absent_failed() {
                     .unwrap();
             }
             PendingResolution::Leave => {}
+            // The page was passed as complete, so this cannot arise here.
+            PendingResolution::Unconfirmed => unreachable!("complete page"),
         }
     }
 

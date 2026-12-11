@@ -755,7 +755,7 @@ async fn place(
     // falls through to every check and to `reclaim_failed`. A read error
     // falls through too; `write_ahead` still deduplicates. A new key finds
     // no row, so its refusals keep the order below, for every principal.
-    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref(), Some(&req)).await {
         return replayed;
     }
 
@@ -803,6 +803,47 @@ async fn place(
     //    orphan strategy_version and an unusable protective_stop_px.
     if let Some((code, message)) = pre_submit_refusal(&req, &st.registry) {
         return err(code, message);
+    }
+
+    // 3b. Principle 6, enforced here rather than trusted to bot-runtime: a
+    //     bot's sized entry must name its broker-held protection, as an
+    //     attached `stop_loss` leg or as a `protective_stop_px` for the fill
+    //     trigger to place. Before this, nothing in the order path required
+    //     it — an entry that omitted both was accepted, filled, and recorded
+    //     with no level, so the protection sweep (which enumerates recorded
+    //     levels) could never find the position it left naked. Judged on the
+    //     principal, like extended hours and the gap gate: `strategy_id` is
+    //     metadata a caller could omit. A notional (dollar) buy is the DCA
+    //     shape, which accumulates under the interpreter's take-profit with
+    //     no stop by design; it passes, counted, so the exemption is visible.
+    //     So does an order that REDUCES the position (`F-28`'s sense: smaller,
+    //     same side or flat): it is an exit, and the exposure it leaves is
+    //     already under whatever protects it. A flip is not a reduction. The
+    //     ledger is read only when the answer could refuse.
+    if is_service(&user) {
+        match service_entry_protection(&req) {
+            ServiceEntryProtection::Protected => {}
+            ServiceEntryProtection::NotionalBuy => {
+                metrics::counter!("service_entries_unprotected_total", "shape" => "notional")
+                    .increment(1);
+            }
+            ServiceEntryProtection::Missing if unknown_reduces(&st, &req).await => {
+                metrics::counter!("service_entries_unprotected_total", "shape" => "reduces")
+                    .increment(1);
+            }
+            ServiceEntryProtection::Missing => {
+                metrics::counter!("unprotected_bot_entries_refused_total").increment(1);
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "unprotected_bot_entry: a service principal's {} {} {} entry names \
+                         no broker-held protection; send a `stop_loss` leg or a \
+                         `protective_stop_px` (principle 6)",
+                        req.side, req.instrument_id, req.order_type
+                    ),
+                );
+            }
+        }
     }
 
     // 4. Overnight gap budget (F-11, F-22). Sits beside the extended_hours
@@ -951,7 +992,9 @@ async fn place(
 /// Whether an order the gap gate could not price shrinks the position
 /// without flipping it (`gap_gate::reduces`). Only a share count can be
 /// projected without a price; a dollar amount, or a ledger that cannot be
-/// read, counts as not reducing, so D2 fails closed.
+/// read, counts as not reducing, so D2 fails closed. The protection rule for
+/// a service principal's entry (`place`, step 3b) asks the same question of
+/// the same ledger, and fails closed the same way.
 async fn unknown_reduces(st: &SubmitState, req: &OrderRequest) -> bool {
     use crate::submit::gap_gate;
     let Ok(gap_gate::OrderSize::Qty(q)) = gap_gate::order_size(req) else {
@@ -973,13 +1016,34 @@ async fn unknown_reduces(st: &SubmitState, req: &OrderRequest) -> bool {
 /// `submit_order`'s `Duplicate` arm applies, asked first by both `place` and
 /// `close_position`, so a replay is answered before anything reads the
 /// broker, counts, prices or cancels.
+/// `req` is the caller's body, when the caller sent one: `place` holds a
+/// replay to the order it claims to repeat. A close passes `None` — its order
+/// is server-built from the position, so the key alone names it.
 async fn replay_answer(
     st: &SubmitState,
     supplied_id: Option<&str>,
+    req: Option<&OrderRequest>,
 ) -> Option<axum::response::Response> {
     let id = supplied_id?;
     match db::submission_status(&st.pool, id).await {
-        Ok(Some(row)) if row.status != "failed" => Some(duplicate_response(row)),
+        Ok(Some(row)) if row.status != "failed" => {
+            let Some(req) = req else {
+                return Some(duplicate_response(row));
+            };
+            if db::same_request(&row, req) {
+                Some(duplicate_response(row))
+            } else if may_be_session_conversion(&row, req) {
+                // A bot's market entry is rewritten into an extended-session
+                // limit BEFORE its row is written, so its raw retry never
+                // matches the echo. Judged after that conversion instead, in
+                // `submit_order_with`'s `Duplicate` arm. The gate below will
+                // read and count for it once more; a retry across the
+                // session boundary is the one case that pays that.
+                None
+            } else {
+                Some(key_reused_for_a_different_order(id))
+            }
+        }
         Ok(_) => None,
         Err(e) => {
             tracing::warn!(
@@ -994,6 +1058,33 @@ async fn replay_answer(
 
 fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
     is_service_role(user.as_ref().map(|u| u.role.as_str()))
+}
+
+/// What protection a service principal's `POST /orders` body names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceEntryProtection {
+    /// An attached `stop_loss` leg or a `protective_stop_px`: the broker will
+    /// hold a stop for this position (`submit::db::derive_protection`).
+    Protected,
+    /// A dollar-sized buy with neither: the DCA interpreter's shape
+    /// (`spec-engine::dca`, `build_buy_body_tagged` in bot-runtime). Allowed,
+    /// counted.
+    NotionalBuy,
+    /// A share-sized entry with neither. Refused.
+    Missing,
+}
+
+/// Principle 6 at the boundary. Every shape bot-runtime's sink sends through
+/// `POST /orders` is an ENTRY (its exits use `POST /positions/{id}/close`),
+/// so a sized body here with no protection is a naked position in waiting.
+fn service_entry_protection(req: &OrderRequest) -> ServiceEntryProtection {
+    if db::derive_protection(req).is_some() {
+        ServiceEntryProtection::Protected
+    } else if req.qty.is_none() && req.notional.is_some() && req.side == "buy" {
+        ServiceEntryProtection::NotionalBuy
+    } else {
+        ServiceEntryProtection::Missing
+    }
 }
 
 /// Would this order sit at the broker until the next regular session? True for
@@ -1416,7 +1507,9 @@ async fn close_position(
     // `balance_is_reserved` branch would cancel it as the resting order in the
     // way. Only a supplied key can name an earlier attempt; without one the
     // close mints a new key in `submit_order`.
-    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+    // No body to hold the replay to: a close's order is built by core-api
+    // from the position, so the key alone names "that close".
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref(), None).await {
         return replayed;
     }
 
@@ -2187,25 +2280,22 @@ async fn submit_order_with(
     .await
     {
         Ok(db::WriteAhead::Inserted) => {}
-        // HAZARD — LIVE, NOT LATENT. Two callers already supply their own
-        // client_order_id: web-ui's order ticket (`order::state::review`
-        // mints, `begin_submit` replays it on a same-id retry) and web-ui's
-        // positions panel (`trading::action::arm` mints, `begin` replays it
-        // on a "Retry (same key)"). Both are deliberate replays of a
-        // byte-identical request, which is exactly what this branch is safe
-        // for — but nothing here enforces that. This
-        // branch echoes the PRIOR row stored for this key without verifying
-        // the replayed request matches it. A caller that reuses a
-        // client_order_id with a DIFFERENT order body gets a 200 describing
-        // the earlier order, while its new order is silently never placed.
-        // `order_submissions.request` already stores the echo needed to
-        // compare (`RequestEcho`, submit/db.rs) — a fingerprint comparison
-        // that returns 409 on mismatch is the known fix, deliberately NOT
-        // implemented here (canonical serialization and comparison semantics
-        // deserve their own slice). Until that lands, any client minting its
-        // own client_order_id MUST remint a new one on every edit to the
-        // order and may reuse a key ONLY for a true retry of a
-        // byte-identical request.
+        // Two callers supply their own client_order_id: web-ui's order
+        // ticket (`order::state::review` mints, `begin_submit` replays it on
+        // a same-id retry) and web-ui's positions panel (`trading::action::arm`
+        // mints, `begin` replays it on a "Retry (same key)"). Both are
+        // deliberate replays of a byte-identical request, which is what the
+        // `Duplicate` arms below answer with the PRIOR row. Until 2026-12-11
+        // nothing checked that the replay WAS byte-identical: a key reused
+        // with a different body got a 200 describing the earlier order while
+        // the new one was silently never placed. Now every `Duplicate` is
+        // judged against the stored echo (`order_submissions.request`,
+        // `RequestEcho`), the way `reclaim_failed` always judged a `failed`
+        // row's retry: the same order is answered from its row, a different
+        // one is a 409. The comparison is `serde_json::Value` equality on the
+        // echo the row was written with, so it is order-insensitive over keys
+        // and exact over values; the two callers above still match because
+        // they resend the same bytes.
         // #82. `failed` means the broker positively holds no order under this
         // key (#78), so a same-key retry is a real retry: send it again.
         Ok(db::WriteAhead::Duplicate(prior)) if prior.status == "failed" => {
@@ -2243,7 +2333,13 @@ async fn submit_order_with(
                 }
             }
         }
-        Ok(db::WriteAhead::Duplicate(prior)) => return duplicate_response(prior),
+        Ok(db::WriteAhead::Duplicate(prior)) => {
+            return if db::same_request(&prior, &req) {
+                duplicate_response(prior)
+            } else {
+                key_reused_for_a_different_order(&client_order_id)
+            };
+        }
         Err(e) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2391,6 +2487,39 @@ async fn resolve_place_error(
 }
 
 /// The 200 a same-key replay gets: the earlier attempt's row.
+/// The stored row for this key describes a different order than the one just
+/// sent. Nothing is placed, nothing is changed: the key names the first order
+/// for good, and a changed order needs a new one. Counted, because a client
+/// doing this has a bug the 409 alone might not surface.
+fn key_reused_for_a_different_order(client_order_id: &str) -> axum::response::Response {
+    metrics::counter!("idempotency_key_conflicts_total").increment(1);
+    tracing::warn!(
+        client_order_id,
+        "client_order_id reused with a different order body; refused, nothing placed"
+    );
+    err(
+        StatusCode::CONFLICT,
+        "client_order_id was already used for a different order; \
+         mint a new id for a changed order"
+            .into(),
+    )
+}
+
+/// Whether a stored row that does not match a raw retry could be the server's
+/// own `route_entry_to_extended_session` rewrite of that same request: the
+/// row says `extended_hours`, the retry does not, and both name the same
+/// instrument and side. Only then is the mismatch judged AFTER the conversion
+/// (in `submit_order_with`) rather than refused here.
+fn may_be_session_conversion(row: &db::SubmissionRow, req: &OrderRequest) -> bool {
+    let Some(stored) = row.request.as_ref() else {
+        return false;
+    };
+    !req.extended_hours
+        && stored.get("extended_hours").and_then(|v| v.as_bool()) == Some(true)
+        && stored.get("instrument_id").and_then(|v| v.as_str()) == Some(req.instrument_id.as_str())
+        && stored.get("side").and_then(|v| v.as_str()) == Some(req.side.as_str())
+}
+
 fn duplicate_response(prior: db::SubmissionRow) -> axum::response::Response {
     (
         StatusCode::OK,
@@ -2546,6 +2675,124 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// Principle 6 at the boundary: a bot's sized entry names its protection
+    /// or is refused; the DCA dollar buy is the one counted exemption.
+    #[test]
+    fn service_entry_protection_shapes() {
+        use super::{service_entry_protection as judge, ServiceEntryProtection as P};
+        let base = |qty: Option<&str>, notional: Option<&str>| super::OrderRequest {
+            instrument_id: "BTC-USD.X".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            qty: qty.map(Into::into),
+            notional: notional.map(Into::into),
+            ..Default::default()
+        };
+
+        // The defect: a sized entry with neither leg nor level.
+        assert_eq!(judge(&base(Some("0.01"), None)), P::Missing);
+        // A short entry without protection is just as naked.
+        let mut short = base(Some("3"), None);
+        short.side = "sell".into();
+        assert_eq!(judge(&short), P::Missing);
+        // A notional SELL is not the DCA shape: refused.
+        assert_eq!(judge(&short_notional()), P::Missing);
+
+        // Post-fill level (crypto): protected.
+        let mut post_fill = base(Some("0.01"), None);
+        post_fill.protective_stop_px = Some("57000".into());
+        assert_eq!(judge(&post_fill), P::Protected);
+        // Attached leg (equity bracket / oto): protected.
+        let mut attached = base(Some("3"), None);
+        attached.stop_loss = Some(crate::risk::request::StopLoss {
+            stop_price: "180".into(),
+            limit_price: None,
+        });
+        assert_eq!(judge(&attached), P::Protected);
+        // An unparseable level is NOT protection (pre_submit_refusal refuses
+        // it first; this is the belt to that brace).
+        let mut garbage = base(Some("0.01"), None);
+        garbage.protective_stop_px = Some("not-a-price".into());
+        assert_eq!(judge(&garbage), P::Missing);
+
+        // The DCA buy: dollars, no stop, by design. Counted, not refused.
+        assert_eq!(judge(&base(None, Some("100.00"))), P::NotionalBuy);
+        // Both sizes set is a shape risk refuses as BadSize; here it is at
+        // least not mistaken for the DCA exemption.
+        assert_eq!(judge(&base(Some("1"), Some("100"))), P::Missing);
+
+        fn short_notional() -> super::OrderRequest {
+            super::OrderRequest {
+                instrument_id: "AAPL.US".into(),
+                side: "sell".into(),
+                order_type: "market".into(),
+                notional: Some("100".into()),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Fix 3: a same-key replay is answered from the stored row only when it
+    /// IS the stored order; a changed body under an old key is a conflict.
+    /// The one mismatch judged later is the server's own extended-session
+    /// conversion, which rewrites a bot's market entry before the row is
+    /// written, so the raw retry never matches the stored echo.
+    #[test]
+    fn a_replay_matches_only_the_same_body_and_tolerates_session_routing() {
+        use super::super::db::{request_echo, same_request, SubmissionRow};
+        let req = super::OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            qty: Some("3".into()),
+            time_in_force: "day".into(),
+            strategy_id: Some("s".into()),
+            ..Default::default()
+        };
+        let row = |request: Option<serde_json::Value>| SubmissionRow {
+            client_order_id: "capy-1".into(),
+            status: "submitted".into(),
+            broker_order_id: Some("b-1".into()),
+            request,
+        };
+
+        // Byte-identical retry: the same echo.
+        assert!(same_request(&row(Some(request_echo(&req))), &req));
+        // A changed quantity under the same key is a different order.
+        let mut bigger = req.clone();
+        bigger.qty = Some("30".into());
+        assert!(!same_request(&row(Some(request_echo(&req))), &bigger));
+        // A row with no stored echo can vouch for nothing.
+        assert!(!same_request(&row(None), &req));
+
+        // The stored row is what `route_entry_to_extended_session` made of
+        // this exact request; the raw retry is still the same order.
+        let converted = super::OrderRequest {
+            order_type: "limit".into(),
+            limit_price: Some("190.15".into()),
+            time_in_force: "day".into(),
+            extended_hours: true,
+            ..req.clone()
+        };
+        let stored = row(Some(request_echo(&converted)));
+        assert!(!same_request(&stored, &req));
+        assert!(super::may_be_session_conversion(&stored, &req));
+        // But not when the retry already asked for the session itself, or
+        // names another instrument or side: those are changed orders.
+        assert!(!super::may_be_session_conversion(&stored, &converted));
+        let mut other = req.clone();
+        other.instrument_id = "SPY.US".into();
+        assert!(!super::may_be_session_conversion(&stored, &other));
+        let mut flipped = req.clone();
+        flipped.side = "sell".into();
+        assert!(!super::may_be_session_conversion(&stored, &flipped));
+        // A stored row that was never converted offers no such excuse.
+        assert!(!super::may_be_session_conversion(
+            &row(Some(request_echo(&req))),
+            &bigger
+        ));
+    }
 
     /// F-18: the protective-stop shapes the fill trigger would act on wrongly.
     #[test]

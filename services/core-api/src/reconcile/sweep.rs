@@ -19,7 +19,11 @@ use crate::submit::alpaca::TradingClient;
 use crate::submit::db as sdb;
 
 /// Max orders fetched per sweep. At manual-trading volume a single page always
-/// suffices; a full page is logged (pagination is a documented follow-up).
+/// suffices; a full page is logged and counted (pagination is a documented
+/// follow-up). A full page is also NOT treated as the whole truth: the fetch
+/// is ascending from `after`, so what a full page drops is the NEWEST orders —
+/// exactly the ones a `pending` submission is waiting on. Absence from a full
+/// page therefore resolves nothing; the sweep confirms each such row by key.
 const LIMIT: u32 = 500;
 
 pub struct ReconcileDeps {
@@ -46,6 +50,16 @@ pub struct SweepStats {
     /// Pending rows the broker answered for whose update failed: still
     /// `pending`, though reconcile knows their fate.
     pub pending_write_errors: u64,
+    /// The order fetch filled its page, so orders past the cut were not seen.
+    /// Presence is still proven for what was seen; absence is proven for
+    /// nothing, and stale pending rows were confirmed by key instead.
+    pub page_truncated: bool,
+    /// Stale pending rows absent from a full page that a per-key read then
+    /// found at the broker (marked `submitted`) or did not (marked `failed`).
+    pub pending_confirmed_by_key: u64,
+    /// Stale pending rows absent from a full page whose per-key read failed:
+    /// still `pending`, their fate unknown this pass.
+    pub pending_unconfirmed: u64,
 }
 
 /// Max activity pages per sweep. At single-operator volume one or two pages
@@ -550,12 +564,21 @@ pub async fn reconcile_once(
     let after_ns = now_ns - deps.lookback.as_nanos() as i64;
 
     let orders = deps.client.list_orders(after_ns, LIMIT).await?;
-    if orders.len() as u32 == LIMIT {
+    // `>=`, not `==`: a vendor that ever answered MORE than asked would be
+    // just as incomplete as one that answered exactly the cap.
+    let page_complete = (orders.len() as u32) < LIMIT;
+    if !page_complete {
         metrics::counter!("reconcile_page_truncated_total").increment(1);
-        tracing::warn!(limit = LIMIT, "reconcile fetch hit the page limit");
+        tracing::warn!(
+            limit = LIMIT,
+            "reconcile fetch hit the page limit; pending rows absent from it are confirmed by key"
+        );
     }
 
-    let mut stats = SweepStats::default();
+    let mut stats = SweepStats {
+        page_truncated: !page_complete,
+        ..SweepStats::default()
+    };
     let mut broker_ids: HashMap<String, String> = HashMap::new();
     let mut max_seen = *watermark;
     let mut first_failed: Option<i64> = None;
@@ -614,17 +637,58 @@ pub async fn reconcile_once(
     match sdb::pending_submissions(&deps.pool).await {
         Ok(rows) => {
             for row in rows {
-                match resolve_pending(
+                let resolution = resolve_pending(
                     &row.client_order_id,
                     row.ts_submitted,
                     &present,
+                    page_complete,
                     deps.pending_grace_ns,
                     now_ns,
-                ) {
+                );
+                // A full page proves presence, never absence: the order may
+                // sit past the cut. Ask the broker for this key alone, and
+                // let THAT answer decide. Paced like every broker call; a
+                // stale pending row is rare, so this costs a slot only when
+                // the page was full AND a row is in doubt.
+                let (resolution, by_key_id) = match resolution {
+                    PendingResolution::Unconfirmed => {
+                        match deps
+                            .client
+                            .order_by_client_order_id(&row.client_order_id)
+                            .await
+                        {
+                            Ok(Some(found)) => {
+                                stats.pending_confirmed_by_key += 1;
+                                metrics::counter!("reconcile_pending_confirmed_by_key", "outcome" => "present")
+                                    .increment(1);
+                                (PendingResolution::Submitted, Some(found.id))
+                            }
+                            Ok(None) => {
+                                stats.pending_confirmed_by_key += 1;
+                                metrics::counter!("reconcile_pending_confirmed_by_key", "outcome" => "absent")
+                                    .increment(1);
+                                (PendingResolution::Failed, None)
+                            }
+                            Err(err) => {
+                                stats.pending_unconfirmed += 1;
+                                metrics::counter!("reconcile_pending_unconfirmed_total")
+                                    .increment(1);
+                                tracing::warn!(
+                                    error = %err,
+                                    client_order_id = %row.client_order_id,
+                                    "reconcile: page was full and the per-key read failed; row left pending"
+                                );
+                                (PendingResolution::Leave, None)
+                            }
+                        }
+                    }
+                    other => (other, None),
+                };
+                match resolution {
+                    PendingResolution::Unconfirmed => unreachable!("resolved by key above"),
                     PendingResolution::Submitted => {
-                        let broker_id = broker_ids
-                            .get(&row.client_order_id)
-                            .cloned()
+                        let broker_id = by_key_id
+                            .or_else(|| broker_ids.get(&row.client_order_id).cloned())
                             .unwrap_or_default();
                         if let Err(err) =
                             sdb::mark_submitted(&deps.pool, &row.client_order_id, &broker_id, 200)

@@ -2,6 +2,16 @@
 //! gateway → core-api over HTTP, not a Kafka topic — so money/qty arrive as
 //! decimal strings (as from the web boundary) and are parsed into `rust_decimal`
 //! inside the validators (never float).
+//!
+//! Every struct here is `deny_unknown_fields`. An order body is strict for the
+//! same reason the strategy spec is (CLAUDE.md, legacy lessons): a misspelled
+//! field must be a refusal, not a silent default. The case that made this
+//! binding: a bot sending `protective_stop_price` (a typo for
+//! `protective_stop_px`) was accepted as an entry with NO protection, and
+//! because no level was recorded the protection sweep could never find the
+//! position it left unguarded. The server-side-only flags (`skip_deserializing`
+//! below) are unknown to the wire too, so a body naming one is refused rather
+//! than ignored.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// `Serialize` exists for the audit record only (`submit::db::RequestEcho`) —
 /// see [`StopLoss`].
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TakeProfit {
     pub limit_price: String,
 }
@@ -22,6 +33,7 @@ pub struct TakeProfit {
 /// the level a bracket's stop leg holds must be written down at submission,
 /// because nothing else records it and it cannot be recovered later (F-7).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StopLoss {
     pub stop_price: String,
     #[serde(default)]
@@ -31,6 +43,7 @@ pub struct StopLoss {
 /// A proposed order. Exactly one of `qty` / `notional` is set. `order_class`
 /// defaults to simple (`""`); bracket/oco/otoco carry `take_profit`/`stop_loss`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderRequest {
     pub instrument_id: String,
     pub side: String,
@@ -237,40 +250,96 @@ impl SyntheticRefusal {
 mod tests {
     use super::OrderRequest;
 
-    /// A `POST /orders` wire body can never flip the risk bypass flags — even
-    /// if a caller includes `is_emergency`/`is_bracket_child` in the JSON, they
-    /// must deserialize to `false`. These flags are only ever set by
+    /// A `POST /orders` wire body can never flip the risk bypass flags. They
+    /// are `skip_deserializing`, so to the wire they are unknown fields, and
+    /// the struct denies unknown fields: a body naming one is REFUSED, not
+    /// accepted with the flag ignored. These flags are only ever set by
     /// server-side struct construction (flatten handler, bracket-child
     /// validation), never from untrusted input.
     #[test]
     fn wire_body_cannot_set_bypass_flags() {
-        let body = r#"{
-            "instrument_id": "AAPL.US",
-            "side": "buy",
-            "order_type": "market",
-            "qty": "1",
-            "is_emergency": true,
-            "is_bracket_child": true,
-            "is_reduce_only_close": true,
-            "synthetic_open_allowed": true,
-            "synthetic_open": "Allowed"
-        }"#;
+        for flag in [
+            "is_emergency",
+            "is_bracket_child",
+            "is_reduce_only_close",
+            "synthetic_open",
+        ] {
+            let body = format!(
+                r#"{{"instrument_id":"AAPL.US","side":"buy","order_type":"market","qty":"1","{flag}":true}}"#
+            );
+            let err = serde_json::from_str::<OrderRequest>(&body)
+                .err()
+                .unwrap_or_else(|| panic!("a body naming `{flag}` must be refused"));
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{flag}: refused for the right reason, got: {err}"
+            );
+        }
+        // And a body that names none of them has them all false.
+        let req: OrderRequest = serde_json::from_str(
+            r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market","qty":"1"}"#,
+        )
+        .unwrap();
+        assert!(!req.is_emergency);
+        assert!(!req.is_bracket_child);
+        assert!(!req.is_reduce_only_close);
+        assert!(!req.synthetic_open.is_allowed());
+    }
 
-        let req: OrderRequest = serde_json::from_str(body).expect("valid JSON body");
+    /// The defect that made the struct strict: a misspelled
+    /// `protective_stop_px` used to be dropped, and the entry went out with
+    /// no protection and no recorded level for the sweep to find. Now it is
+    /// a 422 at the boundary, for the entry and for a bracket leg alike.
+    #[test]
+    fn a_misspelled_field_is_refused_not_dropped() {
+        let typo = r#"{"instrument_id":"BTC-USD.X","side":"buy","order_type":"market",
+                       "qty":"0.01","time_in_force":"gtc","protective_stop_price":"95000"}"#;
+        let err = serde_json::from_str::<OrderRequest>(typo).unwrap_err();
+        assert!(err.to_string().contains("protective_stop_price"), "{err}");
 
-        assert!(!req.is_emergency, "is_emergency must not be wire-settable");
-        assert!(
-            !req.is_reduce_only_close,
-            "is_reduce_only_close must not be wire-settable"
-        );
-        assert!(
-            !req.synthetic_open.is_allowed(),
-            "synthetic_open must not be wire-settable"
-        );
-        assert!(
-            !req.is_bracket_child,
-            "is_bracket_child must not be wire-settable"
-        );
+        let leg_typo = r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market",
+                           "qty":"1","order_class":"bracket",
+                           "take_profit":{"limit_price":"200"},
+                           "stop_loss":{"stop_px":"180"}}"#;
+        let err = serde_json::from_str::<OrderRequest>(leg_typo).unwrap_err();
+        assert!(err.to_string().contains("stop_px"), "{err}");
+    }
+
+    /// The two real callers' bodies, as they send them today, still parse:
+    /// web-ui's ticket (`web-ui/src/order/request.rs`, every field it can
+    /// emit) and bot-runtime's sink (`bot-runtime/src/sink.rs`, the attached
+    /// and post-fill entry shapes and the DCA buy).
+    #[test]
+    fn every_shape_the_real_callers_send_still_parses() {
+        let ticket = r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"limit",
+            "order_class":"bracket","qty":"10","limit_price":"190.00",
+            "take_profit":{"limit_price":"200.00"},
+            "stop_loss":{"stop_price":"185.00","limit_price":"184.50"},
+            "time_in_force":"day","extended_hours":true,
+            "client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+            "idea_id":"idea_0123456789abcdef0123456789abcdef",
+            "protective_stop_px":"185.00"}"#;
+        serde_json::from_str::<OrderRequest>(ticket).expect("ticket body");
+
+        let bot_attached = r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market",
+            "qty":"3","time_in_force":"day","stop_loss":{"stop_price":"180"},
+            "order_class":"bracket","take_profit":{"limit_price":"210"},
+            "strategy_id":"soxl-us-c48c","strategy_version":2}"#;
+        serde_json::from_str::<OrderRequest>(bot_attached).expect("bot bracket entry");
+
+        let bot_oto = r#"{"instrument_id":"AAPL.US","side":"sell","order_type":"market",
+            "qty":"3","time_in_force":"day","stop_loss":{"stop_price":"220"},
+            "order_class":"oto","strategy_id":"s"}"#;
+        serde_json::from_str::<OrderRequest>(bot_oto).expect("bot oto entry");
+
+        let bot_post_fill = r#"{"instrument_id":"BTC-USD.X","side":"buy","order_type":"market",
+            "qty":"0.01","time_in_force":"gtc","protective_stop_px":"57000",
+            "strategy_id":"btc-reversion-v1","strategy_version":7}"#;
+        serde_json::from_str::<OrderRequest>(bot_post_fill).expect("bot post-fill entry");
+
+        let dca_buy = r#"{"instrument_id":"BTC-USD.X","side":"buy","order_type":"market",
+            "notional":"100.00","time_in_force":"day","strategy_id":"dca-btc-v1"}"#;
+        serde_json::from_str::<OrderRequest>(dca_buy).expect("dca buy");
     }
 
     /// `strategy_id` is legitimately caller-set (unlike the bypass flags
