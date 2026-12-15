@@ -13,6 +13,9 @@ pub struct ContextFacts {
     pub atr14: Option<Decimal>,
     pub earnings_in_days: Option<i32>,
     pub earnings_reported_days_ago: Option<i32>,
+    /// From the stored payload: trading days the calendar was read ahead and
+    /// listed no report (idea-scout, operator 2026-12-14).
+    pub earnings_clear_days: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -48,9 +51,21 @@ pub fn judge(
         earnings_reported_days_ago: facts
             .earnings_reported_days_ago
             .and_then(|d| u32::try_from(d).ok()),
+        earnings_clear_days: facts.earnings_clear_days,
     };
     let report = check_idea(&idea, &ctx, cfg);
     GateOutcome::Judged(Box::new(idea), report)
+}
+
+/// Trading days idea-scout read the earnings calendar ahead and found no
+/// report (`payload.earnings.clear_trading_days`, set only on a successful
+/// read). `None` for contexts stored before it, or a failed read.
+pub fn earnings_clear_days(payload: &serde_json::Value) -> Option<u32> {
+    payload
+        .get("earnings")?
+        .get("clear_trading_days")?
+        .as_u64()
+        .and_then(|d| u32::try_from(d).ok())
 }
 
 pub fn direction_str(d: Direction) -> &'static str {
@@ -88,7 +103,20 @@ mod tests {
             atr14: Some(Decimal::from(5)),
             earnings_in_days: Some(30),
             earnings_reported_days_ago: None,
+            earnings_clear_days: None,
         }
+    }
+
+    #[test]
+    fn the_clear_window_is_read_from_the_payload_only_when_set() {
+        let p = |v: serde_json::Value| earnings_clear_days(&serde_json::json!({ "earnings": v }));
+        assert_eq!(p(serde_json::json!({ "clear_trading_days": 10 })), Some(10));
+        assert_eq!(p(serde_json::json!({ "clear_trading_days": null })), None);
+        assert_eq!(
+            p(serde_json::json!({ "next": null })),
+            None,
+            "a context from before"
+        );
     }
 
     #[test]

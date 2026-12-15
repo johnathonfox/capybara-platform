@@ -135,6 +135,7 @@ pub fn runner_gate(idea: &Value, c: &Claimed) -> Option<Value> {
             .context
             .earnings_reported_days_ago
             .and_then(|d| u32::try_from(d).ok()),
+        earnings_clear_days: crate::ideas::brief::earnings_clear_days(&c.context.payload),
     };
     serde_json::to_value(trade_idea::check_idea(
         &parsed,

@@ -22,7 +22,7 @@ use contracts::idea_ops::drop_reason;
 
 use super::config::IdeasConfig;
 use super::db::{self, IdeaDbError, IdeaRow, RunReport};
-use super::gate::{self, ContextFacts, GateOutcome};
+use super::gate::{self, earnings_clear_days, ContextFacts, GateOutcome};
 use super::guard;
 use super::state::{self, Event, IdeaStatus};
 use crate::auth::session::AuthedUser;
@@ -670,6 +670,7 @@ async fn store_context(
         atr14: req.facts.atr14,
         earnings_in_days: req.facts.earnings_in_days,
         earnings_reported_days_ago: req.facts.earnings_reported_days_ago,
+        earnings_clear_days: earnings_clear_days(&req.payload),
     };
     let sha = hex(&Sha256::digest(bytes.as_bytes()));
     let nc = db::NewContext {
