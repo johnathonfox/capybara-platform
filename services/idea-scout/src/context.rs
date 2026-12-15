@@ -268,6 +268,12 @@ pub fn build(g: &Gathered, scan: &ScanConfig, ctx: &ContextConfig) -> Result<Con
             "next": next,
             "trading_days_until": earnings_in_days,
             "calendar_lookahead_days": scan.earnings_lookahead_days,
+            // Read, and nothing ahead for this symbol: how many trading days
+            // that answer covers. Only set when the calendar read succeeded,
+            // so a failed read stays "unknown" downstream.
+            "clear_trading_days": (earnings.is_some() && next.is_none()).then(|| {
+                trading_days_until(g.today + Duration::days(scan.earnings_lookahead_days), g.today)
+            }),
             "last_reported": last.map(|e| json!({
                 "event": e,
                 "trading_days_ago": earnings_reported_days_ago,

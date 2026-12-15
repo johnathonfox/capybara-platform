@@ -135,6 +135,7 @@ impl ContextRow {
             atr14: self.atr14,
             earnings_in_days: self.earnings_in_days,
             earnings_reported_days_ago: self.earnings_reported_days_ago,
+            earnings_clear_days: super::gate::earnings_clear_days(&self.payload),
         }
     }
 }

@@ -72,6 +72,12 @@ pub struct GateContext {
     /// catalyst, not upcoming risk). Absent in contexts stored before it.
     #[serde(default)]
     pub earnings_reported_days_ago: Option<u32>,
+    /// Trading days ahead the earnings calendar was read for and listed no
+    /// report for the symbol (operator 2026-12-14: an empty window is a
+    /// checked answer, not an unknown one). `None` when the calendar was not
+    /// read, or found a report. Absent in contexts stored before it.
+    #[serde(default)]
+    pub earnings_clear_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +141,11 @@ pub enum Flag {
         days: u32,
     },
     EarningsUnknown,
+    /// The calendar was read and lists no report for this many trading days,
+    /// which covers the holding period: earnings are not a risk to this idea.
+    NoEarningsWithin {
+        days: u32,
+    },
     /// The last report is already out: its reaction is in the price, and
     /// the next one is not inside the calendar's lookahead.
     EarningsReported {
@@ -263,7 +274,14 @@ pub fn check_idea(idea: &TradeIdea, ctx: &GateContext, cfg: &IdeaGateConfig) -> 
         // A fresh report explains the empty lookahead: the next is a
         // quarter away, not unknown.
         None if ctx.earnings_reported_days_ago.is_some() => {}
-        None => flags.push(Flag::EarningsUnknown),
+        // A checked, empty calendar that covers the hold: nothing to worry
+        // about. One shorter than the hold leaves the rest unknown.
+        None => match ctx.earnings_clear_days {
+            Some(days) if days >= u32::from(idea.horizon_days) => {
+                flags.push(Flag::NoEarningsWithin { days })
+            }
+            _ => flags.push(Flag::EarningsUnknown),
+        },
         Some(days) if days <= u32::from(idea.horizon_days) => {
             flags.push(Flag::EarningsWithinHorizon { days })
         }
@@ -349,7 +367,28 @@ mod tests {
             atr14: Some(d("5.00")),
             earnings_in_days: Some(30),
             earnings_reported_days_ago: None,
+            earnings_clear_days: None,
         }
+    }
+
+    #[test]
+    fn a_checked_empty_calendar_covering_the_hold_is_not_unknown() {
+        let mut c = ctx();
+        c.earnings_in_days = None;
+        let horizon = u32::from(long().horizon_days);
+        c.earnings_clear_days = Some(horizon);
+        let r = check_idea(&long(), &c, &IdeaGateConfig::default());
+        assert!(r.flags.contains(&Flag::NoEarningsWithin { days: horizon }));
+        assert!(!r.flags.contains(&Flag::EarningsUnknown));
+        // A window shorter than the hold leaves its tail unknown.
+        c.earnings_clear_days = Some(horizon - 1);
+        let r = check_idea(&long(), &c, &IdeaGateConfig::default());
+        assert!(r.flags.contains(&Flag::EarningsUnknown));
+        // A context stored before the field reads as not checked.
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("earnings_clear_days");
+        let old: GateContext = serde_json::from_value(v).unwrap();
+        assert_eq!(old.earnings_clear_days, None);
     }
 
     fn codes(r: &IdeaGateReport) -> Vec<String> {
