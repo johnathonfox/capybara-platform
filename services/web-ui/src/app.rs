@@ -15,6 +15,7 @@ use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea, TradingScan};
 use crate::screens::watch::Watch;
+use crate::screens::watch_symbol::WatchSymbol;
 
 pub use route::Route;
 
@@ -83,6 +84,10 @@ mod route {
             // events for the SOXL desk's underlying stocks.
             #[route("/watch")]
             Watch {},
+            // One stock from the watch: its row, fundamentals, earnings,
+            // events and news (operator 2026-12-16). Read-only like /watch.
+            #[route("/watch/:symbol")]
+            WatchSymbol { symbol: String },
             #[route("/ideas/:id")]
             IdeaDetail { id: String },
             // Detail screen for one strategy id — Task 4. Must be declared

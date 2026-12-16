@@ -207,7 +207,7 @@ fn ChartCard(
             rsx! {
                 div { class: "mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-slate-700",
                     span { "Session {session}" }
-                    span { "Last {show(f.last)}" }
+                    span { title: "The newest 1-minute bar's close; the price at the top is the last trade", "Last 1m close {show(f.last)}" }
                     span { class: crate::screens::watch::sign_class(f.change_pct), "{signed(f.change_pct)} vs prior close" }
                     span { "VWAP {show(f.vwap)}" }
                     span { class: crate::screens::watch::sign_class(f.vs_vwap_pct), "{signed(f.vs_vwap_pct)} vs VWAP" }

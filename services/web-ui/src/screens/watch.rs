@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use contracts::watch::{BoardRow, WatchEvent, WatchNews};
 
 use crate::api::{WatchBoardView, WatchBudgetView};
+use crate::app::Route;
 use crate::components::chart::TrendChart;
 use crate::components::idea_status::ago;
 use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone};
@@ -357,12 +358,19 @@ pub fn Watch() -> Element {
         div { class: "min-w-0",
             div { class: "mx-auto max-w-7xl px-6 pb-6",
                 h1 { class: "mt-6 mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
-                p { class: "mb-3 text-sm text-slate-600",
-                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record."
+                details { class: "mb-3 text-sm text-slate-600",
+                    summary { class: "cursor-pointer text-slate-500", "The SOXL desk's underlying stocks, watched around the clock. Nothing here trades." }
+                    p { class: "mt-1",
+                        "The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record. Click a stock's name for its own page: its news, events and earnings."
+                    }
                 }
                 if let Some(b) = board_view.as_ref().and_then(|v| v.board.clone()) {
                     SoxlHero { board: b, now }
                 }
+                // The answer first: the desk's stance, risk and direction sit
+                // straight under the price, above the section tabs (operator
+                // review 2026-12-16).
+                crate::screens::watch_desk::StatusStrip { scores: scores(), now }
                 nav { class: "sticky top-0 z-20 -mx-6 mb-4 flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-slate-200 bg-slate-50 px-6 py-2",
                     "aria-label": "Sections",
                     for (id, label) in SECTIONS {
@@ -376,7 +384,6 @@ pub fn Watch() -> Element {
                     }
                     span { class: "ml-auto {chip_class(freshness.0)}", "{freshness.1}" }
                 }
-                crate::screens::watch_desk::StatusStrip { scores: scores(), now }
                 section { id: "board", class: "mb-6 scroll-mt-16",
                     match board() {
                         None => rsx! { p { class: "text-sm text-slate-500", "Loading the board…" } },
@@ -769,14 +776,25 @@ fn BoardTable(
                                 _ => "",
                             },
                             td { class: if r.role == "composite" { "sticky left-0 z-10 bg-brand-dim px-3 py-1.5" } else { "sticky left-0 z-10 bg-white px-3 py-1.5" },
-                                button {
-                                    class: "font-semibold text-slate-900 hover:underline",
-                                    title: "Show this name's events and news",
-                                    onclick: {
-                                        let s = r.symbol.clone();
-                                        move |_| selected.set(Some(s.clone()))
-                                    },
-                                    "{r.symbol}"
+                                if r.role == "composite" {
+                                    button {
+                                        class: "font-semibold text-slate-900 hover:underline",
+                                        title: "Show this name's events and news",
+                                        onclick: {
+                                            let s = r.symbol.clone();
+                                            move |_| selected.set(Some(s.clone()))
+                                        },
+                                        "{r.symbol}"
+                                    }
+                                } else {
+                                    // Its own page: news, events and earnings
+                                    // (operator 2026-12-16).
+                                    Link {
+                                        to: Route::WatchSymbol { symbol: r.symbol.clone() },
+                                        class: "font-semibold text-slate-900 hover:underline",
+                                        title: "Open {r.symbol}'s page: news, events and earnings",
+                                        "{r.symbol}"
+                                    }
                                 }
                                 if r.role == "fund" {
                                     span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "Its price is never judged or graded; its volume and short sales are read as flows", "flows only" }
@@ -835,7 +853,7 @@ fn BoardTable(
 }
 
 #[component]
-fn EventRow(event: WatchEvent, now: i64) -> Element {
+pub fn EventRow(event: WatchEvent, now: i64) -> Element {
     let e = event;
     rsx! {
         li { class: "py-2",
@@ -856,7 +874,7 @@ fn EventRow(event: WatchEvent, now: i64) -> Element {
 }
 
 #[component]
-fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
+pub fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
     let label = group_label(&events, &pattern);
     let mut seen: Vec<String> = Vec::new();
     for e in events.iter() {
@@ -890,7 +908,7 @@ fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i
 }
 
 #[component]
-fn NewsRow(item: WatchNews, now: i64) -> Element {
+pub fn NewsRow(item: WatchNews, now: i64) -> Element {
     let n = item;
     let link = n
         .url
@@ -899,7 +917,15 @@ fn NewsRow(item: WatchNews, now: i64) -> Element {
     rsx! {
         li { class: "py-2",
             div { class: "flex flex-wrap items-center gap-2",
-                span { class: "font-mono text-xs text-slate-500", {n.symbols.join(", ")} }
+                span { class: "font-mono text-xs text-slate-500",
+                    for (i, sym) in n.symbols.iter().enumerate() {
+                        // A plain link, so the row renders outside a Router.
+                        span { key: "{sym}",
+                            if i > 0 { ", " }
+                            a { href: "/watch/{sym}", class: "hover:underline", "{sym}" }
+                        }
+                    }
+                }
                 if let Some(t) = n.triage.clone() {
                     span { class: chip_class(sentiment_tone(&t.sentiment)), "{t.sentiment}" }
                     if t.impact == "major" {
@@ -1085,7 +1111,10 @@ mod tests {
         };
         let html = crate::testing::render(NewsRow, NewsRowProps { item: n, now: 0 });
         assert!(html.contains("href=\"https://example.com/a\""), "{html}");
-        assert!(html.contains("NVDA, AMD"));
+        assert!(
+            html.contains("href=\"/watch/NVDA\"") && html.contains("href=\"/watch/AMD\""),
+            "{html}"
+        );
         assert!(html.contains("negative") && html.contains("major"));
         assert!(html.contains("Outlook lowered."));
     }
