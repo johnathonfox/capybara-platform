@@ -852,6 +852,25 @@ pub struct WatchEarnings {
     pub fiscal_year: Option<i64>,
 }
 
+/// One constituent's EPS for one fiscal quarter, actual against estimate
+/// (operator 2026-12-16: per-stock earnings history). Finnhub's
+/// `/stock/earnings`: the last four quarters on the current plan. `period`
+/// is the calendar quarter Finnhub files it under (YYYY-MM-DD), not the
+/// report date; the calendar (`WatchEarnings`) has that, for recent reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchEpsSurprise {
+    pub symbol: String,
+    pub fiscal_year: i64,
+    pub fiscal_quarter: i64,
+    /// YYYY-MM-DD.
+    pub period: String,
+    #[serde(default)]
+    pub eps_estimate: Option<Decimal>,
+    #[serde(default)]
+    pub eps_actual: Option<Decimal>,
+}
+
 /// One constituent's fundamentals (W11, operator 2026-11-30: "revenue,
 /// margins, or valuation"): Finnhub's basic financials, read once a New York
 /// day by index-watch, for the daily brief only. Percentages are in percent

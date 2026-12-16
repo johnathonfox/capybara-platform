@@ -14,7 +14,8 @@
 //! `POST /watch/sweep/{id}/fail`.
 //!
 //! The constituents' earnings (index-watch, service token): `POST
-//! /watch/earnings`; read with `GET /watch/earnings`.
+//! /watch/earnings`; read with `GET /watch/earnings`. Their EPS history:
+//! `POST /watch/eps-surprises`, read with `GET /watch/earnings?symbol=`.
 //!
 //! The funds' flows (index-watch, service token): `POST /watch/short-volume`,
 //! `GET /watch/short-volume/days`; read with `GET /watch/flows`.
@@ -66,6 +67,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
         .route("/watch/earnings", post(post_earnings))
+        .route("/watch/eps-surprises", post(post_eps_surprises))
         .route("/watch/fundamentals", post(post_fundamentals))
         .route("/watch/short-volume", post(post_short_volume))
         .route("/watch/short-volume/days", get(short_volume_days))
@@ -893,6 +895,30 @@ async fn post_earnings(
     }
 }
 
+/// The constituents' EPS history (operator 2026-12-16), one row per fiscal
+/// quarter.
+async fn post_eps_surprises(
+    State(st): State<WatchState>,
+    Json(rows): Json<Vec<contracts::watch::WatchEpsSurprise>>,
+) -> Response {
+    if rows.len() > 500 {
+        return err(StatusCode::BAD_REQUEST, "too_many", "at most 500 rows");
+    }
+    for r in &rows {
+        if chrono::NaiveDate::parse_from_str(&r.period, "%Y-%m-%d").is_err()
+            || !board_symbol(&r.symbol)
+            || !(1..=4).contains(&r.fiscal_quarter)
+            || !(1990..=2100).contains(&r.fiscal_year)
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_row", format!("{r:?}"));
+        }
+    }
+    match db::upsert_eps_surprises(&st.pool, &rows).await {
+        Ok(n) => Json(json!({ "stored": n })).into_response(),
+        Err(e) => internal(e, "eps surprises"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The constituents' fundamentals (W11): index-watch posts, the brief reads.
 
@@ -983,9 +1009,13 @@ async fn get_earnings(State(st): State<WatchState>, Query(q): Query<EarningsQuer
                 "symbol must be 1-10 of A-Z, 0-9 and .",
             );
         }
-        return match db::list_earnings_for(&st.pool, &sym, 12).await {
-            Ok(rows) => Json(json!({ "rows": rows })).into_response(),
-            Err(e) => internal(e, "symbol earnings"),
+        let rows = match db::list_earnings_for(&st.pool, &sym, 12).await {
+            Ok(r) => r,
+            Err(e) => return internal(e, "symbol earnings"),
+        };
+        return match db::list_eps_surprises_for(&st.pool, &sym, 8).await {
+            Ok(surprises) => Json(json!({ "rows": rows, "surprises": surprises })).into_response(),
+            Err(e) => internal(e, "eps surprises"),
         };
     }
     let board = match db::get_board(&st.pool).await {

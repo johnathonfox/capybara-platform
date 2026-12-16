@@ -30,6 +30,11 @@ pub struct Finnhub {
     client: FinnhubClient,
     pacer: Pacer,
     text: TextLimits,
+    /// For the one call the client crate has no form of: the calendar for
+    /// one symbol (`earnings_for`). Same host, same header auth.
+    http: reqwest::Client,
+    base: String,
+    key: String,
 }
 
 impl Finnhub {
@@ -43,8 +48,118 @@ impl Finnhub {
             client: FinnhubClient::with_config(cfg.api_key.clone(), conf),
             pacer: Pacer::new(cfg.min_interval),
             text: cfg.text,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            base: cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("https://finnhub.io/api/v1")
+                .trim_end_matches('/')
+                .to_string(),
+            key: cfg.api_key.clone(),
         }
     }
+
+    /// One symbol's earnings calendar, `from..=to` (operator 2026-12-16:
+    /// per-stock earnings). Finnhub's `/calendar/earnings?symbol=`, which the
+    /// client crate does not offer. On the current plan it answers about a
+    /// month back and every scheduled report ahead (paper-run
+    /// `finnhub-earnings-probe`, 2026-12-16: NVDA 2026-11-17 and 2027-02-23).
+    pub async fn earnings_for(
+        &self,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> SourceResult<Vec<EarningsEvent>> {
+        self.pacer.slot().await;
+        let resp = self
+            .http
+            .get(format!("{}/calendar/earnings", self.base))
+            .header("X-Finnhub-Token", &self.key)
+            .query(&[
+                ("symbol", symbol),
+                ("from", &from.to_string()),
+                ("to", &to.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                SourceError::new(Vendor::Finnhub, FailureKind::Upstream, None, e.to_string())
+            })?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(|e| {
+            SourceError::new(Vendor::Finnhub, FailureKind::Upstream, None, e.to_string())
+        })?;
+        if status != 200 {
+            return Err(SourceError::from_status(
+                Vendor::Finnhub,
+                status,
+                String::from_utf8_lossy(&body),
+            ));
+        }
+        map_symbol_calendar(&body, symbol)
+    }
+
+    /// One symbol's EPS, actual against estimate, by fiscal quarter
+    /// (`/stock/earnings`; the last four on the current plan).
+    pub async fn eps_surprises(&self, symbol: &str) -> SourceResult<Vec<EpsSurprise>> {
+        self.pacer.slot().await;
+        let raw = self
+            .client
+            .stock()
+            .eps_surprises(symbol)
+            .await
+            .map_err(vendor_err)?;
+        Ok(map_eps_surprises(&raw, symbol))
+    }
+}
+
+/// One fiscal quarter's EPS, actual against estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpsSurprise {
+    pub symbol: String,
+    pub fiscal_year: i64,
+    pub fiscal_quarter: i64,
+    /// The calendar quarter Finnhub files it under, not the report date.
+    pub period: NaiveDate,
+    pub estimate: Option<Decimal>,
+    pub actual: Option<Decimal>,
+}
+
+/// A symbol calendar body: the shared mapping, keeping only `symbol`'s rows
+/// (a vendor that ignored the filter must not file other names under it).
+pub fn map_symbol_calendar(body: &[u8], symbol: &str) -> SourceResult<Vec<EarningsEvent>> {
+    let cal: finnhub_client_rs::models::calendar::EarningsCalendar = serde_json::from_slice(body)
+        .map_err(|e| {
+        SourceError::malformed(Vendor::Finnhub, format!("symbol calendar: {e}"))
+    })?;
+    Ok(map_earnings(&cal.earnings_calendar)
+        .into_iter()
+        .filter(|e| e.symbol == symbol)
+        .collect())
+}
+
+/// EPS surprise rows: a row without a year, quarter in 1..=4 or a
+/// parseable period is dropped, and so is one filed under another symbol.
+pub fn map_eps_surprises(
+    raw: &[finnhub_client_rs::models::stock::EpsSurprise],
+    symbol: &str,
+) -> Vec<EpsSurprise> {
+    raw.iter()
+        .filter(|r| r.symbol.as_deref().is_none_or(|s| s == symbol))
+        .filter_map(|r| {
+            Some(EpsSurprise {
+                symbol: symbol.to_string(),
+                fiscal_year: r.year?,
+                fiscal_quarter: r.quarter.filter(|q| (1..=4).contains(q))?,
+                period: NaiveDate::parse_from_str(r.period.as_deref()?, "%Y-%m-%d").ok()?,
+                estimate: r.estimate,
+                actual: r.actual,
+            })
+        })
+        .collect()
 }
 
 fn vendor_err(e: finnhub_client_rs::Error) -> SourceError {

@@ -42,6 +42,22 @@ pub fn rows(events: &[EarningsEvent], weights: &BTreeMap<String, Decimal>) -> Ve
         .collect()
 }
 
+/// EPS surprises as core-api stores them.
+pub fn surprise_rows(
+    rows: &[context_sources::finnhub::EpsSurprise],
+) -> Vec<contracts::watch::WatchEpsSurprise> {
+    rows.iter()
+        .map(|r| contracts::watch::WatchEpsSurprise {
+            symbol: r.symbol.clone(),
+            fiscal_year: r.fiscal_year,
+            fiscal_quarter: r.fiscal_quarter,
+            period: r.period.to_string(),
+            eps_estimate: r.estimate,
+            eps_actual: r.actual,
+        })
+        .collect()
+}
+
 fn when(t: &str) -> &'static str {
     match t {
         report_time::BEFORE_OPEN => "BEFORE THE OPEN",

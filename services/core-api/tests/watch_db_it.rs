@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings, watch_reviews RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings, watch_eps_surprises, watch_reviews RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -1333,4 +1333,33 @@ async fn reviews_stop_at_their_own_daily_cap() {
         .await
         .unwrap();
     assert!(matches!(r, Claim::BudgetExhausted { .. }), "{r:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn eps_surprises_upsert_by_fiscal_quarter_and_read_newest_first() {
+    let pool = pool().await;
+    let row = |q: i64, act: &str| contracts::watch::WatchEpsSurprise {
+        symbol: "NVDA".into(),
+        fiscal_year: 2027,
+        fiscal_quarter: q,
+        period: "2026-10-31".into(),
+        eps_estimate: Some(d("2.5")),
+        eps_actual: Some(d(act)),
+    };
+    db::upsert_eps_surprises(&pool, &[row(2, "2.2"), row(3, "2.6")])
+        .await
+        .unwrap();
+    // A restated quarter replaces, never duplicates.
+    db::upsert_eps_surprises(&pool, &[row(3, "2.68")])
+        .await
+        .unwrap();
+    let got = db::list_eps_surprises_for(&pool, "NVDA", 8).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].fiscal_quarter, 3);
+    assert_eq!(got[0].eps_actual, Some(d("2.68")));
+    assert!(db::list_eps_surprises_for(&pool, "AMD", 8)
+        .await
+        .unwrap()
+        .is_empty());
 }

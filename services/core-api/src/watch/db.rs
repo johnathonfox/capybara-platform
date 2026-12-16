@@ -586,7 +586,6 @@ pub async fn upsert_earnings(
     Ok(n)
 }
 
-/// Earnings rows dated from `from` to `to`, by date.
 /// Upserts the constituents' fundamentals (W11), one row per symbol.
 pub async fn upsert_fundamentals(
     pool: &PgPool,
@@ -661,6 +660,67 @@ where
         .collect()
 }
 
+/// Upserts EPS surprises, one row per symbol and fiscal quarter.
+pub async fn upsert_eps_surprises(
+    pool: &PgPool,
+    rows: &[contracts::watch::WatchEpsSurprise],
+) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    for r in rows {
+        let period = chrono::NaiveDate::parse_from_str(&r.period, "%Y-%m-%d")
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        n += sqlx::query(
+            "INSERT INTO watch_eps_surprises (symbol, fiscal_year, fiscal_quarter, period, \
+               eps_estimate, eps_actual) VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (symbol, fiscal_year, fiscal_quarter) DO UPDATE SET \
+               period = EXCLUDED.period, eps_estimate = EXCLUDED.eps_estimate, \
+               eps_actual = EXCLUDED.eps_actual, updated_at = now()",
+        )
+        .bind(&r.symbol)
+        .bind(r.fiscal_year)
+        .bind(r.fiscal_quarter)
+        .bind(period)
+        .bind(r.eps_estimate)
+        .bind(r.eps_actual)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// One symbol's EPS surprises, newest fiscal quarter first.
+pub async fn list_eps_surprises_for<'e, E>(
+    ex: E,
+    symbol: &str,
+    limit: i64,
+) -> Result<Vec<contracts::watch::WatchEpsSurprise>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, fiscal_year, fiscal_quarter, period, eps_estimate, eps_actual \
+           FROM watch_eps_surprises WHERE symbol = $1 \
+          ORDER BY fiscal_year DESC, fiscal_quarter DESC LIMIT $2",
+    )
+    .bind(symbol)
+    .bind(limit)
+    .fetch_all(ex)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(contracts::watch::WatchEpsSurprise {
+                symbol: r.try_get("symbol")?,
+                fiscal_year: r.try_get("fiscal_year")?,
+                fiscal_quarter: r.try_get("fiscal_quarter")?,
+                period: r.try_get::<chrono::NaiveDate, _>("period")?.to_string(),
+                eps_estimate: r.try_get("eps_estimate")?,
+                eps_actual: r.try_get("eps_actual")?,
+            })
+        })
+        .collect()
+}
+
 /// One symbol's stored reports, newest first (the per-stock page).
 pub async fn list_earnings_for<'e, E>(
     ex: E,
@@ -698,6 +758,7 @@ fn earnings_from(
     })
 }
 
+/// Earnings rows dated from `from` to `to`, by date.
 pub async fn list_earnings<'e, E>(
     ex: E,
     from: chrono::NaiveDate,

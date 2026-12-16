@@ -1663,3 +1663,47 @@ fn sec_company_tickers() {
     // 153 rows state no exchange; they still map their filer.
     assert_eq!(rows.iter().filter(|r| r.exchange.is_none()).count(), 153);
 }
+
+// ---------- Finnhub per-stock earnings (operator 2026-12-16) ----------
+
+#[test]
+fn finnhub_symbol_calendar_reaches_the_next_report() {
+    let rows = cs::finnhub::map_symbol_calendar(
+        &bytes("finnhub/calendar_symbol_NVDA_2026-12-16.json"),
+        "NVDA",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    // Oldest first: the November report with actuals, then February's.
+    assert_eq!(rows[0].date, NaiveDate::from_ymd_opt(2026, 11, 17).unwrap());
+    assert_eq!(rows[0].eps_actual, Some(dec!(2.68)));
+    assert_eq!(rows[0].revenue_actual, Some(dec!(115844000000)));
+    assert_eq!(rows[1].date, NaiveDate::from_ymd_opt(2027, 2, 23).unwrap());
+    assert_eq!(rows[1].eps_actual, None);
+    assert_eq!(rows[1].time, cs::ReportTime::AfterClose);
+    // A body under another symbol files nothing.
+    let mu = bytes("finnhub/calendar_symbol_MU_2026-12-16.json");
+    assert!(cs::finnhub::map_symbol_calendar(&mu, "NVDA")
+        .unwrap()
+        .is_empty());
+    let mu = cs::finnhub::map_symbol_calendar(&mu, "MU").unwrap();
+    // MU's March date has no hour yet.
+    assert_eq!(mu[1].time, cs::ReportTime::Unknown);
+}
+
+#[test]
+fn finnhub_eps_surprises_are_four_fiscal_quarters() {
+    let raw: Vec<finnhub_client_rs::models::stock::EpsSurprise> =
+        serde_json::from_slice(&bytes("finnhub/stock_earnings_NVDA_2026-12-16.json")).unwrap();
+    let rows = cs::finnhub::map_eps_surprises(&raw, "NVDA");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        (rows[0].fiscal_year, rows[0].fiscal_quarter, rows[0].period),
+        (2027, 3, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
+    );
+    assert_eq!(
+        (rows[0].estimate, rows[0].actual),
+        (Some(dec!(2.5252)), Some(dec!(2.68)))
+    );
+    assert!(cs::finnhub::map_eps_surprises(&raw, "MU").is_empty());
+}

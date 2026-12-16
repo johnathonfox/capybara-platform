@@ -115,6 +115,21 @@ impl CoreApi {
         Ok(v["stored"].as_u64().unwrap_or(0))
     }
 
+    /// Store the constituents' EPS surprises (per-stock history).
+    pub async fn post_eps_surprises(
+        &self,
+        rows: &[contracts::watch::WatchEpsSurprise],
+    ) -> CoreResult<u64> {
+        let v = self
+            .send(
+                self.http
+                    .post(format!("{}/watch/eps-surprises", self.base))
+                    .json(rows),
+            )
+            .await?;
+        Ok(v["stored"].as_u64().unwrap_or(0))
+    }
+
     /// Store the constituents' fundamentals (W11).
     pub async fn post_fundamentals(
         &self,
