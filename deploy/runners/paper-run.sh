@@ -114,7 +114,7 @@ for s in "$@"; do
   mode="$(image_of "$s")"
   required=""
   case "$mode" in
-    "") allowed="MASSIVE_API_KEY SEC_USER_AGENT" ;;
+    "") allowed="MASSIVE_API_KEY SEC_USER_AGENT FINNHUB_API_KEY" ;;
     agent-runner) allowed=ANTHROPIC_API_KEY
       c="$(candidate_of "$s")"
       if [ -n "$c" ] && { ! [[ "$c" =~ ^[a-z0-9-]+$ ]] || [ ! -d "$CANDIDATES/$c" ]; }; then
