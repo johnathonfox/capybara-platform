@@ -961,7 +961,33 @@ async fn get_fundamentals(
 }
 
 /// The page's view: the same section the sweep and the brief read.
-async fn get_earnings(State(st): State<WatchState>) -> Response {
+#[derive(Debug, Deserialize)]
+struct EarningsQuery {
+    /// One symbol's stored reports, newest first, instead of the section.
+    symbol: Option<String>,
+}
+
+/// A symbol as the board spells it: 1-10 of A-Z, 0-9 and `.`.
+fn board_symbol(s: &str) -> bool {
+    (1..=10).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.')
+}
+
+async fn get_earnings(State(st): State<WatchState>, Query(q): Query<EarningsQuery>) -> Response {
+    if let Some(sym) = q.symbol {
+        if !board_symbol(&sym) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_symbol",
+                "symbol must be 1-10 of A-Z, 0-9 and .",
+            );
+        }
+        return match db::list_earnings_for(&st.pool, &sym, 12).await {
+            Ok(rows) => Json(json!({ "rows": rows })).into_response(),
+            Err(e) => internal(e, "symbol earnings"),
+        };
+    }
     let board = match db::get_board(&st.pool).await {
         Ok(b) => b.and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok()),
         Err(e) => return internal(e, "earnings board"),

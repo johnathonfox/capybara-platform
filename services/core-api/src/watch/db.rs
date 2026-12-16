@@ -661,6 +661,43 @@ where
         .collect()
 }
 
+/// One symbol's stored reports, newest first (the per-stock page).
+pub async fn list_earnings_for<'e, E>(
+    ex: E,
+    symbol: &str,
+    limit: i64,
+) -> Result<Vec<contracts::watch::WatchEarnings>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, date, time, eps_estimate, eps_actual, revenue_estimate, revenue_actual, \
+                fiscal_quarter, fiscal_year FROM watch_earnings \
+          WHERE symbol = $1 ORDER BY date DESC LIMIT $2",
+    )
+    .bind(symbol)
+    .bind(limit)
+    .fetch_all(ex)
+    .await?;
+    rows.iter().map(earnings_from).collect()
+}
+
+fn earnings_from(
+    r: &sqlx::postgres::PgRow,
+) -> Result<contracts::watch::WatchEarnings, sqlx::Error> {
+    Ok(contracts::watch::WatchEarnings {
+        symbol: r.try_get("symbol")?,
+        date: r.try_get::<chrono::NaiveDate, _>("date")?.to_string(),
+        time: r.try_get("time")?,
+        eps_estimate: r.try_get("eps_estimate")?,
+        eps_actual: r.try_get("eps_actual")?,
+        revenue_estimate: r.try_get("revenue_estimate")?,
+        revenue_actual: r.try_get("revenue_actual")?,
+        fiscal_quarter: r.try_get("fiscal_quarter")?,
+        fiscal_year: r.try_get("fiscal_year")?,
+    })
+}
+
 pub async fn list_earnings<'e, E>(
     ex: E,
     from: chrono::NaiveDate,
