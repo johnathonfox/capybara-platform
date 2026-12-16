@@ -53,6 +53,9 @@ pub struct Watch {
     /// still to read that day.
     fundamentals_day: Option<NaiveDate>,
     fundamentals_todo: Vec<String>,
+    /// The per-stock earnings history's day and the names still to read.
+    history_day: Option<NaiveDate>,
+    history_todo: Vec<String>,
     /// The constituents' earnings rows from the last calendar read, for
     /// the risk score (W10); `None` until one succeeds.
     earnings_rows: Option<Vec<contracts::watch::WatchEarnings>>,
@@ -93,6 +96,8 @@ impl Watch {
             earnings_read_ns: None,
             fundamentals_day: None,
             fundamentals_todo: Vec::new(),
+            history_day: None,
+            history_todo: Vec::new(),
             earnings_rows: None,
             calendar: None,
         }
@@ -332,6 +337,9 @@ impl Watch {
         if let Err(e) = self.fundamentals_tick(today).await {
             errors.push(format!("fundamentals: {e}"));
         }
+        if let Err(e) = self.earnings_history_tick(today).await {
+            errors.push(format!("earnings history: {e}"));
+        }
 
         if let Err(e) = self.short_volume_tick(today, minute).await {
             errors.push(format!("short volume: {e}"));
@@ -539,6 +547,75 @@ impl Watch {
                 "index-watch: fundamentals"
             );
         }
+        Ok(())
+    }
+
+    /// Per-stock earnings history (operator 2026-12-16): once a New York
+    /// day, `history_per_tick` names a tick, each name's own calendar
+    /// (45 days back to 150 ahead: its next report, which the market-wide
+    /// read's 21 days misses) and its EPS surprises. A name that fails goes
+    /// to the back of the day's queue, as fundamentals do.
+    async fn earnings_history_tick(&mut self, today: NaiveDate) -> anyhow::Result<()> {
+        let Some(cfg) = self.cfg.earnings.clone() else {
+            return Ok(());
+        };
+        if cfg.history_per_tick == 0 {
+            return Ok(());
+        }
+        if self.history_day != Some(today) {
+            self.history_day = Some(today);
+            self.history_todo = self.cfg.constituents.clone();
+        }
+        if self.history_todo.is_empty() {
+            return Ok(());
+        }
+        let finnhub = context_sources::finnhub::Finnhub::new(&cfg.finnhub);
+        let take = cfg.history_per_tick.min(self.history_todo.len());
+        let batch: Vec<String> = self.history_todo.drain(..take).collect();
+        let (mut calendar, mut surprises, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for sym in batch {
+            let cal = finnhub
+                .earnings_for(
+                    &sym,
+                    today - chrono::Duration::days(45),
+                    today + chrono::Duration::days(150),
+                )
+                .await;
+            let eps = finnhub.eps_surprises(&sym).await;
+            match (cal, eps) {
+                (Ok(c), Ok(e)) => {
+                    calendar.extend(crate::earnings::rows(&c, &self.cfg.weights));
+                    surprises.extend(crate::earnings::surprise_rows(&e));
+                }
+                (c, e) => {
+                    let err = c
+                        .err()
+                        .map(|e| e.to_string())
+                        .or(e.err().map(|e| e.to_string()));
+                    tracing::warn!(symbol = %sym, error = ?err, "index-watch: earnings history read failed");
+                    failed.push(sym);
+                }
+            }
+        }
+        self.history_todo.extend(failed);
+        let stored = if calendar.is_empty() {
+            0
+        } else {
+            self.core.post_earnings(&calendar).await?
+        };
+        let stored_eps = if surprises.is_empty() {
+            0
+        } else {
+            self.core.post_eps_surprises(&surprises).await?
+        };
+        tracing::info!(
+            calendar = calendar.len(),
+            stored,
+            surprises = surprises.len(),
+            stored_eps,
+            left = self.history_todo.len(),
+            "index-watch: earnings history"
+        );
         Ok(())
     }
 

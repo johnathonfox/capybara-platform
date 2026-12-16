@@ -25,8 +25,9 @@
 #     `# paper-run-secrets: MASSIVE_API_KEY` line (#226: what the Massive
 #     plan's reference endpoints return). MASSIVE_API_KEY and SEC_USER_AGENT
 #     (F-50 option B: the operator's contact string SEC EDGAR asks for; not a
-#     key at all) are the only ones a curl scenario may name; neither can
-#     place an order;
+#     key at all) and FINNHUB_API_KEY (2026-12-16: capturing Finnhub's
+#     per-stock earnings frames) are the only ones a curl scenario may name;
+#     none can place an order;
 #   - print the pod's log, core-api's log lines from the run, and the
 #     `order_submissions` rows for the keys the scenario used (a read-only
 #     SELECT);
@@ -114,7 +115,7 @@ for s in "$@"; do
   mode="$(image_of "$s")"
   required=""
   case "$mode" in
-    "") allowed="MASSIVE_API_KEY SEC_USER_AGENT" ;;
+    "") allowed="MASSIVE_API_KEY SEC_USER_AGENT FINNHUB_API_KEY" ;;
     agent-runner) allowed=ANTHROPIC_API_KEY
       c="$(candidate_of "$s")"
       if [ -n "$c" ] && { ! [[ "$c" =~ ^[a-z0-9-]+$ ]] || [ ! -d "$CANDIDATES/$c" ]; }; then

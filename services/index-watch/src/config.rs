@@ -62,6 +62,12 @@ pub struct EarningsConfig {
     /// Fundamentals (W11) read per tick, once a New York day for every
     /// constituent (`WATCH_FUNDAMENTALS_PER_TICK`, 5; 0 turns them off).
     pub fundamentals_per_tick: usize,
+    /// Per-stock earnings history (operator 2026-12-16): each constituent's
+    /// own calendar (about a month back, every scheduled report ahead) and
+    /// its last four quarters' EPS surprises, once a New York day, this many
+    /// names a tick (`WATCH_EARNINGS_HISTORY_PER_TICK`, 3; 0 turns it off).
+    /// Two Finnhub calls a name.
+    pub history_per_tick: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +216,7 @@ impl WatchConfig {
                     .clamp(15, 24 * 60),
                 notify_weight: dec(get, "WATCH_EARNINGS_NOTIFY_WEIGHT", "2")?,
                 fundamentals_per_tick: parsed::<usize>(get, "WATCH_FUNDAMENTALS_PER_TICK", 5)?,
+                history_per_tick: parsed::<usize>(get, "WATCH_EARNINGS_HISTORY_PER_TICK", 3)?,
             })
         } else {
             None

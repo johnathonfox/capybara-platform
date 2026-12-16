@@ -5058,6 +5058,9 @@ pub async fn watch_earnings() -> Result<WatchEarningsView, ServerFnError> {
 pub struct WatchSymbolEarningsView {
     #[serde(default)]
     pub rows: Vec<contracts::watch::WatchEarnings>,
+    /// EPS by fiscal quarter (Finnhub `/stock/earnings`), newest first.
+    #[serde(default)]
+    pub surprises: Vec<contracts::watch::WatchEpsSurprise>,
 }
 
 #[server]

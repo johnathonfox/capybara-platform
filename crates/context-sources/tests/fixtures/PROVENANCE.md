@@ -193,6 +193,28 @@ found from `finnhub-client-rs` 0.1.
 - The calendar is whole-market (219 events in 14 days); many rows have `"hour": ""` and null estimates.
 - `marketCapitalization` is in millions of USD.
 
+### Per-stock earnings, captured 2026-12-16 (operator: per-stock earnings history)
+
+Paper-run `finnhub-earnings-probe`
+([run 49900065065](https://github.com/johnathonfox/capybara-platform/actions/runs/49900065065)),
+the key passed to curl as a header through `--variable`. Each body was
+printed whole (single-line JSON) beside curl's byte count; each file below
+matched it.
+
+| File | Endpoint | HTTP | Bytes | sha256 |
+|---|---|---|---|---|
+| `finnhub/calendar_symbol_NVDA_2026-12-16.json` | `GET /calendar/earnings?symbol=NVDA&from=2025-09-01&to=2027-04-30` | 200 | 360 | `21f19ad29e836d99c9150acae63523cfcadf36b77c4cef08fd581e4ac514fd83` |
+| `finnhub/calendar_symbol_MU_2026-12-16.json` | `GET /calendar/earnings?symbol=MU&from=2025-09-01&to=2027-04-30` | 200 | 345 | `696bec5c11a141f336d3f332998379ba05ba9b8eab8115a1383033b04402a254` |
+| `finnhub/stock_earnings_NVDA_2026-12-16.json` | `GET /stock/earnings?symbol=NVDA` | 200 | 556 | `e4dfa9a52688e5548010d89df2309c8fc388291a42ee4ea25937dee54b9f47f2` |
+| `finnhub/stock_earnings_MU_2026-12-16.json` | `GET /stock/earnings?symbol=MU&limit=8` | 200 | 552 | `dbee173801c2878c4ea94e227aa2fceeee44bac0d3128699b9c76b76bf8ce31c` |
+
+- The symbol calendar reaches about a month back (NVDA's 2026-11-17 report,
+  with actuals) and every scheduled report ahead (NVDA 2027-02-23, MU
+  2027-03-16), well past the market-wide read's 21 days.
+- `/stock/earnings` gives the last four fiscal quarters' EPS only, with no
+  report date and no revenue; `period` is a calendar quarter label (NVDA's
+  fiscal Q3 2027 is filed under 2026-12-31). `limit=8` still answered four.
+
 ## FRED
 
 Auth: v1 `api_key` query parameter (shown as `<redacted>`), host

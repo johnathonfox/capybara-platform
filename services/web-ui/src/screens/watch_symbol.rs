@@ -10,7 +10,7 @@
 use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
-use contracts::watch::{BoardRow, WatchEarnings, WatchFundamentals};
+use contracts::watch::{BoardRow, WatchEarnings, WatchEpsSurprise, WatchFundamentals};
 
 use crate::app::Route;
 use crate::components::ui::{chip_class, et_date, now_ns, use_tick, Tone};
@@ -58,21 +58,73 @@ fn opt(d: Option<Decimal>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-/// The next report not yet out (on or after `today`), and the ones out,
-/// newest first. A row with an actual is out whatever its date.
-pub fn split_reports(
-    rows: &[WatchEarnings],
-    today: &str,
-) -> (Option<WatchEarnings>, Vec<WatchEarnings>) {
-    let out = |r: &WatchEarnings| r.eps_actual.is_some() || r.revenue_actual.is_some();
-    let next = rows
-        .iter()
-        .filter(|r| !out(r) && r.date.as_str() >= today)
+/// The next report not yet out (on or after `today`).
+pub fn next_report(rows: &[WatchEarnings], today: &str) -> Option<WatchEarnings> {
+    rows.iter()
+        .filter(|r| {
+            r.eps_actual.is_none() && r.revenue_actual.is_none() && r.date.as_str() >= today
+        })
         .min_by(|a, b| a.date.cmp(&b.date))
-        .cloned();
-    let mut past: Vec<WatchEarnings> = rows.iter().filter(|r| out(r)).cloned().collect();
-    past.sort_by(|a, b| b.date.cmp(&a.date));
-    (next, past)
+        .cloned()
+}
+
+/// One reported quarter: EPS from the surprises (four quarters), the report
+/// date and revenue from the calendar where it has the same fiscal quarter
+/// (recent reports only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastQuarter {
+    pub fiscal_year: i64,
+    pub fiscal_quarter: i64,
+    pub date: Option<String>,
+    pub time: Option<String>,
+    pub eps_estimate: Option<Decimal>,
+    pub eps_actual: Option<Decimal>,
+    pub revenue_estimate: Option<Decimal>,
+    pub revenue_actual: Option<Decimal>,
+}
+
+/// Reported quarters, newest first, joined on fiscal year and quarter.
+pub fn past_quarters(rows: &[WatchEarnings], surprises: &[WatchEpsSurprise]) -> Vec<PastQuarter> {
+    use std::collections::BTreeMap;
+    let mut by_q: BTreeMap<(i64, i64), PastQuarter> = BTreeMap::new();
+    for s in surprises {
+        by_q.insert(
+            (s.fiscal_year, s.fiscal_quarter),
+            PastQuarter {
+                fiscal_year: s.fiscal_year,
+                fiscal_quarter: s.fiscal_quarter,
+                date: None,
+                time: None,
+                eps_estimate: s.eps_estimate,
+                eps_actual: s.eps_actual,
+                revenue_estimate: None,
+                revenue_actual: None,
+            },
+        );
+    }
+    for r in rows
+        .iter()
+        .filter(|r| r.eps_actual.is_some() || r.revenue_actual.is_some())
+    {
+        let (Some(fy), Some(fq)) = (r.fiscal_year, r.fiscal_quarter) else {
+            continue;
+        };
+        let q = by_q.entry((fy, fq)).or_insert(PastQuarter {
+            fiscal_year: fy,
+            fiscal_quarter: fq,
+            date: None,
+            time: None,
+            eps_estimate: r.eps_estimate,
+            eps_actual: r.eps_actual,
+            revenue_estimate: None,
+            revenue_actual: None,
+        });
+        q.date = Some(r.date.clone());
+        q.time = Some(r.time.clone());
+        q.revenue_estimate = r.revenue_estimate;
+        q.revenue_actual = r.revenue_actual;
+    }
+    by_q.into_values().rev().collect()
 }
 
 #[component]
@@ -145,11 +197,12 @@ pub fn WatchSymbol(symbol: String) -> Element {
                     match earnings() {
                         None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
                         Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load earnings. This is unknown, not none." } },
-                        Some(Ok(v)) if v.rows.is_empty() => rsx! {
-                            p { class: "text-sm text-slate-500", "No reports stored for {sym} yet (the watch keeps Finnhub's calendar around today)." }
+                        Some(Ok(v)) if v.rows.is_empty() && v.surprises.is_empty() => rsx! {
+                            p { class: "text-sm text-slate-500", "No reports stored for {sym} yet. The watch reads each stock's earnings once a New York day." }
                         },
                         Some(Ok(v)) => {
-                            let (next, past) = split_reports(&v.rows, &today);
+                            let next = next_report(&v.rows, &today);
+                            let past = past_quarters(&v.rows, &v.surprises);
                             rsx! { EarningsView { next, past } }
                         }
                     }
@@ -257,7 +310,7 @@ fn FundamentalsLine(f: WatchFundamentals) -> Element {
 }
 
 #[component]
-fn EarningsView(next: Option<WatchEarnings>, past: Vec<WatchEarnings>) -> Element {
+fn EarningsView(next: Option<WatchEarnings>, past: Vec<PastQuarter>) -> Element {
     let surprise = |a: Option<Decimal>, e: Option<Decimal>| {
         surprise_pct(a, e)
             .map(|s| {
@@ -286,6 +339,7 @@ fn EarningsView(next: Option<WatchEarnings>, past: Vec<WatchEarnings>) -> Elemen
                 table { class: "w-full text-sm",
                     thead { class: "text-left text-xs uppercase tracking-wide text-slate-500",
                         tr {
+                            th { class: "py-1 pr-3", "Quarter" }
                             th { class: "py-1 pr-3", "Reported" }
                             th { class: "py-1 pr-3 text-right", "EPS est." }
                             th { class: "py-1 pr-3 text-right", "EPS actual" }
@@ -296,22 +350,28 @@ fn EarningsView(next: Option<WatchEarnings>, past: Vec<WatchEarnings>) -> Elemen
                         }
                     }
                     tbody { class: "divide-y divide-slate-100 font-mono",
-                        for r in past {
-                            tr { key: "{r.date}",
-                                td { class: "py-1 pr-3", "{r.date} " span { class: "font-sans text-xs text-slate-500", "{report_when(&r.time)}" } }
-                                td { class: "py-1 pr-3 text-right", "{opt(r.eps_estimate)}" }
-                                td { class: "py-1 pr-3 text-right", "{opt(r.eps_actual)}" }
-                                td { class: "py-1 pr-3 text-right {sign_class(surprise_pct(r.eps_actual, r.eps_estimate))}", "{surprise(r.eps_actual, r.eps_estimate)}" }
-                                td { class: "py-1 pr-3 text-right", "{dollars(r.revenue_estimate)}" }
-                                td { class: "py-1 pr-3 text-right", "{dollars(r.revenue_actual)}" }
-                                td { class: "py-1 text-right {sign_class(surprise_pct(r.revenue_actual, r.revenue_estimate))}", "{surprise(r.revenue_actual, r.revenue_estimate)}" }
+                        for q in past {
+                            tr { key: "{q.fiscal_year}-{q.fiscal_quarter}",
+                                td { class: "py-1 pr-3", "FY{q.fiscal_year} Q{q.fiscal_quarter}" }
+                                td { class: "py-1 pr-3",
+                                    match (q.date.as_deref(), q.time.as_deref()) {
+                                        (Some(d), Some(t)) => rsx! { "{d} " span { class: "font-sans text-xs text-slate-500", "{report_when(t)}" } },
+                                        _ => rsx! { span { class: "font-sans text-xs text-slate-500", "—" } },
+                                    }
+                                }
+                                td { class: "py-1 pr-3 text-right", "{opt(q.eps_estimate)}" }
+                                td { class: "py-1 pr-3 text-right", "{opt(q.eps_actual)}" }
+                                td { class: "py-1 pr-3 text-right {sign_class(surprise_pct(q.eps_actual, q.eps_estimate))}", "{surprise(q.eps_actual, q.eps_estimate)}" }
+                                td { class: "py-1 pr-3 text-right", "{dollars(q.revenue_estimate)}" }
+                                td { class: "py-1 pr-3 text-right", "{dollars(q.revenue_actual)}" }
+                                td { class: "py-1 text-right {sign_class(surprise_pct(q.revenue_actual, q.revenue_estimate))}", "{surprise(q.revenue_actual, q.revenue_estimate)}" }
                             }
                         }
                     }
                 }
             }
         }
-        p { class: "mt-2 text-[11px] text-slate-500", "Finnhub's calendar: estimates before a report, actuals once it is out. Surprise is actual against estimate." }
+        p { class: "mt-2 text-[11px] text-slate-500", "Finnhub: EPS for the last four fiscal quarters; the report date and revenue only for reports in its calendar (about the last month). Surprise is actual against estimate." }
     }
 }
 
@@ -335,18 +395,45 @@ mod tests {
     }
 
     #[test]
-    fn the_next_report_is_the_soonest_not_out_and_past_is_newest_first() {
+    fn the_next_report_is_the_soonest_not_out() {
         let rows = [
             e("2026-09-23", Some(dec!(4.4))),
             e("2026-12-17", None),
-            e("2026-06-25", Some(dec!(3.9))),
             e("2027-03-20", None),
-            e("2026-12-01", None), // past and never filled: neither
+            e("2026-12-01", None), // past and never filled: not next
         ];
-        let (next, past) = split_reports(&rows, "2026-12-16");
-        assert_eq!(next.unwrap().date, "2026-12-17");
-        let dates: Vec<_> = past.iter().map(|r| r.date.as_str()).collect();
-        assert_eq!(dates, ["2026-09-23", "2026-06-25"]);
+        assert_eq!(next_report(&rows, "2026-12-16").unwrap().date, "2026-12-17");
+        assert_eq!(next_report(&rows, "2026-12-18").unwrap().date, "2027-03-20");
+    }
+
+    #[test]
+    fn past_quarters_join_eps_history_to_the_calendar() {
+        let s = |fy, fq, est, act| WatchEpsSurprise {
+            symbol: "NVDA".into(),
+            fiscal_year: fy,
+            fiscal_quarter: fq,
+            period: "2026-12-31".into(),
+            eps_estimate: Some(est),
+            eps_actual: Some(act),
+        };
+        let mut reported = e("2026-11-17", Some(dec!(2.68)));
+        reported.fiscal_year = Some(2027);
+        reported.fiscal_quarter = Some(3);
+        reported.revenue_estimate = Some(dec!(111294878734));
+        reported.revenue_actual = Some(dec!(115844000000));
+        let past = past_quarters(
+            &[reported],
+            &[
+                s(2027, 3, dec!(2.5252), dec!(2.68)),
+                s(2027, 2, dec!(2.1384), dec!(2.22)),
+            ],
+        );
+        assert_eq!(past.len(), 2);
+        assert_eq!((past[0].fiscal_year, past[0].fiscal_quarter), (2027, 3));
+        assert_eq!(past[0].date.as_deref(), Some("2026-11-17"));
+        assert_eq!(past[0].revenue_actual, Some(dec!(115844000000)));
+        assert_eq!(past[1].date, None, "older than the calendar reaches");
+        assert_eq!(past[1].eps_actual, Some(dec!(2.22)));
     }
 
     #[test]

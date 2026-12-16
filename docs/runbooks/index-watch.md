@@ -137,6 +137,27 @@ outside the range, and whenever the calendar cannot be read (core-api answers
   it; `null` means the calendar could not be read, never a holiday.
 - Logs: `index-watch: market calendar unavailable; weekdays stand in`.
 
+## Each stock's earnings history (2026-12-16)
+
+For the per-stock page (`/watch/:symbol`): its next scheduled report and its
+last four quarters' EPS against the estimate.
+
+- **Source:** Finnhub, two calls a name, every constituent once a New York
+  day, `WATCH_EARNINGS_HISTORY_PER_TICK` (3) names a tick (about ten ticks;
+  roughly 60 calls a day): `/calendar/earnings?symbol=` from 45 days back to
+  150 ahead (the next report the market-wide 21-day read misses, and the
+  last month's actuals with revenue), and `/stock/earnings` (EPS only, last
+  four fiscal quarters, no report date, no revenue). A failed name is
+  retried next tick. Needs the earnings config; 0 turns it off.
+- **Stored:** calendar rows in `watch_earnings` (as the market-wide read);
+  EPS rows in `watch_eps_surprises` (migration 0041), one per symbol and
+  fiscal quarter.
+- **Read:** `GET /watch/earnings?symbol=NVDA` returns `rows` and `surprises`.
+  The page joins them on fiscal year and quarter; older quarters show EPS
+  without a date or revenue.
+- **Golden frames:** NVDA and MU, captured 2026-12-16 (PROVENANCE.md).
+- Logs: `index-watch: earnings history` (`calendar`, `surprises`, `left`).
+
 ## The stocks' fundamentals (W11, 2026-12-03)
 
 Revenue growth, margins and valuation for the index's stocks, for the
