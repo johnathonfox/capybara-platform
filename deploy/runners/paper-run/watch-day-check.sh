@@ -1,12 +1,12 @@
-# #381: the board's day rolls at 20:00 ET. SOXL's and the composite's
-# change and prior close, and the board's market. Read only.
-# paper-run-deadline: 120
+# The board's moves over 5, 15 and the move window, every row. Read only.
+# paper-run-deadline: 300
 NEEDS_OPEN=0
+for n in 1 2 3; do
 core GET "/watch/board" > /dev/null
-echo "board HTTP $code"
-grep -o '"session_phase":"[a-z_]*"' /tmp/body
-grep -o '"market":{[^}]*}' /tmp/body | head -c 300; echo
-for s in SOXL INDEX NVDA TER MU; do
-  grep -o "{[^{}]*\"symbol\":\"$s\"[^{}]*}" /tmp/body | grep -o '"\(symbol\|last\|prev_close\|change_pct\|move_5m_atr\|move_15m_atr\|move_window_atr\|role\)":[^,]*' | tr '\n' ' '; echo
+echo "board HTTP $code as_of $(grep -o '"as_of_ns":[0-9]*' /tmp/body)"
+grep -o '{[^{}]*"symbol":"[A-Z]*"[^{}]*}' /tmp/body | while read -r r; do
+  echo "$r" | grep -o '"\(symbol\|move_5m_atr\|move_15m_atr\|move_window_atr\|last_trade_ns\)":[^,}]*' | tr '\n' ' '; echo
+done | grep -v '"move_5m_atr":null "move_15m_atr":null' | head -40
+sleep 50
 done
 echo "RESULT failures=$failures"
