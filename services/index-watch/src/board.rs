@@ -49,6 +49,25 @@ pub fn reference(done: &[&DailyBar]) -> Option<Reference> {
     })
 }
 
+/// The overnight session's start, 20:00 ET: from then on the day's regular
+/// session is over and its bar is the board's reference.
+pub const OVERNIGHT_START_MIN: u32 = 20 * 60;
+
+/// The trading day the board measures for (operator 2026-12-16): the New
+/// York date, or the next one from 20:00 ET, when the overnight session
+/// opens the next trading day. The chart, the price panel and the gap
+/// alerts already roll there; the board did not, so from 20:00 its "day"
+/// ran from the session before the one just closed (SOXL +25.65% "today"
+/// beside +5.18% from the 12-16 close). Bars before this day are the
+/// completed ones.
+pub fn bar_day(today: NaiveDate, minute: u32) -> NaiveDate {
+    if minute >= OVERNIGHT_START_MIN {
+        today.succ_opt().unwrap_or(today)
+    } else {
+        today
+    }
+}
+
 /// New York date and minutes after midnight for a UTC instant.
 pub fn ny(t: DateTime<Utc>) -> (NaiveDate, u32) {
     let l = t.with_timezone(&New_York);
@@ -299,5 +318,22 @@ mod tests {
         assert_eq!(row.closes.len(), 20);
         assert_eq!(row.closes.last(), Some(&dec!(129)));
         assert_eq!(row.role, "constituent");
+    }
+
+    #[test]
+    fn the_day_rolls_at_the_overnight_session() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(bar_day(d("2026-12-16"), 19 * 60 + 59), d("2026-12-16"));
+        assert_eq!(bar_day(d("2026-12-16"), 20 * 60), d("2026-12-17"));
+        // From 20:00 the session just closed is a completed one.
+        let mut b15 = bar(0, dec!(100));
+        b15.session = d("2026-12-15");
+        let mut b16 = bar(0, dec!(110));
+        b16.session = d("2026-12-16");
+        let bars = vec![b15, b16];
+        let before = completed(&bars, bar_day(d("2026-12-16"), 19 * 60));
+        assert_eq!(before.last().unwrap().close, dec!(100));
+        let after = completed(&bars, bar_day(d("2026-12-16"), 21 * 60));
+        assert_eq!(after.last().unwrap().close, dec!(110));
     }
 }

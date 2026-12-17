@@ -162,6 +162,7 @@ pub fn Login() -> Element {
     };
 
     rsx! {
+        document::Title { "Sign in · Capybara" }
         div { class: "min-h-screen flex items-center justify-center bg-slate-50",
             form {
                 class: "w-full max-w-sm space-y-4 rounded-xl border border-slate-200 bg-white p-6",
