@@ -78,6 +78,16 @@ session priced on under 80% of the weight is skipped. It gets the move and
 gap alerts SOXL used to. SOXL stays on the board, greyed and marked
 "reference only".
 
+**The board's day rolls at 20:00 ET** (operator 2026-12-16). From the
+overnight session on, the day's change, the references (ATR, 5 and 20
+days) and the scores measure from the session that just closed, as the
+chart, the price panel and the gap alerts already did; daily bars are read
+again then. Before, the board kept the session before it until New York
+midnight, so at 21:57 ET SOXL read +25.65% "today" beside +5.18% from the
+12-16 close, and the scores' "index move today" and breadth counted the
+whole of 12-16 plus the night. Overnight scores now move on thin overnight
+trading (`board::bar_day`).
+
 ## The desk on the watch (DECISIONS 45)
 
 With `WATCH_DESK_ENABLED=true`, each tick also computes the desk's read:

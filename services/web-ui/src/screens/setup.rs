@@ -216,6 +216,7 @@ pub fn Setup() -> Element {
     };
 
     rsx! {
+        document::Title { "Setup · Capybara" }
         div { class: "min-h-screen flex items-center justify-center bg-slate-50",
             div { class: "w-full max-w-sm space-y-4 rounded-xl border border-slate-200 bg-white p-6",
                 h1 { class: "flex items-center gap-2 text-2xl font-bold tracking-tight text-slate-900",

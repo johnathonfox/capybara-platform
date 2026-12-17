@@ -14,19 +14,30 @@ use contracts::watch::{PrintStats, PrintsReport};
 use crate::components::idea_status::ago;
 use crate::components::ui::use_tick;
 
+/// Fewer trades than this and a stock's off-exchange share is a low
+/// sample: shown greyed, left out of the index-weighted share. After a
+/// restart in thin overnight trading, three names read 100% off-exchange
+/// on a handful of prints (operator review 2026-12-16).
+pub const MIN_TRADES: u64 = 50;
+
+/// Whether a stock's counts are too few to read a share from.
+pub fn low_sample(s: &PrintStats) -> bool {
+    s.trades < MIN_TRADES
+}
+
 fn share(part: Decimal, whole: Decimal) -> Option<Decimal> {
     (!whole.is_zero()).then(|| (part / whole * Decimal::ONE_HUNDRED).round_dp(1))
 }
 
 /// The off-exchange share of the index's volume, each stock's share weighted
-/// by its index weight, over the stocks with volume today; with the weight
-/// covered.
+/// by its index weight, over the stocks with volume today and enough
+/// trades ([`MIN_TRADES`]); with the weight covered.
 pub fn weighted_share(
     stats: &[PrintStats],
     weights: &BTreeMap<String, Decimal>,
 ) -> Option<(Decimal, Decimal)> {
     let (mut sum, mut w_sum) = (Decimal::ZERO, Decimal::ZERO);
-    for s in stats {
+    for s in stats.iter().filter(|s| !low_sample(s)) {
         let (Some(sh), Some(w)) = (
             share(s.off_exchange_volume, s.volume),
             weights.get(&s.symbol),
@@ -66,9 +77,12 @@ pub fn PrintsPanel(weights: BTreeMap<String, Decimal>) -> Element {
     let now = crate::components::ui::now_ns();
     rsx! {
         section { class: "mt-4 rounded-xl border border-slate-200 bg-white p-4",
-            h2 { class: "mb-1 text-sm font-semibold text-slate-800", "Off-exchange prints today" }
+            div { class: "mb-1 flex items-center gap-2",
+                h2 { class: "text-sm font-semibold text-slate-800", "Off-exchange prints today" }
+                crate::components::ui::DisplayOnly { why: "Nothing scores, alerts or recommends from it.".to_string() }
+            }
             p { class: "mb-2 text-xs text-slate-500",
-                "Every SIP trade in the index's stocks: the share printed off-exchange (FINRA's reporting facilities: dark pools and internalizers), and blocks. A print has no side, so this says something is unusual, never which way. For your eyes only: nothing scores, alerts or recommends from it."
+                "Every SIP trade in the index's stocks: the share printed off-exchange (FINRA's reporting facilities: dark pools and internalizers), and blocks. A print has no side, so this says something is unusual, never which way."
             }
             match report() {
                 None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
@@ -106,6 +120,8 @@ fn PrintsTable(report: PrintsReport, weights: BTreeMap<String, Decimal>, now: i6
             span { "Block: {block}+" }
             if let Some((sh, cov)) = index {
                 span { class: "font-semibold", "Index-weighted off-exchange share {sh}% ({cov}% of the weight)" }
+            } else if !rows.is_empty() {
+                span { class: "text-slate-500", "Index-weighted share: too few trades yet" }
             }
         }
         if rows.is_empty() {
@@ -127,6 +143,7 @@ fn PrintsTable(report: PrintsReport, weights: BTreeMap<String, Decimal>, now: i6
                         for s in rows {
                             {
                                 let w = weights.get(&s.symbol).map(|w| format!("{w}%")).unwrap_or_default();
+                                let thin = low_sample(&s);
                                 let sh = share(s.off_exchange_volume, s.volume)
                                     .map(|d| format!("{d}%"))
                                     .unwrap_or_else(|| "—".into());
@@ -143,7 +160,12 @@ fn PrintsTable(report: PrintsReport, weights: BTreeMap<String, Decimal>, now: i6
                                     tr { key: "{s.symbol}", class: "border-b border-slate-100",
                                         td { class: "py-1 pr-3 font-mono font-semibold", "{s.symbol}" }
                                         td { class: "py-1 pr-3 text-right font-mono", "{w}" }
-                                        td { class: "py-1 pr-3 text-right font-mono", "{sh}" }
+                                        td {
+                                            class: if thin { "py-1 pr-3 text-right font-mono text-slate-400" } else { "py-1 pr-3 text-right font-mono" },
+                                            title: if thin { format!("{} trades: too few to read a share from (under {MIN_TRADES}); left out of the index share", s.trades) } else { String::new() },
+                                            "{sh}"
+                                            if thin { span { class: "ml-1 font-sans text-[10px] uppercase", "low sample" } }
+                                        }
                                         td { class: "py-1 pr-3 text-right font-mono", "{s.blocks} ({s.off_exchange_blocks})" }
                                         td { class: "py-1 pr-3 text-right font-mono", "{notional}" }
                                         td { class: "py-1 pr-3 font-mono", "{largest}" }
@@ -165,7 +187,7 @@ mod tests {
     fn st(sym: &str, vol: i64, off: i64) -> PrintStats {
         PrintStats {
             symbol: sym.into(),
-            trades: 1,
+            trades: MIN_TRADES,
             volume: Decimal::from(vol),
             off_exchange_trades: 1,
             off_exchange_volume: Decimal::from(off),
@@ -174,6 +196,21 @@ mod tests {
             off_exchange_blocks: 0,
             largest_blocks: vec![],
         }
+    }
+
+    #[test]
+    fn a_low_sample_is_left_out_of_the_index_share() {
+        let weights: BTreeMap<String, Decimal> = [("NVDA", 60), ("NXPI", 40)]
+            .into_iter()
+            .map(|(s, w)| (s.to_string(), Decimal::from(w)))
+            .collect();
+        let mut thin = st("NXPI", 100, 100);
+        thin.trades = 4;
+        let (sh, cov) = weighted_share(&[st("NVDA", 100, 50), thin.clone()], &weights).unwrap();
+        assert_eq!(sh, Decimal::from(50));
+        assert_eq!(cov.to_string(), "60.0");
+        assert!(low_sample(&thin));
+        assert!(weighted_share(&[thin], &weights).is_none());
     }
 
     #[test]

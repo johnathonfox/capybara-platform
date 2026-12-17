@@ -157,9 +157,15 @@ pub fn watch_status(v: &WatchBoardView, now: i64) -> (Tone, String) {
     if let Some(e) = &hb.last_error {
         text.push_str(&format!(" · last tick failed at: {e}"));
     }
+    // The broker's calendar unread: session hours unconfirmed. Said here,
+    // once, not in the brief's prose (operator review 2026-12-16).
+    let no_calendar = v.board.as_ref().is_some_and(|b| b.market.is_none());
+    if no_calendar {
+        text.push_str(" · calendar unread: session hours unconfirmed");
+    }
     let tone = if age_s > 600 {
         Tone::Bad
-    } else if hb.last_error.is_some() {
+    } else if hb.last_error.is_some() || no_calendar {
         Tone::Warn
     } else {
         Tone::Good
@@ -191,6 +197,18 @@ pub const LIST_SHOWN: usize = 10;
 pub const GROUP_MIN: usize = 3;
 /// How far apart in time two events of one kind may be and still group.
 const GROUP_SPAN_NS: i64 = 10 * 60 * 1_000_000_000;
+/// The overnight session's gaps arrive one by one over hours, not at the
+/// open's minute: one session of them reads as one row (operator review
+/// 2026-12-16: eight separate GAP UP … OVERNIGHT warnings).
+const OVERNIGHT_SPAN_NS: i64 = 12 * 60 * 60 * 1_000_000_000;
+
+fn group_span(pattern: &str) -> i64 {
+    if pattern.ends_with("OVERNIGHT") {
+        OVERNIGHT_SPAN_NS
+    } else {
+        GROUP_SPAN_NS
+    }
+}
 
 /// The page's sections, in order, for the jump bar: (element id, label).
 pub const SECTIONS: [(&str, &str); 8] = [
@@ -255,9 +273,10 @@ pub fn group_events(events: &[WatchEvent]) -> Vec<EventItem> {
     for e in events {
         let pat = event_pattern(e);
         let t = e.observed_at_ns;
-        let found = clusters.iter_mut().find(|c| {
-            c.0 == e.severity && c.1 == pat && t >= c.2 - GROUP_SPAN_NS && t <= c.3 + GROUP_SPAN_NS
-        });
+        let span = group_span(&pat);
+        let found = clusters
+            .iter_mut()
+            .find(|c| c.0 == e.severity && c.1 == pat && t >= c.2 - span && t <= c.3 + span);
         match found {
             Some(c) => {
                 c.2 = c.2.min(t);
@@ -359,9 +378,9 @@ pub fn Watch() -> Element {
             div { class: "mx-auto max-w-7xl px-6 pb-6",
                 h1 { class: "mt-6 mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
                 details { class: "mb-3 text-sm text-slate-600",
-                    summary { class: "cursor-pointer text-slate-500", "The SOXL desk's underlying stocks, watched around the clock. Nothing here trades." }
+                    summary { class: "cursor-pointer text-slate-500", "The SOXL desk's underlying stocks, watched around the clock. Nothing here trades or changes an order." }
                     p { class: "mt-1",
-                        "The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record. Click a stock's name for its own page: its news, events and earnings."
+                        "The desk itself is paused. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record. Click a stock's name for its own page: its news, events and earnings."
                     }
                 }
                 if let Some(b) = board_view.as_ref().and_then(|v| v.board.clone()) {
@@ -529,9 +548,12 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
         }
         BoardTable { rows: index_rows, mins, now, selected }
         if !outside.is_empty() {
-            h3 { class: "mt-4 mb-1 text-sm font-semibold text-slate-800", "Outside the index" }
+            div { class: "mt-4 mb-1 flex items-center gap-2",
+                h3 { class: "text-sm font-semibold text-slate-800", "Outside the index" }
+                crate::components::ui::DisplayOnly { why: "Not in the composite, the breadth or the scores (DECISIONS 45).".to_string() }
+            }
             p { class: "mb-2 text-xs text-slate-500",
-                "The funds and the market markers: not in the composite, the breadth or the scores. The funds are read as flows (volume and short sales), never their price; the markers are for your eyes only."
+                "The funds and the market markers. The funds are read as flows (volume and short sales), never their price."
             }
             BoardTable { rows: outside, mins, now, selected }
         }
@@ -576,10 +598,12 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
     let Some(r) = board.rows.iter().find(|r| r.role == "fund").cloned() else {
         return rsx! {};
     };
-    let since = if since_last_close(&board) {
-        "since the last close"
-    } else {
-        "today"
+    // The baseline named, so it reads beside the price panel's "vs prior
+    // close" (operator review 2026-12-16).
+    let since = match r.prev_close {
+        Some(p) => format!("since the {} close", price(p)),
+        None if since_last_close(&board) => "since the last close".to_string(),
+        None => "today".to_string(),
     };
     let view = trend_view(&board.trend, range());
     let avg = |v: Option<Decimal>| v.map(price).unwrap_or_else(|| "—".into());
@@ -605,7 +629,9 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
                     "last trade "
                     {r.last_trade_ns.map(|t| ago(now, t)).unwrap_or_else(|| "—".into())}
                 }
-                div { title: "Never scored, graded or recommended from (DECISIONS 45)", "for your eyes only" }
+                div { class: "mt-1",
+                    crate::components::ui::DisplayOnly { why: "SOXL's price is never scored, graded or recommended from (DECISIONS 45).".to_string() }
+                }
             }
         }
         div { class: "mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500",
@@ -741,6 +767,26 @@ pub fn trend_view(bars: &[contracts::watch::TrendBar], sessions: usize) -> Trend
     }
 }
 
+/// The board's optional columns, each shown only when some row has a
+/// value: overnight, Rel vol is empty on every row and the short moves on
+/// most (operator review 2026-12-16).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Columns {
+    pub move_5m: bool,
+    pub move_window: bool,
+    pub rel_volume: bool,
+}
+
+impl Columns {
+    pub fn of(rows: &[BoardRow]) -> Self {
+        Columns {
+            move_5m: rows.iter().any(|r| r.move_5m_atr.is_some()),
+            move_window: rows.iter().any(|r| r.move_window_atr.is_some()),
+            rel_volume: rows.iter().any(|r| r.rel_volume.is_some()),
+        }
+    }
+}
+
 #[component]
 fn BoardTable(
     rows: Vec<BoardRow>,
@@ -748,6 +794,7 @@ fn BoardTable(
     now: i64,
     selected: Signal<Option<String>>,
 ) -> Element {
+    let cols = Columns::of(&rows);
     rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
@@ -756,12 +803,18 @@ fn BoardTable(
                         th { class: "sticky left-0 z-10 bg-slate-50 px-3 py-2", "Name" }
                         th { class: "px-3 py-2 text-right", "Last" }
                         th { class: "px-3 py-2 text-right", "Day" }
-                        th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last 5 minutes, in ATRs. Shown only: nothing alerts on it", "5 min (ATR)" }
-                        th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
+                        if cols.move_5m {
+                            th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last 5 minutes, in ATRs. Shown only: nothing alerts on it", "5 min (ATR)" }
+                        }
+                        if cols.move_window {
+                            th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
+                        }
                         th { class: "px-3 py-2 text-right", "5 days" }
                         th { class: "px-3 py-2 text-right", "20 days" }
                         th { class: "px-3 py-2 text-right", title: "14-session ATR as a percent of the last close", "ATR" }
-                        th { class: "px-3 py-2 text-right", title: "Today's volume against its 20-session pace", "Rel vol" }
+                        if cols.rel_volume {
+                            th { class: "px-3 py-2 text-right", title: "Today's volume against its 20-session pace", "Rel vol" }
+                        }
                         th { class: "px-3 py-2", "20 closes" }
                         th { class: "px-3 py-2 text-right", "Trade" }
                     }
@@ -816,19 +869,25 @@ fn BoardTable(
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
-                            td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
-                                {r.move_5m_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                            if cols.move_5m {
+                                td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
+                                    {r.move_5m_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                                }
                             }
-                            td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
-                                {r.move_window_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                            if cols.move_window {
+                                td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
+                                    {r.move_window_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                                }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_5d_pct)}", "{pct(r.change_5d_pct)}" }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_20d_pct)}", "{pct(r.change_20d_pct)}" }
                             td { class: "px-3 py-1.5 text-right text-slate-600",
                                 {r.atr_pct.map(|a| format!("{a}%")).unwrap_or_else(|| "—".into())}
                             }
-                            td { class: "px-3 py-1.5 text-right text-slate-600",
-                                {r.rel_volume.map(|v| format!("{v}x")).unwrap_or_else(|| "—".into())}
+                            if cols.rel_volume {
+                                td { class: "px-3 py-1.5 text-right text-slate-600",
+                                    {r.rel_volume.map(|v| format!("{v}x")).unwrap_or_else(|| "—".into())}
+                                }
                             }
                             td { class: "px-3 py-1.5",
                                 svg { width: "80", height: "20", view_box: "0 0 80 20",
@@ -978,6 +1037,24 @@ mod tests {
     }
 
     #[test]
+    fn a_column_with_no_value_on_any_row_is_left_out() {
+        let mut a = row("NVDA", "constituent", None);
+        let b = row("AMD", "constituent", None);
+        let none = Columns::of(&[a.clone(), b.clone()]);
+        assert_eq!(
+            none,
+            Columns {
+                move_5m: false,
+                move_window: false,
+                rel_volume: false
+            }
+        );
+        a.move_window_atr = Some(dec!(0.02));
+        let some = Columns::of(&[a, b]);
+        assert!(some.move_window && !some.move_5m && !some.rel_volume);
+    }
+
+    #[test]
     fn the_fund_leads_then_the_worst_day_first() {
         let rows = vec![
             row("NVDA", "constituent", Some(dec!(1.2))),
@@ -1032,7 +1109,11 @@ mod tests {
                 rows: vec![],
                 weights: Default::default(),
                 trend: Vec::new(),
-                market: None,
+                market: Some(contracts::watch::WatchMarket {
+                    today: "2026-12-16".into(),
+                    today_session: None,
+                    next_session: None,
+                }),
             }),
             heartbeat: Some(WatchHeartbeat {
                 last_tick_ns: 1_000 * s,
@@ -1052,6 +1133,12 @@ mod tests {
         let (tone, text) = watch_status(&v, 1_060 * s);
         assert_eq!(tone, Tone::Warn);
         assert!(text.ends_with("last tick failed at: news"));
+        // No calendar: said once, in the status line.
+        v.heartbeat.as_mut().unwrap().last_error = None;
+        v.board.as_mut().unwrap().market = None;
+        let (tone, text) = watch_status(&v, 1_060 * s);
+        assert_eq!(tone, Tone::Warn);
+        assert!(text.ends_with("calendar unread: session hours unconfirmed"));
     }
 
     #[test]
@@ -1195,6 +1282,32 @@ mod tests {
             })
             .collect();
         assert_eq!(rest, vec![3, 5, 6, 7], "a pair and a warn stay single");
+    }
+
+    #[test]
+    fn an_overnight_session_of_gaps_reads_as_one_row() {
+        // Newest first, as the list comes: 20:26 to 21:32 ET, hours apart.
+        let list = vec![
+            ev(1, "TER", "warn", "TER GAP UP 2.0% OVERNIGHT", 1276),
+            ev(2, "ARM", "warn", "ARM GAP UP 2.5% OVERNIGHT", 1275),
+            ev(3, "UMC", "warn", "UMC GAP UP 4.1% OVERNIGHT", 1231),
+            ev(4, "ASX", "warn", "ASX GAP UP 3.0% OVERNIGHT", 1226),
+            ev(5, "UMC", "warn", "UMC GAP UP 2.0% OVERNIGHT", 1170),
+        ];
+        let items = group_events(&list);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EventItem::Group {
+                events, pattern, ..
+            } => {
+                assert_eq!(events.len(), 5);
+                assert_eq!(
+                    group_label(events, pattern),
+                    "4 names, 5 events: GAP UP … OVERNIGHT"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

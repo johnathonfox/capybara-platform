@@ -113,6 +113,9 @@ impl Watch {
     pub async fn tick(&mut self, now: DateTime<Utc>) {
         let mut errors: Vec<String> = Vec::new();
         let (today, minute) = board::ny(now);
+        // The day the board's change, references and scores measure for:
+        // rolls at 20:00 ET with the overnight session.
+        let bar_day = board::bar_day(today, minute);
         let now_ns = now.timestamp_nanos_opt().unwrap_or(0);
 
         // The phase: core-api's broker-backed clock, else the schedule.
@@ -134,9 +137,11 @@ impl Watch {
         };
         let phase = Phase::from_token(&phase_token);
 
-        // Daily bars, once a New York day (and again until they arrive).
+        // Daily bars, once a trading day (and again until they arrive): at
+        // New York midnight, and again at 20:00 ET for the session just
+        // closed.
         let symbols = self.cfg.all_symbols();
-        if self.bars_day != Some(today) {
+        if self.bars_day != Some(bar_day) {
             match self
                 .alpaca
                 .daily_bars_many(&symbols, board::BARS, today)
@@ -144,7 +149,7 @@ impl Watch {
             {
                 Ok(b) => {
                     self.bars = b;
-                    self.bars_day = Some(today);
+                    self.bars_day = Some(bar_day);
                     let missing: Vec<&String> = symbols
                         .iter()
                         .filter(|s| !self.bars.contains_key(*s))
@@ -212,7 +217,7 @@ impl Watch {
             let done = self
                 .bars
                 .get(sym)
-                .map(|b| board::completed(b, today))
+                .map(|b| board::completed(b, bar_day))
                 .unwrap_or_default();
             let reference: Option<Reference> = board::reference(&done);
             let mut snap = snapshots.get(sym);
@@ -226,7 +231,7 @@ impl Watch {
                 }
             }
             let (mut mw, mut m5, mut rv) = (None, None, None);
-            if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
+            if let Some(t) = snap.and_then(|s| board::tick(s, bar_day)) {
                 ticks.insert(sym.clone(), t.clone());
                 let o = self.detector.observe(
                     &t,
@@ -259,7 +264,7 @@ impl Watch {
         }
 
         // The index composite, from the constituents at the index weights.
-        let series = self.composite_series(today);
+        let series = self.composite_series(bar_day);
         let index = self.index_facts(&rows, &ticks, &series, today);
         if let Some((tick, ix_ref, row)) = index.clone() {
             let mut row = row;
@@ -347,7 +352,7 @@ impl Watch {
 
         if self.cfg.desk.is_some() {
             if let Err(e) = self
-                .desk_tick(&rows, &ticks, &series, phase, today, now_ns)
+                .desk_tick(&rows, &ticks, &series, phase, today, bar_day, now_ns)
                 .await
             {
                 errors.push(format!("desk: {e}"));
@@ -822,6 +827,7 @@ impl Watch {
     /// is the constituents or the composite built from them; SOXL's price
     /// rides along for reference only. Skipped whole when an input cannot be
     /// read: a stance from half the facts is worse than none this tick.
+    #[allow(clippy::too_many_arguments)]
     async fn desk_tick(
         &mut self,
         rows: &[contracts::watch::BoardRow],
@@ -829,6 +835,7 @@ impl Watch {
         series: &[composite::Session],
         phase: Phase,
         today: NaiveDate,
+        bar_day: NaiveDate,
         now_ns: i64,
     ) -> Result<(), String> {
         let Some(desk) = self.cfg.desk.clone() else {
@@ -851,7 +858,7 @@ impl Watch {
                 let done = self
                     .bars
                     .get(&r.symbol)
-                    .map(|b| board::completed(b, today))
+                    .map(|b| board::completed(b, bar_day))
                     .unwrap_or_default();
                 (r.symbol.as_str(), done)
             })

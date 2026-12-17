@@ -211,15 +211,30 @@ pub fn DeskSection(
                             let total = v.recommendations.len();
                             let newest = v.recommendations.iter().map(|r| r.issued_at_ns).max().unwrap_or_default();
                             let shown = if all_recs() { total } else { total.min(RECS_SHOWN) };
+                            let latest = v
+                                .recommendations
+                                .iter()
+                                .max_by_key(|r| r.issued_at_ns)
+                                .map(|r| r.action.clone())
+                                .unwrap_or_default();
+                            // Folded to one line: the stance and its reasoning
+                            // are the desk read's and the sweep's beside it
+                            // (operator review 2026-12-16).
                             rsx! {
-                                p { class: "mb-1 text-xs font-semibold text-slate-700", "Unchanged since {format_et_day_hm(newest, now)}" }
-                                ul { class: "divide-y divide-slate-100",
-                                    for r in v.recommendations.iter().take(shown).cloned() {
-                                        RecRow { key: "{r.id}", rec: r, now }
+                                details { class: "group",
+                                    summary { class: "flex cursor-pointer flex-wrap items-center gap-2 text-xs text-slate-700",
+                                        span { class: "font-semibold", "Unchanged since {format_et_day_hm(newest, now)}" }
+                                        span { class: chip_class(action_tone(&latest)), "{action_label(&latest)}" }
+                                        span { class: "text-slate-500 group-open:hidden", "Show its reasoning" }
                                     }
-                                }
-                                if total > RECS_SHOWN {
-                                    ShowMore { all: all_recs, total, shown: RECS_SHOWN }
+                                    ul { class: "mt-1 divide-y divide-slate-100",
+                                        for r in v.recommendations.iter().take(shown).cloned() {
+                                            RecRow { key: "{r.id}", rec: r, now }
+                                        }
+                                    }
+                                    if total > RECS_SHOWN {
+                                        ShowMore { all: all_recs, total, shown: RECS_SHOWN }
+                                    }
                                 }
                             }
                         }

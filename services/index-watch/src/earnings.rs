@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use context_sources::{EarningsEvent, ReportTime};
 use contracts::watch::{kind, report_time, severity, NewWatchEvent, WatchEarnings};
 use rust_decimal::Decimal;
@@ -80,22 +80,17 @@ pub fn heads_up(
     now_ns: i64,
     notify_weight: Decimal,
 ) -> Vec<NewWatchEvent> {
-    let tomorrow = next_session;
     rows.iter()
         .filter(|r| r.eps_actual.is_none() && r.revenue_actual.is_none())
         .filter_map(|r| {
             let date = NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").ok()?;
-            let day = if date == today {
-                "TODAY".to_string()
-            } else if date == tomorrow {
-                if tomorrow == today + Duration::days(1) {
-                    "TOMORROW".to_string()
-                } else {
-                    date.format("%A").to_string().to_uppercase()
-                }
-            } else {
+            // The date itself, never "today" or "tomorrow": the event is
+            // read for a day or more, and from 20:00 ET the page's trading
+            // day is already the next one (operator review 2026-12-16).
+            if date != today && date != next_session {
                 return None;
-            };
+            }
+            let day = date.format("%a %b %-d").to_string().to_uppercase();
             let w = weights.get(&r.symbol).copied()?;
             let est = r
                 .eps_estimate
@@ -281,22 +276,22 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert_eq!(
             ev[0].title,
-            "NVDA REPORTS TOMORROW AFTER THE CLOSE · 8.21% OF THE INDEX"
+            "NVDA REPORTS WED DEC 2 AFTER THE CLOSE · 8.21% OF THE INDEX"
         );
         assert_eq!(ev[0].dedupe_key, "earnings:NVDA:2026-12-02");
         assert!(ev[0].notify, "heavy enough for the phone");
         assert_eq!(
             ev[1].title,
-            "ARM REPORTS TODAY BEFORE THE OPEN · 0.43% OF THE INDEX"
+            "ARM REPORTS TUE DEC 1 BEFORE THE OPEN · 0.43% OF THE INDEX"
         );
         assert!(!ev[1].notify, "too light to notify; still on the page");
-        // A Friday names Monday's report by its day.
+        // A Friday names Monday's report by its date.
         let fri = d("2026-12-04");
         let mon = vec![row("NVDA", "2026-12-07", "before_open", false)];
         let ev = heads_up(&mon, &weights(), fri, d("2026-12-07"), 1, dec!(2));
         assert_eq!(
             ev[0].title,
-            "NVDA REPORTS MONDAY BEFORE THE OPEN · 8.21% OF THE INDEX"
+            "NVDA REPORTS MON DEC 7 BEFORE THE OPEN · 8.21% OF THE INDEX"
         );
     }
 
