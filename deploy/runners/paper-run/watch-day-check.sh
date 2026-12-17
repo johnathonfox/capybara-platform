@@ -7,6 +7,6 @@ echo "board HTTP $code"
 grep -o '"session_phase":"[a-z_]*"' /tmp/body
 grep -o '"market":{[^}]*}' /tmp/body | head -c 300; echo
 for s in SOXL INDEX NVDA TER MU; do
-  grep -o "{[^{}]*\"symbol\":\"$s\"[^{}]*}" /tmp/body | grep -o '"\(symbol\|last\|prev_close\|change_pct\|change_5d_pct\|atr_pct\|role\)":[^,]*' | tr '\n' ' '; echo
+  grep -o "{[^{}]*\"symbol\":\"$s\"[^{}]*}" /tmp/body | grep -o '"\(symbol\|last\|prev_close\|change_pct\|move_5m_atr\|move_15m_atr\|move_window_atr\|role\)":[^,]*' | tr '\n' ' '; echo
 done
 echo "RESULT failures=$failures"
