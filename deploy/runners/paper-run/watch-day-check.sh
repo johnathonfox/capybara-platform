@@ -1,12 +1,7 @@
-# The board's moves over 5, 15 and the move window, every row. Read only.
-# paper-run-deadline: 300
+# Finnhub metric keys for NVDA (forward P/E, growth). Read only.
+# paper-run-deadline: 120
 NEEDS_OPEN=0
-for n in 1 2 3; do
-core GET "/watch/board" > /dev/null
-echo "board HTTP $code as_of $(grep -o '"as_of_ns":[0-9]*' /tmp/body)"
-grep -o '{[^{}]*"symbol":"[A-Z]*"[^{}]*}' /tmp/body | while read -r r; do
-  echo "$r" | grep -o '"\(symbol\|move_5m_atr\|move_15m_atr\|move_window_atr\|last_trade_ns\)":[^,}]*' | tr '\n' ' '; echo
-done | grep -v '"move_5m_atr":null "move_15m_atr":null' | head -40
-sleep 50
-done
+core GET "/watch/fundamentals?raw=NVDA" > /dev/null
+echo "fund HTTP $code"
+tr ',' '\n' < /tmp/body | grep -i -E 'pe|peg|growth|eps|forward|estimate' | head -80
 echo "RESULT failures=$failures"
