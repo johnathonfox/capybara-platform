@@ -1172,6 +1172,8 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
         net_margin_ttm: None,
         pe_ttm: Some(Decimal::from_str(pe).unwrap()),
         ps_ttm: None,
+        forward_pe: Some(Decimal::from_str("14.47479").unwrap()),
+        forward_peg: None,
         raw: Some(serde_json::json!({ "peTTM": 41.2 })),
     };
     core_api::watch::db::upsert_fundamentals(&pool, &[row("2026-12-02", "40.1")])
@@ -1186,6 +1188,11 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
     assert_eq!(plain.len(), 1, "one row per symbol");
     assert_eq!(plain[0].as_of, "2026-12-03");
     assert_eq!(plain[0].pe_ttm, Some(Decimal::from_str("41.2").unwrap()));
+    assert_eq!(
+        plain[0].forward_pe,
+        Some(Decimal::from_str("14.47479").unwrap())
+    );
+    assert_eq!(plain[0].forward_peg, None);
     assert!(plain[0].raw.is_none());
     let raw = core_api::watch::db::list_fundamentals(&pool, true)
         .await

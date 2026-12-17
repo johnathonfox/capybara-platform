@@ -341,6 +341,8 @@ pub fn Watch() -> Element {
     let mut sweeps = use_resource(crate::api::watch_sweeps);
     let mut morning = use_resource(crate::api::watch_morning);
     let mut flows = use_resource(crate::api::watch_flows);
+    // Daily figures (Finnhub's basic financials): read once with the page.
+    let fundamentals = use_resource(crate::api::watch_fundamentals);
     let mut earnings = use_resource(crate::api::watch_earnings);
     let all_events = use_signal(|| false);
     let all_news = use_signal(|| false);
@@ -414,7 +416,18 @@ pub fn Watch() -> Element {
                                 "Could not load the board from core-api. This is unknown, not all clear."
                             }
                         },
-                        Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected, move_win } },
+                        Some(Ok(v)) => rsx! {
+                            BoardSection {
+                                view: v.clone(),
+                                now,
+                                selected,
+                                move_win,
+                                fwd: match fundamentals() {
+                                    Some(Ok(f)) => forward_map(&f.rows),
+                                    _ => Forward::new(),
+                                },
+                            }
+                        },
                     }
                     match budget() {
                         Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
@@ -530,6 +543,7 @@ fn BoardSection(
     now: i64,
     selected: Signal<Option<String>>,
     move_win: Signal<i64>,
+    fwd: Forward,
 ) -> Element {
     let Some(board) = view.board.clone() else {
         let (tone, status) = watch_status(&view, now);
@@ -554,7 +568,7 @@ fn BoardSection(
             span { class: sign_class(median), "{pct(median)}" }
             " {since}"
         }
-        BoardTable { rows: index_rows, mins, now, selected, move_win }
+        BoardTable { rows: index_rows, mins, now, selected, move_win, fwd: fwd.clone() }
         if !outside.is_empty() {
             div { class: "mt-4 mb-1 flex items-center gap-2",
                 h3 { class: "text-sm font-semibold text-slate-800", "Outside the index" }
@@ -563,7 +577,7 @@ fn BoardSection(
             p { class: "mb-2 text-xs text-slate-500",
                 "The funds and the market markers. The funds are read as flows (volume and short sales), never their price."
             }
-            BoardTable { rows: outside, mins, now, selected, move_win }
+            BoardTable { rows: outside, mins, now, selected, move_win, fwd: fwd.clone() }
         }
     }
 }
@@ -797,6 +811,43 @@ impl Columns {
     }
 }
 
+/// A stock's forward P/E and PEG, from its fundamentals row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Fwd {
+    pub pe: Option<Decimal>,
+    pub peg: Option<Decimal>,
+}
+
+/// Forward figures by symbol, for the stocks that have any.
+pub type Forward = std::collections::BTreeMap<String, Fwd>;
+
+pub fn forward_map(rows: &[contracts::watch::WatchFundamentals]) -> Forward {
+    rows.iter()
+        .filter(|f| f.forward_pe.is_some() || f.forward_peg.is_some())
+        .map(|f| {
+            (
+                f.symbol.clone(),
+                Fwd {
+                    pe: f.forward_pe,
+                    peg: f.forward_peg,
+                },
+            )
+        })
+        .collect()
+}
+
+/// A valuation multiple to one decimal (two under 10 for PEG-sized
+/// figures): "n/m" when zero or negative (no earnings to divide by), "—"
+/// when absent.
+pub fn multiple(d: Option<Decimal>, unit: &str) -> String {
+    match d {
+        None => "—".into(),
+        Some(d) if d <= Decimal::ZERO => "n/m".into(),
+        Some(d) if d < Decimal::from(10) && unit.is_empty() => format!("{}", d.round_dp(2)),
+        Some(d) => format!("{}{unit}", d.round_dp(1)),
+    }
+}
+
 /// The move column's windows: 5 and 15 minutes, then the move window's
 /// own length (30 by default), each once (operator 2026-12-16).
 pub fn move_windows(mins: i64) -> Vec<i64> {
@@ -836,9 +887,11 @@ fn BoardTable(
     now: i64,
     selected: Signal<Option<String>>,
     move_win: Signal<i64>,
+    fwd: Forward,
 ) -> Element {
     let cols = Columns::of(&rows);
     let win = window_minutes(move_win(), mins);
+    let show_fwd = rows.iter().any(|r| fwd.contains_key(&r.symbol));
     rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
@@ -871,6 +924,10 @@ fn BoardTable(
                         th { class: "px-3 py-2 text-right", "5 days" }
                         th { class: "px-3 py-2 text-right", "20 days" }
                         th { class: "px-3 py-2 text-right", title: "14-session ATR as a percent of the last close", "ATR" }
+                        if show_fwd {
+                            th { class: "px-3 py-2 text-right", title: "Price over the next year's estimated EPS (Finnhub's forwardPE, read once a day). n/m: estimated earnings are zero or negative", "Fwd P/E" }
+                            th { class: "px-3 py-2 text-right", title: "Forward P/E over expected EPS growth (Finnhub's forwardPEG). Under 1: cheap for the growth expected", "Fwd PEG" }
+                        }
                         if cols.rel_volume {
                             th { class: "px-3 py-2 text-right", title: "Today's volume against its 20-session pace", "Rel vol" }
                         }
@@ -942,6 +999,16 @@ fn BoardTable(
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_20d_pct)}", "{pct(r.change_20d_pct)}" }
                             td { class: "px-3 py-1.5 text-right text-slate-600",
                                 {r.atr_pct.map(|a| format!("{a}%")).unwrap_or_else(|| "—".into())}
+                            }
+                            if show_fwd {
+                                {
+                                    let f = fwd.get(&r.symbol).copied().unwrap_or_default();
+                                    let (fpe, fpeg) = (multiple(f.pe, "x"), multiple(f.peg, ""));
+                                    rsx! {
+                                        td { class: "px-3 py-1.5 text-right text-slate-600", "{fpe}" }
+                                        td { class: "px-3 py-1.5 text-right text-slate-600", "{fpeg}" }
+                                    }
+                                }
                             }
                             if cols.rel_volume {
                                 td { class: "px-3 py-1.5 text-right text-slate-600",
@@ -1111,6 +1178,30 @@ mod tests {
         a.move_15m_atr = Some(dec!(0.02));
         let some = Columns::of(&[a, b]);
         assert!(some.moves && !some.rel_volume);
+    }
+
+    #[test]
+    fn forward_multiples_read_plainly() {
+        assert_eq!(multiple(Some(dec!(14.47479)), "x"), "14.5x");
+        assert_eq!(multiple(Some(dec!(0.2569)), ""), "0.26");
+        assert_eq!(multiple(Some(dec!(-3.2)), "x"), "n/m");
+        assert_eq!(multiple(None, ""), "—");
+        let rows = vec![contracts::watch::WatchFundamentals {
+            symbol: "NVDA".into(),
+            as_of: "2026-12-17".into(),
+            revenue_growth_ttm_yoy: None,
+            revenue_growth_quarterly_yoy: None,
+            gross_margin_ttm: None,
+            operating_margin_ttm: None,
+            net_margin_ttm: None,
+            pe_ttm: None,
+            ps_ttm: None,
+            forward_pe: Some(dec!(14.5)),
+            forward_peg: None,
+            raw: None,
+        }];
+        let m = forward_map(&rows);
+        assert_eq!(m["NVDA"].pe, Some(dec!(14.5)));
     }
 
     #[test]

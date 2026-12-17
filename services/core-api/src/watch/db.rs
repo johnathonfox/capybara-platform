@@ -598,15 +598,16 @@ pub async fn upsert_fundamentals(
         n += sqlx::query(
             "INSERT INTO watch_fundamentals (symbol, as_of, revenue_growth_ttm_yoy, \
                revenue_growth_quarterly_yoy, gross_margin_ttm, operating_margin_ttm, \
-               net_margin_ttm, pe_ttm, ps_ttm, raw) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+               net_margin_ttm, pe_ttm, ps_ttm, forward_pe, forward_peg, raw) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (symbol) DO UPDATE SET as_of = EXCLUDED.as_of, \
                revenue_growth_ttm_yoy = EXCLUDED.revenue_growth_ttm_yoy, \
                revenue_growth_quarterly_yoy = EXCLUDED.revenue_growth_quarterly_yoy, \
                gross_margin_ttm = EXCLUDED.gross_margin_ttm, \
                operating_margin_ttm = EXCLUDED.operating_margin_ttm, \
                net_margin_ttm = EXCLUDED.net_margin_ttm, pe_ttm = EXCLUDED.pe_ttm, \
-               ps_ttm = EXCLUDED.ps_ttm, raw = EXCLUDED.raw, updated_at = now()",
+               ps_ttm = EXCLUDED.ps_ttm, forward_pe = EXCLUDED.forward_pe, \
+               forward_peg = EXCLUDED.forward_peg, raw = EXCLUDED.raw, updated_at = now()",
         )
         .bind(&r.symbol)
         .bind(as_of)
@@ -617,6 +618,8 @@ pub async fn upsert_fundamentals(
         .bind(r.net_margin_ttm)
         .bind(r.pe_ttm)
         .bind(r.ps_ttm)
+        .bind(r.forward_pe)
+        .bind(r.forward_peg)
         .bind(&r.raw)
         .execute(pool)
         .await?
@@ -636,6 +639,7 @@ where
     let rows = sqlx::query(
         "SELECT symbol, as_of, revenue_growth_ttm_yoy, revenue_growth_quarterly_yoy, \
                 gross_margin_ttm, operating_margin_ttm, net_margin_ttm, pe_ttm, ps_ttm, \
+                forward_pe, forward_peg, \
                 CASE WHEN $1 THEN raw END AS raw \
            FROM watch_fundamentals ORDER BY symbol",
     )
@@ -654,6 +658,8 @@ where
                 net_margin_ttm: r.try_get("net_margin_ttm")?,
                 pe_ttm: r.try_get("pe_ttm")?,
                 ps_ttm: r.try_get("ps_ttm")?,
+                forward_pe: r.try_get("forward_pe")?,
+                forward_peg: r.try_get("forward_peg")?,
                 raw: r.try_get("raw")?,
             })
         })

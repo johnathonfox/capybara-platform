@@ -19,6 +19,8 @@ pub const OPERATING_MARGIN_TTM: &[&str] = &["operatingMarginTTM"];
 pub const NET_MARGIN_TTM: &[&str] = &["netProfitMarginTTM"];
 pub const PE_TTM: &[&str] = &["peTTM", "peExclExtraTTM", "peBasicExclExtraTTM"];
 pub const PS_TTM: &[&str] = &["psTTM"];
+pub const FORWARD_PE: &[&str] = &["forwardPE"];
+pub const FORWARD_PEG: &[&str] = &["forwardPEG"];
 
 /// The first key present as a number, as a decimal (through its JSON text,
 /// never a float).
@@ -51,6 +53,8 @@ pub fn map(
         net_margin_ttm: pick(m, NET_MARGIN_TTM),
         pe_ttm: pick(m, PE_TTM),
         ps_ttm: pick(m, PS_TTM),
+        forward_pe: pick(m, FORWARD_PE),
+        forward_peg: pick(m, FORWARD_PEG),
         raw: metric.map(Value::Object),
     }
 }
@@ -100,6 +104,8 @@ mod tests {
         assert_eq!(f.net_margin_ttm, dec("62.53"));
         assert_eq!(f.pe_ttm, dec("16.1607"));
         assert_eq!(f.ps_ttm, dec("10.1061"));
+        assert_eq!(f.forward_pe, dec("14.47479"));
+        assert_eq!(f.forward_peg, dec("0.2569"));
     }
 
     #[test]

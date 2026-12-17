@@ -899,6 +899,14 @@ pub struct WatchFundamentals {
     pub pe_ttm: Option<Decimal>,
     #[serde(default)]
     pub ps_ttm: Option<Decimal>,
+    /// Price over the next year's estimated EPS, as Finnhub computes it
+    /// (`forwardPE`; operator 2026-12-17).
+    #[serde(default)]
+    pub forward_pe: Option<Decimal>,
+    /// Forward P/E over expected EPS growth (`forwardPEG`): under 1 reads
+    /// as cheap for the growth.
+    #[serde(default)]
+    pub forward_peg: Option<Decimal>,
     #[serde(default)]
     pub raw: Option<serde_json::Value>,
 }
