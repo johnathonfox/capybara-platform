@@ -328,6 +328,9 @@ fn jump_to(id: &'static str) {
 #[component]
 pub fn Watch() -> Element {
     let mut selected = use_signal(|| None::<String>);
+    // The board's move column: 5, 15 or the move window's minutes; 0 is
+    // the move window (its length comes with the board).
+    let move_win = use_signal(|| 0_i64);
     let mut board = use_resource(crate::api::watch_board);
     let mut budget = use_resource(crate::api::watch_budget);
     let mut events = use_resource(move || crate::api::watch_events(selected()));
@@ -411,7 +414,7 @@ pub fn Watch() -> Element {
                                 "Could not load the board from core-api. This is unknown, not all clear."
                             }
                         },
-                        Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected } },
+                        Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected, move_win } },
                     }
                     match budget() {
                         Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
@@ -522,7 +525,12 @@ pub fn Watch() -> Element {
 }
 
 #[component]
-fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>) -> Element {
+fn BoardSection(
+    view: WatchBoardView,
+    now: i64,
+    selected: Signal<Option<String>>,
+    move_win: Signal<i64>,
+) -> Element {
     let Some(board) = view.board.clone() else {
         let (tone, status) = watch_status(&view, now);
         return rsx! { p { class: chip_class(tone), "{status}" } };
@@ -546,7 +554,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
             span { class: sign_class(median), "{pct(median)}" }
             " {since}"
         }
-        BoardTable { rows: index_rows, mins, now, selected }
+        BoardTable { rows: index_rows, mins, now, selected, move_win }
         if !outside.is_empty() {
             div { class: "mt-4 mb-1 flex items-center gap-2",
                 h3 { class: "text-sm font-semibold text-slate-800", "Outside the index" }
@@ -555,7 +563,7 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
             p { class: "mb-2 text-xs text-slate-500",
                 "The funds and the market markers. The funds are read as flows (volume and short sales), never their price."
             }
-            BoardTable { rows: outside, mins, now, selected }
+            BoardTable { rows: outside, mins, now, selected, move_win }
         }
     }
 }
@@ -772,18 +780,52 @@ pub fn trend_view(bars: &[contracts::watch::TrendBar], sessions: usize) -> Trend
 /// most (operator review 2026-12-16).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Columns {
-    pub move_5m: bool,
-    pub move_window: bool,
+    /// Some row has a move over any of the windows: the picker stays
+    /// reachable when the picked window is empty.
+    pub moves: bool,
     pub rel_volume: bool,
 }
 
 impl Columns {
     pub fn of(rows: &[BoardRow]) -> Self {
         Columns {
-            move_5m: rows.iter().any(|r| r.move_5m_atr.is_some()),
-            move_window: rows.iter().any(|r| r.move_window_atr.is_some()),
+            moves: rows.iter().any(|r| {
+                r.move_5m_atr.is_some() || r.move_15m_atr.is_some() || r.move_window_atr.is_some()
+            }),
             rel_volume: rows.iter().any(|r| r.rel_volume.is_some()),
         }
+    }
+}
+
+/// The move column's windows: 5 and 15 minutes, then the move window's
+/// own length (30 by default), each once (operator 2026-12-16).
+pub fn move_windows(mins: i64) -> Vec<i64> {
+    let mut v = vec![5, 15, mins];
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The picked window in minutes; 0 is the move window's.
+pub fn window_minutes(picked: i64, mins: i64) -> i64 {
+    if picked == 0 {
+        mins
+    } else {
+        picked
+    }
+}
+
+/// A row's move over `win` minutes, in ATRs: the move window's own figure
+/// when `win` is its length.
+pub fn row_move(r: &BoardRow, win: i64, mins: i64) -> Option<Decimal> {
+    if win == mins {
+        r.move_window_atr
+    } else if win == 5 {
+        r.move_5m_atr
+    } else if win == 15 {
+        r.move_15m_atr
+    } else {
+        None
     }
 }
 
@@ -793,8 +835,10 @@ fn BoardTable(
     mins: i64,
     now: i64,
     selected: Signal<Option<String>>,
+    move_win: Signal<i64>,
 ) -> Element {
     let cols = Columns::of(&rows);
+    let win = window_minutes(move_win(), mins);
     rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
@@ -803,11 +847,24 @@ fn BoardTable(
                         th { class: "sticky left-0 z-10 bg-slate-50 px-3 py-2", "Name" }
                         th { class: "px-3 py-2 text-right", "Last" }
                         th { class: "px-3 py-2 text-right", "Day" }
-                        if cols.move_5m {
-                            th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last 5 minutes, in ATRs. Shown only: nothing alerts on it", "5 min (ATR)" }
-                        }
-                        if cols.move_window {
-                            th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
+                        if cols.moves {
+                            th { class: "px-3 py-2 text-right normal-case", title: "Last price against the oldest price in the window, in ATRs. Pick the window; only the {mins}-minute one alerts",
+                                div { class: "flex items-center justify-end gap-1",
+                                    span { class: "uppercase", "Move (ATR)" }
+                                    div { role: "group", "aria-label": "Move window", class: "flex gap-0.5 rounded bg-slate-200/60 p-0.5",
+                                        for m in move_windows(mins) {
+                                            button {
+                                                key: "{m}",
+                                                r#type: "button",
+                                                "aria-pressed": if win == m { "true" } else { "false" },
+                                                class: if win == m { "rounded bg-white px-1.5 font-mono text-[10px] font-semibold text-slate-900 shadow-sm" } else { "rounded px-1.5 font-mono text-[10px] text-slate-600 hover:text-slate-900" },
+                                                onclick: move |_| { let mut w = move_win; w.set(if m == mins { 0 } else { m }); },
+                                                "{m}m"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         th { class: "px-3 py-2 text-right", "5 days" }
                         th { class: "px-3 py-2 text-right", "20 days" }
@@ -869,14 +926,14 @@ fn BoardTable(
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
-                            if cols.move_5m {
-                                td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
-                                    {r.move_5m_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
-                                }
-                            }
-                            if cols.move_window {
-                                td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
-                                    {r.move_window_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                            if cols.moves {
+                                {
+                                    let m = row_move(&r, win, mins);
+                                    rsx! {
+                                        td { class: "px-3 py-1.5 text-right {move_class(m)}",
+                                            {m.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                                        }
+                                    }
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_5d_pct)}", "{pct(r.change_5d_pct)}" }
@@ -1030,6 +1087,7 @@ mod tests {
             atr_pct: None,
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: vec![],
@@ -1044,14 +1102,29 @@ mod tests {
         assert_eq!(
             none,
             Columns {
-                move_5m: false,
-                move_window: false,
+                moves: false,
                 rel_volume: false
             }
         );
-        a.move_window_atr = Some(dec!(0.02));
+        a.move_15m_atr = Some(dec!(0.02));
         let some = Columns::of(&[a, b]);
-        assert!(some.move_window && !some.move_5m && !some.rel_volume);
+        assert!(some.moves && !some.rel_volume);
+    }
+
+    #[test]
+    fn the_move_column_reads_the_picked_window() {
+        let mut r = row("NVDA", "constituent", None);
+        r.move_5m_atr = Some(dec!(0.1));
+        r.move_15m_atr = Some(dec!(0.2));
+        r.move_window_atr = Some(dec!(0.3));
+        assert_eq!(move_windows(30), vec![5, 15, 30]);
+        assert_eq!(move_windows(15), vec![5, 15]);
+        assert_eq!(window_minutes(0, 30), 30);
+        assert_eq!(row_move(&r, 5, 30), Some(dec!(0.1)));
+        assert_eq!(row_move(&r, 15, 30), Some(dec!(0.2)));
+        assert_eq!(row_move(&r, 30, 30), Some(dec!(0.3)));
+        // A move window of 15 minutes reads its own figure.
+        assert_eq!(row_move(&r, 15, 15), Some(dec!(0.3)));
     }
 
     #[test]

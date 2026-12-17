@@ -152,6 +152,7 @@ pub fn row(
         atr_pct: reference.and_then(|r| pct(r.ref_close, r.ref_close + r.atr)),
         move_window_atr,
         move_5m_atr: None,
+        move_15m_atr: None,
         last_source: None,
         rel_volume,
         closes: done
