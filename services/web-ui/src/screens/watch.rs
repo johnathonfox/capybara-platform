@@ -851,16 +851,18 @@ fn BoardTable(
                             th { class: "px-3 py-2 text-right normal-case", title: "Last price against the oldest price in the window, in ATRs. Pick the window; only the {mins}-minute one alerts",
                                 div { class: "flex items-center justify-end gap-1",
                                     span { class: "uppercase", "Move (ATR)" }
-                                    div { role: "group", "aria-label": "Move window", class: "flex gap-0.5 rounded bg-slate-200/60 p-0.5",
-                                        for m in move_windows(mins) {
-                                            button {
-                                                key: "{m}",
-                                                r#type: "button",
-                                                "aria-pressed": if win == m { "true" } else { "false" },
-                                                class: if win == m { "rounded bg-white px-1.5 font-mono text-[10px] font-semibold text-slate-900 shadow-sm" } else { "rounded px-1.5 font-mono text-[10px] text-slate-600 hover:text-slate-900" },
-                                                onclick: move |_| { let mut w = move_win; w.set(if m == mins { 0 } else { m }); },
-                                                "{m}m"
+                                    select {
+                                        "aria-label": "Move window",
+                                        class: "rounded border border-slate-300 bg-white px-1 py-0 font-mono text-[11px] normal-case text-slate-800",
+                                        value: "{win}",
+                                        onchange: move |e| {
+                                            if let Ok(m) = e.value().parse::<i64>() {
+                                                let mut w = move_win;
+                                                w.set(if m == mins { 0 } else { m });
                                             }
+                                        },
+                                        for m in move_windows(mins) {
+                                            option { key: "{m}", value: "{m}", selected: win == m, "{m} min" }
                                         }
                                     }
                                 }
