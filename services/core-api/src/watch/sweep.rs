@@ -874,6 +874,7 @@ mod tests {
             atr_pct: None,
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: vec![],

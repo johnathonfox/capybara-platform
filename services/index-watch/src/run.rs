@@ -230,7 +230,7 @@ impl Watch {
                     }
                 }
             }
-            let (mut mw, mut m5, mut rv) = (None, None, None);
+            let (mut mw, mut m5, mut m15, mut rv) = (None, None, None, None);
             if let Some(t) = snap.and_then(|s| board::tick(s, bar_day)) {
                 ticks.insert(sym.clone(), t.clone());
                 let o = self.detector.observe(
@@ -245,6 +245,7 @@ impl Watch {
                     // QQQ and SMH: shown, never alerted on.
                     mw = o.move_window_atr;
                     m5 = o.move_5m_atr;
+                    m15 = o.move_15m_atr;
                 } else if flows_only {
                     // SOXL and SOXS: their flows are read, their price never
                     // judged (operator 2026-11-30). Volume alerts only.
@@ -252,11 +253,13 @@ impl Watch {
                 } else {
                     mw = o.move_window_atr;
                     m5 = o.move_5m_atr;
+                    m15 = o.move_15m_atr;
                     events.extend(o.events);
                 }
             }
             let mut row = board::row(sym, role, snap, &done, reference.as_ref(), mw, rv);
             row.move_5m_atr = m5;
+            row.move_15m_atr = m15;
             if from_overnight {
                 row.last_source = Some("overnight".into());
             }
@@ -274,6 +277,7 @@ impl Watch {
                         .observe(&t, Some(&ix_ref), true, &clock, &self.cfg.thresholds);
                 row.move_window_atr = o.move_window_atr;
                 row.move_5m_atr = o.move_5m_atr;
+                row.move_15m_atr = o.move_15m_atr;
                 events.extend(o.events);
             }
             rows.insert(0, row);
@@ -801,6 +805,7 @@ impl Watch {
             atr_pct: Some((atr / last_close * Decimal::ONE_HUNDRED).round_dp(2)),
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: closes
