@@ -302,9 +302,10 @@ fn FundamentalsLine(f: WatchFundamentals) -> Element {
         d.map(|d| format!("{}x", d.round_dp(1)))
             .unwrap_or_else(|| "—".into())
     };
+    let peg = crate::screens::watch::multiple(f.forward_peg, "");
     rsx! {
         p { class: "mb-4 font-mono text-xs text-slate-600",
-            "Revenue growth {p(f.revenue_growth_ttm_yoy)} TTM YoY · gross margin {p(f.gross_margin_ttm)} · operating {p(f.operating_margin_ttm)} · P/E {x(f.pe_ttm)} · P/S {x(f.ps_ttm)} · Finnhub, as of {f.as_of}"
+            "Revenue growth {p(f.revenue_growth_ttm_yoy)} TTM YoY · gross margin {p(f.gross_margin_ttm)} · operating {p(f.operating_margin_ttm)} · P/E {x(f.pe_ttm)} · fwd P/E {x(f.forward_pe)} · fwd PEG {peg} · P/S {x(f.ps_ttm)} · Finnhub, as of {f.as_of}"
         }
     }
 }
