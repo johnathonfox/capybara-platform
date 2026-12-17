@@ -4,13 +4,9 @@
 NEEDS_OPEN=0
 core GET "/watch/board" > /dev/null
 echo "board HTTP $code"
-python3 - <<'PY'
-import json
-b=json.load(open("/tmp/body"))
-board=b.get("board") or {}
-print("phase", board.get("session_phase"), "market", json.dumps(board.get("market"))[:200])
-for r in board.get("rows",[]):
-    if r["symbol"] in ("SOXL","INDEX","NVDA","TER","MU"):
-        print(r["symbol"], "last", r.get("last"), "prev_close", r.get("prev_close"), "day", r.get("change_pct"), "5d", r.get("change_5d_pct"), "atr%", r.get("atr_pct"))
-PY
+grep -o '"session_phase":"[a-z_]*"' /tmp/body
+grep -o '"market":{[^}]*}' /tmp/body | head -c 300; echo
+for s in SOXL INDEX NVDA TER MU; do
+  grep -o "{[^{}]*\"symbol\":\"$s\"[^{}]*}" /tmp/body | grep -o '"\(symbol\|last\|prev_close\|change_pct\|change_5d_pct\|atr_pct\|role\)":[^,]*' | tr '\n' ' '; echo
+done
 echo "RESULT failures=$failures"
