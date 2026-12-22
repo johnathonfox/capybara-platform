@@ -377,6 +377,7 @@ fn new_rec(key: &str, action: &str) -> contracts::watch::NewRecommendation {
             .iter()
             .map(|(k, v)| (k.to_string(), d(v)))
             .collect(),
+        version: Some(2),
     }
 }
 
@@ -489,6 +490,143 @@ async fn recommendations_are_graded_by_core_api_and_add_up_to_a_record() {
     );
     assert_eq!(row.mean_return_pct, Some(d("-2.50")));
     assert_eq!(row.mean_composite_return_pct, Some(d("0.80")));
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_record_never_pools_versions_and_names_the_current_ones() {
+    use contracts::watch::NewGrade;
+    use core_api::watch::{desk, sweep};
+    let pool = pool().await;
+    for (key, version, nvda) in [
+        ("a", Some(1), "110"),
+        ("b", Some(2), "90"),
+        ("c", None, "110"),
+    ] {
+        let mut r = new_rec(key, "consider_entry");
+        r.version = version;
+        let id = desk::insert_recommendation(&pool, &r)
+            .await
+            .unwrap()
+            .unwrap();
+        let g = NewGrade {
+            horizon: "1d".into(),
+            at_ns: Utc::now().timestamp_nanos_opt().unwrap(),
+            price: d("41"),
+            constituent_prices: [("NVDA", nvda), ("AMD", "50")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), d(v)))
+                .collect(),
+        };
+        desk::insert_grade(&pool, id, &g).await.unwrap().unwrap();
+    }
+    let rec = desk::record(&pool).await.unwrap();
+    assert_eq!(
+        rec.iter()
+            .map(|r| (r.version, r.graded, r.hits))
+            .collect::<Vec<_>>(),
+        vec![(Some(2), 1, 0), (Some(1), 1, 1), (None, 1, 1)],
+        "newest first, unversioned last, never summed"
+    );
+    let versions = desk::record_versions(&pool).await.unwrap();
+    let current: Vec<_> = versions
+        .iter()
+        .filter(|v| v.current)
+        .map(|v| (v.source.as_str(), v.version, v.recommendations))
+        .collect();
+    assert_eq!(
+        current,
+        vec![("rules", Some(2), 1), ("sweep", Some(sweep::VERSION), 0)],
+        "a sweep version with nothing yet is still the current one"
+    );
+}
+
+/// Migration 0044 labels what was stored before the column, with the run
+/// log's two corrections and the rules' cut at W10's deploy.
+#[tokio::test]
+#[ignore]
+async fn stored_recommendations_get_the_versions_the_run_log_gives_them() {
+    let pool = pool().await;
+    for (id, version, created) in [
+        (1, 2, "2026-11-30 19:00+00"),
+        (2, 2, "2026-11-30 21:00+00"),
+        (3, 5, "2026-12-01 10:00+00"),
+        (4, 5, "2026-12-01 18:00+00"),
+        (5, 9, "2026-12-10 18:00+00"),
+    ] {
+        sqlx::query(
+            "INSERT INTO watch_sweeps (id, state, tier, wake, input, run_cap_usd, version, created_at) \
+             VALUES ($1, 'done', 'cheap', 'w', '{}', 0, $2, $3::timestamptz)",
+        )
+        .bind(id as i64)
+        .bind(version)
+        .bind(created)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut r = new_rec(&format!("sweep:{id}"), "wait");
+        r.source = "sweep".into();
+        r.version = None;
+        core_api::watch::desk::insert_recommendation(&pool, &r)
+            .await
+            .unwrap();
+    }
+    for (as_of, name) in [
+        ("2026-12-02 00:00+00", "Watch events (24h)"),
+        ("2026-12-03 20:00+00", "Earnings by next session"),
+    ] {
+        sqlx::query(
+            "INSERT INTO watch_scores (as_of, risk_level, stance, payload) \
+             VALUES ($1::timestamptz, 'low', 'wait', $2)",
+        )
+        .bind(as_of)
+        .bind(serde_json::json!({"risk": {"contributions": [{"name": name, "value": "low"}]}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (key, issued) in [
+        ("r-old", "2026-12-03 19:00+00"),
+        ("r-new", "2026-12-03 21:00+00"),
+    ] {
+        let mut r = new_rec(key, "wait");
+        r.version = None;
+        core_api::watch::desk::insert_recommendation(&pool, &r)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE watch_recommendations SET issued_at = $2::timestamptz WHERE dedupe_key = $1",
+        )
+        .bind(key)
+        .bind(issued)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(include_str!(
+        "../migrations/0044_recommendation_versions.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let got: Vec<(String, Option<i32>)> =
+        sqlx::query_as("SELECT dedupe_key, version FROM watch_recommendations ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let got: Vec<(&str, Option<i32>)> = got.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("sweep:1", Some(1)),
+            ("sweep:2", Some(2)),
+            ("sweep:3", Some(5)),
+            ("sweep:4", Some(6)),
+            ("sweep:5", Some(9)),
+            ("r-old", Some(1)),
+            ("r-new", Some(2)),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -627,6 +765,20 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
     assert_eq!(
         stored_role_id(&pool, "watch_sweeps", c.id).await.as_deref(),
         Some("aaaa")
+    );
+    // The recommendation carries the version its sweep was claimed under.
+    let v: Option<i32> =
+        sqlx::query_scalar("SELECT version FROM watch_recommendations WHERE id = $1")
+            .bind(rec_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(v, Some(sweep::VERSION));
+    let agents = core_api::watch::desk::record_agents(&pool).await.unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        (agents[0].version, agents[0].id.as_str(), agents[0].runs),
+        (sweep::VERSION, "aaaa", 1)
     );
     let recs = core_api::watch::desk::list_recommendations(&pool, None, 10)
         .await

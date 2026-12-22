@@ -3250,11 +3250,19 @@ made it.
       when the snapshot gains or renames a field without a new version.
       Recording changes no prompt, model or snapshot: no new `sweep` version.
 - [ ] R1 host check: after the deploy, a new sweep, triage and idea run each
-      carry a fingerprint, and two cheap sweeps under one prompt share an id.
+      carry a fingerprint, and two cheap sweeps under one prompt share an id
+      (devbox-diagnostics, `agents=yes`). Sweep #1012 (2026-12-22 02:03 UTC)
+      carries one; the rest still to be seen.
       A run in flight while the two services roll can be refused by an older
       core-api (unknown field) and lapse at its cap.
-- [ ] R2. The recommendation record split by version and role id: today
-      `desk::record` pools every version, against the pre-registration.
+- [x] R2. The recommendation record split by version, with the agents behind
+      each sweep version. `watch_recommendations.version` (migration 0044)
+      labels what is stored, with the run log's corrections (sweep #1 is
+      version 1; rows labelled 5 from 2026-12-01 17:45 UTC are 6; the rules'
+      record 2 from the first score with W10's input). The rules now send
+      `RULES_VERSION`. `/watch` shows the current versions, earlier ones
+      folded, and warns when one version's tier ran more than one agent.
+- [ ] R2 host check: the panel's current versions read rules v2 and sweep v9.
 - [ ] The scheduled factory: it has no `BudgetedProvider` and stores no run
       row, so it has no fingerprint (and no spend cap).
 

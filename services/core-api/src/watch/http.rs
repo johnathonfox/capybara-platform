@@ -482,8 +482,15 @@ async fn post_grade(
 }
 
 async fn record(State(st): State<WatchState>) -> Response {
-    match desk::record(&st.pool).await {
-        Ok(rows) => Json(json!({ "record": rows })).into_response(),
+    let read = async {
+        Ok::<_, sqlx::Error>(json!({
+            "record": desk::record(&st.pool).await?,
+            "versions": desk::record_versions(&st.pool).await?,
+            "agents": desk::record_agents(&st.pool).await?,
+        }))
+    };
+    match read.await {
+        Ok(v) => Json(v).into_response(),
         Err(e) => internal(e, "record"),
     }
 }

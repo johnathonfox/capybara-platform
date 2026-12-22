@@ -4991,6 +4991,11 @@ pub struct WatchRecommendationsView {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WatchRecordView {
     pub record: Vec<contracts::watch::RecordRow>,
+    /// Absent from a core-api older than the per-version record.
+    #[serde(default)]
+    pub versions: Vec<contracts::watch::RecordVersion>,
+    #[serde(default)]
+    pub agents: Vec<contracts::watch::RecordAgent>,
 }
 
 #[server]

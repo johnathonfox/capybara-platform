@@ -5,7 +5,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 use contracts::watch::{
-    self as w, clip, DeskScores, Grade, NewGrade, NewRecommendation, Recommendation, RecordRow,
+    self as w, clip, DeskScores, Grade, NewGrade, NewRecommendation, Recommendation, RecordAgent,
+    RecordRow, RecordVersion,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
@@ -118,8 +119,8 @@ pub async fn insert_recommendation(
         "INSERT INTO watch_recommendations \
            (dedupe_key, source, action, horizon, why, evidence_for, evidence_against, \
             invalidation, issued_at, expires_at, soxl_price, scores, model, \
-            constituent_prices, constituent_weights) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+            constituent_prices, constituent_weights, version) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          ON CONFLICT (dedupe_key) DO NOTHING RETURNING id",
     )
     .bind(&r.dedupe_key)
@@ -137,6 +138,7 @@ pub async fn insert_recommendation(
     .bind(r.model.as_deref().map(|m| clip(m, 80)))
     .bind(serde_json::to_value(&r.constituent_prices).unwrap_or_default())
     .bind(serde_json::to_value(&r.constituent_weights).unwrap_or_default())
+    .bind(r.version)
     .fetch_optional(pool)
     .await
 }
@@ -352,16 +354,16 @@ pub async fn insert_grade(
     }))
 }
 
-/// The track record: per source, action and horizon, how many were graded,
+/// The track record: per source, version, action and horizon, how many were graded,
 /// how many were right, and SOXL's mean move after them.
 pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT r.source, r.action, g.horizon, COUNT(*) AS graded, \
+        "SELECT r.source, r.version, r.action, g.horizon, COUNT(*) AS graded, \
                 COUNT(*) FILTER (WHERE g.hit) AS hits, \
                 COUNT(g.hit) AS calls, AVG(g.return_pct) AS mean_ret, \
                 AVG(g.composite_return_pct) AS mean_comp \
            FROM watch_grades g JOIN watch_recommendations r ON r.id = g.rec_id \
-          GROUP BY r.source, r.action, g.horizon ORDER BY r.source, r.action, g.horizon",
+          GROUP BY r.source, r.version, r.action, g.horizon",
     )
     .fetch_all(pool)
     .await?;
@@ -375,6 +377,7 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
             let mean_comp: Option<Decimal> = r.try_get("mean_comp")?;
             Ok(RecordRow {
                 source: r.try_get("source")?,
+                version: r.try_get("version")?,
                 action: r.try_get("action")?,
                 horizon: r.try_get("horizon")?,
                 graded,
@@ -390,6 +393,8 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
     out.sort_by_key(|r| {
         (
             r.source.clone(),
+            // Newest first, unversioned last.
+            std::cmp::Reverse(r.version),
             r.action.clone(),
             w::grade_horizon::ALL
                 .iter()
@@ -398,6 +403,77 @@ pub async fn record(pool: &PgPool) -> Result<Vec<RecordRow>, sqlx::Error> {
         )
     });
     Ok(out)
+}
+
+/// Every version that has recommended, newest first per source, and the
+/// sweep's own even before it has: a fresh version must read as "nothing
+/// graded yet", not let the last one pass for it.
+pub async fn record_versions(pool: &PgPool) -> Result<Vec<RecordVersion>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT source, version, COUNT(*) AS n FROM watch_recommendations GROUP BY source, version",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<RecordVersion> = rows
+        .iter()
+        .map(|r| {
+            Ok(RecordVersion {
+                source: r.try_get("source")?,
+                version: r.try_get("version")?,
+                current: false,
+                recommendations: r.try_get("n")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+    let sweep = Some(super::sweep::VERSION);
+    if !out
+        .iter()
+        .any(|v| v.source == w::source::SWEEP && v.version == sweep)
+    {
+        out.push(RecordVersion {
+            source: w::source::SWEEP.into(),
+            version: sweep,
+            current: false,
+            recommendations: 0,
+        });
+    }
+    out.sort_by(|a, b| {
+        (&a.source, std::cmp::Reverse(a.version)).cmp(&(&b.source, std::cmp::Reverse(b.version)))
+    });
+    let mut last: Option<String> = None;
+    for v in &mut out {
+        v.current = last.as_deref() != Some(v.source.as_str());
+        last = Some(v.source.clone());
+    }
+    Ok(out)
+}
+
+/// The agents that ran each sweep version, newest version first, from the
+/// stored fingerprints (none before 2026-12-22).
+pub async fn record_agents(pool: &PgPool) -> Result<Vec<RecordAgent>, sqlx::Error> {
+    sqlx::query(
+        "SELECT s.version, a->>'tier' AS tier, a->>'id' AS id, a->>'model' AS model, \
+                COUNT(*) AS runs, COUNT(g.hit) AS calls, COUNT(*) FILTER (WHERE g.hit) AS hits \
+           FROM watch_sweeps s \
+          CROSS JOIN LATERAL jsonb_array_elements(s.fingerprint -> 'roles') a \
+           LEFT JOIN watch_grades g ON g.rec_id = s.recommendation_id AND g.horizon = '1d' \
+          GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 2, MAX(s.id) DESC",
+    )
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(RecordAgent {
+            version: r.try_get("version")?,
+            tier: r.try_get("tier")?,
+            id: r.try_get("id")?,
+            model: r.try_get("model")?,
+            runs: r.try_get("runs")?,
+            calls_1d: r.try_get("calls")?,
+            hits_1d: r.try_get("hits")?,
+        })
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -422,6 +498,7 @@ mod tests {
             model: None,
             constituent_prices: Default::default(),
             constituent_weights: Default::default(),
+            version: None,
         }
     }
 
