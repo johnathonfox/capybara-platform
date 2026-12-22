@@ -1171,3 +1171,67 @@ async fn promoting_the_active_version_is_refused_and_changes_nothing() {
     }
     cleanup_id(&pool, &id).await;
 }
+
+/// The factory's run record: stored once however often it is reported, listed
+/// newest first with its fingerprint, and written only by a registry writer.
+#[tokio::test]
+#[ignore]
+async fn factory_runs_are_stored_once_and_listed_newest_first() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState {
+        pool: pool.clone(),
+        bot_followed_equities: false,
+    });
+    let id = unique_id("factory-run");
+    let run = |started: i64, outcome: &str| {
+        serde_json::json!({
+            "strategy_id": id, "instrument_id": "SPY.US", "objective": "o",
+            "started_at_ns": started, "finished_at_ns": started + 5,
+            "outcome": outcome, "cost_usd": "0.0421", "calls": 7,
+        })
+    };
+    let mut first = run(1_000, "rejected");
+    first["version"] = 84.into();
+    first["fingerprint"] = serde_json::json!({ "scheme": 1, "roles": [{
+        "role": "architect", "id": "aa", "prompt": "bb", "model": "claude-opus-5-6",
+        "tier": "frontier", "max_tokens": 1024, "temperature": "0", "input": "cc", "calls": 1,
+    }]});
+    let mut second = run(2_000, "error");
+    second["error"] = "pipeline: it broke".into();
+
+    let uri = "/factory/runs";
+    for role in [None, Some("trader")] {
+        let resp = post_json_as(&app, uri, first.clone(), role).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role:?}");
+    }
+    let sent = [
+        (&first, StatusCode::CREATED),
+        (&first, StatusCode::OK),
+        (&second, StatusCode::CREATED),
+    ];
+    for (body, code) in sent {
+        assert_eq!(post_json(&app, uri, body.clone()).await.status(), code);
+    }
+    for (field, bad) in [
+        ("cost_usd", serde_json::json!("-1")),
+        ("finished_at_ns", 0.into()),
+        ("strategy_id", "".into()),
+        ("error", "x".repeat(1_001).into()),
+    ] {
+        let mut body = run(3_000, "error");
+        body[field] = bad;
+        let code = post_json(&app, uri, body).await.status();
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+    }
+
+    let listed = json_body(get(&app, &format!("{uri}?strategy_id={id}")).await).await;
+    assert_eq!(listed, serde_json::json!({ "runs": [second, first] }));
+    let one = json_body(get(&app, &format!("{uri}?strategy_id={id}&limit=1")).await).await;
+    assert_eq!(one["runs"].as_array().unwrap().len(), 1);
+
+    sqlx::query("DELETE FROM factory_runs WHERE strategy_id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

@@ -3289,8 +3289,12 @@ made it.
       `RULES_VERSION`. `/watch` shows the current versions, earlier ones
       folded, and warns when one version's tier ran more than one agent.
 - [ ] R2 host check: the panel's current versions read rules v2 and sweep v9.
-- [ ] The scheduled factory stores no run row, so its fingerprint (it has a
-      `BudgetedProvider` since 2026-12-22) is kept nowhere.
+- [x] The scheduled factory stores a row per run (`contracts::factory_run`,
+      migration 0045, `POST`/`GET /factory/runs`): outcome, version, cost,
+      error and fingerprint, failures included. Read it in devbox-diagnostics
+      (`agents=yes`) or with the MCP tool `list_factory_runs`.
+- [ ] Host check: the first scheduled run after the deploy (due about 16:32Z on
+      2026-12-23) leaves a row with a version and an architect fingerprint.
 
 ## The scheduled factory: no run per deploy, and a cap (2026-12-22)
 

@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use contracts::factory_run::{FactoryOutcome, FactoryRun, MAX_ERROR_CHARS};
 use llm::{BudgetedProvider, Provider, Router, Sleeper};
 
 use crate::factory::bars::fetch_gate_window;
@@ -17,6 +18,7 @@ use crate::factory::brief_schedule::ScheduledBrief;
 use crate::factory::due::LastRuns;
 use crate::factory::metrics;
 use crate::factory::run_once::run_one_brief;
+use crate::pipeline::lineage::lineage_id;
 use crate::pipeline::StrategyBrief;
 use crate::promote::client::RegistryClient;
 use crate::promote::PromoteConfig;
@@ -174,6 +176,10 @@ where
     let mut stats = CycleStats::default();
 
     for scheduled in &deps.schedule {
+        let started_at_ns = common::time::now_unix_ns();
+        // Before the bars are looked at: a brief that never reaches a model
+        // records no cost and no agents.
+        deps.router.provider().reset();
         let bars = match bars_by_instrument.get(&scheduled.instrument_id) {
             Some(BarsFetch::Bars(bars)) if !bars.is_empty() => bars,
             Some(BarsFetch::Bars(_)) | Some(BarsFetch::Empty) => {
@@ -182,6 +188,15 @@ where
                     "factory: no bars available this cycle; skipping"
                 );
                 stats.skipped += 1;
+                record(
+                    deps,
+                    scheduled,
+                    started_at_ns,
+                    FactoryOutcome::NoBars,
+                    None,
+                    None,
+                )
+                .await;
                 continue;
             }
             Some(BarsFetch::Failed) | None => {
@@ -190,6 +205,16 @@ where
                     "factory: bars fetch failed this cycle; counting as error"
                 );
                 stats.error += 1;
+                let error = Some("the bars could not be fetched".to_string());
+                record(
+                    deps,
+                    scheduled,
+                    started_at_ns,
+                    FactoryOutcome::Error,
+                    None,
+                    error,
+                )
+                .await;
                 continue;
             }
         };
@@ -202,7 +227,6 @@ where
             context: vec![],
         };
 
-        deps.router.provider().reset();
         let run = run_one_brief(
             &deps.router,
             &deps.prompts,
@@ -228,11 +252,23 @@ where
             // disarmed there is no registry answer, so the local verdict is
             // all there is — counted separately rather than folded in, so a
             // dry-run cycle can never look like approvals.
-            Ok(outcome) => match outcome.submitted {
-                Some((_, _, crate::promote::client::RemoteStatus::Approved)) => stats.approved += 1,
-                Some(_) => stats.rejected += 1,
-                None => stats.dry_run += 1,
-            },
+            Ok(outcome) => {
+                let (what, version) = match outcome.submitted {
+                    Some((_, v, crate::promote::client::RemoteStatus::Approved)) => {
+                        stats.approved += 1;
+                        (FactoryOutcome::Approved, Some(v))
+                    }
+                    Some((_, v, _)) => {
+                        stats.rejected += 1;
+                        (FactoryOutcome::Rejected, Some(v))
+                    }
+                    None => {
+                        stats.dry_run += 1;
+                        (FactoryOutcome::DryRun, None)
+                    }
+                };
+                record(deps, scheduled, started_at_ns, what, version, None).await;
+            }
             Err(error) => {
                 tracing::error!(
                     instrument_id = %scheduled.instrument_id,
@@ -240,11 +276,60 @@ where
                     "factory: run_one_brief failed; continuing with the rest of the cycle"
                 );
                 stats.error += 1;
+                let error = Some(error.to_string());
+                record(
+                    deps,
+                    scheduled,
+                    started_at_ns,
+                    FactoryOutcome::Error,
+                    None,
+                    error,
+                )
+                .await;
             }
         }
     }
 
     stats
+}
+
+/// Tell core-api what one brief's run did, with the provider's ledger and
+/// fingerprint as they stand. Best effort: the run is over and its version
+/// registered, so a record that cannot be stored is logged in full instead.
+async fn record<P, S, C>(
+    deps: &FactoryDeps<P, S, C>,
+    brief: &ScheduledBrief,
+    started_at_ns: i64,
+    outcome: FactoryOutcome,
+    version: Option<i32>,
+    error: Option<String>,
+) where
+    P: Provider,
+    S: Sleeper,
+    C: RegistryClient,
+{
+    let provider = deps.router.provider();
+    let spent = provider.snapshot();
+    let run = FactoryRun {
+        strategy_id: lineage_id(
+            &brief.instrument_id,
+            &brief.objective,
+            brief.strategy_id.as_deref(),
+        ),
+        instrument_id: brief.instrument_id.clone(),
+        objective: brief.objective.clone(),
+        started_at_ns,
+        finished_at_ns: common::time::now_unix_ns().max(started_at_ns),
+        outcome,
+        version,
+        error: error.map(|e| e.chars().take(MAX_ERROR_CHARS).collect()),
+        cost_usd: spent.spent,
+        calls: spent.calls,
+        fingerprint: provider.fingerprint(),
+    };
+    if let Err(e) = deps.client.record_run(&run).await {
+        tracing::warn!(error = %e, ?run, "factory: the run's record was not stored");
+    }
 }
 
 /// The IO wrapper: fetches each scheduled brief's bars from Timescale over
@@ -809,5 +894,46 @@ mod tests {
         let last = deps.router.provider().snapshot();
         assert!(last.spent > Decimal::ZERO);
         assert_eq!(last.calls, 6, "the second brief's calls alone");
+    }
+
+    /// Every run leaves a record: the version and agents of one that
+    /// registered, why one failed, and one that never reached a model.
+    #[tokio::test]
+    async fn each_run_is_recorded_with_what_wrote_it() {
+        const FAIL_MARKER: &str = "TRIGGER_SYNTHETIC_PIPELINE_FAILURE";
+        let schedule = vec![
+            scheduled("AAPL.US", "trend continuation on daily bars"),
+            scheduled("AAPL.US", &format!("objective containing {FAIL_MARKER}")),
+            scheduled("MSFT.US", "no bars for this one"),
+            scheduled("NVDA.US", "its bars fail to fetch"),
+        ];
+        let provider = FlakyProvider {
+            inner: happy_path_provider(),
+            fail_marker: FAIL_MARKER,
+        };
+        let deps = test_deps_with(schedule.clone(), provider, true, RemoteStatus::Rejected);
+        let bars = HashMap::from([
+            ("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars())),
+            ("MSFT.US".to_string(), BarsFetch::Empty),
+            ("NVDA.US".to_string(), BarsFetch::Failed),
+        ]);
+        run_cycle_with_bars(&deps, &bars).await;
+
+        let runs = deps.client.runs.lock().unwrap().clone();
+        let outcomes: Vec<_> = runs.iter().map(|r| r.outcome).collect();
+        use FactoryOutcome as O;
+        assert_eq!(outcomes, [O::Rejected, O::Error, O::NoBars, O::Error]);
+        assert_eq!((runs[0].version, &runs[0].error), (Some(1), &None));
+        assert_eq!(runs[0].calls, 6);
+        let roles = &runs[0].fingerprint.as_ref().unwrap().roles;
+        assert!(roles.iter().any(|r| r.role == "architect"), "{roles:?}");
+        assert!(runs[1].error.as_ref().unwrap().contains("pipeline"));
+        for idle in &runs[2..] {
+            assert_eq!((idle.calls, &idle.fingerprint), (0, &None), "{idle:?}");
+        }
+        for (run, brief) in runs.iter().zip(&schedule) {
+            let id = lineage_id(&brief.instrument_id, &brief.objective, None);
+            assert_eq!(run.strategy_id, id);
+        }
     }
 }

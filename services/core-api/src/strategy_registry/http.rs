@@ -30,7 +30,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat, pnl, risk_state};
+use crate::strategy_registry::{
+    backtest_gate, factory_runs, gate, guard, handover, heartbeat, pnl, risk_state,
+};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -114,6 +116,9 @@ pub fn router(state: StrategyRegistryState) -> Router {
             "/strategies/{id}/versions/{version}/risk-state/halt",
             post(risk_state_halt),
         )
+        // agent-runner's record of a scheduled run. Never read to decide
+        // anything, so it grants nothing.
+        .route("/factory/runs", post(factory_runs::post_run))
         .layer(axum::middleware::from_fn(guard::require_registry_writer))
         .with_state(state.clone());
 
@@ -127,6 +132,7 @@ pub fn router(state: StrategyRegistryState) -> Router {
         // `[a-z0-9-]{3,64}` segment there is a legal spec id, so a static
         // segment would shadow that strategy (as `drift` already does).
         .route("/strategy-fleet", get(strategy_fleet))
+        .route("/factory/runs", get(factory_runs::list_runs))
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
         // Gap #34. A suffix after `{id}`, so unlike a static segment it

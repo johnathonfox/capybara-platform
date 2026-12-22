@@ -44,6 +44,13 @@ impl RegistryClient for UnreachableClient {
     async fn last_version_at_ns(&self, _id: &str) -> Result<Option<i64>, RegistryError> {
         Ok(None)
     }
+
+    async fn record_run(
+        &self,
+        _run: &contracts::factory_run::FactoryRun,
+    ) -> Result<(), RegistryError> {
+        panic!("only the scheduler records a run");
+    }
 }
 
 fn real_prompts() -> PromptStore {

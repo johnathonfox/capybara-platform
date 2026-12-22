@@ -4,6 +4,7 @@
 
 pub mod backtest_gate;
 pub mod db;
+pub mod factory_runs;
 pub mod gate;
 pub mod guard;
 pub mod handover;

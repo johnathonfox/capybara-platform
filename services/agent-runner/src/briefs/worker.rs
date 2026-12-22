@@ -284,6 +284,13 @@ impl<C: RegistryClient> RegistryClient for CheckpointingRegistry<'_, C> {
     async fn last_version_at_ns(&self, id: &str) -> Result<Option<i64>, RegistryError> {
         self.inner.last_version_at_ns(id).await
     }
+
+    async fn record_run(
+        &self,
+        run: &contracts::factory_run::FactoryRun,
+    ) -> Result<(), RegistryError> {
+        self.inner.record_run(run).await
+    }
 }
 
 /// Everything a step needs, built once.

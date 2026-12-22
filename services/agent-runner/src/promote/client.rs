@@ -7,6 +7,7 @@
 //! `POST /strategies`, which accepts a raw `AnySpec` JSON body
 //! (`services/core-api/src/strategy_registry/http.rs::register`).
 
+use contracts::factory_run::FactoryRun;
 use contracts::spec::AnySpec;
 use promotion::report::PromotionReport;
 use serde::Deserialize;
@@ -84,6 +85,10 @@ pub trait RegistryClient {
     /// above, a failed read is an error: the scheduler must not take "could
     /// not tell" for "never".
     async fn last_version_at_ns(&self, id: &str) -> Result<Option<i64>, RegistryError>;
+
+    /// `POST /factory/runs` — the record of one scheduled run. Repeating it
+    /// is safe: core-api stores a run once.
+    async fn record_run(&self, run: &FactoryRun) -> Result<(), RegistryError>;
 }
 
 /// One stored version — only what the scheduler reads.
@@ -151,6 +156,12 @@ pub struct HttpRegistryClient {
 /// comfortably above that budget or every slow-but-honest verification would
 /// be cut off here instead of being recorded there.
 pub const DEFAULT_REGISTRY_TIMEOUT_SECS: u64 = 600;
+/// Between tries of a run record: long enough together for core-api to restart.
+const RECORD_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 /// Default connect bound when `REGISTRY_HTTP_CONNECT_TIMEOUT_SECS` is unset.
 pub const DEFAULT_REGISTRY_CONNECT_TIMEOUT_SECS: u64 = 10;
 
@@ -204,6 +215,34 @@ async fn parse_or_status<T: serde::de::DeserializeOwned>(
 }
 
 impl RegistryClient for HttpRegistryClient {
+    async fn record_run(&self, run: &FactoryRun) -> Result<(), RegistryError> {
+        let url = format!("{}/factory/runs", self.base_url.trim_end_matches('/'));
+        // A run is paid for and its record is made once, so an answer lost to
+        // a core-api restart is asked for again. A refusal (4xx) is not.
+        let mut waits = RECORD_RETRY_WAITS.iter();
+        loop {
+            let sent = async {
+                let resp = self
+                    .http
+                    .post(&url)
+                    .bearer_auth(&self.bearer_token)
+                    .json(run)
+                    .send()
+                    .await?;
+                parse_or_status::<serde_json::Value>(resp).await
+            }
+            .await;
+            match sent {
+                Ok(_) => return Ok(()),
+                Err(e @ RegistryError::Status(400..=499, _)) => return Err(e),
+                Err(e) => match waits.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => return Err(e),
+                },
+            }
+        }
+    }
+
     async fn register(&self, spec: &AnySpec) -> Result<Registered, RegistryError> {
         let spec_json =
             spec_to_json(spec).map_err(|e| RegistryError::SerializeSpec(e.to_string()))?;
@@ -322,6 +361,8 @@ pub(crate) struct FakeRegistryClient {
     registered: Registered,
     status: RemoteStatus,
     last_versions: std::sync::Mutex<std::collections::VecDeque<Result<Option<i64>, RegistryError>>>,
+    /// What `record_run` was given.
+    pub(crate) runs: std::sync::Arc<std::sync::Mutex<Vec<FactoryRun>>>,
 }
 
 #[cfg(test)]
@@ -332,6 +373,7 @@ impl FakeRegistryClient {
             registered,
             status,
             last_versions: Default::default(),
+            runs: Default::default(),
         }
     }
 
@@ -353,6 +395,11 @@ impl RegistryClient for FakeRegistryClient {
             .unwrap()
             .push(FakeCall::Register(spec.clone()));
         Ok(self.registered.clone())
+    }
+
+    async fn record_run(&self, run: &FactoryRun) -> Result<(), RegistryError> {
+        self.runs.lock().unwrap().push(run.clone());
+        Ok(())
     }
 
     async fn prior_rejection_reasons(&self, _id: &str) -> Vec<String> {
@@ -700,5 +747,55 @@ mod tests {
             client.last_version_at_ns("broken").await,
             Err(RegistryError::Status(503, _))
         ));
+    }
+
+    /// A record lost to a restarting core-api is sent again; a refused one is
+    /// not.
+    #[tokio::test]
+    async fn a_run_record_survives_a_core_api_restart_but_not_a_refusal() {
+        use axum::http::StatusCode;
+        use contracts::factory_run::FactoryOutcome;
+        let run = FactoryRun {
+            strategy_id: "s".into(),
+            instrument_id: "SPY.US".into(),
+            objective: "o".into(),
+            started_at_ns: 1,
+            finished_at_ns: 2,
+            outcome: FactoryOutcome::DryRun,
+            version: None,
+            error: None,
+            cost_usd: Decimal::ONE,
+            calls: 1,
+            fingerprint: None,
+        };
+        for (first, then, stored, tries) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::CREATED,
+                true,
+                2,
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::CREATED,
+                false,
+                1,
+            ),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::<FactoryRun>::new()));
+            let log = seen.clone();
+            let app = Router::new().route(
+                "/factory/runs",
+                post(move |Json(r): Json<FactoryRun>| {
+                    let mut seen = log.lock().unwrap();
+                    seen.push(r);
+                    let code = if seen.len() == 1 { first } else { then };
+                    async move { (code, Json(serde_json::json!({}))) }
+                }),
+            );
+            let client = HttpRegistryClient::new(spawn_stub(app).await, "t".into());
+            assert_eq!(client.record_run(&run).await.is_ok(), stored);
+            assert_eq!(*seen.lock().unwrap(), vec![run.clone(); tries]);
+        }
     }
 }
