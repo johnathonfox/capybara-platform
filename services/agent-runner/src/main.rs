@@ -17,7 +17,8 @@ use agent_runner::prompts::PromptStore;
 async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
 
-    let router = agent_runner::router_boot::build_from_env()?;
+    // Fails fast on a misconfigured provider, whichever workers are armed.
+    agent_runner::router_boot::build_from_env()?;
     tracing::info!("agent-runner: router built");
 
     // `/factory/health` exists only when the scheduler does: with no scheduler
@@ -29,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
     match FactoryScheduleConfig::from_env() {
         Some(cfg) => {
             let interval = cfg.interval;
+            let router = agent_runner::router_boot::factory_from_env()?;
             let deps = build_factory_deps(cfg, router, PromptStore::from_env()).await?;
             let health = std::sync::Arc::new(FactoryHealth::new(
                 interval,
@@ -219,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
 /// attempts a Postgres connection.
 async fn build_factory_deps(
     cfg: FactoryScheduleConfig,
-    router: llm::Router<llm::AnyProvider, llm::TokioSleeper>,
+    router: llm::Router<llm::BudgetedProvider<llm::AnyProvider>, llm::TokioSleeper>,
     prompts: PromptStore,
 ) -> anyhow::Result<FactoryDeps<llm::AnyProvider, llm::TokioSleeper, HttpRegistryClient>> {
     let schedule = FactorySchedule::load(&cfg.schedule_path)

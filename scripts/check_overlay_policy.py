@@ -284,6 +284,33 @@ def review_failures(configs):
     return failures
 
 
+# Wherever the scheduled factory runs on a live model, its cap and prices must
+# be set.
+FACTORY_ARMED_NEEDS = [
+    "FACTORY_RUN_CAP_USD",
+    "LLM_PRICE_FRONTIER_IN_PER_1K",
+    "LLM_PRICE_FRONTIER_OUT_PER_1K",
+    "LLM_PRICE_CHEAP_IN_PER_1K",
+    "LLM_PRICE_CHEAP_OUT_PER_1K",
+]
+# `local` runs it on a vendor whose prices are not recorded, on the
+# operator's own machine; agent-runner logs that it is uncapped.
+FACTORY_CAP_EXEMPT = {"local"}
+
+
+def factory_failures(configs):
+    """A live scheduled factory is capped, and its cap has prices to count."""
+    failures = []
+    for o in OVERLAYS:
+        c = configs[o]
+        live = c.get("FACTORY_SCHEDULE_ENABLED") == "true" and c.get("LLM_LIVE_ENABLED") == "true"
+        if live and o not in FACTORY_CAP_EXEMPT:
+            unset = [k for k in FACTORY_ARMED_NEEDS if not c.get(k)]
+            if unset:
+                failures.append(f"{o}: a live FACTORY_SCHEDULE_ENABLED=true needs {', '.join(unset)}")
+    return failures
+
+
 # F-21a: overlays that may arm SUBMIT_ENABLED without running gap-stats.
 # `local` is the operator's laptop: a nightly 1095-day SIP backfill is not
 # wanted there, and its orders are the operator's own on paper. Its gap gate
@@ -421,6 +448,7 @@ def main() -> int:
     failures.extend(sweep_failures(configs))
     failures.extend(morning_failures(configs))
     failures.extend(review_failures(configs))
+    failures.extend(factory_failures(configs))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":

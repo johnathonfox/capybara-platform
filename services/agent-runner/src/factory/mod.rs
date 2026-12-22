@@ -11,6 +11,7 @@
 
 pub mod bars;
 pub mod brief_schedule;
+pub mod due;
 pub mod health;
 pub mod metrics;
 pub mod run_once;

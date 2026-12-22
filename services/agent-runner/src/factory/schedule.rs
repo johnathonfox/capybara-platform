@@ -10,10 +10,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use llm::{Provider, Router, Sleeper};
+use llm::{BudgetedProvider, Provider, Router, Sleeper};
 
 use crate::factory::bars::fetch_gate_window;
 use crate::factory::brief_schedule::ScheduledBrief;
+use crate::factory::due::LastRuns;
 use crate::factory::metrics;
 use crate::factory::run_once::run_one_brief;
 use crate::pipeline::StrategyBrief;
@@ -115,7 +116,8 @@ impl FactoryScheduleConfig {
 }
 
 pub struct FactoryDeps<P: Provider, S: Sleeper, C: RegistryClient> {
-    pub router: Router<P, S>,
+    /// Capped per brief (`FACTORY_RUN_CAP_USD`).
+    pub router: Router<BudgetedProvider<P>, S>,
     pub prompts: PromptStore,
     pub pool: sqlx::PgPool,
     pub client: C,
@@ -200,7 +202,8 @@ where
             context: vec![],
         };
 
-        match run_one_brief(
+        deps.router.provider().reset();
+        let run = run_one_brief(
             &deps.router,
             &deps.prompts,
             &brief,
@@ -208,8 +211,15 @@ where
             &deps.promote_cfg,
             &deps.client,
         )
-        .await
-        {
+        .await;
+        let spent = deps.router.provider().snapshot();
+        tracing::info!(
+            instrument_id = %scheduled.instrument_id,
+            cost_usd = %spent.spent,
+            calls = spent.calls,
+            "factory: brief run finished"
+        );
+        match run {
             // Count what the REGISTRY decided, not what our advisory pre-gate
             // thought. core-api re-runs everything and its answer is the only
             // authoritative one; counting `outcome.verdict` reported
@@ -282,14 +292,14 @@ where
     stats
 }
 
-/// The production loop: run a cycle, then sleep — never dies on a failed
-/// cycle (there is no `Result` to fail on here; `run_cycle` already
+/// The production loop: run the briefs that are due, then sleep until the
+/// next one is — never dies on a failed cycle (there is no `Result` to fail on here; `run_cycle` already
 /// swallows every per-brief and per-fetch error internally). Mirrors
 /// `reconcile::sweep::run`'s exact shape. `now_ns` (wall clock) is read
 /// only at this edge so `run_cycle`/`run_cycle_with_bars` stay
 /// deterministic and directly testable.
 pub async fn run<P, S, C>(
-    deps: FactoryDeps<P, S, C>,
+    mut deps: FactoryDeps<P, S, C>,
     health: std::sync::Arc<crate::factory::FactoryHealth>,
 ) where
     P: Provider,
@@ -297,15 +307,37 @@ pub async fn run<P, S, C>(
     C: RegistryClient,
 {
     metrics::describe();
+    let schedule = std::mem::take(&mut deps.schedule);
+    let interval = deps.cfg.interval;
+    // Disarmed, a run registers nothing, so there is nothing to read back.
+    let mut last = if deps.promote_cfg.submit_enabled {
+        LastRuns::read(&deps.client, &schedule, common::time::now_unix_ns()).await
+    } else {
+        LastRuns::default()
+    };
     loop {
         let now_ns = common::time::now_unix_ns();
+        deps.schedule = last.due(&schedule, interval, now_ns);
+        if deps.schedule.is_empty() && !schedule.is_empty() {
+            let wait = last.next_wait(&schedule, interval, now_ns);
+            tracing::info!(
+                wait_secs = wait.as_secs(),
+                "factory: every brief ran within the interval; waiting for the next one due"
+            );
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         let stats = run_cycle(&deps, now_ns).await;
         tracing::info!(?stats, "factory: scheduler cycle complete");
         // Fold the outcome into the staleness signal BEFORE sleeping, so a
         // cycle that produced nothing is visible for the whole gap rather than
         // only after the next one.
         health.record_cycle(&stats, now_ns / 1_000_000_000);
-        tokio::time::sleep(deps.cfg.interval).await;
+        let done_ns = common::time::now_unix_ns();
+        for b in &deps.schedule {
+            last.ran(b, done_ns);
+        }
+        tokio::time::sleep(last.next_wait(&schedule, interval, done_ns)).await;
     }
 }
 
@@ -514,7 +546,11 @@ mod tests {
     ) -> FactoryDeps<P, NoopSleeper, FakeRegistryClient> {
         let token = armed.then(|| "test-token".to_string());
         FactoryDeps {
-            router: Router::new(provider, test_router_config(), NoopSleeper),
+            router: Router::new(
+                crate::router_boot::uncapped(provider),
+                test_router_config(),
+                NoopSleeper,
+            ),
             prompts: real_prompts(),
             pool: unreachable_pool(),
             client: FakeRegistryClient::new(
@@ -730,5 +766,48 @@ mod tests {
         let stats_b = run_cycle_with_bars(&deps_b, &bars_by_instrument).await;
 
         assert_eq!(stats_a, stats_b);
+    }
+
+    /// The cap is per brief: one that runs away is stopped and counted as an
+    /// error, and the next starts with the whole cap again.
+    #[tokio::test]
+    async fn a_brief_over_its_cap_is_stopped_and_the_next_starts_fresh() {
+        let price = TierPrice::new(Decimal::ONE, Decimal::ONE);
+        let capped = |run_cap| {
+            BudgetedProvider::new(
+                happy_path_provider(),
+                llm::BudgetConfig {
+                    run_cap,
+                    price_frontier: price,
+                    price_cheap: price,
+                    allow_zero_prices: false,
+                },
+            )
+            .unwrap()
+        };
+        let mut bars = HashMap::new();
+        bars.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        let two = || vec![scheduled("AAPL.US", "one"), scheduled("AAPL.US", "two")];
+
+        let mut deps = test_deps(two(), happy_path_provider());
+        deps.router = Router::new(
+            capped(Decimal::new(1, 3)),
+            test_router_config(),
+            NoopSleeper,
+        );
+        let stats = run_cycle_with_bars(&deps, &bars).await;
+        assert_eq!((stats.error, stats.dry_run), (2, 0));
+
+        let mut deps = test_deps(two(), happy_path_provider());
+        deps.router = Router::new(
+            capped(Decimal::from(1000)),
+            test_router_config(),
+            NoopSleeper,
+        );
+        let stats = run_cycle_with_bars(&deps, &bars).await;
+        assert_eq!((stats.error, stats.dry_run), (0, 2));
+        let last = deps.router.provider().snapshot();
+        assert!(last.spent > Decimal::ZERO);
+        assert_eq!(last.calls, 6, "the second brief's calls alone");
     }
 }
