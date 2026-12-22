@@ -11,6 +11,7 @@ pub mod budget;
 mod cost;
 pub mod cot;
 pub mod error;
+pub mod fingerprint;
 pub mod gate;
 pub mod http;
 pub mod mock;

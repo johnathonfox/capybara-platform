@@ -653,6 +653,9 @@ async fn the_run_log_lists_runs_across_ideas_as_classes_not_text() {
     let body = json!({
         "run": {"run_id": runa, "cost_usd": "0.42", "tokens_in": 1200, "tokens_out": 400,
                 "models": ["m-frontier", "m-cheap"], "transcript": [{"role": "bull", "text": "SECRET-TRANSCRIPT"}],
+                "fingerprint": {"scheme": 1, "roles": [{"role": "r", "id": "ffff", "prompt": "p",
+                    "model": "m", "tier": "cheap", "max_tokens": 1, "temperature": "0",
+                    "input": "i", "calls": 1}]},
                 "runner_gate": {"verdict": "Pass"}},
         "idea": good_idea(&a)
     });
@@ -665,6 +668,14 @@ async fn the_run_log_lists_runs_across_ideas_as_classes_not_text() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    let id_stored: Option<String> = sqlx::query_scalar(
+        "SELECT fingerprint -> 'roles' -> 0 ->> 'id' FROM idea_runs WHERE run_id = $1",
+    )
+    .bind(runa)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(id_stored.as_deref(), Some("ffff"));
 
     let b = symbol();
     let (idb, runb) = to_analyzing(&app, &b).await;

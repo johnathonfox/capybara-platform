@@ -143,6 +143,8 @@ mod tests {
             net_margin_ttm: None,
             pe_ttm: pe,
             ps_ttm: None,
+            forward_pe: None,
+            forward_peg: None,
             raw: None,
         }
     }

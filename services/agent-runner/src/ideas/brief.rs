@@ -38,10 +38,13 @@ pub fn header(c: &Claimed) -> String {
         source = price_source(c),
         atr = opt(ctx.atr14),
         short = ctx.shortable.map(|b| b.to_string()).unwrap_or_else(|| "unknown".into()),
-        earn = ctx
-            .earnings_in_days
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "none in calendar window".into()),
+        earn = match (ctx.earnings_in_days, earnings_clear_days(&ctx.payload)) {
+            (Some(d), _) => d.to_string(),
+            // Checked, and empty: say so, so the committee does not treat it
+            // as an unknown risk (operator 2026-12-14).
+            (None, Some(days)) => format!("none in the next {days} (calendar checked)"),
+            (None, None) => "unknown (calendar not read)".into(),
+        },
         last = last_earnings(c),
         origin = c.idea.origin,
         hint = c
@@ -51,6 +54,17 @@ pub fn header(c: &Claimed) -> String {
             .map(|h| format!(" (scan direction hint: {h})"))
             .unwrap_or_default(),
     )
+}
+
+/// Trading days idea-scout read the earnings calendar ahead and found no
+/// report (`payload.earnings.clear_trading_days`, set only on a successful
+/// read). `None` for contexts stored before it, or a failed read.
+pub fn earnings_clear_days(payload: &serde_json::Value) -> Option<u32> {
+    payload
+        .get("earnings")?
+        .get("clear_trading_days")?
+        .as_u64()
+        .and_then(|d| u32::try_from(d).ok())
 }
 
 /// The report already out, when idea-scout found one in its lookback

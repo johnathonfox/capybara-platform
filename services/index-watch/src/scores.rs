@@ -401,7 +401,11 @@ pub fn risk(
     parts.push(level(
         "Watch events (24h)",
         rank,
-        format!("{pages} pages and {warns} warnings sent in the last 24 hours"),
+        format!(
+            "{} and {} sent in the last 24 hours",
+            plural(pages, "page"),
+            plural(warns, "warning")
+        ),
     ));
     if phase != Phase::Closed {
         let total: Decimal = names.iter().map(|f| f.weight).sum();
@@ -465,6 +469,15 @@ pub fn mood(news: &[WatchNews], now_ns: i64) -> NewsMood {
         );
     }
     m
+}
+
+/// `1 page`, `2 pages`.
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
 }
 
 /// The design's decision table (DECISIONS 32), long-only, never SOXS: risk
@@ -651,6 +664,7 @@ mod tests {
             atr_pct: Some(dec!(2)),
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: vec![],
@@ -883,7 +897,7 @@ mod tests {
         );
         assert_eq!(
             count(&[gap("NVDA GAP DOWN 2.1% AFTER HOURS")]),
-            "0 pages and 1 warnings sent in the last 24 hours"
+            "0 pages and 1 warning sent in the last 24 hours"
         );
     }
 

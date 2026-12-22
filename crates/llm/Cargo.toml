@@ -12,7 +12,9 @@ rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
+sha2 = { workspace = true }
 common = { path = "../common" }
+contracts = { path = "../contracts" }
 
 [dev-dependencies]
 axum = { workspace = true }

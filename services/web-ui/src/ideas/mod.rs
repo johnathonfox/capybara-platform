@@ -322,6 +322,10 @@ fn describe_flag((name, v): (String, Value)) -> String {
             s(&v, "days")
         ),
         "EarningsUnknown" => "Next earnings date unknown.".into(),
+        "NoEarningsWithin" => format!(
+            "No earnings in the next {} trading days (calendar checked), past the holding period.",
+            s(&v, "days")
+        ),
         "EarningsReported" => format!(
             "Earnings already reported, {} trading days ago: a past catalyst, not upcoming risk.",
             s(&v, "days_ago")

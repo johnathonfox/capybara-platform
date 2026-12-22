@@ -20,6 +20,18 @@ pub fn action_label(a: &str) -> &'static str {
     }
 }
 
+/// What each stance means, for its chip's hover (index-watch's decision
+/// table, DECISIONS 32): two of them both mean "don't buy", for different
+/// reasons, and the list read as flip-flopping without it.
+pub fn action_hint(a: &str) -> &'static str {
+    match a {
+        "consider_entry" => "Direction strongly up and risk acceptable",
+        "no_new_entries" => "Risk is elevated or worse, so no new entries whatever the direction",
+        "stay_flat" => "Risk is acceptable but the direction is strongly down",
+        _ => "Direction too weak either way to act on",
+    }
+}
+
 pub fn action_tone(a: &str) -> Tone {
     match a {
         "consider_entry" => Tone::Up,
@@ -85,7 +97,7 @@ pub fn grade_text(g: &Grade) -> String {
 pub const MIN_GRADED: i64 = 30;
 
 /// Recommendations listed before "show all".
-pub const RECS_SHOWN: usize = 5;
+pub const RECS_SHOWN: usize = 1;
 
 /// The one place the page states the desk's current read: the rules'
 /// stance, risk and direction, and when they were read. The sections below
@@ -113,7 +125,7 @@ pub fn StatusStrip(
                     .unwrap_or_else(|| "direction: too few inputs".into());
                 rsx! {
                     span { class: "text-xs font-semibold uppercase tracking-wide text-slate-500", "Desk read" }
-                    span { class: chip_class(action_tone(&s.stance)), "{action_label(&s.stance)}" }
+                    span { class: chip_class(action_tone(&s.stance)), title: action_hint(&s.stance), "{action_label(&s.stance)}" }
                     span { class: chip_class(risk_tone(&s.risk.level)), "risk {s.risk.level}" }
                     span { class: "font-mono text-sm text-slate-800", "{dir}" }
                     span { class: "ml-auto text-xs text-slate-500", "rules · read {format_et_day_hm(s.as_of_ns, now)}" }
@@ -199,15 +211,30 @@ pub fn DeskSection(
                             let total = v.recommendations.len();
                             let newest = v.recommendations.iter().map(|r| r.issued_at_ns).max().unwrap_or_default();
                             let shown = if all_recs() { total } else { total.min(RECS_SHOWN) };
+                            let latest = v
+                                .recommendations
+                                .iter()
+                                .max_by_key(|r| r.issued_at_ns)
+                                .map(|r| r.action.clone())
+                                .unwrap_or_default();
+                            // Folded to one line: the stance and its reasoning
+                            // are the desk read's and the sweep's beside it
+                            // (operator review 2026-12-16).
                             rsx! {
-                                p { class: "mb-1 text-xs font-semibold text-slate-700", "Unchanged since {format_et_day_hm(newest, now)}" }
-                                ul { class: "divide-y divide-slate-100",
-                                    for r in v.recommendations.iter().take(shown).cloned() {
-                                        RecRow { key: "{r.id}", rec: r, now }
+                                details { class: "group",
+                                    summary { class: "flex cursor-pointer flex-wrap items-center gap-2 text-xs text-slate-700",
+                                        span { class: "font-semibold", "Unchanged since {format_et_day_hm(newest, now)}" }
+                                        span { class: chip_class(action_tone(&latest)), "{action_label(&latest)}" }
+                                        span { class: "text-slate-500 group-open:hidden", "Show its reasoning" }
                                     }
-                                }
-                                if total > RECS_SHOWN {
-                                    ShowMore { all: all_recs, total, shown: RECS_SHOWN }
+                                    ul { class: "mt-1 divide-y divide-slate-100",
+                                        for r in v.recommendations.iter().take(shown).cloned() {
+                                            RecRow { key: "{r.id}", rec: r, now }
+                                        }
+                                    }
+                                    if total > RECS_SHOWN {
+                                        ShowMore { all: all_recs, total, shown: RECS_SHOWN }
+                                    }
                                 }
                             }
                         }
@@ -529,13 +556,18 @@ fn SweepView(sweeps: Vec<Sweep>, now: i64) -> Element {
             None => rsx! { p { class: "text-sm text-slate-500", "No read yet. The first runs within half an hour." } },
             Some((s, o)) => rsx! {
                 div { class: "flex flex-wrap items-center gap-2",
-                    span { class: chip_class(action_tone(&o.action)), "{action_label(&o.action)}" }
+                    span { class: chip_class(action_tone(&o.action)), title: action_hint(&o.action), "{action_label(&o.action)}" }
                     span { class: chip_class(risk_tone(&o.risk_level)), "Risk {o.risk_level}" }
                     span { class: "text-xs text-slate-500", "{o.horizon}" }
                 }
                 p { class: "mt-1 text-sm text-slate-800", "{o.thesis}" }
                 if !o.invalidation.is_empty() {
-                    p { class: "mt-1 text-xs text-slate-600", "Wrong if: " {o.invalidation.join("; ")} }
+                    div { class: "mt-1 text-xs text-slate-600",
+                        p { class: "font-semibold", "Wrong if" }
+                        ul { class: "list-disc pl-4",
+                            for e in o.invalidation.iter() { li { "{e.trim_end_matches(['.', ';', ' '])}" } }
+                        }
+                    }
                 }
                 p { class: "mt-1 text-xs text-slate-500",
                     "{format_et_day_hm(s.created_at_ns, now)} · {s.tier} · {s.model.clone().unwrap_or_default()} · ${s.cost_usd.round_dp(4)} · {s.wake}"
@@ -551,7 +583,7 @@ fn RecRow(rec: Recommendation, now: i64) -> Element {
     rsx! {
         li { class: "py-2",
             div { class: "flex flex-wrap items-center gap-2",
-                span { class: chip_class(action_tone(&r.action)), "{action_label(&r.action)}" }
+                span { class: chip_class(action_tone(&r.action)), title: action_hint(&r.action), "{action_label(&r.action)}" }
                 span { class: "text-xs text-slate-500", "{source_label(&r.source)} · {r.horizon} · SOXL {r.soxl_price}" }
                 span { class: "ml-auto text-xs text-slate-500", "{format_et_day_hm(r.issued_at_ns, now)}" }
             }

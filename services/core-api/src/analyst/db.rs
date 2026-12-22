@@ -308,7 +308,8 @@ async fn finish(
     }
     let row = sqlx::query(&format!(
         "UPDATE levels_asks SET status = $2, finished_at = now(), cost_usd = $3, tokens_in = $4, \
-                tokens_out = $5, model = $6, proposal = $7, check_result = $8, error = $9 \
+                tokens_out = $5, model = $6, proposal = $7, check_result = $8, error = $9, \
+                fingerprint = $10 \
           WHERE id = $1 RETURNING {COLS}"
     ))
     .bind(id)
@@ -320,6 +321,7 @@ async fn finish(
     .bind(proposal)
     .bind(check)
     .bind(error)
+    .bind(run.fingerprint.as_ref().map(sqlx::types::Json))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

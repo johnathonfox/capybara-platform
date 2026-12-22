@@ -324,6 +324,7 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
             tokens_out: i64::try_from(ledger.output_tokens).ok(),
             models: (!models.is_empty()).then(|| json!(models)),
             transcript: (!turns.is_empty()).then(|| json!(turns)),
+            fingerprint: self.router.provider().fingerprint(),
         }
     }
 

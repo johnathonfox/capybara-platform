@@ -17,7 +17,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings, watch_reviews RESTART IDENTITY")
+    sqlx::query("TRUNCATE watch_events, watch_news, watch_board, watch_grades, watch_recommendations, watch_scores, watch_sweeps, watch_morning, watch_short_volume, watch_earnings, watch_eps_surprises, watch_reviews RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -56,6 +56,36 @@ fn news(key: &str, age: Duration) -> NewWatchNews {
 
 fn day_start() -> chrono::DateTime<Utc> {
     Utc::now() - Duration::hours(1)
+}
+
+/// A one-role run fingerprint whose id is `id`.
+fn print(id: &str) -> contracts::run_fingerprint::RunFingerprint {
+    use contracts::run_fingerprint::{RoleFingerprint, RunFingerprint, SCHEME};
+    RunFingerprint {
+        scheme: SCHEME,
+        roles: vec![RoleFingerprint {
+            role: "r".into(),
+            id: id.into(),
+            prompt: "p".into(),
+            model: "m".into(),
+            tier: "cheap".into(),
+            max_tokens: 1,
+            temperature: "0".into(),
+            input: "i".into(),
+            calls: 1,
+        }],
+    }
+}
+
+/// The stored run's first role id, read the way migration 0043 says to.
+async fn stored_role_id(pool: &sqlx::PgPool, table: &str, id: i64) -> Option<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT fingerprint -> 'roles' -> 0 ->> 'id' FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -207,6 +237,7 @@ async fn a_triage_becomes_an_event_by_the_rule_and_the_cap_holds() {
         },
         cost_usd: d("0.0004"),
         model: Some("deepseek-chat".into()),
+        fingerprint: None,
     };
     let (item, event) = db::report(&pool, first.id, &rep).await.unwrap();
     assert_eq!(item.triage_state, "done");
@@ -238,6 +269,7 @@ async fn a_triage_becomes_an_event_by_the_rule_and_the_cap_holds() {
         },
         cost_usd: d("0.0003"),
         model: None,
+        fingerprint: None,
     };
     let (_, event) = db::report(&pool, second.id, &quiet).await.unwrap();
     assert!(event.is_none(), "positive minor stays on the board");
@@ -276,11 +308,23 @@ async fn a_lapsed_claim_fails_at_its_cap_and_a_failure_is_recorded() {
         panic!("expected work")
     };
     assert_ne!(lapsing.id, failing.id);
-    db::fail(&pool, failing.id, d("0.001"), "unparseable")
-        .await
-        .unwrap();
+    db::fail(
+        &pool,
+        failing.id,
+        d("0.001"),
+        "unparseable",
+        Some(&print("dddd")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_news", failing.id)
+            .await
+            .as_deref(),
+        Some("dddd")
+    );
     assert!(matches!(
-        db::fail(&pool, failing.id, d("0"), "again").await,
+        db::fail(&pool, failing.id, d("0"), "again", None).await,
         Err(WatchDbError::NotClaimed(_))
     ));
     let items = db::list_news(&pool, None, 10).await.unwrap();
@@ -574,11 +618,16 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
             output: sweep_out("no_new_entries"),
             cost_usd: d("0.01"),
             model: Some("claude-haiku-5-5".into()),
+            fingerprint: Some(print("aaaa")),
         },
     )
     .await
     .unwrap();
     let rec_id = rec.expect("the first answer is a change");
+    assert_eq!(
+        stored_role_id(&pool, "watch_sweeps", c.id).await.as_deref(),
+        Some("aaaa")
+    );
     let recs = core_api::watch::desk::list_recommendations(&pool, None, 10)
         .await
         .unwrap();
@@ -595,6 +644,7 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
                 output: sweep_out("wait"),
                 cost_usd: d("0"),
                 model: None,
+                fingerprint: None,
             }
         )
         .await,
@@ -628,6 +678,7 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
             output: sweep_out("no_new_entries"),
             cost_usd: d("0.20"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -715,7 +766,7 @@ async fn a_lapsed_sweep_fails_at_its_cap() {
     assert_eq!(lapsed.cost_usd, d("0.05"));
     // Failing an already-failed sweep is refused.
     assert!(matches!(
-        sweep::fail(&pool, c.id, d("0"), "late").await,
+        sweep::fail(&pool, c.id, d("0"), "late", None).await,
         Err(sweep::SweepError::NotClaimed(_))
     ));
 }
@@ -808,9 +859,15 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
     assert!(matches!(claim("10").await, MClaim::NotDue));
 
     // A failure: due again only after the retry wait.
-    morning::fail(&pool, c.id, d("0.02"), "unparseable")
+    morning::fail(&pool, c.id, d("0.02"), "unparseable", Some(&print("bbbb")))
         .await
         .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_morning", c.id)
+            .await
+            .as_deref(),
+        Some("bbbb")
+    );
     assert!(matches!(claim("10").await, MClaim::NotDue));
     sqlx::query("UPDATE watch_morning SET created_at = now() - interval '11 minutes'")
         .execute(&pool)
@@ -831,6 +888,7 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
             output: morning_out(),
             cost_usd: d("0.04"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -849,6 +907,7 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
                 output: morning_out(),
                 cost_usd: d("0"),
                 model: None,
+                fingerprint: None,
             }
         )
         .await,
@@ -1172,6 +1231,8 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
         net_margin_ttm: None,
         pe_ttm: Some(Decimal::from_str(pe).unwrap()),
         ps_ttm: None,
+        forward_pe: Some(Decimal::from_str("14.47479").unwrap()),
+        forward_peg: None,
         raw: Some(serde_json::json!({ "peTTM": 41.2 })),
     };
     core_api::watch::db::upsert_fundamentals(&pool, &[row("2026-12-02", "40.1")])
@@ -1186,6 +1247,11 @@ async fn fundamentals_upsert_by_symbol_and_keep_raw_only_on_request() {
     assert_eq!(plain.len(), 1, "one row per symbol");
     assert_eq!(plain[0].as_of, "2026-12-03");
     assert_eq!(plain[0].pe_ttm, Some(Decimal::from_str("41.2").unwrap()));
+    assert_eq!(
+        plain[0].forward_pe,
+        Some(Decimal::from_str("14.47479").unwrap())
+    );
+    assert_eq!(plain[0].forward_peg, None);
     assert!(plain[0].raw.is_none());
     let raw = core_api::watch::db::list_fundamentals(&pool, true)
         .await
@@ -1251,6 +1317,7 @@ async fn a_wave_of_pages_is_one_take_and_a_later_page_its_own() {
             },
             cost_usd: d("0.07"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -1261,9 +1328,15 @@ async fn a_wave_of_pages_is_one_take_and_a_later_page_its_own() {
     };
     assert_eq!(c2.input.event["symbol"], "MU");
     assert!(c2.input.wave.is_empty());
-    review::fail(&pool, c2.id, d("0.01"), "unparseable")
+    review::fail(&pool, c2.id, d("0.01"), "unparseable", Some(&print("cccc")))
         .await
         .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_reviews", c2.id)
+            .await
+            .as_deref(),
+        Some("cccc")
+    );
     // A failed attempt waits five minutes before its second.
     assert!(matches!(claim().await.unwrap(), Claim::NotDue));
     let done = review::list_done(&pool, None, 20).await.unwrap();
@@ -1333,4 +1406,33 @@ async fn reviews_stop_at_their_own_daily_cap() {
         .await
         .unwrap();
     assert!(matches!(r, Claim::BudgetExhausted { .. }), "{r:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn eps_surprises_upsert_by_fiscal_quarter_and_read_newest_first() {
+    let pool = pool().await;
+    let row = |q: i64, act: &str| contracts::watch::WatchEpsSurprise {
+        symbol: "NVDA".into(),
+        fiscal_year: 2027,
+        fiscal_quarter: q,
+        period: "2026-10-31".into(),
+        eps_estimate: Some(d("2.5")),
+        eps_actual: Some(d(act)),
+    };
+    db::upsert_eps_surprises(&pool, &[row(2, "2.2"), row(3, "2.6")])
+        .await
+        .unwrap();
+    // A restated quarter replaces, never duplicates.
+    db::upsert_eps_surprises(&pool, &[row(3, "2.68")])
+        .await
+        .unwrap();
+    let got = db::list_eps_surprises_for(&pool, "NVDA", 8).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].fiscal_quarter, 3);
+    assert_eq!(got[0].eps_actual, Some(d("2.68")));
+    assert!(db::list_eps_surprises_for(&pool, "AMD", 8)
+        .await
+        .unwrap()
+        .is_empty());
 }

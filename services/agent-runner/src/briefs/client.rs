@@ -3,6 +3,7 @@
 //! its own promotion records; the worker claims, keeps its lease, and
 //! reports what it registered and what the run cost.
 
+use contracts::run_fingerprint::RunFingerprint;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,6 +52,8 @@ pub struct RunReport {
     pub tokens_out: Option<i64>,
     pub models: Option<Value>,
     pub transcript: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// Why a run failed, as core-api's `/fail` takes it.

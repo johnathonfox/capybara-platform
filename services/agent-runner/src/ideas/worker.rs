@@ -135,6 +135,7 @@ pub fn runner_gate(idea: &Value, c: &Claimed) -> Option<Value> {
             .context
             .earnings_reported_days_ago
             .and_then(|d| u32::try_from(d).ok()),
+        earnings_clear_days: crate::ideas::brief::earnings_clear_days(&c.context.payload),
     };
     serde_json::to_value(trade_idea::check_idea(
         &parsed,
@@ -157,6 +158,7 @@ pub fn report<P: Provider, S: Sleeper>(
         tokens_out: i64::try_from(ledger.output_tokens).ok(),
         models: out.map(|o| json!(o.models)),
         transcript: out.map(|o| json!(o.transcript)),
+        fingerprint: router.provider().fingerprint(),
         runner_gate: out
             .and_then(|o| o.idea.as_ref())
             .and_then(|i| runner_gate(i, c)),

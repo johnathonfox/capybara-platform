@@ -53,6 +53,9 @@ pub struct Watch {
     /// still to read that day.
     fundamentals_day: Option<NaiveDate>,
     fundamentals_todo: Vec<String>,
+    /// The per-stock earnings history's day and the names still to read.
+    history_day: Option<NaiveDate>,
+    history_todo: Vec<String>,
     /// The constituents' earnings rows from the last calendar read, for
     /// the risk score (W10); `None` until one succeeds.
     earnings_rows: Option<Vec<contracts::watch::WatchEarnings>>,
@@ -93,6 +96,8 @@ impl Watch {
             earnings_read_ns: None,
             fundamentals_day: None,
             fundamentals_todo: Vec::new(),
+            history_day: None,
+            history_todo: Vec::new(),
             earnings_rows: None,
             calendar: None,
         }
@@ -108,6 +113,9 @@ impl Watch {
     pub async fn tick(&mut self, now: DateTime<Utc>) {
         let mut errors: Vec<String> = Vec::new();
         let (today, minute) = board::ny(now);
+        // The day the board's change, references and scores measure for:
+        // rolls at 20:00 ET with the overnight session.
+        let bar_day = board::bar_day(today, minute);
         let now_ns = now.timestamp_nanos_opt().unwrap_or(0);
 
         // The phase: core-api's broker-backed clock, else the schedule.
@@ -129,9 +137,11 @@ impl Watch {
         };
         let phase = Phase::from_token(&phase_token);
 
-        // Daily bars, once a New York day (and again until they arrive).
+        // Daily bars, once a trading day (and again until they arrive): at
+        // New York midnight, and again at 20:00 ET for the session just
+        // closed.
         let symbols = self.cfg.all_symbols();
-        if self.bars_day != Some(today) {
+        if self.bars_day != Some(bar_day) {
             match self
                 .alpaca
                 .daily_bars_many(&symbols, board::BARS, today)
@@ -139,7 +149,7 @@ impl Watch {
             {
                 Ok(b) => {
                     self.bars = b;
-                    self.bars_day = Some(today);
+                    self.bars_day = Some(bar_day);
                     let missing: Vec<&String> = symbols
                         .iter()
                         .filter(|s| !self.bars.contains_key(*s))
@@ -207,7 +217,7 @@ impl Watch {
             let done = self
                 .bars
                 .get(sym)
-                .map(|b| board::completed(b, today))
+                .map(|b| board::completed(b, bar_day))
                 .unwrap_or_default();
             let reference: Option<Reference> = board::reference(&done);
             let mut snap = snapshots.get(sym);
@@ -220,8 +230,8 @@ impl Watch {
                     }
                 }
             }
-            let (mut mw, mut m5, mut rv) = (None, None, None);
-            if let Some(t) = snap.and_then(|s| board::tick(s, today)) {
+            let (mut mw, mut m5, mut m15, mut rv) = (None, None, None, None);
+            if let Some(t) = snap.and_then(|s| board::tick(s, bar_day)) {
                 ticks.insert(sym.clone(), t.clone());
                 let o = self.detector.observe(
                     &t,
@@ -235,6 +245,7 @@ impl Watch {
                     // QQQ and SMH: shown, never alerted on.
                     mw = o.move_window_atr;
                     m5 = o.move_5m_atr;
+                    m15 = o.move_15m_atr;
                 } else if flows_only {
                     // SOXL and SOXS: their flows are read, their price never
                     // judged (operator 2026-11-30). Volume alerts only.
@@ -242,11 +253,13 @@ impl Watch {
                 } else {
                     mw = o.move_window_atr;
                     m5 = o.move_5m_atr;
+                    m15 = o.move_15m_atr;
                     events.extend(o.events);
                 }
             }
             let mut row = board::row(sym, role, snap, &done, reference.as_ref(), mw, rv);
             row.move_5m_atr = m5;
+            row.move_15m_atr = m15;
             if from_overnight {
                 row.last_source = Some("overnight".into());
             }
@@ -254,7 +267,7 @@ impl Watch {
         }
 
         // The index composite, from the constituents at the index weights.
-        let series = self.composite_series(today);
+        let series = self.composite_series(bar_day);
         let index = self.index_facts(&rows, &ticks, &series, today);
         if let Some((tick, ix_ref, row)) = index.clone() {
             let mut row = row;
@@ -264,6 +277,7 @@ impl Watch {
                         .observe(&t, Some(&ix_ref), true, &clock, &self.cfg.thresholds);
                 row.move_window_atr = o.move_window_atr;
                 row.move_5m_atr = o.move_5m_atr;
+                row.move_15m_atr = o.move_15m_atr;
                 events.extend(o.events);
             }
             rows.insert(0, row);
@@ -332,6 +346,9 @@ impl Watch {
         if let Err(e) = self.fundamentals_tick(today).await {
             errors.push(format!("fundamentals: {e}"));
         }
+        if let Err(e) = self.earnings_history_tick(today).await {
+            errors.push(format!("earnings history: {e}"));
+        }
 
         if let Err(e) = self.short_volume_tick(today, minute).await {
             errors.push(format!("short volume: {e}"));
@@ -339,7 +356,7 @@ impl Watch {
 
         if self.cfg.desk.is_some() {
             if let Err(e) = self
-                .desk_tick(&rows, &ticks, &series, phase, today, now_ns)
+                .desk_tick(&rows, &ticks, &series, phase, today, bar_day, now_ns)
                 .await
             {
                 errors.push(format!("desk: {e}"));
@@ -542,6 +559,75 @@ impl Watch {
         Ok(())
     }
 
+    /// Per-stock earnings history (operator 2026-12-16): once a New York
+    /// day, `history_per_tick` names a tick, each name's own calendar
+    /// (45 days back to 150 ahead: its next report, which the market-wide
+    /// read's 21 days misses) and its EPS surprises. A name that fails goes
+    /// to the back of the day's queue, as fundamentals do.
+    async fn earnings_history_tick(&mut self, today: NaiveDate) -> anyhow::Result<()> {
+        let Some(cfg) = self.cfg.earnings.clone() else {
+            return Ok(());
+        };
+        if cfg.history_per_tick == 0 {
+            return Ok(());
+        }
+        if self.history_day != Some(today) {
+            self.history_day = Some(today);
+            self.history_todo = self.cfg.constituents.clone();
+        }
+        if self.history_todo.is_empty() {
+            return Ok(());
+        }
+        let finnhub = context_sources::finnhub::Finnhub::new(&cfg.finnhub);
+        let take = cfg.history_per_tick.min(self.history_todo.len());
+        let batch: Vec<String> = self.history_todo.drain(..take).collect();
+        let (mut calendar, mut surprises, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for sym in batch {
+            let cal = finnhub
+                .earnings_for(
+                    &sym,
+                    today - chrono::Duration::days(45),
+                    today + chrono::Duration::days(150),
+                )
+                .await;
+            let eps = finnhub.eps_surprises(&sym).await;
+            match (cal, eps) {
+                (Ok(c), Ok(e)) => {
+                    calendar.extend(crate::earnings::rows(&c, &self.cfg.weights));
+                    surprises.extend(crate::earnings::surprise_rows(&e));
+                }
+                (c, e) => {
+                    let err = c
+                        .err()
+                        .map(|e| e.to_string())
+                        .or(e.err().map(|e| e.to_string()));
+                    tracing::warn!(symbol = %sym, error = ?err, "index-watch: earnings history read failed");
+                    failed.push(sym);
+                }
+            }
+        }
+        self.history_todo.extend(failed);
+        let stored = if calendar.is_empty() {
+            0
+        } else {
+            self.core.post_earnings(&calendar).await?
+        };
+        let stored_eps = if surprises.is_empty() {
+            0
+        } else {
+            self.core.post_eps_surprises(&surprises).await?
+        };
+        tracing::info!(
+            calendar = calendar.len(),
+            stored,
+            surprises = surprises.len(),
+            stored_eps,
+            left = self.history_todo.len(),
+            "index-watch: earnings history"
+        );
+        Ok(())
+    }
+
     /// The constituents' earnings: read Finnhub's calendar from a week back
     /// to three weeks ahead every `refresh_mins`, store the index's names,
     /// and raise each report's heads-up (core-api dedupes them).
@@ -719,6 +805,7 @@ impl Watch {
             atr_pct: Some((atr / last_close * Decimal::ONE_HUNDRED).round_dp(2)),
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: closes
@@ -745,6 +832,7 @@ impl Watch {
     /// is the constituents or the composite built from them; SOXL's price
     /// rides along for reference only. Skipped whole when an input cannot be
     /// read: a stance from half the facts is worse than none this tick.
+    #[allow(clippy::too_many_arguments)]
     async fn desk_tick(
         &mut self,
         rows: &[contracts::watch::BoardRow],
@@ -752,6 +840,7 @@ impl Watch {
         series: &[composite::Session],
         phase: Phase,
         today: NaiveDate,
+        bar_day: NaiveDate,
         now_ns: i64,
     ) -> Result<(), String> {
         let Some(desk) = self.cfg.desk.clone() else {
@@ -774,7 +863,7 @@ impl Watch {
                 let done = self
                     .bars
                     .get(&r.symbol)
-                    .map(|b| board::completed(b, today))
+                    .map(|b| board::completed(b, bar_day))
                     .unwrap_or_default();
                 (r.symbol.as_str(), done)
             })

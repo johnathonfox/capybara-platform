@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::run_fingerprint::RunFingerprint;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -236,6 +237,9 @@ pub struct TriageReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A failed triage: what it cost and a short kind, never model text.
@@ -244,6 +248,9 @@ pub struct TriageReport {
 pub struct TriageFailure {
     pub cost_usd: Decimal,
     pub error: String,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// The day's triage spend against its cap.
@@ -292,6 +299,9 @@ pub struct BoardRow {
     /// it (operator 2026-12-04).
     #[serde(default)]
     pub move_5m_atr: Option<Decimal>,
+    /// The same over fifteen minutes (operator 2026-12-16). Board only.
+    #[serde(default)]
+    pub move_15m_atr: Option<Decimal>,
     /// Where `last` came from when it is not the platform feed: `overnight`
     /// for a market marker read on Alpaca's overnight feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -765,6 +775,9 @@ pub struct SweepReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A stored sweep, for the page.
@@ -852,6 +865,25 @@ pub struct WatchEarnings {
     pub fiscal_year: Option<i64>,
 }
 
+/// One constituent's EPS for one fiscal quarter, actual against estimate
+/// (operator 2026-12-16: per-stock earnings history). Finnhub's
+/// `/stock/earnings`: the last four quarters on the current plan. `period`
+/// is the calendar quarter Finnhub files it under (YYYY-MM-DD), not the
+/// report date; the calendar (`WatchEarnings`) has that, for recent reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchEpsSurprise {
+    pub symbol: String,
+    pub fiscal_year: i64,
+    pub fiscal_quarter: i64,
+    /// YYYY-MM-DD.
+    pub period: String,
+    #[serde(default)]
+    pub eps_estimate: Option<Decimal>,
+    #[serde(default)]
+    pub eps_actual: Option<Decimal>,
+}
+
 /// One constituent's fundamentals (W11, operator 2026-11-30: "revenue,
 /// margins, or valuation"): Finnhub's basic financials, read once a New York
 /// day by index-watch, for the daily brief only. Percentages are in percent
@@ -877,6 +909,14 @@ pub struct WatchFundamentals {
     pub pe_ttm: Option<Decimal>,
     #[serde(default)]
     pub ps_ttm: Option<Decimal>,
+    /// Price over the next year's estimated EPS, as Finnhub computes it
+    /// (`forwardPE`; operator 2026-12-17).
+    #[serde(default)]
+    pub forward_pe: Option<Decimal>,
+    /// Forward P/E over expected EPS growth (`forwardPEG`): under 1 reads
+    /// as cheap for the growth.
+    #[serde(default)]
+    pub forward_peg: Option<Decimal>,
     #[serde(default)]
     pub raw: Option<serde_json::Value>,
 }
@@ -987,6 +1027,9 @@ pub struct MorningReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A stored morning brief, for the page.
@@ -1074,6 +1117,9 @@ pub struct ReviewReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A finished review, for the phone and the page.

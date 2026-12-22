@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use contracts::watch::{BoardRow, WatchEvent, WatchNews};
 
 use crate::api::{WatchBoardView, WatchBudgetView};
+use crate::app::Route;
 use crate::components::chart::TrendChart;
 use crate::components::idea_status::ago;
 use crate::components::ui::{chip_class, format_et_day_hm, now_ns, use_tick, Tone};
@@ -156,9 +157,15 @@ pub fn watch_status(v: &WatchBoardView, now: i64) -> (Tone, String) {
     if let Some(e) = &hb.last_error {
         text.push_str(&format!(" · last tick failed at: {e}"));
     }
+    // The broker's calendar unread: session hours unconfirmed. Said here,
+    // once, not in the brief's prose (operator review 2026-12-16).
+    let no_calendar = v.board.as_ref().is_some_and(|b| b.market.is_none());
+    if no_calendar {
+        text.push_str(" · calendar unread: session hours unconfirmed");
+    }
     let tone = if age_s > 600 {
         Tone::Bad
-    } else if hb.last_error.is_some() {
+    } else if hb.last_error.is_some() || no_calendar {
         Tone::Warn
     } else {
         Tone::Good
@@ -190,6 +197,18 @@ pub const LIST_SHOWN: usize = 10;
 pub const GROUP_MIN: usize = 3;
 /// How far apart in time two events of one kind may be and still group.
 const GROUP_SPAN_NS: i64 = 10 * 60 * 1_000_000_000;
+/// The overnight session's gaps arrive one by one over hours, not at the
+/// open's minute: one session of them reads as one row (operator review
+/// 2026-12-16: eight separate GAP UP … OVERNIGHT warnings).
+const OVERNIGHT_SPAN_NS: i64 = 12 * 60 * 60 * 1_000_000_000;
+
+fn group_span(pattern: &str) -> i64 {
+    if pattern.ends_with("OVERNIGHT") {
+        OVERNIGHT_SPAN_NS
+    } else {
+        GROUP_SPAN_NS
+    }
+}
 
 /// The page's sections, in order, for the jump bar: (element id, label).
 pub const SECTIONS: [(&str, &str); 8] = [
@@ -254,9 +273,10 @@ pub fn group_events(events: &[WatchEvent]) -> Vec<EventItem> {
     for e in events {
         let pat = event_pattern(e);
         let t = e.observed_at_ns;
-        let found = clusters.iter_mut().find(|c| {
-            c.0 == e.severity && c.1 == pat && t >= c.2 - GROUP_SPAN_NS && t <= c.3 + GROUP_SPAN_NS
-        });
+        let span = group_span(&pat);
+        let found = clusters
+            .iter_mut()
+            .find(|c| c.0 == e.severity && c.1 == pat && t >= c.2 - span && t <= c.3 + span);
         match found {
             Some(c) => {
                 c.2 = c.2.min(t);
@@ -308,6 +328,9 @@ fn jump_to(id: &'static str) {
 #[component]
 pub fn Watch() -> Element {
     let mut selected = use_signal(|| None::<String>);
+    // The board's move column: 5, 15 or the move window's minutes; 0 is
+    // the move window (its length comes with the board).
+    let move_win = use_signal(|| 0_i64);
     let mut board = use_resource(crate::api::watch_board);
     let mut budget = use_resource(crate::api::watch_budget);
     let mut events = use_resource(move || crate::api::watch_events(selected()));
@@ -318,6 +341,8 @@ pub fn Watch() -> Element {
     let mut sweeps = use_resource(crate::api::watch_sweeps);
     let mut morning = use_resource(crate::api::watch_morning);
     let mut flows = use_resource(crate::api::watch_flows);
+    // Daily figures (Finnhub's basic financials): read once with the page.
+    let fundamentals = use_resource(crate::api::watch_fundamentals);
     let mut earnings = use_resource(crate::api::watch_earnings);
     let all_events = use_signal(|| false);
     let all_news = use_signal(|| false);
@@ -357,12 +382,19 @@ pub fn Watch() -> Element {
         div { class: "min-w-0",
             div { class: "mx-auto max-w-7xl px-6 pb-6",
                 h1 { class: "mt-6 mb-1 text-2xl font-bold tracking-tight text-slate-900", "Index watch" }
-                p { class: "mb-3 text-sm text-slate-600",
-                    "The SOXL desk's underlying stocks, watched around the clock. The desk itself is paused: nothing here trades or changes an order. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record."
+                details { class: "mb-3 text-sm text-slate-600",
+                    summary { class: "cursor-pointer text-slate-500", "The SOXL desk's underlying stocks, watched around the clock. Nothing here trades or changes an order." }
+                    p { class: "mt-1",
+                        "The desk itself is paused. Sent to Telegram: falls, gaps up and down, earnings results, news triaged negative or major, and a frontier model's take after each page. Recommendations are unvalidated and graded in the track record. Click a stock's name for its own page: its news, events and earnings."
+                    }
                 }
                 if let Some(b) = board_view.as_ref().and_then(|v| v.board.clone()) {
                     SoxlHero { board: b, now }
                 }
+                // The answer first: the desk's stance, risk and direction sit
+                // straight under the price, above the section tabs (operator
+                // review 2026-12-16).
+                crate::screens::watch_desk::StatusStrip { scores: scores(), now }
                 nav { class: "sticky top-0 z-20 -mx-6 mb-4 flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-slate-200 bg-slate-50 px-6 py-2",
                     "aria-label": "Sections",
                     for (id, label) in SECTIONS {
@@ -376,7 +408,6 @@ pub fn Watch() -> Element {
                     }
                     span { class: "ml-auto {chip_class(freshness.0)}", "{freshness.1}" }
                 }
-                crate::screens::watch_desk::StatusStrip { scores: scores(), now }
                 section { id: "board", class: "mb-6 scroll-mt-16",
                     match board() {
                         None => rsx! { p { class: "text-sm text-slate-500", "Loading the board…" } },
@@ -385,7 +416,18 @@ pub fn Watch() -> Element {
                                 "Could not load the board from core-api. This is unknown, not all clear."
                             }
                         },
-                        Some(Ok(v)) => rsx! { BoardSection { view: v.clone(), now, selected } },
+                        Some(Ok(v)) => rsx! {
+                            BoardSection {
+                                view: v.clone(),
+                                now,
+                                selected,
+                                move_win,
+                                fwd: match fundamentals() {
+                                    Some(Ok(f)) => forward_map(&f.rows),
+                                    _ => Forward::new(),
+                                },
+                            }
+                        },
                     }
                     match budget() {
                         Some(Ok(b)) => rsx! { p { class: "mt-2 text-xs text-slate-500", "{budget_line(&b)}" } },
@@ -496,7 +538,13 @@ pub fn Watch() -> Element {
 }
 
 #[component]
-fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>) -> Element {
+fn BoardSection(
+    view: WatchBoardView,
+    now: i64,
+    selected: Signal<Option<String>>,
+    move_win: Signal<i64>,
+    fwd: Forward,
+) -> Element {
     let Some(board) = view.board.clone() else {
         let (tone, status) = watch_status(&view, now);
         return rsx! { p { class: chip_class(tone), "{status}" } };
@@ -520,13 +568,16 @@ fn BoardSection(view: WatchBoardView, now: i64, selected: Signal<Option<String>>
             span { class: sign_class(median), "{pct(median)}" }
             " {since}"
         }
-        BoardTable { rows: index_rows, mins, now, selected }
+        BoardTable { rows: index_rows, mins, now, selected, move_win, fwd: fwd.clone() }
         if !outside.is_empty() {
-            h3 { class: "mt-4 mb-1 text-sm font-semibold text-slate-800", "Outside the index" }
-            p { class: "mb-2 text-xs text-slate-500",
-                "The funds and the market markers: not in the composite, the breadth or the scores. The funds are read as flows (volume and short sales), never their price; the markers are for your eyes only."
+            div { class: "mt-4 mb-1 flex items-center gap-2",
+                h3 { class: "text-sm font-semibold text-slate-800", "Outside the index" }
+                crate::components::ui::DisplayOnly { why: "Not in the composite, the breadth or the scores (DECISIONS 45).".to_string() }
             }
-            BoardTable { rows: outside, mins, now, selected }
+            p { class: "mb-2 text-xs text-slate-500",
+                "The funds and the market markers. The funds are read as flows (volume and short sales), never their price."
+            }
+            BoardTable { rows: outside, mins, now, selected, move_win, fwd: fwd.clone() }
         }
     }
 }
@@ -569,10 +620,12 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
     let Some(r) = board.rows.iter().find(|r| r.role == "fund").cloned() else {
         return rsx! {};
     };
-    let since = if since_last_close(&board) {
-        "since the last close"
-    } else {
-        "today"
+    // The baseline named, so it reads beside the price panel's "vs prior
+    // close" (operator review 2026-12-16).
+    let since = match r.prev_close {
+        Some(p) => format!("since the {} close", price(p)),
+        None if since_last_close(&board) => "since the last close".to_string(),
+        None => "today".to_string(),
     };
     let view = trend_view(&board.trend, range());
     let avg = |v: Option<Decimal>| v.map(price).unwrap_or_else(|| "—".into());
@@ -598,7 +651,9 @@ pub fn SoxlHero(board: contracts::watch::WatchBoard, now: i64) -> Element {
                     "last trade "
                     {r.last_trade_ns.map(|t| ago(now, t)).unwrap_or_else(|| "—".into())}
                 }
-                div { title: "Never scored, graded or recommended from (DECISIONS 45)", "for your eyes only" }
+                div { class: "mt-1",
+                    crate::components::ui::DisplayOnly { why: "SOXL's price is never scored, graded or recommended from (DECISIONS 45).".to_string() }
+                }
             }
         }
         div { class: "mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500",
@@ -734,13 +789,109 @@ pub fn trend_view(bars: &[contracts::watch::TrendBar], sessions: usize) -> Trend
     }
 }
 
+/// The board's optional columns, each shown only when some row has a
+/// value: overnight, Rel vol is empty on every row and the short moves on
+/// most (operator review 2026-12-16).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Columns {
+    /// Some row has a move over any of the windows: the picker stays
+    /// reachable when the picked window is empty.
+    pub moves: bool,
+    pub rel_volume: bool,
+}
+
+impl Columns {
+    pub fn of(rows: &[BoardRow]) -> Self {
+        Columns {
+            moves: rows.iter().any(|r| {
+                r.move_5m_atr.is_some() || r.move_15m_atr.is_some() || r.move_window_atr.is_some()
+            }),
+            rel_volume: rows.iter().any(|r| r.rel_volume.is_some()),
+        }
+    }
+}
+
+/// A stock's forward P/E and PEG, from its fundamentals row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Fwd {
+    pub pe: Option<Decimal>,
+    pub peg: Option<Decimal>,
+}
+
+/// Forward figures by symbol, for the stocks that have any.
+pub type Forward = std::collections::BTreeMap<String, Fwd>;
+
+pub fn forward_map(rows: &[contracts::watch::WatchFundamentals]) -> Forward {
+    rows.iter()
+        .filter(|f| f.forward_pe.is_some() || f.forward_peg.is_some())
+        .map(|f| {
+            (
+                f.symbol.clone(),
+                Fwd {
+                    pe: f.forward_pe,
+                    peg: f.forward_peg,
+                },
+            )
+        })
+        .collect()
+}
+
+/// A valuation multiple to one decimal (two under 10 for PEG-sized
+/// figures): "n/m" when zero or negative (no earnings to divide by), "—"
+/// when absent.
+pub fn multiple(d: Option<Decimal>, unit: &str) -> String {
+    match d {
+        None => "—".into(),
+        Some(d) if d <= Decimal::ZERO => "n/m".into(),
+        Some(d) if d < Decimal::from(10) && unit.is_empty() => format!("{}", d.round_dp(2)),
+        Some(d) => format!("{}{unit}", d.round_dp(1)),
+    }
+}
+
+/// The move column's windows: 5 and 15 minutes, then the move window's
+/// own length (30 by default), each once (operator 2026-12-16).
+pub fn move_windows(mins: i64) -> Vec<i64> {
+    let mut v = vec![5, 15, mins];
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The picked window in minutes; 0 is the move window's.
+pub fn window_minutes(picked: i64, mins: i64) -> i64 {
+    if picked == 0 {
+        mins
+    } else {
+        picked
+    }
+}
+
+/// A row's move over `win` minutes, in ATRs: the move window's own figure
+/// when `win` is its length.
+pub fn row_move(r: &BoardRow, win: i64, mins: i64) -> Option<Decimal> {
+    if win == mins {
+        r.move_window_atr
+    } else if win == 5 {
+        r.move_5m_atr
+    } else if win == 15 {
+        r.move_15m_atr
+    } else {
+        None
+    }
+}
+
 #[component]
 fn BoardTable(
     rows: Vec<BoardRow>,
     mins: i64,
     now: i64,
     selected: Signal<Option<String>>,
+    move_win: Signal<i64>,
+    fwd: Forward,
 ) -> Element {
+    let cols = Columns::of(&rows);
+    let win = window_minutes(move_win(), mins);
+    let show_fwd = rows.iter().any(|r| fwd.contains_key(&r.symbol));
     rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "w-full text-sm",
@@ -749,12 +900,37 @@ fn BoardTable(
                         th { class: "sticky left-0 z-10 bg-slate-50 px-3 py-2", "Name" }
                         th { class: "px-3 py-2 text-right", "Last" }
                         th { class: "px-3 py-2 text-right", "Day" }
-                        th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last 5 minutes, in ATRs. Shown only: nothing alerts on it", "5 min (ATR)" }
-                        th { class: "px-3 py-2 text-right", title: "Last price against the oldest price in the last {mins} minutes, in ATRs", "{mins} min (ATR)" }
+                        if cols.moves {
+                            th { class: "px-3 py-2 text-right normal-case", title: "Last price against the oldest price in the window, in ATRs. Pick the window; only the {mins}-minute one alerts",
+                                div { class: "flex items-center justify-end gap-1",
+                                    span { class: "uppercase", "Move (ATR)" }
+                                    select {
+                                        "aria-label": "Move window",
+                                        class: "rounded border border-slate-300 bg-white px-1 py-0 font-mono text-[11px] normal-case text-slate-800",
+                                        value: "{win}",
+                                        onchange: move |e| {
+                                            if let Ok(m) = e.value().parse::<i64>() {
+                                                let mut w = move_win;
+                                                w.set(if m == mins { 0 } else { m });
+                                            }
+                                        },
+                                        for m in move_windows(mins) {
+                                            option { key: "{m}", value: "{m}", selected: win == m, "{m} min" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         th { class: "px-3 py-2 text-right", "5 days" }
                         th { class: "px-3 py-2 text-right", "20 days" }
                         th { class: "px-3 py-2 text-right", title: "14-session ATR as a percent of the last close", "ATR" }
-                        th { class: "px-3 py-2 text-right", title: "Today's volume against its 20-session pace", "Rel vol" }
+                        if show_fwd {
+                            th { class: "px-3 py-2 text-right", title: "Price over the next year's estimated EPS (Finnhub's forwardPE, read once a day). n/m: estimated earnings are zero or negative", "Fwd P/E" }
+                            th { class: "px-3 py-2 text-right", title: "Forward P/E over expected EPS growth (Finnhub's forwardPEG). Under 1: cheap for the growth expected", "Fwd PEG" }
+                        }
+                        if cols.rel_volume {
+                            th { class: "px-3 py-2 text-right", title: "Today's volume against its 20-session pace", "Rel vol" }
+                        }
                         th { class: "px-3 py-2", "20 closes" }
                         th { class: "px-3 py-2 text-right", "Trade" }
                     }
@@ -769,14 +945,25 @@ fn BoardTable(
                                 _ => "",
                             },
                             td { class: if r.role == "composite" { "sticky left-0 z-10 bg-brand-dim px-3 py-1.5" } else { "sticky left-0 z-10 bg-white px-3 py-1.5" },
-                                button {
-                                    class: "font-semibold text-slate-900 hover:underline",
-                                    title: "Show this name's events and news",
-                                    onclick: {
-                                        let s = r.symbol.clone();
-                                        move |_| selected.set(Some(s.clone()))
-                                    },
-                                    "{r.symbol}"
+                                if r.role == "composite" {
+                                    button {
+                                        class: "font-semibold text-slate-900 hover:underline",
+                                        title: "Show this name's events and news",
+                                        onclick: {
+                                            let s = r.symbol.clone();
+                                            move |_| selected.set(Some(s.clone()))
+                                        },
+                                        "{r.symbol}"
+                                    }
+                                } else {
+                                    // Its own page: news, events and earnings
+                                    // (operator 2026-12-16).
+                                    Link {
+                                        to: Route::WatchSymbol { symbol: r.symbol.clone() },
+                                        class: "font-semibold text-slate-900 hover:underline",
+                                        title: "Open {r.symbol}'s page: news, events and earnings",
+                                        "{r.symbol}"
+                                    }
                                 }
                                 if r.role == "fund" {
                                     span { class: "ml-1 text-[10px] uppercase text-slate-500", title: "Its price is never judged or graded; its volume and short sales are read as flows", "flows only" }
@@ -798,19 +985,35 @@ fn BoardTable(
                                 }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_pct)}", "{pct(r.change_pct)}" }
-                            td { class: "px-3 py-1.5 text-right {move_class(r.move_5m_atr)}",
-                                {r.move_5m_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
-                            }
-                            td { class: "px-3 py-1.5 text-right {move_class(r.move_window_atr)}",
-                                {r.move_window_atr.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                            if cols.moves {
+                                {
+                                    let m = row_move(&r, win, mins);
+                                    rsx! {
+                                        td { class: "px-3 py-1.5 text-right {move_class(m)}",
+                                            {m.map(|m| format!("{m:+}")).unwrap_or_else(|| "—".into())}
+                                        }
+                                    }
+                                }
                             }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_5d_pct)}", "{pct(r.change_5d_pct)}" }
                             td { class: "px-3 py-1.5 text-right {sign_class(r.change_20d_pct)}", "{pct(r.change_20d_pct)}" }
                             td { class: "px-3 py-1.5 text-right text-slate-600",
                                 {r.atr_pct.map(|a| format!("{a}%")).unwrap_or_else(|| "—".into())}
                             }
-                            td { class: "px-3 py-1.5 text-right text-slate-600",
-                                {r.rel_volume.map(|v| format!("{v}x")).unwrap_or_else(|| "—".into())}
+                            if show_fwd {
+                                {
+                                    let f = fwd.get(&r.symbol).copied().unwrap_or_default();
+                                    let (fpe, fpeg) = (multiple(f.pe, "x"), multiple(f.peg, ""));
+                                    rsx! {
+                                        td { class: "px-3 py-1.5 text-right text-slate-600", "{fpe}" }
+                                        td { class: "px-3 py-1.5 text-right text-slate-600", "{fpeg}" }
+                                    }
+                                }
+                            }
+                            if cols.rel_volume {
+                                td { class: "px-3 py-1.5 text-right text-slate-600",
+                                    {r.rel_volume.map(|v| format!("{v}x")).unwrap_or_else(|| "—".into())}
+                                }
                             }
                             td { class: "px-3 py-1.5",
                                 svg { width: "80", height: "20", view_box: "0 0 80 20",
@@ -835,7 +1038,7 @@ fn BoardTable(
 }
 
 #[component]
-fn EventRow(event: WatchEvent, now: i64) -> Element {
+pub fn EventRow(event: WatchEvent, now: i64) -> Element {
     let e = event;
     rsx! {
         li { class: "py-2",
@@ -856,7 +1059,7 @@ fn EventRow(event: WatchEvent, now: i64) -> Element {
 }
 
 #[component]
-fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
+pub fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i64) -> Element {
     let label = group_label(&events, &pattern);
     let mut seen: Vec<String> = Vec::new();
     for e in events.iter() {
@@ -890,7 +1093,7 @@ fn EventGroup(severity: String, pattern: String, events: Vec<WatchEvent>, now: i
 }
 
 #[component]
-fn NewsRow(item: WatchNews, now: i64) -> Element {
+pub fn NewsRow(item: WatchNews, now: i64) -> Element {
     let n = item;
     let link = n
         .url
@@ -899,7 +1102,15 @@ fn NewsRow(item: WatchNews, now: i64) -> Element {
     rsx! {
         li { class: "py-2",
             div { class: "flex flex-wrap items-center gap-2",
-                span { class: "font-mono text-xs text-slate-500", {n.symbols.join(", ")} }
+                span { class: "font-mono text-xs text-slate-500",
+                    for (i, sym) in n.symbols.iter().enumerate() {
+                        // A plain link, so the row renders outside a Router.
+                        span { key: "{sym}",
+                            if i > 0 { ", " }
+                            a { href: "/watch/{sym}", class: "hover:underline", "{sym}" }
+                        }
+                    }
+                }
                 if let Some(t) = n.triage.clone() {
                     span { class: chip_class(sentiment_tone(&t.sentiment)), "{t.sentiment}" }
                     if t.impact == "major" {
@@ -945,10 +1156,68 @@ mod tests {
             atr_pct: None,
             move_window_atr: None,
             move_5m_atr: None,
+            move_15m_atr: None,
             last_source: None,
             rel_volume: None,
             closes: vec![],
         }
+    }
+
+    #[test]
+    fn a_column_with_no_value_on_any_row_is_left_out() {
+        let mut a = row("NVDA", "constituent", None);
+        let b = row("AMD", "constituent", None);
+        let none = Columns::of(&[a.clone(), b.clone()]);
+        assert_eq!(
+            none,
+            Columns {
+                moves: false,
+                rel_volume: false
+            }
+        );
+        a.move_15m_atr = Some(dec!(0.02));
+        let some = Columns::of(&[a, b]);
+        assert!(some.moves && !some.rel_volume);
+    }
+
+    #[test]
+    fn forward_multiples_read_plainly() {
+        assert_eq!(multiple(Some(dec!(14.47479)), "x"), "14.5x");
+        assert_eq!(multiple(Some(dec!(0.2569)), ""), "0.26");
+        assert_eq!(multiple(Some(dec!(-3.2)), "x"), "n/m");
+        assert_eq!(multiple(None, ""), "—");
+        let rows = vec![contracts::watch::WatchFundamentals {
+            symbol: "NVDA".into(),
+            as_of: "2026-12-17".into(),
+            revenue_growth_ttm_yoy: None,
+            revenue_growth_quarterly_yoy: None,
+            gross_margin_ttm: None,
+            operating_margin_ttm: None,
+            net_margin_ttm: None,
+            pe_ttm: None,
+            ps_ttm: None,
+            forward_pe: Some(dec!(14.5)),
+            forward_peg: None,
+            raw: None,
+        }];
+        let m = forward_map(&rows);
+        assert_eq!(m["NVDA"].pe, Some(dec!(14.5)));
+    }
+
+    #[test]
+    fn the_move_column_reads_the_picked_window() {
+        let mut r = row("NVDA", "constituent", None);
+        r.move_5m_atr = Some(dec!(0.1));
+        r.move_15m_atr = Some(dec!(0.2));
+        r.move_window_atr = Some(dec!(0.3));
+        assert_eq!(move_windows(30), vec![5, 15, 30]);
+        assert_eq!(move_windows(15), vec![5, 15]);
+        assert_eq!(window_minutes(0, 30), 30);
+        assert_eq!(row_move(&r, 5, 30), Some(dec!(0.1)));
+        assert_eq!(row_move(&r, 15, 30), Some(dec!(0.2)));
+        assert_eq!(row_move(&r, 30, 30), Some(dec!(0.3)));
+        // A move window of 15 minutes reads its own figure.
+        assert_eq!(row_move(&r, 15, 15), Some(dec!(0.3)));
     }
 
     #[test]
@@ -1006,7 +1275,11 @@ mod tests {
                 rows: vec![],
                 weights: Default::default(),
                 trend: Vec::new(),
-                market: None,
+                market: Some(contracts::watch::WatchMarket {
+                    today: "2026-12-16".into(),
+                    today_session: None,
+                    next_session: None,
+                }),
             }),
             heartbeat: Some(WatchHeartbeat {
                 last_tick_ns: 1_000 * s,
@@ -1026,6 +1299,12 @@ mod tests {
         let (tone, text) = watch_status(&v, 1_060 * s);
         assert_eq!(tone, Tone::Warn);
         assert!(text.ends_with("last tick failed at: news"));
+        // No calendar: said once, in the status line.
+        v.heartbeat.as_mut().unwrap().last_error = None;
+        v.board.as_mut().unwrap().market = None;
+        let (tone, text) = watch_status(&v, 1_060 * s);
+        assert_eq!(tone, Tone::Warn);
+        assert!(text.ends_with("calendar unread: session hours unconfirmed"));
     }
 
     #[test]
@@ -1085,7 +1364,10 @@ mod tests {
         };
         let html = crate::testing::render(NewsRow, NewsRowProps { item: n, now: 0 });
         assert!(html.contains("href=\"https://example.com/a\""), "{html}");
-        assert!(html.contains("NVDA, AMD"));
+        assert!(
+            html.contains("href=\"/watch/NVDA\"") && html.contains("href=\"/watch/AMD\""),
+            "{html}"
+        );
         assert!(html.contains("negative") && html.contains("major"));
         assert!(html.contains("Outlook lowered."));
     }
@@ -1166,6 +1448,32 @@ mod tests {
             })
             .collect();
         assert_eq!(rest, vec![3, 5, 6, 7], "a pair and a warn stay single");
+    }
+
+    #[test]
+    fn an_overnight_session_of_gaps_reads_as_one_row() {
+        // Newest first, as the list comes: 20:26 to 21:32 ET, hours apart.
+        let list = vec![
+            ev(1, "TER", "warn", "TER GAP UP 2.0% OVERNIGHT", 1276),
+            ev(2, "ARM", "warn", "ARM GAP UP 2.5% OVERNIGHT", 1275),
+            ev(3, "UMC", "warn", "UMC GAP UP 4.1% OVERNIGHT", 1231),
+            ev(4, "ASX", "warn", "ASX GAP UP 3.0% OVERNIGHT", 1226),
+            ev(5, "UMC", "warn", "UMC GAP UP 2.0% OVERNIGHT", 1170),
+        ];
+        let items = group_events(&list);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EventItem::Group {
+                events, pattern, ..
+            } => {
+                assert_eq!(events.len(), 5);
+                assert_eq!(
+                    group_label(events, pattern),
+                    "4 names, 5 events: GAP UP … OVERNIGHT"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

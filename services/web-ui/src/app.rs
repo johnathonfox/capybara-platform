@@ -15,6 +15,7 @@ use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea, TradingScan};
 use crate::screens::watch::Watch;
+use crate::screens::watch_symbol::WatchSymbol;
 
 pub use route::Route;
 
@@ -83,6 +84,10 @@ mod route {
             // events for the SOXL desk's underlying stocks.
             #[route("/watch")]
             Watch {},
+            // One stock from the watch: its row, fundamentals, earnings,
+            // events and news (operator 2026-12-16). Read-only like /watch.
+            #[route("/watch/:symbol")]
+            WatchSymbol { symbol: String },
             #[route("/ideas/:id")]
             IdeaDetail { id: String },
             // Detail screen for one strategy id — Task 4. Must be declared
@@ -103,6 +108,41 @@ mod route {
             // is load-bearing, not a redundant belt-and-suspenders check.
             #[route("/admin/panic")]
             AdminPanic {},
+    }
+}
+
+/// The browser tab's title for a route: the page, then the app. Every
+/// protected page gets one from `RouteTitle` (2026-12-16: the tab read
+/// dioxus's default `dioxus | ⛺`).
+pub fn page_title(route: &Route) -> String {
+    let page = match route {
+        Route::Login {} => "Sign in".to_string(),
+        Route::Setup {} => "Setup".to_string(),
+        Route::Leaderboard {} => "Leaderboard".to_string(),
+        Route::Dashboard {} => "Dashboard".to_string(),
+        Route::Trading {} | Route::TradingIdea { .. } | Route::TradingScan { .. } => {
+            "Trading".to_string()
+        }
+        Route::StrategyFactory {} => "Factory".to_string(),
+        Route::StrategyDetail { id } => format!("Strategy {id}"),
+        Route::Scanner {} => "Scanner".to_string(),
+        Route::Ideas {} => "Ideas".to_string(),
+        Route::IdeaDetail { .. } => "Idea".to_string(),
+        Route::NetWorth {} => "Net worth".to_string(),
+        Route::SystemHealth {} => "System".to_string(),
+        Route::Watch {} => "Index Watch".to_string(),
+        Route::WatchSymbol { symbol } => format!("{} · Index Watch", symbol.to_ascii_uppercase()),
+        Route::AdminPanic {} => "Kill switch".to_string(),
+    };
+    format!("{page} · Capybara")
+}
+
+/// Sets the tab's title from the current route; render it inside the router.
+#[component]
+pub fn RouteTitle() -> Element {
+    let route = use_route::<Route>();
+    rsx! {
+        document::Title { {page_title(&route)} }
     }
 }
 

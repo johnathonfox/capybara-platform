@@ -114,11 +114,16 @@ pub struct Observed {
     /// The same against the oldest sample in the last five minutes: the
     /// board's short column, never judged.
     pub move_5m_atr: Option<Decimal>,
+    /// The same over fifteen minutes (operator 2026-12-16: a 5/15/30 pick
+    /// in one board column). Board only, never judged.
+    pub move_15m_atr: Option<Decimal>,
     pub rel_volume: Option<Decimal>,
 }
 
 /// The board's short window.
 pub const SHORT_WINDOW_NS: i64 = 5 * 60_000_000_000;
+/// The board's middle window.
+pub const MID_WINDOW_NS: i64 = 15 * 60_000_000_000;
 
 fn pct(from: Decimal, to: Decimal) -> Decimal {
     if from.is_zero() {
@@ -176,15 +181,17 @@ impl Detector {
         };
         let judging = today_trade && clock.phase != Phase::Closed;
 
-        // The board's five-minute figure: the oldest sample inside it.
+        // The board's five- and fifteen-minute figures: the oldest sample
+        // inside each. A window longer than the kept samples reads the
+        // oldest kept.
         if today_trade {
-            if let Some(&(_, start)) = self
-                .samples
-                .get(&tick.symbol)
-                .and_then(|q| q.iter().find(|(t, _)| *t >= clock.now_ns - SHORT_WINDOW_NS))
-            {
-                out.move_5m_atr = Some(((tick.price - start) / r.atr).round_dp(2));
-            }
+            let q = self.samples.get(&tick.symbol);
+            let since = |span: i64| {
+                q.and_then(|q| q.iter().find(|(t, _)| *t >= clock.now_ns - span))
+                    .map(|&(_, start)| ((tick.price - start) / r.atr).round_dp(2))
+            };
+            out.move_5m_atr = since(SHORT_WINDOW_NS);
+            out.move_15m_atr = since(MID_WINDOW_NS);
         }
 
         // Move.
@@ -343,10 +350,13 @@ mod tests {
     fn the_five_minute_figure_reads_from_the_oldest_sample_inside_five_minutes() {
         let mut d = Detector::new();
         run(&mut d, NOON, dec!(100), Phase::Regular);
+        run(&mut d, NOON + 6, dec!(100.6), Phase::Regular);
         run(&mut d, NOON + 16, dec!(101), Phase::Regular);
         let o = run(&mut d, NOON + 20, dec!(102), Phase::Regular);
-        // 30-minute window from 100, five-minute from 101 (at +16), ATR 2.
+        // 30-minute window from 100, fifteen-minute from 100.6 (at +6),
+        // five-minute from 101 (at +16), ATR 2.
         assert_eq!(o.move_window_atr, Some(dec!(1)));
+        assert_eq!(o.move_15m_atr, Some(dec!(0.7)));
         assert_eq!(o.move_5m_atr, Some(dec!(0.5)));
         // Nothing older than the tick inside five minutes: no move yet.
         let o = run(&mut d, NOON + 40, dec!(103), Phase::Regular);

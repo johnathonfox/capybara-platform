@@ -50,6 +50,8 @@ pub fn vwap_at_width(points: &[VwapPoint], minutes: i64) -> Vec<(i64, f64)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Figures {
     pub last: Option<Decimal>,
+    /// The close the change is from: the trading day's prior session.
+    pub prev: Option<Decimal>,
     pub change_pct: Option<Decimal>,
     pub vwap: Option<Decimal>,
     pub vs_vwap_pct: Option<Decimal>,
@@ -68,6 +70,7 @@ pub fn figures(v: &WatchChartView) -> Figures {
     };
     Figures {
         last,
+        prev,
         change_pct: pct(last, prev),
         vwap,
         vs_vwap_pct: pct(last, vwap),
@@ -95,6 +98,7 @@ pub fn PriceCharts() -> Element {
         section { class: "mb-6 rounded-xl border border-slate-200 bg-white p-4",
             div { class: "mb-2 flex flex-wrap items-center gap-3",
                 h2 { class: "text-sm font-semibold text-slate-800", "Price" }
+                crate::components::ui::DisplayOnly { why: "These prices feed no score, sweep, brief or grade.".to_string() }
                 div { role: "group", "aria-label": "Candle width", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
                     for m in WIDTHS {
                         button {
@@ -123,7 +127,7 @@ pub fn PriceCharts() -> Element {
                 }
             }
             p { class: "mt-2 text-xs text-slate-500",
-                "For your eyes only: these prices feed no score, sweep, brief or grade. 1m bars, pre-market and after-hours included; VWAP is the regular session's from 09:30 ET, priced at each bar's (high + low + close) / 3. Refreshes every minute."
+                "1m bars, pre-market and after-hours included; VWAP is the regular session's from 09:30 ET, priced at each bar's (high + low + close) / 3. Refreshes every minute."
             }
         }
     }
@@ -207,10 +211,17 @@ fn ChartCard(
             rsx! {
                 div { class: "mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-slate-700",
                     span { "Session {session}" }
-                    span { "Last {show(f.last)}" }
-                    span { class: crate::screens::watch::sign_class(f.change_pct), "{signed(f.change_pct)} vs prior close" }
-                    span { "VWAP {show(f.vwap)}" }
-                    span { class: crate::screens::watch::sign_class(f.vs_vwap_pct), "{signed(f.vs_vwap_pct)} vs VWAP" }
+                    span { title: "The newest 1-minute bar's close; the price at the top is the last trade", "Last 1m close {show(f.last)}" }
+                    span { class: crate::screens::watch::sign_class(f.change_pct),
+                        "{signed(f.change_pct)} vs prior close"
+                        if let Some(p) = f.prev { " {p}" }
+                    }
+                    if f.vwap.is_some() {
+                        span { "VWAP {show(f.vwap)}" }
+                        span { class: crate::screens::watch::sign_class(f.vs_vwap_pct), "{signed(f.vs_vwap_pct)} vs VWAP" }
+                    } else {
+                        span { class: "text-slate-500", "VWAP: regular session only (from 09:30 ET)" }
+                    }
                 }
                 CandleVwapChart { candles, vwap }
             }
@@ -288,6 +299,7 @@ mod tests {
             f,
             Figures {
                 last: None,
+                prev: None,
                 change_pct: None,
                 vwap: None,
                 vs_vwap_pct: None

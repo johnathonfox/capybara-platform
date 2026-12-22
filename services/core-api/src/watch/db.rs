@@ -5,6 +5,7 @@
 //! is failed and counted at its cap, since what it spent was never reported).
 
 use chrono::{DateTime, TimeZone, Utc};
+use contracts::run_fingerprint::RunFingerprint;
 use contracts::watch::{
     self as w, clip, triage_state, NewWatchEvent, NewWatchNews, NewsTriage, TriageReport,
     WatchEvent, WatchNews,
@@ -382,7 +383,7 @@ pub async fn report(
     let note = clip(&rep.triage.note, w::NOTE_MAX_CHARS);
     let row = sqlx::query(&format!(
         "UPDATE watch_news SET triage_state = 'done', cost_usd = $2, model = $3, sentiment = $4, \
-                impact = $5, note = $6, triaged_at = now(), lease_until = NULL \
+                impact = $5, note = $6, fingerprint = $7, triaged_at = now(), lease_until = NULL \
           WHERE id = $1 RETURNING {NEWS_COLS}"
     ))
     .bind(id)
@@ -391,6 +392,7 @@ pub async fn report(
     .bind(&rep.triage.sentiment)
     .bind(&rep.triage.impact)
     .bind(&note)
+    .bind(rep.fingerprint.as_ref().map(sqlx::types::Json))
     .fetch_one(&mut *tx)
     .await?;
     let item = news_from(&row)?;
@@ -449,15 +451,23 @@ pub fn news_event(item: &WatchNews, severity: &str, note: &str) -> NewWatchEvent
 }
 
 /// Fail a claimed item, with what it cost and a short kind.
-pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), WatchDbError> {
+pub async fn fail(
+    pool: &PgPool,
+    id: i64,
+    cost: Decimal,
+    error: &str,
+    fingerprint: Option<&RunFingerprint>,
+) -> Result<(), WatchDbError> {
     let r = sqlx::query(
         "UPDATE watch_news SET triage_state = 'failed', cost_usd = $2, triage_error = $3, \
+                fingerprint = $4, \
                 triaged_at = now(), lease_until = NULL \
           WHERE id = $1 AND triage_state = 'claimed'",
     )
     .bind(id)
     .bind(cost.max(Decimal::ZERO))
     .bind(clip(error, 80))
+    .bind(fingerprint.map(sqlx::types::Json))
     .execute(pool)
     .await?;
     if r.rows_affected() == 0 {
@@ -586,7 +596,6 @@ pub async fn upsert_earnings(
     Ok(n)
 }
 
-/// Earnings rows dated from `from` to `to`, by date.
 /// Upserts the constituents' fundamentals (W11), one row per symbol.
 pub async fn upsert_fundamentals(
     pool: &PgPool,
@@ -599,15 +608,16 @@ pub async fn upsert_fundamentals(
         n += sqlx::query(
             "INSERT INTO watch_fundamentals (symbol, as_of, revenue_growth_ttm_yoy, \
                revenue_growth_quarterly_yoy, gross_margin_ttm, operating_margin_ttm, \
-               net_margin_ttm, pe_ttm, ps_ttm, raw) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+               net_margin_ttm, pe_ttm, ps_ttm, forward_pe, forward_peg, raw) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (symbol) DO UPDATE SET as_of = EXCLUDED.as_of, \
                revenue_growth_ttm_yoy = EXCLUDED.revenue_growth_ttm_yoy, \
                revenue_growth_quarterly_yoy = EXCLUDED.revenue_growth_quarterly_yoy, \
                gross_margin_ttm = EXCLUDED.gross_margin_ttm, \
                operating_margin_ttm = EXCLUDED.operating_margin_ttm, \
                net_margin_ttm = EXCLUDED.net_margin_ttm, pe_ttm = EXCLUDED.pe_ttm, \
-               ps_ttm = EXCLUDED.ps_ttm, raw = EXCLUDED.raw, updated_at = now()",
+               ps_ttm = EXCLUDED.ps_ttm, forward_pe = EXCLUDED.forward_pe, \
+               forward_peg = EXCLUDED.forward_peg, raw = EXCLUDED.raw, updated_at = now()",
         )
         .bind(&r.symbol)
         .bind(as_of)
@@ -618,6 +628,8 @@ pub async fn upsert_fundamentals(
         .bind(r.net_margin_ttm)
         .bind(r.pe_ttm)
         .bind(r.ps_ttm)
+        .bind(r.forward_pe)
+        .bind(r.forward_peg)
         .bind(&r.raw)
         .execute(pool)
         .await?
@@ -637,6 +649,7 @@ where
     let rows = sqlx::query(
         "SELECT symbol, as_of, revenue_growth_ttm_yoy, revenue_growth_quarterly_yoy, \
                 gross_margin_ttm, operating_margin_ttm, net_margin_ttm, pe_ttm, ps_ttm, \
+                forward_pe, forward_peg, \
                 CASE WHEN $1 THEN raw END AS raw \
            FROM watch_fundamentals ORDER BY symbol",
     )
@@ -655,12 +668,113 @@ where
                 net_margin_ttm: r.try_get("net_margin_ttm")?,
                 pe_ttm: r.try_get("pe_ttm")?,
                 ps_ttm: r.try_get("ps_ttm")?,
+                forward_pe: r.try_get("forward_pe")?,
+                forward_peg: r.try_get("forward_peg")?,
                 raw: r.try_get("raw")?,
             })
         })
         .collect()
 }
 
+/// Upserts EPS surprises, one row per symbol and fiscal quarter.
+pub async fn upsert_eps_surprises(
+    pool: &PgPool,
+    rows: &[contracts::watch::WatchEpsSurprise],
+) -> Result<u64, sqlx::Error> {
+    let mut n = 0;
+    for r in rows {
+        let period = chrono::NaiveDate::parse_from_str(&r.period, "%Y-%m-%d")
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        n += sqlx::query(
+            "INSERT INTO watch_eps_surprises (symbol, fiscal_year, fiscal_quarter, period, \
+               eps_estimate, eps_actual) VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (symbol, fiscal_year, fiscal_quarter) DO UPDATE SET \
+               period = EXCLUDED.period, eps_estimate = EXCLUDED.eps_estimate, \
+               eps_actual = EXCLUDED.eps_actual, updated_at = now()",
+        )
+        .bind(&r.symbol)
+        .bind(r.fiscal_year)
+        .bind(r.fiscal_quarter)
+        .bind(period)
+        .bind(r.eps_estimate)
+        .bind(r.eps_actual)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(n)
+}
+
+/// One symbol's EPS surprises, newest fiscal quarter first.
+pub async fn list_eps_surprises_for<'e, E>(
+    ex: E,
+    symbol: &str,
+    limit: i64,
+) -> Result<Vec<contracts::watch::WatchEpsSurprise>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, fiscal_year, fiscal_quarter, period, eps_estimate, eps_actual \
+           FROM watch_eps_surprises WHERE symbol = $1 \
+          ORDER BY fiscal_year DESC, fiscal_quarter DESC LIMIT $2",
+    )
+    .bind(symbol)
+    .bind(limit)
+    .fetch_all(ex)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(contracts::watch::WatchEpsSurprise {
+                symbol: r.try_get("symbol")?,
+                fiscal_year: r.try_get("fiscal_year")?,
+                fiscal_quarter: r.try_get("fiscal_quarter")?,
+                period: r.try_get::<chrono::NaiveDate, _>("period")?.to_string(),
+                eps_estimate: r.try_get("eps_estimate")?,
+                eps_actual: r.try_get("eps_actual")?,
+            })
+        })
+        .collect()
+}
+
+/// One symbol's stored reports, newest first (the per-stock page).
+pub async fn list_earnings_for<'e, E>(
+    ex: E,
+    symbol: &str,
+    limit: i64,
+) -> Result<Vec<contracts::watch::WatchEarnings>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query(
+        "SELECT symbol, date, time, eps_estimate, eps_actual, revenue_estimate, revenue_actual, \
+                fiscal_quarter, fiscal_year FROM watch_earnings \
+          WHERE symbol = $1 ORDER BY date DESC LIMIT $2",
+    )
+    .bind(symbol)
+    .bind(limit)
+    .fetch_all(ex)
+    .await?;
+    rows.iter().map(earnings_from).collect()
+}
+
+fn earnings_from(
+    r: &sqlx::postgres::PgRow,
+) -> Result<contracts::watch::WatchEarnings, sqlx::Error> {
+    Ok(contracts::watch::WatchEarnings {
+        symbol: r.try_get("symbol")?,
+        date: r.try_get::<chrono::NaiveDate, _>("date")?.to_string(),
+        time: r.try_get("time")?,
+        eps_estimate: r.try_get("eps_estimate")?,
+        eps_actual: r.try_get("eps_actual")?,
+        revenue_estimate: r.try_get("revenue_estimate")?,
+        revenue_actual: r.try_get("revenue_actual")?,
+        fiscal_quarter: r.try_get("fiscal_quarter")?,
+        fiscal_year: r.try_get("fiscal_year")?,
+    })
+}
+
+/// Earnings rows dated from `from` to `to`, by date.
 pub async fn list_earnings<'e, E>(
     ex: E,
     from: chrono::NaiveDate,

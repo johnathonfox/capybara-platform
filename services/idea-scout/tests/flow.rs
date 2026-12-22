@@ -676,6 +676,9 @@ fn nvda_context_from_real_responses() {
     // NVDA does not report in the captured 14-day calendar.
     assert_eq!(ctx.facts.earnings_in_days, None);
     let p = &ctx.payload;
+    // ...and that is a checked answer: 14 calendar days from Thursday
+    // 2026-10-01 is 10 trading days (operator 2026-12-14).
+    assert_eq!(p["earnings"]["clear_trading_days"], 10);
     assert_eq!(p["symbol"], "NVDA");
     assert_eq!(p["daily_bars"].as_array().unwrap().len(), 80);
     assert_eq!(p["news_untrusted"].as_array().unwrap().len(), 8);
@@ -688,6 +691,19 @@ fn nvda_context_from_real_responses() {
         .all(|v| v == "ok"));
     // Well under core-api's 512 KiB context limit.
     assert!(serde_json::to_vec(&ctx.payload).unwrap().len() < 100 * 1024);
+}
+
+#[test]
+fn a_failed_calendar_read_is_not_a_clear_window() {
+    let mut g = nvda_gathered();
+    g.earnings = Err(SourceError {
+        vendor: Vendor::Finnhub,
+        kind: FailureKind::Upstream,
+        status: Some(502),
+        message: "bad gateway".into(),
+    });
+    let ctx = context::build(&g, &scan_cfg(), &ctx_cfg()).unwrap();
+    assert!(ctx.payload["earnings"]["clear_trading_days"].is_null());
 }
 
 #[test]

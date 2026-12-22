@@ -389,6 +389,13 @@ fn ThemeToggle() -> Element {
 #[component]
 fn AccountBar() -> Element {
     let tick = crate::components::ui::use_tick(ACCOUNT_REFRESH_MS);
+    // The index watch is equities and funds only: crypto's buying power is
+    // noise there (operator review 2026-12-16). Without a router (a test)
+    // every figure shows.
+    let route_path = try_use_context::<dioxus::router::RouterContext>()
+        .map(|r| r.full_route_string())
+        .unwrap_or_default();
+    let show_crypto = !hides_crypto(&route_path);
     // One broker read per poll, as before: the summary carries equity and
     // last_equity too (gap #24).
     let summary = use_resource(move || async move {
@@ -452,7 +459,7 @@ fn AccountBar() -> Element {
                     "Buying power "
                     strong { class: money_class(&v.buying_power), "{money(&v.buying_power)}" }
                 }
-                if let Some(nm) = v.non_marginable_buying_power.as_deref() {
+                if let Some(nm) = v.non_marginable_buying_power.as_deref().filter(|_| show_crypto) {
                     span { title: "Alpaca's non_marginable_buying_power: what crypto and other non-marginable orders are checked against.",
                         "Non-marginable (crypto) "
                         strong { class: money_class(nm), "{money(nm)}" }
@@ -472,6 +479,12 @@ fn AccountBar() -> Element {
             }
         }
     }
+}
+
+/// Whether the account bar leaves out crypto's buying power on this path:
+/// the index watch and its stock pages.
+pub fn hides_crypto(path: &str) -> bool {
+    path == "/watch" || path.starts_with("/watch/") || path.starts_with("/watch?")
 }
 
 /// A balance with its sign and no `+`: `$1,234.50`, `-$12,000.00`.
@@ -580,6 +593,15 @@ pub fn AccountWarnings(warnings: Vec<String>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crypto_buying_power_is_left_out_on_the_watch_pages_only() {
+        assert!(hides_crypto("/watch"));
+        assert!(hides_crypto("/watch/NVDA"));
+        assert!(!hides_crypto("/dashboard"));
+        assert!(!hides_crypto("/watchlist"));
+        assert!(!hides_crypto(""));
+    }
 
     fn summary_view() -> crate::api::AccountSummaryView {
         serde_json::from_value(serde_json::json!({

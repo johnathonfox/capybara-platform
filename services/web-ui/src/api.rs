@@ -5053,6 +5053,51 @@ pub async fn watch_earnings() -> Result<WatchEarningsView, ServerFnError> {
     forward_get_json("/watch/earnings", "/watch/earnings", "earnings", None).await
 }
 
+/// One stock's stored earnings reports, newest first (`/watch/:symbol`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchSymbolEarningsView {
+    #[serde(default)]
+    pub rows: Vec<contracts::watch::WatchEarnings>,
+    /// EPS by fiscal quarter (Finnhub `/stock/earnings`), newest first.
+    #[serde(default)]
+    pub surprises: Vec<contracts::watch::WatchEpsSurprise>,
+}
+
+#[server]
+pub async fn watch_symbol_earnings(
+    symbol: String,
+) -> Result<WatchSymbolEarningsView, ServerFnError> {
+    let param = watch_symbol_param(&Some(symbol));
+    if param.is_empty() {
+        return Err(ServerFnError::new("not a symbol"));
+    }
+    forward_get_json(
+        &format!("/watch/earnings?{}", &param[1..]),
+        "/watch/earnings",
+        "earnings",
+        None,
+    )
+    .await
+}
+
+/// Every stored fundamentals row (without Finnhub's raw object).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WatchFundamentalsView {
+    #[serde(default)]
+    pub rows: Vec<contracts::watch::WatchFundamentals>,
+}
+
+#[server]
+pub async fn watch_fundamentals() -> Result<WatchFundamentalsView, ServerFnError> {
+    forward_get_json(
+        "/watch/fundamentals",
+        "/watch/fundamentals",
+        "fundamentals",
+        None,
+    )
+    .await
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WatchFlowsView {
     pub flows: Vec<serde_json::Value>,

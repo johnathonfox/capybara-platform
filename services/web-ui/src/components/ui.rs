@@ -70,6 +70,17 @@ pub fn chip_class(tone: Tone) -> &'static str {
     }
 }
 
+/// The badge on a /watch section that nothing scores, alerts, sweeps,
+/// briefs or grades from (DECISIONS 45): one word on the header, the
+/// reason on hover, in place of a sentence repeated in each section
+/// (operator review 2026-12-16).
+#[component]
+pub fn DisplayOnly(why: String) -> Element {
+    rsx! {
+        span { class: chip_class(Tone::Neutral), title: "{why}", "Display only" }
+    }
+}
+
 /// A labelled status chip.
 #[component]
 pub fn Chip(tone: Tone, label: String, title: Option<String>) -> Element {

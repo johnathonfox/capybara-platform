@@ -14,7 +14,8 @@
 //! `POST /watch/sweep/{id}/fail`.
 //!
 //! The constituents' earnings (index-watch, service token): `POST
-//! /watch/earnings`; read with `GET /watch/earnings`.
+//! /watch/earnings`; read with `GET /watch/earnings`. Their EPS history:
+//! `POST /watch/eps-surprises`, read with `GET /watch/earnings?symbol=`.
 //!
 //! The funds' flows (index-watch, service token): `POST /watch/short-volume`,
 //! `GET /watch/short-volume/days`; read with `GET /watch/flows`.
@@ -66,6 +67,7 @@ pub fn router(st: WatchState) -> Router {
         .route("/watch/sweep/{id}/report", post(sweep_report))
         .route("/watch/sweep/{id}/fail", post(sweep_fail))
         .route("/watch/earnings", post(post_earnings))
+        .route("/watch/eps-surprises", post(post_eps_surprises))
         .route("/watch/fundamentals", post(post_fundamentals))
         .route("/watch/short-volume", post(post_short_volume))
         .route("/watch/short-volume/days", get(short_volume_days))
@@ -349,7 +351,14 @@ async fn triage(
     if let Err(why) = rep.triage.check_labels() {
         // A label outside the closed set is the worker's bug: fail the item
         // at what it cost rather than store a label nothing can read.
-        let _ = db::fail(&st.pool, id, rep.cost_usd, "bad_labels").await;
+        let _ = db::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_labels",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_labels", why);
     }
     match db::report(&st.pool, id, &rep).await {
@@ -367,7 +376,7 @@ async fn fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match db::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match db::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_triage_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -556,7 +565,14 @@ async fn sweep_report(
     if let Err(why) = rep.output.check() {
         // The worker validates before reporting; one that slips through is
         // its bug, and the sweep fails at what it cost.
-        let _ = sweep::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = sweep::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match sweep::report(&st.pool, id, &rep).await {
@@ -574,7 +590,7 @@ async fn sweep_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match sweep::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match sweep::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_sweep_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -673,7 +689,14 @@ async fn review_report(
     Json(rep): Json<contracts::watch::ReviewReport>,
 ) -> Response {
     if let Err(why) = rep.output.check() {
-        let _ = review::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = review::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match review::report(&st.pool, id, &rep).await {
@@ -690,7 +713,7 @@ async fn review_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match review::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match review::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_review_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -778,7 +801,14 @@ async fn morning_report(
     Json(rep): Json<MorningReport>,
 ) -> Response {
     if let Err(why) = rep.output.check() {
-        let _ = morning::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = morning::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match morning::report(&st.pool, id, &rep).await {
@@ -795,7 +825,7 @@ async fn morning_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match morning::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match morning::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_morning_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -893,6 +923,30 @@ async fn post_earnings(
     }
 }
 
+/// The constituents' EPS history (operator 2026-12-16), one row per fiscal
+/// quarter.
+async fn post_eps_surprises(
+    State(st): State<WatchState>,
+    Json(rows): Json<Vec<contracts::watch::WatchEpsSurprise>>,
+) -> Response {
+    if rows.len() > 500 {
+        return err(StatusCode::BAD_REQUEST, "too_many", "at most 500 rows");
+    }
+    for r in &rows {
+        if chrono::NaiveDate::parse_from_str(&r.period, "%Y-%m-%d").is_err()
+            || !board_symbol(&r.symbol)
+            || !(1..=4).contains(&r.fiscal_quarter)
+            || !(1990..=2100).contains(&r.fiscal_year)
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_row", format!("{r:?}"));
+        }
+    }
+    match db::upsert_eps_surprises(&st.pool, &rows).await {
+        Ok(n) => Json(json!({ "stored": n })).into_response(),
+        Err(e) => internal(e, "eps surprises"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The constituents' fundamentals (W11): index-watch posts, the brief reads.
 
@@ -961,7 +1015,37 @@ async fn get_fundamentals(
 }
 
 /// The page's view: the same section the sweep and the brief read.
-async fn get_earnings(State(st): State<WatchState>) -> Response {
+#[derive(Debug, Deserialize)]
+struct EarningsQuery {
+    /// One symbol's stored reports, newest first, instead of the section.
+    symbol: Option<String>,
+}
+
+/// A symbol as the board spells it: 1-10 of A-Z, 0-9 and `.`.
+fn board_symbol(s: &str) -> bool {
+    (1..=10).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.')
+}
+
+async fn get_earnings(State(st): State<WatchState>, Query(q): Query<EarningsQuery>) -> Response {
+    if let Some(sym) = q.symbol {
+        if !board_symbol(&sym) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_symbol",
+                "symbol must be 1-10 of A-Z, 0-9 and .",
+            );
+        }
+        let rows = match db::list_earnings_for(&st.pool, &sym, 12).await {
+            Ok(r) => r,
+            Err(e) => return internal(e, "symbol earnings"),
+        };
+        return match db::list_eps_surprises_for(&st.pool, &sym, 8).await {
+            Ok(surprises) => Json(json!({ "rows": rows, "surprises": surprises })).into_response(),
+            Err(e) => internal(e, "eps surprises"),
+        };
+    }
     let board = match db::get_board(&st.pool).await {
         Ok(b) => b.and_then(|(b, _, _)| serde_json::from_value::<WatchBoard>(b).ok()),
         Err(e) => return internal(e, "earnings board"),
