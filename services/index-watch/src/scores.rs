@@ -22,6 +22,12 @@ use rust_decimal_macros::dec;
 use crate::composite;
 use crate::detect::Phase;
 
+/// The rules' record in the pre-registration's run log, stored on each
+/// recommendation so the track record is judged per record: 1 from
+/// 2026-11-30, 2 from W10's "Earnings by next session" risk input. A change
+/// to the scores' inputs or weights, `WATCH_DIRECTION_STRONG` or
+/// `WATCH_STANCE_PERSIST_TICKS` starts a new record: log it there, bump this.
+pub const RULES_VERSION: i32 = 2;
 /// Direction's horizon: daily inputs, so days, not minutes.
 pub const DIRECTION_HORIZON: &str = "1-5d";
 /// Fewer computable inputs than this is no direction score.

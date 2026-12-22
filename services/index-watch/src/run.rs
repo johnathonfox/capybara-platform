@@ -956,6 +956,7 @@ impl Watch {
                     .map(|(k, v)| (k.clone(), *v))
                     .collect(),
                 constituent_prices,
+                version: Some(scores::RULES_VERSION),
             };
             match self.core.post_recommendation(&rec).await {
                 Ok(_) => tracing::info!(%action, "index-watch: recommendation"),

@@ -655,6 +655,7 @@ pub fn recommendation(
     o: &SweepOutput,
     board: Option<&WatchBoard>,
     model: Option<&str>,
+    version: i32,
     now: DateTime<Utc>,
 ) -> Option<NewRecommendation> {
     let board = board?;
@@ -687,6 +688,7 @@ pub fn recommendation(
         model: model.map(str::to_string),
         constituent_prices: prices,
         constituent_weights: weights,
+        version: Some(version),
     })
 }
 
@@ -698,16 +700,18 @@ pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<
     rep.output.check().map_err(SweepError::Bad)?;
     let out = clip_output(&rep.output);
     let mut tx = pool.begin().await?;
-    let state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM watch_sweeps WHERE id = $1 FOR UPDATE")
+    // The version it was claimed under, not this build's: a deploy can land
+    // between the two.
+    let row: Option<(String, i32)> =
+        sqlx::query_as("SELECT state, version FROM watch_sweeps WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    match state.as_deref() {
+    let version = match row {
         None => return Err(SweepError::NotFound),
-        Some("claimed") => {}
-        Some(other) => return Err(SweepError::NotClaimed(other.to_string())),
-    }
+        Some((state, version)) if state == "claimed" => version,
+        Some((other, _)) => return Err(SweepError::NotClaimed(other)),
+    };
     let previous: Option<String> = sqlx::query_scalar(
         "SELECT output->>'action' FROM watch_sweeps WHERE state = 'done' AND id < $1 \
           ORDER BY id DESC LIMIT 1",
@@ -744,8 +748,14 @@ pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<
         );
         return Ok(None);
     }
-    let Some(rec) = recommendation(id, &out, board.as_ref(), rep.model.as_deref(), Utc::now())
-    else {
+    let Some(rec) = recommendation(
+        id,
+        &out,
+        board.as_ref(),
+        rep.model.as_deref(),
+        version,
+        Utc::now(),
+    ) else {
         tracing::warn!(
             sweep = id,
             "sweep: action changed but the board has no SOXL price; no recommendation"
@@ -950,7 +960,7 @@ mod tests {
             expires_in_mins: 60,
         };
         let now = Utc.with_ymd_and_hms(2026, 11, 30, 18, 0, 0).unwrap();
-        let r = recommendation(7, &o, Some(&board), Some("claude-opus-5-5"), now).unwrap();
+        let r = recommendation(7, &o, Some(&board), Some("claude-opus-5-5"), 9, now).unwrap();
         assert_eq!(r.dedupe_key, "sweep:7");
         assert_eq!(r.source, "sweep");
         assert_eq!(r.soxl_price, dec!(40.5));
@@ -962,7 +972,7 @@ mod tests {
             "weights of priced names only"
         );
         assert_eq!(r.expires_at_ns, Some(ts_ns(now + Duration::minutes(60))));
-        assert!(recommendation(7, &o, None, None, now).is_none());
+        assert!(recommendation(7, &o, None, None, 9, now).is_none());
         let rows = board_rows(&board);
         assert_eq!(rows.len(), 2, "the fund's row is left out");
         assert!(rows.iter().all(|r| r["symbol"] != "SOXL"));

@@ -131,6 +131,16 @@ Routes: `POST /watch/scores`, `POST /watch/recommendations`,
 `/watch/recommendations/record`. Tables `watch_scores`,
 `watch_recommendations`, `watch_grades` (migration 0032).
 
+**The record is per version, never pooled** (2026-12-21). Each recommendation
+stores the version of its source: the sweep's from its row
+(`watch::sweep::VERSION`), the rules' from index-watch
+(`scores::RULES_VERSION`). Bump the constant when the pre-registration's run
+log starts a new one. The panel shows the current versions, folds earlier
+ones, and lists the agents (prompt, model and settings fingerprints) behind
+the sweeps. An amber line means one version's tier ran more than one agent:
+something changed without a new version, and its record mixes the two. From
+the host: the devbox-diagnostics workflow with `agents=yes`.
+
 ## The market calendar (DECISIONS 45, amended 2026-12-01)
 
 index-watch reads `GET /market/calendar` (core-api, from the broker's

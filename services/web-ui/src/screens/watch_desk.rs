@@ -7,7 +7,9 @@
 use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
-use contracts::watch::{DeskScores, Grade, MorningBrief, Recommendation, RecordRow, Sweep};
+use contracts::watch::{
+    DeskScores, Grade, MorningBrief, Recommendation, RecordAgent, RecordRow, RecordVersion, Sweep,
+};
 
 use crate::components::ui::{chip_class, format_et_day_hm, Tone};
 
@@ -305,13 +307,12 @@ pub fn RecordSection(
         section { id: "record", class: "mb-6 scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4",
             h2 { class: "mb-1 text-sm font-semibold text-slate-800", "Track record" }
             p { class: "mb-2 text-xs text-slate-500",
-                "Each recommendation graded on the index composite (the constituents at the index weights) from the moment it was sent. Right means the composite rose after a consider, or did not rise after a stay flat or no new entries. A cell gives the count graded, the share right once there are {MIN_GRADED}, and the composite's mean move after, SOXL's beside it for reference."
+                "Each recommendation graded on the index composite (the constituents at the index weights) from the moment it was sent. Right means the composite rose after a consider, or did not rise after a stay flat or no new entries. A cell gives the count graded, the share right once there are {MIN_GRADED}, and the composite's mean move after, SOXL's beside it for reference. Each version of a source is judged on its own."
             }
             match record {
                 None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
                 Some(Err(_)) => rsx! { p { class: "text-sm text-red-800", "Could not load the record." } },
-                Some(Ok(v)) if v.record.is_empty() => rsx! { p { class: "text-sm text-slate-500", "Nothing graded yet." } },
-                Some(Ok(v)) => rsx! { RecordTable { rows: v.record } },
+                Some(Ok(v)) => rsx! { RecordView { view: v } },
             }
         }
     }
@@ -617,11 +618,12 @@ fn RecRow(rec: Recommendation, now: i64) -> Element {
 /// The horizons in the order they come due.
 const HORIZON_ORDER: [&str; 4] = ["1h", "close", "1d", "5d"];
 
-/// One row of the pivoted record: source, recommendation, a cell per horizon.
-pub type RecordLine = (String, String, Vec<Option<RecordRow>>);
+/// One row of the pivoted record: source, version, recommendation, a cell per
+/// horizon.
+pub type RecordLine = (String, Option<i32>, String, Vec<Option<RecordRow>>);
 
-/// The record as one row per source and recommendation, its horizons as
-/// columns: (source, action, one cell per horizon in `horizons`).
+/// The record as one row per source, version and recommendation, its horizons
+/// as columns: (source, version, action, one cell per horizon in `horizons`).
 pub fn pivot_record(rows: &[RecordRow]) -> (Vec<String>, Vec<RecordLine>) {
     let mut horizons: Vec<String> = HORIZON_ORDER
         .iter()
@@ -633,25 +635,30 @@ pub fn pivot_record(rows: &[RecordRow]) -> (Vec<String>, Vec<RecordLine>) {
             horizons.push(r.horizon.clone());
         }
     }
-    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<(String, Option<i32>, String)> = Vec::new();
     for r in rows {
-        let k = (r.source.clone(), r.action.clone());
+        let k = (r.source.clone(), r.version, r.action.clone());
         if !keys.contains(&k) {
             keys.push(k);
         }
     }
     let table = keys
         .into_iter()
-        .map(|(source, action)| {
+        .map(|(source, version, action)| {
             let cells = horizons
                 .iter()
                 .map(|h| {
                     rows.iter()
-                        .find(|r| r.source == source && r.action == action && &r.horizon == h)
+                        .find(|r| {
+                            r.source == source
+                                && r.version == version
+                                && r.action == action
+                                && &r.horizon == h
+                        })
                         .cloned()
                 })
                 .collect();
-            (source, action, cells)
+            (source, version, action, cells)
         })
         .collect();
     (horizons, table)
@@ -667,6 +674,129 @@ pub fn record_count(r: &RecordRow) -> String {
     }
 }
 
+pub fn version_label(v: Option<i32>) -> String {
+    v.map_or_else(|| "not stored".into(), |v| format!("v{v}"))
+}
+
+/// The rows of the versions running now, and the rest. A core-api that sends
+/// no versions gives everything as current, as before.
+pub fn split_record(
+    rows: Vec<RecordRow>,
+    versions: &[RecordVersion],
+) -> (Vec<RecordRow>, Vec<RecordRow>) {
+    rows.into_iter().partition(|r| {
+        versions.is_empty()
+            || versions
+                .iter()
+                .any(|v| v.current && v.source == r.source && v.version == r.version)
+    })
+}
+
+/// The current versions nothing has graded yet.
+pub fn ungraded<'a>(
+    current: &[RecordRow],
+    versions: &'a [RecordVersion],
+) -> Vec<&'a RecordVersion> {
+    versions
+        .iter()
+        .filter(|v| {
+            v.current
+                && !current
+                    .iter()
+                    .any(|r| r.source == v.source && r.version == v.version)
+        })
+        .collect()
+}
+
+/// (version, tier, how many agents) where one version's tier ran more than
+/// one agent: its prompt, model or settings changed without a new version,
+/// so its record mixes them.
+pub fn mixed_agents(agents: &[RecordAgent]) -> Vec<(i32, String, usize)> {
+    let mut counts: std::collections::BTreeMap<(i32, String), usize> = Default::default();
+    for a in agents {
+        *counts.entry((a.version, a.tier.clone())).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .rev()
+        .filter(|(_, n)| *n > 1)
+        .map(|((v, t), n)| (v, t, n))
+        .collect()
+}
+
+#[component]
+fn RecordView(view: crate::api::WatchRecordView) -> Element {
+    let (current, older) = split_record(view.record, &view.versions);
+    let waiting: Vec<String> = ungraded(&current, &view.versions)
+        .iter()
+        .map(|v| format!("{} {}", source_label(&v.source), version_label(v.version)))
+        .collect();
+    let mixed = mixed_agents(&view.agents);
+    rsx! {
+        for (version, tier, n) in mixed {
+            p { key: "{version}-{tier}", class: "mb-2 text-sm text-amber-800",
+                "Sweep v{version}'s {tier} tier ran under {n} different prompts, models or settings, so its record mixes them. Start a new version in the pre-registration."
+            }
+        }
+        if current.is_empty() && waiting.is_empty() {
+            p { class: "text-sm text-slate-500", "Nothing graded yet." }
+        }
+        if !current.is_empty() {
+            RecordTable { rows: current }
+        }
+        for w in waiting {
+            p { key: "{w}", class: "mt-2 text-sm text-slate-500", "{w}: nothing graded yet." }
+        }
+        if !older.is_empty() {
+            details { class: "mt-3 text-sm text-slate-700",
+                summary { class: "cursor-pointer text-xs text-slate-600", "Earlier versions" }
+                RecordTable { rows: older }
+            }
+        }
+        if !view.agents.is_empty() {
+            details { class: "mt-3 text-sm text-slate-700",
+                summary { class: "cursor-pointer text-xs text-slate-600", "Agents behind the sweeps" }
+                AgentTable { agents: view.agents }
+            }
+        }
+    }
+}
+
+#[component]
+fn AgentTable(agents: Vec<RecordAgent>) -> Element {
+    rsx! {
+        p { class: "my-1 text-xs text-slate-500",
+            "An agent is one exact prompt, model and settings. Counted from the sweeps that stored theirs."
+        }
+        div { class: "overflow-x-auto",
+            table { class: "w-full text-sm",
+                thead { class: "text-left text-xs uppercase tracking-wide text-slate-500",
+                    tr {
+                        th { class: "px-2 py-1", "Version" }
+                        th { class: "px-2 py-1", "Tier" }
+                        th { class: "px-2 py-1", "Model" }
+                        th { class: "px-2 py-1", "Agent" }
+                        th { class: "px-2 py-1 text-right", "Sweeps" }
+                        th { class: "px-2 py-1 text-right", "Right at 1d" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-100",
+                    for a in agents {
+                        tr { key: "{a.version}-{a.id}",
+                            td { class: "px-2 py-1.5 font-mono text-xs", "v{a.version}" }
+                            td { class: "px-2 py-1.5", "{a.tier}" }
+                            td { class: "px-2 py-1.5", "{a.model}" }
+                            td { class: "px-2 py-1.5 font-mono text-xs", "{a.id}" }
+                            td { class: "px-2 py-1.5 text-right font-mono text-xs", "{a.runs}" }
+                            td { class: "px-2 py-1.5 text-right font-mono text-xs", "{a.hits_1d} of {a.calls_1d}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn RecordTable(rows: Vec<RecordRow>) -> Element {
     let (horizons, table) = pivot_record(&rows);
@@ -676,6 +806,7 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                 thead { class: "text-left text-xs uppercase tracking-wide text-slate-500",
                     tr {
                         th { class: "px-2 py-1", "Source" }
+                        th { class: "px-2 py-1", "Version" }
                         th { class: "px-2 py-1", "Recommendation" }
                         for h in horizons.iter() {
                             th { key: "{h}", class: "px-2 py-1 text-right", "{h}" }
@@ -683,9 +814,10 @@ fn RecordTable(rows: Vec<RecordRow>) -> Element {
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
-                    for (source, action, cells) in table {
-                        tr { key: "{source}-{action}",
+                    for (source, version, action, cells) in table {
+                        tr { key: "{source}-{version:?}-{action}",
                             td { class: "px-2 py-1.5 align-top", "{source_label(&source)}" }
+                            td { class: "px-2 py-1.5 align-top font-mono text-xs", "{version_label(version)}" }
                             td { class: "px-2 py-1.5 align-top", "{action_label(&action)}" }
                             for (i, c) in cells.into_iter().enumerate() {
                                 td { key: "{i}", class: "px-2 py-1.5 text-right align-top font-mono text-xs",
@@ -780,6 +912,7 @@ mod tests {
     ) -> RecordRow {
         RecordRow {
             source: source.into(),
+            version: Some(9),
             action: action.into(),
             horizon: horizon.into(),
             graded,
@@ -802,11 +935,80 @@ mod tests {
         assert_eq!(horizons, vec!["1h", "close", "1d"]);
         assert_eq!(table.len(), 3);
         assert_eq!(
-            (table[0].0.as_str(), table[0].1.as_str()),
+            (table[0].0.as_str(), table[0].2.as_str()),
             ("rules", "no_new_entries")
         );
-        assert!(table[0].2[0].is_some() && table[0].2[1].is_none() && table[0].2[2].is_some());
+        assert!(table[0].3[0].is_some() && table[0].3[1].is_none() && table[0].3[2].is_some());
         assert_eq!(table[2].0, "sweep");
+    }
+
+    fn version(source: &str, v: i32, current: bool) -> RecordVersion {
+        RecordVersion {
+            source: source.into(),
+            version: Some(v),
+            current,
+            recommendations: 1,
+        }
+    }
+
+    #[test]
+    fn versions_are_never_pooled_and_an_ungraded_one_says_so() {
+        let mut old = rec_row("sweep", "wait", "1d", 4, None);
+        old.version = Some(8);
+        let rows = vec![rec_row("rules", "wait", "1d", 1, None), old];
+        let versions = [
+            version("rules", 9, true),
+            version("sweep", 9, true),
+            version("sweep", 8, false),
+        ];
+        assert_eq!(pivot_record(&rows).1.len(), 2);
+        let (current, older) = split_record(rows.clone(), &versions);
+        assert_eq!((current.len(), older.len()), (1, 1));
+        assert_eq!(older[0].version, Some(8));
+        let html = crate::testing::render(
+            RecordView,
+            RecordViewProps {
+                view: crate::api::WatchRecordView {
+                    record: rows.clone(),
+                    versions: versions.to_vec(),
+                    agents: vec![],
+                },
+            },
+        );
+        assert!(html.contains("v9: nothing graded yet."), "{html}");
+        assert!(html.contains("Earlier versions") && html.contains("v8"));
+        // An older core-api sends no versions: everything shows, as before.
+        assert_eq!(split_record(rows, &[]).0.len(), 2);
+    }
+
+    #[test]
+    fn two_agents_in_one_versions_tier_are_called_out() {
+        let agent = |tier: &str, id: &str| RecordAgent {
+            version: 9,
+            tier: tier.into(),
+            id: id.into(),
+            model: "m".into(),
+            runs: 3,
+            calls_1d: 2,
+            hits_1d: 1,
+        };
+        let one_each = vec![agent("cheap", "a"), agent("frontier", "b")];
+        assert!(mixed_agents(&one_each).is_empty());
+        let mut mixed = one_each;
+        mixed.push(agent("cheap", "c"));
+        assert_eq!(mixed_agents(&mixed), vec![(9, "cheap".to_string(), 2)]);
+        let html = crate::testing::render(
+            RecordView,
+            RecordViewProps {
+                view: crate::api::WatchRecordView {
+                    record: vec![],
+                    versions: vec![],
+                    agents: mixed,
+                },
+            },
+        );
+        assert!(html.contains("cheap tier ran under 2 different"), "{html}");
+        assert!(html.contains("1 of 2"));
     }
 
     #[test]

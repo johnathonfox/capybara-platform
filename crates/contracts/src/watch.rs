@@ -547,6 +547,11 @@ pub struct NewRecommendation {
     /// SOXX's holdings, the stand-in for the index's own (DECISIONS 41).
     #[serde(default)]
     pub constituent_weights: BTreeMap<String, Decimal>,
+    /// The version of the source's definition that made it (the
+    /// pre-registration's): the record is judged per version. `None` from a
+    /// poster older than the field.
+    #[serde(default)]
+    pub version: Option<i32>,
 }
 
 /// One grade: the index-weighted composite's move from issue to the horizon,
@@ -643,10 +648,40 @@ pub struct Recommendation {
     pub grades: Vec<Grade>,
 }
 
-/// One cell of the track record: a source's action at a horizon.
+/// A version of a source, with or without anything graded yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordVersion {
+    pub source: String,
+    /// `None`: recommendations whose version was never stored.
+    #[serde(default)]
+    pub version: Option<i32>,
+    /// The one running now; the others are history.
+    pub current: bool,
+    pub recommendations: i64,
+}
+
+/// An agent (a prompt, model and settings: `run_fingerprint`) that ran a
+/// version's sweeps. One per tier is expected; more means the version
+/// changed without a new number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordAgent {
+    pub version: i32,
+    pub tier: String,
+    pub id: String,
+    pub model: String,
+    pub runs: i64,
+    /// Its recommendations with a call graded at `1d`, and those right.
+    pub calls_1d: i64,
+    pub hits_1d: i64,
+}
+
+/// One cell of the track record: a version of a source, its action, at a
+/// horizon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordRow {
     pub source: String,
+    #[serde(default)]
+    pub version: Option<i32>,
     pub action: String,
     pub horizon: String,
     pub graded: i64,
