@@ -3289,8 +3289,24 @@ made it.
       `RULES_VERSION`. `/watch` shows the current versions, earlier ones
       folded, and warns when one version's tier ran more than one agent.
 - [ ] R2 host check: the panel's current versions read rules v2 and sweep v9.
-- [ ] The scheduled factory: it has no `BudgetedProvider` and stores no run
-      row, so it has no fingerprint (and no spend cap).
+- [ ] The scheduled factory stores no run row, so its fingerprint (it has a
+      `BudgetedProvider` since 2026-12-22) is kept nowhere.
+
+## The scheduled factory: no run per deploy, and a cap (2026-12-22)
+
+- [x] A brief runs when its lineage's newest registered version is a full
+      `FACTORY_SCHEDULE_INTERVAL_SECS` old (`factory::due`), read from core-api
+      at boot and waited for if it does not answer. It ran at every start
+      before: the SPY exercise went from version 81 to 83 in three deploys.
+      `FACTORY_RUN_CAP_USD` ($0.50 on the paper host) caps each brief;
+      check_overlay_policy.py requires it and the prices wherever a live
+      factory is armed, `local` excepted.
+- [x] The deploy's egress check asks Telegram up to four times: one slow
+      answer turned the 2026-12-22 deploy red and skipped the equity-stream
+      check after it.
+- [ ] Host check: the boot after the deploy logs "every brief ran within the
+      interval" and registers no version; the next one is written about a day
+      after version 83 (2026-12-22 15:51 UTC).
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

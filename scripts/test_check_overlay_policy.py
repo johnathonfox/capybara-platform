@@ -17,6 +17,7 @@ from check_overlay_policy import (  # noqa: E402
     gap_stats_enabled,
     gap_stats_failures,
     history_loader_failures,
+    factory_failures,
     levels_failures,
     must_equal_failures,
 )
@@ -97,6 +98,23 @@ class LevelsAnalystRule(unittest.TestCase):
     def test_only_the_paper_host_may_arm_it(self):
         for key in ("LEVELS_ANALYST_ENABLED", "LEVELS_WORKER_ENABLED"):
             self.assertEqual(MUST_EQUAL[key], ("false", {"devbox"}))
+
+
+class FactoryCapRule(unittest.TestCase):
+    LIVE = {"FACTORY_SCHEDULE_ENABLED": "true", "LLM_LIVE_ENABLED": "true"}
+
+    def configs(self, **over):
+        return {o: over.get(o, {}) for o in ["local", "ci", "devbox", "livebox", "prod"]}
+
+    def test_a_live_factory_needs_its_cap_and_prices(self):
+        failures = factory_failures(self.configs(devbox=dict(self.LIVE)))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("FACTORY_RUN_CAP_USD", failures[0])
+        self.assertIn("LLM_PRICE_CHEAP_OUT_PER_1K", failures[0])
+
+    def test_a_mock_factory_and_the_laptop_are_exempt(self):
+        mock = {"FACTORY_SCHEDULE_ENABLED": "true"}
+        self.assertEqual(factory_failures(self.configs(devbox=mock, local=dict(self.LIVE))), [])
 
 
 class GapStatsRule(unittest.TestCase):

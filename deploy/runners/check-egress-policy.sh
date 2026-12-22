@@ -48,15 +48,23 @@ SCRIPT='
 sleep '"$SETTLE"'
 probe() { c=$(curl -sS -o /dev/null -m 8 -w "%{http_code}" "$2" 2>/dev/null) || true; echo "$1 ${c:-000}"; }
 probe core-api http://core-api:8080/healthz
-probe telegram https://api.telegram.org/
+# One slow answer must not fail a deploy (2026-12-22): where Telegram is meant
+# to answer, ask up to RETRY_TELEGRAM times and report the last.
+n=0
+while :; do
+  n=$((n + 1)); r=$(probe telegram https://api.telegram.org/)
+  case "$r" in *" 000") [ "$n" -lt "${RETRY_TELEGRAM:-1}" ] || break; sleep 3 ;; *) break ;; esac
+done
+echo "$r"
 probe alpaca https://paper-api.alpaca.markets/v2/clock
 probe public https://www.google.com/
 '
-# Run one probe pod under the given labels and print its log.
+# Run one probe pod under the given labels and print its log. The third
+# argument is how many times it asks Telegram (default once).
 run_probe() {
-  local pod="$1" labels="$2"
+  local pod="$1" labels="$2" script="RETRY_TELEGRAM=${3:-1}$SCRIPT"
   local overrides
-  overrides="$(POD="$pod" IMAGE="$IMAGE" SCRIPT="$SCRIPT" python3 -c '
+  overrides="$(POD="$pod" IMAGE="$IMAGE" SCRIPT="$script" python3 -c '
 import json, os
 print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
     "name": os.environ["POD"], "image": os.environ["IMAGE"],
@@ -98,7 +106,7 @@ fi
 [ "$fail" = 0 ] && echo "F-16: a bot-runner pod reaches core-api (200) and neither Alpaca nor the public internet"
 
 # telegram-bot's policy: core-api and Telegram yes, Alpaca and the public host no.
-tg="$(run_probe "${POD}-tg" "capybara.io/egress=telegram-bot,capybara.io/probe=egress-policy")"
+tg="$(run_probe "${POD}-tg" "capybara.io/egress=telegram-bot,capybara.io/probe=egress-policy" 4)"
 echo "--- telegram-bot probe"; echo "$tg"
 code_tg() { awk -v k="$1" '$1==k {print $2}' <<<"$tg"; }
 core="$(code_tg core-api)"; telegram="$(code_tg telegram)"; alpaca="$(code_tg alpaca)"; public="$(code_tg public)"

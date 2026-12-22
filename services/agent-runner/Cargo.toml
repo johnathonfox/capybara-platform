@@ -29,5 +29,6 @@ backtester = { path = "../../tools/backtester" }
 spec-engine = { path = "../../crates/spec-engine" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true }
 core-api = { path = "../core-api" }

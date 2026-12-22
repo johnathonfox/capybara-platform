@@ -200,7 +200,11 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
     // The mock architect emits this id, but `pipeline::run` overwrites it with
     // the lineage id regardless — they are the same string here only so the
     // fixture reads honestly.
-    let router = Router::new(happy_path_provider(&id), test_router_config(), NoopSleeper);
+    let router = Router::new(
+        agent_runner::router_boot::uncapped(happy_path_provider(&id)),
+        test_router_config(),
+        NoopSleeper,
+    );
 
     let deps = FactoryDeps {
         router,

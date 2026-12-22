@@ -78,6 +78,18 @@ pub trait RegistryClient {
     /// be reached) and must never fail a cycle: the pipeline then runs exactly
     /// as it did before, blind.
     async fn prior_rejection_reasons(&self, id: &str) -> Vec<String>;
+
+    /// `GET /strategies/{id}` — when this lineage's newest version was
+    /// registered, `None` for a lineage never registered. Unlike the reasons
+    /// above, a failed read is an error: the scheduler must not take "could
+    /// not tell" for "never".
+    async fn last_version_at_ns(&self, id: &str) -> Result<Option<i64>, RegistryError>;
+}
+
+/// One stored version — only what the scheduler reads.
+#[derive(Deserialize)]
+struct VersionRowView {
+    created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// One promotion row as the registry returns it — only the fields the feedback
@@ -247,6 +259,24 @@ impl RegistryClient for HttpRegistryClient {
             .unwrap_or_default()
     }
 
+    async fn last_version_at_ns(&self, id: &str) -> Result<Option<i64>, RegistryError> {
+        let url = format!("{}/strategies/{}", self.base_url.trim_end_matches('/'), id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let rows: Vec<VersionRowView> = parse_or_status(resp).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| r.created_at.timestamp_nanos_opt())
+            .max())
+    }
+
     async fn submit_promotion(
         &self,
         id: &str,
@@ -291,6 +321,7 @@ pub(crate) struct FakeRegistryClient {
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<FakeCall>>>,
     registered: Registered,
     status: RemoteStatus,
+    last_versions: std::sync::Mutex<std::collections::VecDeque<Result<Option<i64>, RegistryError>>>,
 }
 
 #[cfg(test)]
@@ -300,7 +331,17 @@ impl FakeRegistryClient {
             calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registered,
             status,
+            last_versions: Default::default(),
         }
+    }
+
+    /// `last_version_at_ns`'s answers, in order; then "never registered".
+    pub(crate) fn with_last_versions(
+        self,
+        answers: Vec<Result<Option<i64>, RegistryError>>,
+    ) -> Self {
+        *self.last_versions.lock().unwrap() = answers.into();
+        self
     }
 }
 
@@ -318,6 +359,14 @@ impl RegistryClient for FakeRegistryClient {
         // The fake has no history. Orchestration tests that care about the
         // feedback loop drive `reasons_from_report` directly.
         Vec::new()
+    }
+
+    async fn last_version_at_ns(&self, _id: &str) -> Result<Option<i64>, RegistryError> {
+        self.last_versions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 
     async fn submit_promotion(
@@ -617,5 +666,39 @@ mod tests {
         assert!(reasons_from_report(1, &serde_json::json!({"violations": []})).is_empty());
         assert!(reasons_from_report(1, &serde_json::json!({})).is_empty());
         assert!(reasons_from_report(1, &serde_json::json!({"violations": "nope"})).is_empty());
+    }
+
+    /// The scheduler tells "never registered" from "could not tell": only a
+    /// 404 is the first.
+    #[tokio::test]
+    async fn the_last_version_is_the_newest_and_only_a_404_means_never() {
+        let app = Router::new()
+            .route(
+                "/strategies/spec-1",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!([
+                        {"id": "spec-1", "version": 2, "spec": {}, "status": "approved",
+                         "created_at": "2026-12-22T15:51:58.550160Z"},
+                        {"id": "spec-1", "version": 1, "spec": {}, "status": "rejected",
+                         "created_at": "2026-12-21T01:43:59Z"}
+                    ]))
+                }),
+            )
+            .route(
+                "/strategies/broken",
+                axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpRegistryClient::new(format!("http://{addr}"), "t".into());
+
+        let at = client.last_version_at_ns("spec-1").await.unwrap().unwrap();
+        assert_eq!(at, 1_797_954_718_550_160_000);
+        assert_eq!(client.last_version_at_ns("unknown").await.unwrap(), None);
+        assert!(matches!(
+            client.last_version_at_ns("broken").await,
+            Err(RegistryError::Status(503, _))
+        ));
     }
 }

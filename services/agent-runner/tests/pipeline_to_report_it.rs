@@ -40,6 +40,10 @@ impl RegistryClient for UnreachableClient {
     async fn prior_rejection_reasons(&self, _id: &str) -> Vec<String> {
         Vec::new()
     }
+
+    async fn last_version_at_ns(&self, _id: &str) -> Result<Option<i64>, RegistryError> {
+        Ok(None)
+    }
 }
 
 fn real_prompts() -> PromptStore {

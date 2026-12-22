@@ -280,6 +280,10 @@ impl<C: RegistryClient> RegistryClient for CheckpointingRegistry<'_, C> {
     async fn prior_rejection_reasons(&self, id: &str) -> Vec<String> {
         self.inner.prior_rejection_reasons(id).await
     }
+
+    async fn last_version_at_ns(&self, id: &str) -> Result<Option<i64>, RegistryError> {
+        self.inner.last_version_at_ns(id).await
+    }
 }
 
 /// Everything a step needs, built once.

@@ -282,7 +282,7 @@ configMapGenerator:
       # run's cap would pass BRIEF_DAILY_COST_CAP_USD. With the idea
       # committee's $5, the two capped workers spend at most $11 a New York
       # day. BRIEF_LLM_* is its own scope; the scheduled factory below uses
-      # the shared LLM_* keys and has no cap of its own.
+      # the shared LLM_* keys under its own FACTORY_RUN_CAP_USD.
       # Same prices as the committee (same models). Opus 5.6 always thinks,
       # and the architect asks for ~2K tokens of spec: the frontier floor
       # leaves room for both. To stop: BRIEF_WORKER_ENABLED=false.
@@ -366,12 +366,10 @@ configMapGenerator:
       # above) each run registers its strategy and the gate's verdict.
       # Nothing trades until an admin activates a version.
       #
-      # Cost: NOT capped in code, unlike the two workers above. A live brief
-      # run on these models cost $0.05 (docs/verification/
-      # 2026-10-09-s17-first-live-brief.md), so a one-brief cycle is about
-      # $0.05. The
-      # first cycle fires as agent-runner starts, so every deploy that rolls
-      # agent-runner also runs one. The crypto briefs (BTC, ETH) stop at
+      # Cost: a live brief run on these models cost $0.05 (docs/verification/
+      # 2026-10-09-s17-first-live-brief.md); FACTORY_RUN_CAP_USD stops one
+      # that runs away. A brief runs when its strategy's newest version is a
+      # full interval old, so a deploy no longer adds a run (2026-12-22). The crypto briefs (BTC, ETH) stop at
       # `insufficient_history` for $0 if their bars are missing, as the
       # crypto trade stream is off here.
       #
@@ -380,6 +378,7 @@ configMapGenerator:
       # FACTORY_SCHEDULE_ENABLED=false (and LLM_LIVE_ENABLED=false for mock).
       - FACTORY_SCHEDULE_ENABLED=true
       - FACTORY_SCHEDULE_INTERVAL_SECS=86400
+      - FACTORY_RUN_CAP_USD=0.50
       - LLM_PROVIDER=anthropic
       - LLM_LIVE_ENABLED=true
       - LLM_PRICE_FRONTIER_IN_PER_1K=0.004
