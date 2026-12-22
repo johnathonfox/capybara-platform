@@ -585,7 +585,9 @@ pub fn massive_config(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Ma
     Ok(MassiveConfig {
         api_key: secret(get, "MASSIVE_API_KEY")?,
         base_url: get("MASSIVE_BASE_URL"),
-        min_interval: ms(get, "MASSIVE_MIN_INTERVAL_MS", 250),
+        // Free plan: 5 a minute (F-50; the paid plan lapsed 2026-12-03). A
+        // Monday scan walks back over the weekend, up to four calls.
+        min_interval: ms(get, "MASSIVE_MIN_INTERVAL_MS", 12_500),
         text: text_limits(get),
     })
 }
@@ -1161,6 +1163,9 @@ mod tests {
             ("idea-key-id", "idea-secret")
         );
         assert_eq!(massive_config(&get).unwrap().api_key, "massive-key");
+        // Unset, the pacing keeps to the free plan's 5 calls a minute (F-50).
+        let gap = massive_config(&get).unwrap().min_interval;
+        assert!(gap * 5 > std::time::Duration::from_secs(60), "{gap:?}");
         assert_eq!(finnhub_config(&get).unwrap().api_key, "finnhub-key");
         assert_eq!(text_limits(&get).headline_chars, 200);
         let scan = ScanConfig::resolve(&get).unwrap();
