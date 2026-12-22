@@ -5,10 +5,9 @@
 use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerInfo};
-use rmcp::Json;
-use rmcp::ServerHandler;
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{tool, tool_handler, tool_router};
+use rmcp::{ErrorData, ServerHandler};
 use sqlx::PgPool;
 
 use crate::bars::bar_to_view;
@@ -33,52 +32,77 @@ pub struct Server {
 // are presumed part of the API surface and so skip the dead_code lint) is
 // the correct fix here, not `#[allow(dead_code)]` (no precedent for that
 // attribute in this repo).
-pub fn tool_err(msg: impl Into<String>) -> rmcp::ErrorData {
-    rmcp::ErrorData::internal_error(msg.into(), None)
+pub fn tool_err(msg: impl Into<String>) -> ErrorData {
+    ErrorData::internal_error(msg.into(), None)
 }
 
-/// Decode a core-api response into a status-aware value: the body verbatim on
-/// 2xx, or `{status, body}` on non-2xx so a downstream failure is never mistaken
-/// for data. Shared by `passthrough` (single-call tools) and `get_portfolio`
-/// (which merges two calls) so every tool honors the same "never a silent OK"
-/// invariant.
-pub async fn decode_status_aware(
-    resp: reqwest::Response,
-) -> Result<serde_json::Value, rmcp::ErrorData> {
-    let status = resp.status();
-    let body = resp
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| tool_err(format!("decode: {e}")))?;
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Ok(serde_json::json!({ "status": status.as_u16(), "body": body }))
+/// A successful body as the object MCP requires: `structuredContent` must be a
+/// JSON object, so a list goes under `items`. Before 2026-12-22 lists were
+/// sent bare, against the schema these tools declare, which a client that
+/// checks it refuses.
+pub fn as_object(body: serde_json::Value) -> serde_json::Value {
+    match body {
+        serde_json::Value::Object(_) => body,
+        serde_json::Value::Array(_) => serde_json::json!({ "items": body }),
+        other => serde_json::json!({ "value": other }),
     }
 }
 
-/// Decode a core-api response; on non-2xx, surface its status + body so the MCP
-/// client sees the real verdict (e.g. a 422 risk rejection), never a silent OK.
-pub async fn passthrough(
+/// Read a core-api response: the body on 2xx, else `{status, body}` as the
+/// error, so a refusal (a 422 risk rejection, say) is never mistaken for data.
+/// A body that is not JSON (an empty 403) is kept as text.
+pub async fn decode(
     resp: reqwest::Response,
-) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-    Ok(Json(decode_status_aware(resp).await?))
+) -> Result<Result<serde_json::Value, serde_json::Value>, ErrorData> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| tool_err(format!("core-api body: {e}")))?;
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(body) if status.is_success() => Ok(Ok(body)),
+        Ok(body) => Ok(Err(
+            serde_json::json!({ "status": status.as_u16(), "body": body }),
+        )),
+        Err(e) if status.is_success() => Err(tool_err(format!("decode: {e}"))),
+        Err(_) => Ok(Err(
+            serde_json::json!({ "status": status.as_u16(), "body": text }),
+        )),
+    }
 }
 
-/// Every tool here forwards core-api's response body verbatim as
-/// `Json<serde_json::Value>` — the shape is whatever core-api returns (an
-/// object, or an array for list endpoints), not something this crate can fix
-/// at compile time. `rmcp`'s `#[tool]` macro auto-derives an output schema
-/// from the return type and requires it to declare `"type": "object"` at the
-/// root (MCP spec); `serde_json::Value`'s auto-derived schema has no `type`
-/// constraint at all, so the macro's eager schema check panics at
-/// router-build time without this override. This permissive "any object"
-/// schema (`{"type": "object"}`, no `properties` restriction) satisfies the
-/// validity check without claiming a shape we can't guarantee.
-fn passthrough_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
+/// [`decode`] as a tool result: a refusal is marked as an error (`isError`)
+/// and still carries core-api's own answer.
+pub async fn passthrough(resp: reqwest::Response) -> Result<CallToolResult, ErrorData> {
+    Ok(match decode(resp).await? {
+        Ok(body) => CallToolResult::structured(as_object(body)),
+        Err(refused) => CallToolResult::structured_error(refused),
+    })
+}
+
+/// Every tool forwards core-api's body, whose shape this crate cannot fix at
+/// compile time, so each declares "any object": MCP requires an object at the
+/// root, and [`as_object`] makes it true.
+pub fn object_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
     let mut obj = rmcp::model::JsonObject::new();
     obj.insert("type".to_string(), serde_json::json!("object"));
     std::sync::Arc::new(obj)
+}
+
+impl Server {
+    /// One core-api GET as a tool result.
+    pub async fn read(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<CallToolResult, ErrorData> {
+        let resp = self
+            .core
+            .get_with_query(path, query)
+            .await
+            .map_err(|e| tool_err(format!("core-api: {e}")))?;
+        passthrough(resp).await
+    }
 }
 
 #[tool_router(router = read_router)]
@@ -86,127 +110,113 @@ impl Server {
     #[tool(
         name = "list_strategies",
         description = "List strategies, optional status filter",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_strategies(
         &self,
         Parameters(p): Parameters<ListStrategiesParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let query: Vec<(&str, String)> = p.status.map(|s| vec![("status", s)]).unwrap_or_default();
-        let resp = self
-            .core
-            .get_with_query("/strategies", &query)
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+        self.read("/strategies", &query).await
     }
 
     #[tool(
         name = "get_strategy",
         description = "Get one strategy by id",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_strategy(
         &self,
         Parameters(p): Parameters<GetStrategyParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         if !is_safe_path_segment(&p.id) {
-            return Err(rmcp::ErrorData::invalid_params(
+            return Err(ErrorData::invalid_params(
                 "id must be a safe path segment (letters, digits, '.', '-')",
                 None,
             ));
         }
-        let resp = self
-            .core
-            .get(&format!("/strategies/{}", p.id))
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+        self.read(&format!("/strategies/{}", p.id), &[]).await
     }
 
     #[tool(
         name = "list_promotions",
         description = "List promotions for a strategy id",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_promotions(
         &self,
         Parameters(p): Parameters<GetStrategyParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         if !is_safe_path_segment(&p.id) {
-            return Err(rmcp::ErrorData::invalid_params(
+            return Err(ErrorData::invalid_params(
                 "id must be a safe path segment (letters, digits, '.', '-')",
                 None,
             ));
         }
-        let resp = self
-            .core
-            .get(&format!("/strategies/{}/promotions", p.id))
+        self.read(&format!("/strategies/{}/promotions", p.id), &[])
             .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
     }
 
     #[tool(
         name = "list_positions",
         description = "Current broker positions",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_positions(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-        let resp = self
-            .core
-            .get("/positions")
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+    async fn list_positions(&self) -> Result<CallToolResult, ErrorData> {
+        self.read("/positions", &[]).await
     }
 
     #[tool(
         name = "get_account",
         description = "Account equity snapshot",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_account(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-        let resp = self
-            .core
-            .get("/account/equity")
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+    async fn get_account(&self) -> Result<CallToolResult, ErrorData> {
+        self.read("/account/equity", &[]).await
     }
 
     #[tool(
         name = "get_portfolio",
         description = "Positions + account equity merged",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_portfolio(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-        let positions = decode_status_aware(
-            self.core
-                .get("/positions")
+    async fn get_portfolio(&self) -> Result<CallToolResult, ErrorData> {
+        let part = |path: &'static str| async move {
+            let resp = self
+                .core
+                .get(path)
                 .await
-                .map_err(|e| tool_err(format!("core-api positions: {e}")))?,
-        )
-        .await?;
-        let account = decode_status_aware(
-            self.core
-                .get("/account/equity")
-                .await
-                .map_err(|e| tool_err(format!("core-api equity: {e}")))?,
-        )
-        .await?;
-        Ok(Json(merge_portfolio(positions, account)))
+                .map_err(|e| tool_err(format!("core-api {path}: {e}")))?;
+            decode(resp).await
+        };
+        let (positions, account) = (part("/positions").await?, part("/account/equity").await?);
+        // Half an answer is still sent, and marked as an error.
+        let whole = positions.is_ok() && account.is_ok();
+        let either = |r: Result<_, _>| r.unwrap_or_else(|refused| refused);
+        let merged = merge_portfolio(either(positions), either(account));
+        Ok(if whole {
+            CallToolResult::structured(merged)
+        } else {
+            CallToolResult::structured_error(merged)
+        })
     }
 
     #[tool(
         name = "list_orders",
         description = "List OMS orders, optional status filter",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_orders(
         &self,
         Parameters(p): Parameters<ListOrdersParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(s) = p.status {
             query.push(("status", s));
@@ -214,23 +224,19 @@ impl Server {
         if let Some(l) = p.limit {
             query.push(("limit", l.to_string()));
         }
-        let resp = self
-            .core
-            .get_with_query("/orders", &query)
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+        self.read("/orders", &query).await
     }
 
     #[tool(
         name = "get_portfolio_history",
         description = "Alpaca portfolio history (display-only)",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_portfolio_history(
         &self,
         Parameters(p): Parameters<PortfolioHistoryParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(x) = p.period {
             query.push(("period", x));
@@ -238,23 +244,19 @@ impl Server {
         if let Some(x) = p.timeframe {
             query.push(("timeframe", x));
         }
-        let resp = self
-            .core
-            .get_with_query("/account/portfolio-history", &query)
-            .await
-            .map_err(|e| tool_err(format!("core-api: {e}")))?;
-        passthrough(resp).await
+        self.read("/account/portfolio-history", &query).await
     }
 
     #[tool(
         name = "get_bars",
         description = "1m OHLCV bars from TimescaleDB",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_bars(
         &self,
         Parameters(p): Parameters<GetBarsParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let pool = self
             .bars_pool
             .as_ref()
@@ -272,9 +274,8 @@ impl Server {
         .await
         .map_err(|e| tool_err(format!("bars: {e}")))?;
         let views: Vec<_> = bars.iter().map(bar_to_view).collect();
-        Ok(Json(
-            serde_json::to_value(views).map_err(|e| tool_err(format!("serialize: {e}")))?,
-        ))
+        let views = serde_json::to_value(views).map_err(|e| tool_err(format!("serialize: {e}")))?;
+        Ok(CallToolResult::structured(as_object(views)))
     }
 }
 
@@ -283,12 +284,13 @@ impl Server {
     #[tool(
         name = "submit_order",
         description = "Submit an order (risk gate runs in core-api)",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn submit_order(
         &self,
         Parameters(p): Parameters<SubmitOrderParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         let resp = self
             .core
             .post_json("/orders", &p.order)
@@ -300,14 +302,15 @@ impl Server {
     #[tool(
         name = "close_position",
         description = "Close a position (side-aware cover in core-api)",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn close_position(
         &self,
         Parameters(p): Parameters<ClosePositionParams>,
-    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         if !is_safe_path_segment(&p.instrument_id) {
-            return Err(rmcp::ErrorData::invalid_params(
+            return Err(ErrorData::invalid_params(
                 "instrument_id must match the registry shape (letters, digits, '.', '-')",
                 None,
             ));
@@ -326,9 +329,10 @@ impl Server {
     #[tool(
         name = "cancel_all_orders",
         description = "Cancel all open orders",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
-    async fn cancel_all_orders(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    async fn cancel_all_orders(&self) -> Result<CallToolResult, ErrorData> {
         let resp = self
             .core
             .post_json("/admin/orders/cancel-all", &serde_json::json!({}))
@@ -340,9 +344,10 @@ impl Server {
     #[tool(
         name = "flatten_all",
         description = "Flatten all positions",
-        output_schema = passthrough_output_schema()
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
-    async fn flatten_all(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    async fn flatten_all(&self) -> Result<CallToolResult, ErrorData> {
         let resp = self
             .core
             .post_json("/admin/positions/flatten-all", &serde_json::json!({}))
@@ -367,7 +372,7 @@ impl Server {
     pub fn build_router(
         actions_enabled: bool,
     ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-        let mut router = Self::read_router();
+        let mut router = Self::read_router() + Self::research_router();
         if actions_enabled {
             router += Self::action_router();
         }
@@ -415,5 +420,27 @@ mod arming_tests {
         let names = test_server(true).tool_names();
         assert!(names.iter().any(|n| n == "submit_order"));
         assert!(names.iter().any(|n| n == "flatten_all"));
+    }
+
+    /// Exactly the four action tools are not marked read-only: a client may
+    /// run the others without asking, so a new tool must choose.
+    #[test]
+    fn only_the_action_tools_are_not_marked_read_only() {
+        let mut acting: Vec<String> = Server::build_router(true)
+            .list_all()
+            .into_iter()
+            .filter(|t| t.annotations.as_ref().and_then(|a| a.read_only_hint) != Some(true))
+            .map(|t| t.name.to_string())
+            .collect();
+        acting.sort();
+        assert_eq!(
+            acting,
+            [
+                "cancel_all_orders",
+                "close_position",
+                "flatten_all",
+                "submit_order"
+            ]
+        );
     }
 }

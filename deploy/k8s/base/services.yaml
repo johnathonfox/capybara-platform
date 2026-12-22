@@ -394,6 +394,15 @@ spec:
             # promotion arms it in a higher overlay, never a code branch.
             - { name: CORE_API_URL, value: "http://core-api:8080" }
             - { name: MCP_ACTIONS_ENABLED, value: "false" }
+            # The Service name a caller in the cluster uses; loopback is
+            # always allowed. Any other Host header gets a 403.
+            - { name: MCP_ALLOWED_HOSTS, value: "mcp-server" }
+            # core-api's read-only bearer (the telegram bot's), refused there
+            # on every write. Used instead of BOT_SERVICE_TOKEN while the
+            # actions are off.
+            - name: CORE_API_READ_TOKEN
+              valueFrom:
+                secretKeyRef: { name: telegram-secrets, key: TELEGRAM_READ_TOKEN, optional: true }
             # Same remap consolidator uses: trading-secrets stores the
             # password under POSTGRES_PASSWORD, but marketdata_store::PgConfig
             # (bars tool) reads PGPASSWORD.

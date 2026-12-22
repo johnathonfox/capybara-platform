@@ -6,5 +6,6 @@ pub mod auth;
 pub mod bars;
 pub mod config;
 pub mod core_client;
+pub mod research;
 pub mod server;
 pub mod tools;
