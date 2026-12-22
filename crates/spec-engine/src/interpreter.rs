@@ -12,7 +12,9 @@ use crate::exit::{
     atr_window, evaluate_exit, resolve_overrides, AtrParams, ExitParams, PositionTrack,
 };
 use crate::indicators::RealizedVol;
-use crate::risk::{can_open_position, check_kill_switches, existing_gross_exposure, RiskParams};
+use crate::risk::{
+    check_kill_switches, entry_limit, existing_gross_exposure, EntryLimit, RiskParams,
+};
 use crate::signals::{combine, Reading, Signal, SignalConfig, SignalState};
 use crate::sizing::{target_fraction, SizingParams};
 use crate::{Bar, EngineError, EvalCtx, ExitOverride, Intent, OrderSide, Side};
@@ -75,6 +77,9 @@ struct SymbolState {
     /// the working orders (#154): a fill the positions read has not caught up
     /// with looks exactly like "flat, nothing working".
     entry_pending: bool,
+    /// Why the last `on_bar`'s entry signal did not enter, for
+    /// [`Interpreter::entry_block`] only.
+    entry_block: Option<EntryBlock>,
     /// The last [`atr_window`] bars, kept only for a spec with `exit.atr`.
     atr_bars: Option<VecDeque<::indicators::Ohlc>>,
 }
@@ -95,6 +100,7 @@ impl SymbolState {
             },
             position_track: None,
             entry_pending: false,
+            entry_block: None,
             atr_bars: atr.map(|a| VecDeque::with_capacity(atr_window(a.period))),
         }
     }
@@ -151,6 +157,26 @@ pub struct SignalReading {
     pub entry: bool,
     pub exit: bool,
     pub reading: Reading,
+}
+
+/// Why an entry signal on a symbol without a position asked for no order, for
+/// the runner's decision log. Nothing in a decision reads it back (F-51: a
+/// blocked entry logged the same "no order" as no signal at all, for two
+/// months).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryBlock {
+    /// Our entry is still working at the broker.
+    EntryWorking,
+    /// Our entry just left the working orders; one bar of grace.
+    Grace,
+    /// The working orders could not be read.
+    WorkingOrdersUnknown,
+    /// The spec's ATR is not computable yet.
+    AtrNotReady,
+    /// The sizing rule gave no size yet (realized volatility not warm).
+    NoSize,
+    /// The spec's `max_positions` or `max_gross_exposure`.
+    Limit(EntryLimit),
 }
 
 /// THE strategy-spec interpreter. See the crate's top-level docs.
@@ -390,6 +416,12 @@ impl Interpreter {
             .collect()
     }
 
+    /// Why the last `on_bar` for `symbol` had an entry signal, no position and
+    /// no entry; `None` when that is not what happened.
+    pub fn entry_block(&self, symbol: &str) -> Option<EntryBlock> {
+        self.symbols.get(symbol)?.entry_block
+    }
+
     /// The bar-clock instant an order decided on `bar` is submitted: the
     /// bar's close. See [`crate::StrategyEngine::submission_ns`].
     pub fn submission_ns(&self, bar: &Bar) -> i64 {
@@ -535,6 +567,7 @@ impl Interpreter {
             state.push_atr_bar(bar, a.period);
         }
 
+        state.entry_block = None;
         let mut entry_flags = Vec::with_capacity(state.signals.len());
         let mut exit_flags = Vec::with_capacity(state.signals.len());
         state.last_states.clear();
@@ -562,7 +595,16 @@ impl Interpreter {
                     side: self.side,
                 });
             }
-            _ if flat != Flat::Free => {}
+            _ if flat != Flat::Free => {
+                if combined_entry {
+                    state.entry_block = match flat {
+                        Flat::EntryWorking(_) => Some(EntryBlock::EntryWorking),
+                        Flat::Grace => Some(EntryBlock::Grace),
+                        Flat::Unknown => Some(EntryBlock::WorkingOrdersUnknown),
+                        Flat::Free => None,
+                    };
+                }
+            }
             Some(_) if just_appeared_from_ctx => {
                 // This bar is the first time we've observed the position
                 // (reconciliation just initialized `track` above) — treat
@@ -596,11 +638,17 @@ impl Interpreter {
                         resolve_overrides(&self.exit_params, &a, state.atr(a.period), bar.close)
                     }
                 };
-                if let (true, Some(overrides)) = (combined_entry, overrides) {
+                if !combined_entry {
+                    // Nothing to enter.
+                } else if let Some(overrides) = overrides {
                     if let Some(fraction) = target_fraction(&self.sizing, realized_vol_pct) {
                         let exposure = existing_gross_exposure(ctx.positions, ctx.equity);
                         let open_count = open_position_count(ctx, entry_side, &pending_elsewhere);
-                        if can_open_position(&self.risk_params, open_count, exposure, fraction) {
+                        if let Some(limit) =
+                            entry_limit(&self.risk_params, open_count, exposure, fraction)
+                        {
+                            state.entry_block = Some(EntryBlock::Limit(limit));
+                        } else {
                             intents.push(Intent::Enter {
                                 symbol: symbol.to_string(),
                                 side: self.side,
@@ -615,7 +663,11 @@ impl Interpreter {
                             });
                             state.entry_pending = true;
                         }
+                    } else {
+                        state.entry_block = Some(EntryBlock::NoSize);
                     }
+                } else {
+                    state.entry_block = Some(EntryBlock::AtrNotReady);
                 }
             }
         }
@@ -672,7 +724,8 @@ fn signal_id(signal: &contracts::spec::Signal) -> String {
     }
 }
 
-/// Positions toward `max_positions`: every open position, plus every OTHER
+/// Positions toward `max_positions`: every position in the context (the
+/// caller supplies this strategy's own: F-51), plus every OTHER
 /// symbol with an entry of ours still working or still pending (decided, not
 /// yet a position) (#154) -- otherwise a multi-symbol universe could open past
 /// its cap while fills are slow or a read lags. Its notional is unknown until
@@ -1813,6 +1866,13 @@ mod tests {
             vec![],
             "MSFT's working entry already fills the one slot"
         );
+        assert_eq!(
+            interp.entry_block("AAPL.US"),
+            Some(EntryBlock::Limit(EntryLimit::MaxPositions))
+        );
+        // The next bar has no entry signal, so nothing is blocked.
+        interp.on_bar("AAPL.US", &bar(40, 3 * DAY), &ctx_with(&none, &msft_buy));
+        assert_eq!(interp.entry_block("AAPL.US"), None);
     }
 
     // 6-bar fixture over the same sample_spec() (SmaCross(1,2), 5% stop,

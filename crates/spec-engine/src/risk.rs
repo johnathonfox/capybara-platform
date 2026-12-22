@@ -62,21 +62,29 @@ pub fn existing_gross_exposure(positions: &[Position], equity: Decimal) -> Decim
     total
 }
 
+/// The spec's own limit that stops another entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryLimit {
+    MaxPositions,
+    MaxGrossExposure,
+}
+
 /// Entry gate: another position may open only if under `max_positions` AND
 /// `existing_gross_exposure + new_target_fraction <= max_gross_exposure`.
-/// Overflow on the addition fails closed (`false`), never panics.
-pub fn can_open_position(
+/// `None` when it may; otherwise the limit that stops it. Overflow on the
+/// addition fails closed, never panics.
+pub fn entry_limit(
     params: &RiskParams,
     open_position_count: u32,
     existing_gross_exposure: Decimal,
     new_target_fraction: Decimal,
-) -> bool {
+) -> Option<EntryLimit> {
     if open_position_count >= params.max_positions {
-        return false;
+        return Some(EntryLimit::MaxPositions);
     }
     match existing_gross_exposure.checked_add(new_target_fraction) {
-        Some(total) => total <= params.max_gross_exposure,
-        None => false,
+        Some(total) if total <= params.max_gross_exposure => None,
+        _ => Some(EntryLimit::MaxGrossExposure),
     }
 }
 
@@ -133,24 +141,23 @@ mod tests {
     fn max_positions_blocks_regardless_of_exposure() {
         let mut p = params();
         p.max_positions = 2;
-        assert!(!can_open_position(&p, 2, Decimal::ZERO, Decimal::new(1, 2)));
+        assert_eq!(
+            entry_limit(&p, 2, Decimal::ZERO, Decimal::new(1, 2)),
+            Some(EntryLimit::MaxPositions)
+        );
     }
 
     #[test]
     fn gross_exposure_gate_allows_under_the_cap_and_blocks_over_it() {
         let p = params(); // max_gross_exposure = 0.5
-        assert!(can_open_position(
-            &p,
-            0,
-            Decimal::new(4, 1),
-            Decimal::new(5, 2)
-        )); // 0.4+0.05<=0.5
-        assert!(!can_open_position(
-            &p,
-            0,
-            Decimal::new(4, 1),
-            Decimal::new(2, 1)
-        )); // 0.4+0.2>0.5
+        assert_eq!(
+            entry_limit(&p, 0, Decimal::new(4, 1), Decimal::new(5, 2)),
+            None
+        ); // 0.4+0.05<=0.5
+        assert_eq!(
+            entry_limit(&p, 0, Decimal::new(4, 1), Decimal::new(2, 1)),
+            Some(EntryLimit::MaxGrossExposure)
+        ); // 0.4+0.2>0.5
     }
 
     #[test]

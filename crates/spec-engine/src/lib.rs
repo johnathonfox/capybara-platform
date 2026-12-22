@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use dca::DcaInterpreter;
-pub use interpreter::{bars_rested, Interpreter, SignalReading, MAX_ENTRY_REST_BARS};
+pub use interpreter::{bars_rested, EntryBlock, Interpreter, SignalReading, MAX_ENTRY_REST_BARS};
+pub use risk::EntryLimit;
 pub use signals::Reading;
 pub use strategy_engine::StrategyEngine;
 

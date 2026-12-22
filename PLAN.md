@@ -3317,6 +3317,15 @@ made it.
 - [ ] Operator: add `MCP_API_TOKEN` to `trading-secrets` on the paper host. The
       service is health-only there until then.
 
+## F-51: a bot's limits count its own symbols only (2026-12-22)
+
+- [x] `bot-runtime` filters `GET /positions` to the spec's universe before the
+      interpreter's limits see it; a blocked entry signal logs its reason;
+      replay and live paper record in
+      `docs/verification/2026-12-22-f51-bot-limits-own-symbols.md`.
+- [ ] See an entry decided by a deployed bot while something else is held (needs
+      an activated strategy; all three were off on 2026-12-22).
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
