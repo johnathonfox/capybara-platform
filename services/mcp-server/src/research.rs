@@ -225,6 +225,21 @@ impl Server {
     }
 
     #[tool(
+        name = "list_factory_runs",
+        description = "The scheduled strategy factory's runs, newest first: outcome, the version registered, cost, and the prompt and model fingerprint of each agent behind it. Why the gate decided as it did is in list_promotions.",
+        output_schema = object_output_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_factory_runs(
+        &self,
+        Parameters(p): Parameters<ListFactoryRunsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut q = vec![limit(p.limit)];
+        q.extend(p.strategy_id.map(|s| ("strategy_id", s)));
+        self.read("/factory/runs", &q).await
+    }
+
+    #[tool(
         name = "get_market_session",
         description = "Whether the US equity market is open now, and the next session.",
         output_schema = object_output_schema(),

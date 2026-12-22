@@ -127,6 +127,11 @@ async fn each_research_tool_asks_core_api_for_its_route() {
             json!({ "window": "premarket", "scan": "top-movers" }),
             "/scanner/premarket/top-movers".into(),
         ),
+        (
+            "list_factory_runs",
+            json!({ "strategy_id": "spy-us-1a2b" }),
+            "/factory/runs?limit=20&strategy_id=spy-us-1a2b".into(),
+        ),
         ("get_market_session", json!({}), "/market/session".into()),
     ] {
         let r = call(&url, tool, args).await;
@@ -186,7 +191,7 @@ async fn a_bad_path_segment_never_reaches_core_api() {
 async fn a_disarmed_server_lists_only_read_only_object_tools() {
     let r = rpc(&mcp().await, "tools/list", json!({})).await;
     let tools = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24, "{r}");
+    assert_eq!(tools.len(), 25, "{r}");
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["outputSchema"]["type"], "object", "{t}");

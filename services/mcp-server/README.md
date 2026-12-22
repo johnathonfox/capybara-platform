@@ -37,6 +37,7 @@ path (gateway/API → OMS → risk engine → Alpaca).
 | `get_watch_earnings` | `GET /watch/earnings` |
 | `list_scans` | `GET /scanner/specs` |
 | `get_scan` | `GET /scanner/{window}[/{scan}]` |
+| `list_factory_runs` | `GET /factory/runs` |
 | `get_market_session` | `GET /market/session` |
 
 News, events, ideas, sweeps and briefs carry text that vendors or models

@@ -49,6 +49,14 @@ pub struct ListRecommendationsParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ListFactoryRunsParams {
+    /// Only this strategy's runs.
+    pub strategy_id: Option<String>,
+    /// How many runs at most (default 20). core-api caps it.
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct SymbolParams {
     /// One symbol, e.g. "NVDA".
     pub symbol: Option<String>,

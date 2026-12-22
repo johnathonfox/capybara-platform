@@ -380,7 +380,8 @@ jobs:
                  UNION ALL SELECT 'triage', triaged_at, fingerprint FROM watch_news WHERE triaged_at IS NOT NULL
                  UNION ALL SELECT 'levels', finished_at, fingerprint FROM levels_asks WHERE cost_usd > 0
                  UNION ALL SELECT 'idea', started_at, fingerprint FROM idea_runs WHERE finished_at IS NOT NULL
-                 UNION ALL SELECT 'brief', started_at, fingerprint FROM strategy_brief_runs WHERE finished_at IS NOT NULL)
+                 UNION ALL SELECT 'brief', started_at, fingerprint FROM strategy_brief_runs WHERE finished_at IS NOT NULL
+                 UNION ALL SELECT 'factory', created_at, fingerprint FROM factory_runs WHERE calls > 0)
              SELECT t, coalesce(r->>'role', '(no fingerprint)'), coalesce(r->>'id', '-'),
                     coalesce(r->>'model', '-'), coalesce(r->>'tier', '-'), count(*),
                     to_char(min(at) AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
@@ -394,6 +395,13 @@ jobs:
                     tier, version, coalesce(fingerprint -> 'roles' -> 0 ->> 'id', '-'),
                     coalesce(fingerprint -> 'roles' -> 0 ->> 'calls', '-')
                FROM watch_sweeps ORDER BY id DESC LIMIT 10"
+          echo "::endgroup::"
+          echo "::group::last factory runs (id | started UTC | strategy | outcome | version | cost | calls | architect's model | error)"
+          q "SELECT id, to_char(to_timestamp(started_at_ns / 1e9) AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), strategy_id, outcome,
+                    coalesce(version::text, '-'), cost_usd, calls,
+                    coalesce((SELECT r->>'model' FROM jsonb_array_elements(fingerprint -> 'roles') r WHERE r->>'role' = 'architect' LIMIT 1), '-'),
+                    coalesce(left(error, 160), '-')
+               FROM factory_runs ORDER BY id DESC LIMIT 10"
           echo "::endgroup::"
 
       - name: HTTP path (host -> Traefik -> web-ui)

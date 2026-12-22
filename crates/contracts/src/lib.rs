@@ -26,6 +26,8 @@
 //! - `levels_ask`: hand-written "Ask the analyst" for a bracket's levels
 //!   (DECISIONS 24): the ask, the analyst's facts and proposal, core-api's
 //!   check. Same additive-only rule.
+//! - `factory_run`: hand-written record of one scheduled-factory run: outcome,
+//!   cost and the agents behind it. Same additive-only rule.
 //! - `watch`: hand-written index watch (DECISIONS 44): the price events,
 //!   news and triage, and board of trends for the SOXL desk's underlying
 //!   stocks. Same additive-only rule.
@@ -45,6 +47,7 @@ pub mod proto {
 
 pub mod admin_settings;
 pub mod brief_ops;
+pub mod factory_run;
 pub mod feeds;
 pub mod followed;
 pub mod idea;
