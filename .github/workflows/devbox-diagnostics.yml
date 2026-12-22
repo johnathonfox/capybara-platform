@@ -37,6 +37,10 @@ on:
         description: "yes = every registered strategy (newest version, timeframe, gate result), which are active, their runners' heartbeats, and the orders and refusals each strategy produced over 30 days. Empty = skip."
         required: false
         default: ""
+      agents:
+        description: "yes = which agent (prompt, model and settings fingerprint) made each kind of run over 7 days, and the last sweeps with theirs. Empty = skip."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -54,6 +58,7 @@ jobs:
       BOTS: ${{ inputs.bots }}
       PRINTS: ${{ inputs.prints }}
       IDEA_GATE: ${{ inputs.idea_gate }}
+      AGENTS: ${{ inputs.agents }}
     steps:
       - name: Validate inputs
         run: |
@@ -66,6 +71,7 @@ jobs:
           if [ -n "$BARS_DAY" ] && ! printf '%s' "$BARS_DAY" | grep -qxE '[0-9]{4}-[0-9]{2}-[0-9]{2}'; then
             echo "::error::bars_day must be YYYY-MM-DD"; exit 1
           fi
+          case "$AGENTS" in ""|yes) ;; *) echo "::error::agents must be empty or yes"; exit 1 ;; esac
           case "$BOTS" in ""|yes) ;; *) echo "::error::bots must be empty or yes"; exit 1 ;; esac
           if [ -n "$IDEA_GATE" ]; then
             printf '%s' "$IDEA_GATE" | grep -qxE '[0-9]{4}-[0-9]{2}-[0-9]{2}\.\.[0-9]{4}-[0-9]{2}-[0-9]{2}' \
@@ -357,6 +363,37 @@ jobs:
                FROM idea_runs r JOIN trade_ideas i ON i.id = r.idea_id
               WHERE i.origin = 'scan' AND r.started_at >= '$f'::date AND r.started_at < '$t'::date + 1
               GROUP BY 1 ORDER BY 1"
+          echo "::endgroup::"
+
+      - name: Which agent made each run (fingerprints)
+        if: ${{ inputs.agents != '' }}
+        run: |
+          set -u
+          # SELECTs only: hashes, labels, counts and times. Never a prompt,
+          # an input or an answer (none is stored in a fingerprint).
+          q() { kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d trading -At -F ' | ' -c "$1" 2>&1 || true; }
+          echo "::group::runs by agent, 7 days (table | role | agent id | model | tier | runs | first UTC | last UTC)"
+          q "WITH runs AS (
+                 SELECT 'sweep' AS t, created_at AS at, fingerprint FROM watch_sweeps WHERE state <> 'claimed'
+                 UNION ALL SELECT 'morning', created_at, fingerprint FROM watch_morning WHERE state <> 'claimed'
+                 UNION ALL SELECT 'review', created_at, fingerprint FROM watch_reviews WHERE state <> 'claimed'
+                 UNION ALL SELECT 'triage', triaged_at, fingerprint FROM watch_news WHERE triaged_at IS NOT NULL
+                 UNION ALL SELECT 'levels', finished_at, fingerprint FROM levels_asks WHERE cost_usd > 0
+                 UNION ALL SELECT 'idea', started_at, fingerprint FROM idea_runs WHERE finished_at IS NOT NULL
+                 UNION ALL SELECT 'brief', started_at, fingerprint FROM strategy_brief_runs WHERE finished_at IS NOT NULL)
+             SELECT t, coalesce(r->>'role', '(no fingerprint)'), coalesce(r->>'id', '-'),
+                    coalesce(r->>'model', '-'), coalesce(r->>'tier', '-'), count(*),
+                    to_char(min(at) AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
+                    to_char(max(at) AT TIME ZONE 'UTC', 'MM-DD HH24:MI')
+               FROM runs LEFT JOIN LATERAL jsonb_array_elements(fingerprint -> 'roles') r ON true
+              WHERE at >= now() - interval '7 days'
+              GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, max(at) DESC"
+          echo "::endgroup::"
+          echo "::group::last sweeps (id | created UTC | state | error | tier | version | agent id | calls)"
+          q "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), state, coalesce(error, '-'),
+                    tier, version, coalesce(fingerprint -> 'roles' -> 0 ->> 'id', '-'),
+                    coalesce(fingerprint -> 'roles' -> 0 ->> 'calls', '-')
+               FROM watch_sweeps ORDER BY id DESC LIMIT 10"
           echo "::endgroup::"
 
       - name: HTTP path (host -> Traefik -> web-ui)
