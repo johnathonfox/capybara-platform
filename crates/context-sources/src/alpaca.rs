@@ -285,31 +285,23 @@ impl MultiDailyBarSource for Alpaca {
 }
 
 impl NewsSource for Alpaca {
+    /// [`news_until`](NewsSource::news_until) with the window closed now. It
+    /// used to send the caller's `limit` as the page size, and the SDK
+    /// follows every page, so the scan's `limit = 1` cost a request per
+    /// article published in the window (F-45).
     async fn news(
         &self,
         symbol: &str,
         since: DateTime<Utc>,
         limit: u32,
     ) -> SourceResult<Vec<NewsItem>> {
-        self.pacer.slot().await;
-        let mut req = NewsRequest::for_symbols([symbol]);
-        req.start = Some(since);
-        req.limit = Some(limit);
-        req.sort = Some(Sort::Desc);
-        let raw = self.news.news(&req).await.map_err(vendor_err)?;
-        Ok(raw
-            .news
-            .iter()
-            .filter_map(|a| map_news(a, self.text))
-            .take(limit as usize)
-            .collect())
+        self.news_until(symbol, since, Utc::now(), limit).await
     }
 
-    /// [`news_until_request`]'s one call, in one pacer slot, read by
-    /// [`map_news_until`]. Unlike [`news`](NewsSource::news), the window is
-    /// closed at `until`, and pages hold [`NEWS_PAGE`] articles whatever
-    /// `limit` is, so the SDK's walk over every page costs one request per
-    /// [`NEWS_PAGE`] articles published in `[since, until]`.
+    /// [`news_until_request`]'s one call, read by [`map_news_until`]. Pages
+    /// hold [`NEWS_PAGE`] articles whatever `limit` is, so the SDK's walk
+    /// over every page costs one request per [`NEWS_PAGE`] articles published
+    /// in `[since, until]`.
     async fn news_until(
         &self,
         symbol: &str,
@@ -317,10 +309,10 @@ impl NewsSource for Alpaca {
         until: DateTime<Utc>,
         limit: u32,
     ) -> SourceResult<Vec<NewsItem>> {
-        self.pacer.slot().await;
-        let req = news_until_request(symbol, since, until);
-        let raw = self.news.news(&req).await.map_err(vendor_err)?;
-        Ok(map_news_until(&raw.news, since, until, limit, self.text))
+        let raw = self
+            .all_news(&news_until_request(symbol, since, until))
+            .await?;
+        Ok(map_news_until(&raw, since, until, limit, self.text))
     }
 }
 
@@ -330,6 +322,12 @@ impl NewsSource for Alpaca {
 /// costs, never which articles it answers; the caller's `limit` is cut
 /// after the walk.
 const NEWS_PAGE: u32 = 50;
+
+/// Requests beyond the first that a walk answering `articles` took. A full
+/// last page may have cost one more, for an empty page: not counted.
+fn extra_pages(articles: usize) -> usize {
+    articles.div_ceil(NEWS_PAGE as usize).saturating_sub(1)
+}
 
 /// The request [`NewsSource::news_until`] sends: `start = since` and
 /// `end = until` (both inclusive on the wire), [`NEWS_PAGE`] articles a
@@ -344,6 +342,18 @@ fn news_until_request(symbol: &str, since: DateTime<Utc>, until: DateTime<Utc>) 
 }
 
 impl Alpaca {
+    /// Every article `req` matches. The SDK walks the pages itself, unpaced,
+    /// so the slots its extra pages used are taken after the walk: the next
+    /// call waits as if each page had been its own.
+    async fn all_news(&self, req: &NewsRequest) -> SourceResult<Vec<am::NewsArticle>> {
+        self.pacer.slot().await;
+        let raw = self.news.news(req).await.map_err(vendor_err)?;
+        for _ in 0..extra_pages(raw.news.len()) {
+            self.pacer.slot().await;
+        }
+        Ok(raw.news)
+    }
+
     /// News about any of `symbols` published in `[since, until]`, newest
     /// first, at most `limit`: one request (and one pacer slot) for the whole
     /// set, where [`NewsSource::news_until`] asks per symbol. The index watch
@@ -355,10 +365,10 @@ impl Alpaca {
         until: DateTime<Utc>,
         limit: u32,
     ) -> SourceResult<Vec<NewsItem>> {
-        self.pacer.slot().await;
-        let req = news_many_request(symbols, since, until);
-        let raw = self.news.news(&req).await.map_err(vendor_err)?;
-        Ok(map_news_until(&raw.news, since, until, limit, self.text))
+        let raw = self
+            .all_news(&news_many_request(symbols, since, until))
+            .await?;
+        Ok(map_news_until(&raw, since, until, limit, self.text))
     }
 }
 
@@ -962,6 +972,97 @@ mod tests {
                 "sort": "desc",
             })
         );
+    }
+
+    /// F-45. A stock with 120 articles in the week, on a server that pages by
+    /// the `limit` it is sent: the scan's `limit = 1` took 120 requests, and
+    /// now takes 3, with the next call held back for the extra two.
+    #[tokio::test]
+    async fn one_article_wanted_does_not_cost_a_request_per_article() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ARTICLES: usize = 120;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        let captured: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/alpaca/news_nvda.json")).unwrap();
+        let now = Utc::now();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let line = String::from_utf8_lossy(&buf[..n]);
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let param = |k: &str| {
+                    path.split(['?', '&'])
+                        .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                        .and_then(|v| v.parse::<usize>().ok())
+                };
+                let (from, size) = (param("page_token").unwrap_or(0), param("limit").unwrap());
+                let to = (from + size).min(ARTICLES);
+                let news: Vec<_> = (from..to)
+                    .map(|i| {
+                        let mut a = captured["news"][0].clone();
+                        let at = now - chrono::Duration::minutes(1 + i as i64);
+                        a["id"] = serde_json::json!(i + 1);
+                        a["created_at"] = serde_json::json!(at.to_rfc3339());
+                        a["updated_at"] = a["created_at"].clone();
+                        a
+                    })
+                    .collect();
+                let next = (to < ARTICLES).then(|| to.to_string());
+                let body = serde_json::json!({ "news": news, "next_page_token": next }).to_string();
+                count.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all((head + &body).as_bytes()).await.unwrap();
+            }
+        });
+
+        let gap = Duration::from_millis(80);
+        let alpaca = Alpaca::new(&AlpacaConfig {
+            key_id: "k".into(),
+            secret_key: "s".into(),
+            data_base_url: base.clone(),
+            trading_base_url: base,
+            feed: Feed::Sip,
+            min_interval: gap,
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            text: TextLimits {
+                headline_chars: 200,
+                summary_chars: 200,
+            },
+        })
+        .unwrap();
+        let began = std::time::Instant::now();
+        let got = alpaca
+            .news("NVDA", now - chrono::Duration::days(7), 1)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].published_at.timestamp(),
+            (now - chrono::Duration::minutes(1)).timestamp()
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 3);
+        assert!(
+            began.elapsed() >= gap * 2,
+            "two extra pages, two extra slots"
+        );
+    }
+
+    #[test]
+    fn a_walks_extra_pages_are_counted_from_what_it_answered() {
+        let counts = [0, 1, 50, 51, 100, 120].map(extra_pages);
+        assert_eq!(counts, [0, 0, 0, 1, 1, 2]);
     }
 
     #[test]
