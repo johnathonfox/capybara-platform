@@ -85,6 +85,15 @@ impl StrategyEngine {
         }
     }
 
+    /// Why the last decision on `symbol` had an entry signal and no entry
+    /// ([`Interpreter::entry_block`]); a DCA spec has no signals.
+    pub fn entry_block(&self, symbol: &str) -> Option<crate::EntryBlock> {
+        match self {
+            StrategyEngine::SignalBased(interp) => interp.entry_block(symbol),
+            StrategyEngine::Dca(_) => None,
+        }
+    }
+
     /// When an order decided on `bar` is submitted, in the bar clock: at the
     /// bar's CLOSE (`ts_ns` is its start). The backtester stamps a queued
     /// entry's [`crate::WorkingOrder::submitted_ns`] with this, where live

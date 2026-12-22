@@ -16,7 +16,9 @@
 
 use rust_decimal::Decimal;
 
-use spec_engine::{Bar, EvalCtx, Intent, Position, SignalReading, StrategyEngine};
+use spec_engine::{
+    Bar, EntryBlock, EntryLimit, EvalCtx, Intent, Position, SignalReading, StrategyEngine,
+};
 
 use crate::bars::{in_universe, proto_to_bar};
 use crate::core_api_client::{CoreApiClient, OwnWorkingOrder};
@@ -350,8 +352,21 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
         .as_ref()
         .map(|w| w.iter().map(|o| o.order.clone()).collect());
 
+    // Only the symbols this spec trades (F-51). core-api answers for the whole
+    // broker account, and the spec's `max_positions` and `max_gross_exposure`
+    // are about the strategy: counting everything else held kept
+    // `soxl-us-fa0a` out of all 25 of its entries in two months, over one
+    // share of BRZE bought by hand. The backtest the gate judges holds only
+    // the strategy's own position (principle 8). Account-wide limits are
+    // core-api's risk engine's, on every order, unchanged.
+    //
+    // By symbol, not by who opened it: the broker nets a symbol to one
+    // position, and an exit closes all of it.
     let positions = match client.get_positions().await {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.retain(|p| in_universe(&p.symbol, all_symbols));
+            p
+        }
         Err(e) => {
             tracing::warn!(error = %e, "get_positions failed; skipping bar");
             metrics::counter!("bot_positions_read_errors_total").increment(1);
@@ -404,7 +419,13 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     // One line per live decision, trade or not: without it "decided not to
     // trade" and "saw nothing" looked the same from outside (2026-10-16, an
     // RSI(2) strategy with no order for a day and nothing to say why).
-    let log = decision_log(symbol, &positions, &engine.readings(symbol), &intents);
+    let log = decision_log(
+        symbol,
+        &positions,
+        &engine.readings(symbol),
+        engine.entry_block(symbol),
+        &intents,
+    );
     tracing::info!(
         symbol,
         bar_open = %common::time::unix_ns_to_rfc3339(bar.ts_ns),
@@ -485,7 +506,8 @@ pub struct DecisionLog {
     pub position: String,
     /// Each signal: `id: reading -> entry | exit | no signal`, `; `-joined.
     pub signals: String,
-    /// `no order`, or what the intents asked for, `, `-joined.
+    /// `no order` (with why, when an entry signal was blocked), or what the
+    /// intents asked for, `, `-joined.
     pub decision: String,
 }
 
@@ -496,6 +518,7 @@ pub fn decision_log(
     symbol: &str,
     positions: &[Position],
     readings: &[SignalReading],
+    block: Option<EntryBlock>,
     intents: &[Intent],
 ) -> DecisionLog {
     let position = positions
@@ -520,7 +543,22 @@ pub fn decision_log(
             .join("; ")
     };
     let decision = if intents.is_empty() {
-        "no order".to_string()
+        match block {
+            None => "no order".to_string(),
+            Some(b) => format!(
+                "no order: entry blocked, {}",
+                match b {
+                    EntryBlock::EntryWorking => "our entry is still working",
+                    EntryBlock::Grace => "our last entry only just left the book",
+                    EntryBlock::WorkingOrdersUnknown => "working orders could not be read",
+                    EntryBlock::AtrNotReady => "ATR is not ready",
+                    EntryBlock::NoSize => "sizing has no value yet",
+                    EntryBlock::Limit(EntryLimit::MaxPositions) => "max_positions reached",
+                    EntryBlock::Limit(EntryLimit::MaxGrossExposure) =>
+                        "max_gross_exposure would be exceeded",
+                }
+            ),
+        }
     } else {
         intents
             .iter()
@@ -1788,6 +1826,92 @@ mod tests {
         );
     }
 
+    /// One RSI entry decided on day 2 of 20, 19, 18, with `max_positions: 1`.
+    fn capped_rsi_engine() -> StrategyEngine {
+        let mut spec = kill_switch_spec();
+        spec.universe = Universe::Static(UniverseStatic {
+            asset_class: SpecAssetClass::UsEquity,
+            symbols: vec!["AAPL.US".to_string()],
+        });
+        spec.signals = vec![SpecSignal::RsiThreshold {
+            id: "rsi".to_string(),
+            period: 2,
+            enter_below: 30.0,
+            exit_above: None,
+        }];
+        spec.risk.max_positions = 1;
+        StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap()
+    }
+
+    /// F-51. A share of something else in the account, bought by hand or by
+    /// another bot, is not this strategy's position: with `max_positions: 1`
+    /// it used to refuse every entry. Its size does not count either (it was
+    /// also added to `max_gross_exposure`).
+    #[tokio::test]
+    async fn a_position_the_spec_does_not_trade_leaves_its_limits_alone() {
+        let mut engine = capped_rsi_engine();
+        let mut others = positions_of("BRZE.US", "1");
+        others.extend(positions_of("MDB.US", "-3000")); // 3x the equity, short
+        let broker = RestingBroker {
+            positions: Mutex::new(others),
+            ..Default::default()
+        };
+        let mut sink = attributed_sink();
+        for close in [20, 19, 18] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        assert_eq!(entries(&sink), 1, "{:?}", sink.actions);
+        assert_eq!(engine.entry_block("AAPL.US"), None);
+    }
+
+    /// The other half of F-51: a position in a symbol the spec DOES trade is
+    /// still its one position, whoever opened it.
+    #[tokio::test]
+    async fn a_position_in_the_specs_own_symbol_still_stops_an_entry() {
+        let mut engine = capped_rsi_engine();
+        let broker = RestingBroker {
+            positions: Mutex::new(positions_of("AAPL.US", "1")),
+            ..Default::default()
+        };
+        let mut sink = attributed_sink();
+        for close in [100, 99, 98] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        assert_eq!(entries(&sink), 0, "{:?}", sink.actions);
+    }
+
+    /// A blocked entry signal names what blocked it; "no order" alone hid
+    /// F-51 for two months.
+    #[tokio::test]
+    async fn a_blocked_entry_says_what_blocked_it() {
+        let mut engine = capped_rsi_engine();
+        let broker = RestingBroker {
+            working_read_fails: Mutex::new(true),
+            ..Default::default()
+        };
+        let mut sink = attributed_sink();
+        for close in [20, 19, 18] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        let block = engine.entry_block("AAPL.US");
+        assert_eq!(block, Some(EntryBlock::WorkingOrdersUnknown));
+        assert_eq!(
+            decision_log("AAPL.US", &[], &[], block, &[]).decision,
+            "no order: entry blocked, working orders could not be read"
+        );
+        assert_eq!(
+            decision_log(
+                "AAPL.US",
+                &[],
+                &[],
+                Some(EntryBlock::Limit(EntryLimit::MaxPositions)),
+                &[]
+            )
+            .decision,
+            "no order: entry blocked, max_positions reached"
+        );
+    }
+
     /// An unattributed boot tags no orders, so it has none it could find; it
     /// does not spend a broker read looking.
     #[tokio::test]
@@ -1816,7 +1940,7 @@ mod tests {
             },
         }];
         assert_eq!(
-            decision_log("SOXL.US", &[], &readings, &[]),
+            decision_log("SOXL.US", &[], &readings, None, &[]),
             DecisionLog {
                 position: "flat".to_string(),
                 signals: "rsi2_washout: RSI(2) 41.26 (enter below 10, exit above 60) -> no signal"
@@ -1843,7 +1967,7 @@ mod tests {
             symbol: "SOXL.US".to_string(),
             reason: spec_engine::ExitReason::Signal,
         }];
-        let log = decision_log("SOXL.US", &held, &readings, &exit);
+        let log = decision_log("SOXL.US", &held, &readings, None, &exit);
         assert_eq!(log.position, "12");
         assert_eq!(log.signals, "rsi2_washout: warming up -> exit");
         assert_eq!(log.decision, "exit (Signal)");
@@ -1855,12 +1979,12 @@ mod tests {
             exit_override: Default::default(),
         }];
         assert_eq!(
-            decision_log("SOXL.US", &[], &[], &enter).decision,
+            decision_log("SOXL.US", &[], &[], None, &enter).decision,
             "enter long at 5% of equity"
         );
         // Another symbol's position is not this one's; a DCA spec has no
         // signals to read.
-        let other = decision_log("AAPL.US", &held, &[], &[]);
+        let other = decision_log("AAPL.US", &held, &[], None, &[]);
         assert_eq!(
             (other.position.as_str(), other.signals.as_str()),
             ("flat", "none")
