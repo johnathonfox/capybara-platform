@@ -11,7 +11,15 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    # Hosted, or the dedicated CI VM when the repo variable CI_RUNNER is
+    # `self-hosted` (DECISIONS 47; docs/runbooks/ci-runner.md). Never
+    # `capybara-paper`: see the integration job's note (#115).
+    runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     env:
       # Debug info is the bulk of a Rust `target/`, and nothing in CI opens a
       # debugger. This job compiles the workspace four times over (clippy,
@@ -30,6 +38,7 @@ jobs:
       # Reclaiming them buys back more headroom than any other single change
       # here and costs about twenty seconds.
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -37,9 +46,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # On the CI VM the build directory persists between runs instead (one
+      # per runner, outside the checkout that actions/checkout cleans), and
+      # the system packages are provisioned (docs/runbooks/ci-runner.md).
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Persistent build directory (CI VM)
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/.cache/capybara-ci/${RUNNER_NAME}/rust" >> "$GITHUB_ENV"
       # prost-build needs a system protoc to compile contracts/proto
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev
+      - if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev
       - run: cargo fmt --all --check
       # F-16: bots, agents and web must never link a broker/vendor client, and
       # only agent-runner may link `llm`. Resolves each crate's tree on its own,
@@ -67,19 +84,34 @@ jobs:
       - run: cargo clippy -p web-ui --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
 
   contracts:
-    runs-on: ubuntu-latest
+    # Hosted, or the dedicated CI VM when the repo variable CI_RUNNER is
+    # `self-hosted` (DECISIONS 47; docs/runbooks/ci-runner.md). Never
+    # `capybara-paper`: see the integration job's note (#115).
+    runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+      # setup-python has builds for Ubuntu only; on the CI VM (Fedora) the
+      # system python3 and its dnf packages serve instead
+      # (docs/runbooks/ci-runner.md).
       - uses: actions/setup-python@v5
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.x"
       # protoc + protobuf back the additive-only wire-schema check
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: python -m pip install jsonschema pyyaml protobuf
+      - if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - if: runner.environment == 'github-hosted'
+        run: python -m pip install jsonschema pyyaml protobuf
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
       # #96: every overlay must judge strategies by the same promotion gate.
-      # Renders each overlay (kubectl is preinstalled on ubuntu-latest).
+      # Renders each overlay (kubectl is preinstalled on ubuntu-latest, and
+      # provisioned on the CI VM; it renders only, and the VM has no cluster).
       - run: python3 scripts/check_overlay_policy.py
       # #116: the devbox disarm assertion's resolver.
       - run: python3 -m unittest scripts/test_assert_disarmed.py
@@ -112,7 +144,10 @@ jobs:
   # passwordless sudo, next to a world-readable k3s kubeconfig whose cluster
   # holds `trading-secrets`. A test job needs none of that. Only jobs that
   # never run on `pull_request` (`deploy-devbox`, `live-readiness`) may target
-  # a self-hosted label.
+  # `capybara-paper` or `capybara-live`. The one exception is the dedicated CI
+  # VM (`capybara-ci`, DECISIONS 47): a separate VM with no sudo for the
+  # runner, no kubeconfig, no secret and no route to either host, built for
+  # exactly this (docs/runbooks/ci-runner.md).
   #
   # That rule is a convention, not a fence: a `pull_request` run uses the PR's
   # OWN copy of this file, so a PR could add a job that targets the box. What
@@ -134,7 +169,15 @@ jobs:
   # needs no account and serves the same images (same names under
   # `library/` for official ones).
   integration:
-    runs-on: ubuntu-latest
+    # Hosted, or the CI VM's runner that carries `capybara-ci-db` (DECISIONS
+    # 47): the services below bind fixed host ports, so only one runner per
+    # VM may run this job.
+    runs-on: ${{ vars.CI_RUNNER == 'self-hosted' && fromJSON('["self-hosted","capybara-ci-db"]') || 'ubuntu-latest' }}
+    # Read-only token: these jobs may run on the CI VM next to leftovers of
+    # an earlier pull request's run (DECISIONS 47), so their token can write
+    # nothing.
+    permissions:
+      contents: read
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -190,15 +233,21 @@ jobs:
       # Same reclaim as the `rust` job: four packages' test binaries do not
       # otherwise fit beside the preinstalled toolchains.
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
       # The build deps the paper box had provisioned by hand (see the `rust`
       # job): protoc for prost-build, and rdkafka's native build.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev postgresql-client
+      - if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev postgresql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Persistent build directory (CI VM)
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/.cache/capybara-ci/${RUNNER_NAME}/integration" >> "$GITHUB_ENV"
       # `--test-threads=1` is required, not tidiness: these tests TRUNCATE
       # shared tables, and `reconcile_tick_it` documents the same constraint.
       # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
