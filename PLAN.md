@@ -3234,6 +3234,30 @@ and its clock restarts when its model or prompt changes.
 - [ ] Partial exits and trims as separate brackets placed at entry, and
       moving the broker's stop (tighten only). After D15.
 
+## Agent run fingerprints (operator request 2026-12-21)
+
+Why: the sweep's version was bumped by hand nine times in its first week and
+missed once (`docs/verification/2026-11-30-recommendation-grading-preregistration.md`,
+2026-12-03), and prompts are hot-reloaded, so no stored run said which prompt
+made it.
+
+- [x] R1. Record it. `llm::fingerprint`, fed by `BudgetedProvider`: per model
+      role, a stable id over prompt, model, tier, token limit and temperature,
+      and a hash of what it read. Stored as `fingerprint` (migration 0043) on
+      sweeps, morning briefs, page reviews, news triage, levels asks, idea
+      runs and strategy-brief runs, failed runs included. Hashes only.
+      It cannot see code, so `watch::sweep::VERSION` stays; a test now fails
+      when the snapshot gains or renames a field without a new version.
+      Recording changes no prompt, model or snapshot: no new `sweep` version.
+- [ ] R1 host check: after the deploy, a new sweep, triage and idea run each
+      carry a fingerprint, and two cheap sweeps under one prompt share an id.
+      A run in flight while the two services roll can be refused by an older
+      core-api (unknown field) and lapse at its cap.
+- [ ] R2. The recommendation record split by version and role id: today
+      `desk::record` pools every version, against the pre-registration.
+- [ ] The scheduled factory: it has no `BudgetedProvider` and stores no run
+      row, so it has no fingerprint (and no spend cap).
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature

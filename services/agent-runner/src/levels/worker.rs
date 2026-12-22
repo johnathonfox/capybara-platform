@@ -107,6 +107,7 @@ fn run_report<P: Provider, S: Sleeper>(
         tokens_in: i64::try_from(ledger.input_tokens).ok(),
         tokens_out: i64::try_from(ledger.output_tokens).ok(),
         model,
+        fingerprint: router.provider().fingerprint(),
     }
 }
 

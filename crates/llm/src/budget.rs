@@ -27,10 +27,12 @@
 //! claimed (core-api, at claim time), not in one process's memory.
 use std::sync::{Arc, Mutex};
 
+use contracts::run_fingerprint::{RoleFingerprint, RunFingerprint};
 use rust_decimal::Decimal;
 
 use crate::cost::compute_cost;
 use crate::error::LlmError;
+use crate::fingerprint;
 use crate::provider::Provider;
 use crate::router::{RouterConfig, TierPrice};
 use crate::types::{CompletionRequest, CompletionResponse, Tier, Usage};
@@ -88,6 +90,8 @@ pub struct BudgetedProvider<P: Provider> {
     inner: P,
     config: BudgetConfig,
     ledger: Arc<Mutex<RunLedger>>,
+    /// What answered this run (`crate::fingerprint`).
+    roles: Arc<Mutex<Vec<RoleFingerprint>>>,
 }
 
 impl<P: Provider> BudgetedProvider<P> {
@@ -122,14 +126,22 @@ impl<P: Provider> BudgetedProvider<P> {
             inner,
             config,
             ledger: Arc::new(Mutex::new(RunLedger::default())),
+            roles: Arc::default(),
         })
     }
 
-    /// Start a new run: zero the ledger. Calls still in flight from the
+    /// Start a new run: zero the ledger and the fingerprint. Calls still in flight from the
     /// previous run release reservations they no longer hold, which is
     /// clamped at zero.
     pub fn reset(&self) {
         *self.lock() = RunLedger::default();
+        self.lock_roles().clear();
+    }
+
+    /// Which prompts, models and settings answered this run so far; `None`
+    /// before any call has. Read it with [`Self::snapshot`], before `reset`.
+    pub fn fingerprint(&self) -> Option<RunFingerprint> {
+        fingerprint::finish(&self.lock_roles())
     }
 
     pub fn snapshot(&self) -> RunLedger {
@@ -178,6 +190,10 @@ impl<P: Provider> BudgetedProvider<P> {
         // A poisoned lock only means another call panicked mid-update; the
         // ledger's numbers are still the best record of spend we have.
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_roles(&self) -> std::sync::MutexGuard<'_, Vec<RoleFingerprint>> {
+        self.roles.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn release(&self, worst: Decimal) {
@@ -232,6 +248,7 @@ impl<P: Provider> Provider for BudgetedProvider<P> {
             }
         };
 
+        fingerprint::record(&mut self.lock_roles(), req, &resp.model);
         let cost = compute_cost(&resp.usage, &self.config.price(req.tier));
         let mut l = self.lock();
         l.spent += cost;
@@ -542,5 +559,57 @@ mod tests {
         assert_eq!(c.price_frontier, rc.price_frontier);
         assert_eq!(c.price_cheap, rc.price_cheap);
         assert!(!c.allow_zero_prices);
+    }
+
+    #[tokio::test]
+    async fn the_fingerprint_names_what_answered_and_starts_again_on_reset() {
+        let p = BudgetedProvider::new(fixed(10, 10), cfg("100")).unwrap();
+        assert!(p.fingerprint().is_none(), "nothing has answered");
+        let mut r = CompletionRequest {
+            tier: Tier::Cheap,
+            system: "a secret prompt".into(),
+            messages: vec![Message::user("a private input")],
+            max_tokens: 64,
+            temperature: Decimal::ZERO,
+            label: "watch_sweep".into(),
+        };
+        p.complete(&r).await.unwrap();
+        // A retry adds to the conversation: the same definition, twice.
+        r.messages.push(Message {
+            role: Role::Assistant,
+            content: "not json".into(),
+            cache: false,
+        });
+        p.complete(&r).await.unwrap();
+        let f = p.fingerprint().unwrap();
+        assert_eq!(f.roles.len(), 1);
+        assert_eq!((f.roles[0].calls, f.roles[0].model.as_str()), (2, "m"));
+        let stored = serde_json::to_string(&f).unwrap();
+        assert!(!stored.contains("secret") && !stored.contains("private"));
+
+        // A hot-reloaded prompt mid-run is a second definition.
+        r.system = "an edited prompt".into();
+        p.complete(&r).await.unwrap();
+        assert_eq!(p.fingerprint().unwrap().roles.len(), 2);
+
+        p.reset();
+        assert!(p.fingerprint().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_failed_leaves_no_fingerprint() {
+        let mut inner = fixed(10, 10);
+        inner.fail = true;
+        let p = BudgetedProvider::new(inner, cfg("100")).unwrap();
+        let r = CompletionRequest {
+            tier: Tier::Cheap,
+            system: "s".into(),
+            messages: vec![Message::user("u")],
+            max_tokens: 64,
+            temperature: Decimal::ZERO,
+            label: "x".into(),
+        };
+        assert!(p.complete(&r).await.is_err());
+        assert!(p.fingerprint().is_none());
     }
 }

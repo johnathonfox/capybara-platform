@@ -682,6 +682,7 @@ pub struct RunReport {
     pub runner_verdict: Option<String>,
     pub error: Option<String>,
     pub error_class: Option<String>,
+    pub fingerprint: Option<contracts::run_fingerprint::RunFingerprint>,
 }
 
 /// Record a run's figures and outcome. Idempotent: a finished run is
@@ -697,7 +698,8 @@ async fn finish_run(
     sqlx::query(
         "UPDATE strategy_brief_runs SET finished_at = COALESCE(finished_at, now()), outcome = $2, \
            cost_usd = $3, cost_estimated = false, tokens_in = $4, tokens_out = $5, models = $6, \
-           transcript = $7, runner_verdict = $8, error = $9, error_class = $10 \
+           transcript = $7, runner_verdict = $8, error = $9, error_class = $10, \
+           fingerprint = $11 \
          WHERE run_id = $1 AND (finished_at IS NULL OR cost_estimated)",
     )
     .bind(run_id)
@@ -710,6 +712,7 @@ async fn finish_run(
     .bind(&r.runner_verdict)
     .bind(&r.error)
     .bind(&r.error_class)
+    .bind(r.fingerprint.as_ref().map(sqlx::types::Json))
     .execute(&mut **tx)
     .await?;
     Ok(())

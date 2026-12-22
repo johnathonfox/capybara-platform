@@ -265,7 +265,10 @@ async fn promote(pool: &sqlx::PgPool, id: &str, v: i32, verdict: i16, violations
 
 fn run(run_id: i64, cost: &str) -> Value {
     json!({"run_id": run_id, "cost_usd": cost, "tokens_in": 1000, "tokens_out": 200,
-           "models": ["frontier-x", "cheap-y"], "transcript": [{"label": "architect"}]})
+           "models": ["frontier-x", "cheap-y"], "transcript": [{"label": "architect"}],
+           "fingerprint": {"scheme": 1, "roles": [{"role": "r", "id": "ffff", "prompt": "p",
+                    "model": "m", "tier": "cheap", "max_tokens": 1, "temperature": "0",
+                    "input": "i", "calls": 1}]}})
 }
 
 async fn post(app: &axum::Router, id: &str, what: &str, body: Value) -> (StatusCode, Value) {
@@ -773,6 +776,14 @@ async fn the_result_shown_is_core_apis_own_promotion_record() {
     assert_eq!(r["models"], json!(["frontier-x", "cheap-y"]));
     assert_eq!(r["transcript"], json!([{"label": "architect"}]));
     assert_eq!(r["verdict"]["verdict"], "Fail");
+    let id_stored: Option<String> = sqlx::query_scalar(
+        "SELECT fingerprint -> 'roles' -> 0 ->> 'id' FROM strategy_brief_runs WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(id_stored.as_deref(), Some("ffff"));
 
     // A replay changes nothing.
     let (s, v) = post(

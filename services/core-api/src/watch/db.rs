@@ -5,6 +5,7 @@
 //! is failed and counted at its cap, since what it spent was never reported).
 
 use chrono::{DateTime, TimeZone, Utc};
+use contracts::run_fingerprint::RunFingerprint;
 use contracts::watch::{
     self as w, clip, triage_state, NewWatchEvent, NewWatchNews, NewsTriage, TriageReport,
     WatchEvent, WatchNews,
@@ -382,7 +383,7 @@ pub async fn report(
     let note = clip(&rep.triage.note, w::NOTE_MAX_CHARS);
     let row = sqlx::query(&format!(
         "UPDATE watch_news SET triage_state = 'done', cost_usd = $2, model = $3, sentiment = $4, \
-                impact = $5, note = $6, triaged_at = now(), lease_until = NULL \
+                impact = $5, note = $6, fingerprint = $7, triaged_at = now(), lease_until = NULL \
           WHERE id = $1 RETURNING {NEWS_COLS}"
     ))
     .bind(id)
@@ -391,6 +392,7 @@ pub async fn report(
     .bind(&rep.triage.sentiment)
     .bind(&rep.triage.impact)
     .bind(&note)
+    .bind(rep.fingerprint.as_ref().map(sqlx::types::Json))
     .fetch_one(&mut *tx)
     .await?;
     let item = news_from(&row)?;
@@ -449,15 +451,23 @@ pub fn news_event(item: &WatchNews, severity: &str, note: &str) -> NewWatchEvent
 }
 
 /// Fail a claimed item, with what it cost and a short kind.
-pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), WatchDbError> {
+pub async fn fail(
+    pool: &PgPool,
+    id: i64,
+    cost: Decimal,
+    error: &str,
+    fingerprint: Option<&RunFingerprint>,
+) -> Result<(), WatchDbError> {
     let r = sqlx::query(
         "UPDATE watch_news SET triage_state = 'failed', cost_usd = $2, triage_error = $3, \
+                fingerprint = $4, \
                 triaged_at = now(), lease_until = NULL \
           WHERE id = $1 AND triage_state = 'claimed'",
     )
     .bind(id)
     .bind(cost.max(Decimal::ZERO))
     .bind(clip(error, 80))
+    .bind(fingerprint.map(sqlx::types::Json))
     .execute(pool)
     .await?;
     if r.rows_affected() == 0 {

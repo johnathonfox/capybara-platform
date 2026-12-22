@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::run_fingerprint::RunFingerprint;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -236,6 +237,9 @@ pub struct TriageReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A failed triage: what it cost and a short kind, never model text.
@@ -244,6 +248,9 @@ pub struct TriageReport {
 pub struct TriageFailure {
     pub cost_usd: Decimal,
     pub error: String,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// The day's triage spend against its cap.
@@ -768,6 +775,9 @@ pub struct SweepReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A stored sweep, for the page.
@@ -1017,6 +1027,9 @@ pub struct MorningReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A stored morning brief, for the page.
@@ -1104,6 +1117,9 @@ pub struct ReviewReport {
     pub cost_usd: Decimal,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// A finished review, for the phone and the page.

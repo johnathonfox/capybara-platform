@@ -82,6 +82,10 @@ fn run(cost: &str) -> AnalystRun {
         tokens_in: Some(900),
         tokens_out: Some(200),
         model: Some("claude-test".into()),
+        fingerprint: serde_json::from_value(serde_json::json!({"scheme": 1, "roles": [{
+            "role": "r", "id": "ffff", "prompt": "p", "model": "m", "tier": "frontier",
+            "max_tokens": 1, "temperature": "0", "input": "i", "calls": 1}]}))
+        .ok(),
     }
 }
 
@@ -121,6 +125,14 @@ async fn an_ask_is_claimed_answered_and_checked() {
     let done = db::report_result(&pool, &a.id, &run("0.04"), &proposal, &check)
         .await
         .unwrap();
+    let id_stored: Option<String> = sqlx::query_scalar(
+        "SELECT fingerprint -> 'roles' -> 0 ->> 'id' FROM levels_asks WHERE id = $1",
+    )
+    .bind(&a.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(id_stored.as_deref(), Some("ffff"));
     assert_eq!(done.status, status::DONE);
     assert_eq!(done.cost_usd, d("0.04"));
     let view = core_api::analyst::http::view(&db::get(&pool, &a.id, 120).await.unwrap());

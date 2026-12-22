@@ -540,6 +540,8 @@ struct RunIn {
     models: Option<serde_json::Value>,
     #[serde(default)]
     transcript: Option<serde_json::Value>,
+    #[serde(default)]
+    fingerprint: Option<contracts::run_fingerprint::RunFingerprint>,
 }
 
 fn report(st: &BriefsState, run: &RunIn) -> Option<RunReport> {
@@ -558,6 +560,7 @@ fn report(st: &BriefsState, run: &RunIn) -> Option<RunReport> {
         tokens_out: run.tokens_out,
         models: run.models.clone(),
         transcript,
+        fingerprint: run.fingerprint.clone(),
         ..Default::default()
     })
 }

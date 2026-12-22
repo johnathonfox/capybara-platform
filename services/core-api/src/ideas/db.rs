@@ -185,6 +185,7 @@ pub struct RunReport {
     pub transcript: Option<serde_json::Value>,
     pub runner_gate: Option<serde_json::Value>,
     pub error: Option<String>,
+    pub fingerprint: Option<contracts::run_fingerprint::RunFingerprint>,
 }
 
 pub fn new_id() -> String {
@@ -742,7 +743,7 @@ pub async fn finish_run(
            outcome = CASE WHEN finished_at IS NULL THEN $3 ELSE outcome END,
            finished_at = COALESCE(finished_at, now()),
            cost_usd = cost_usd + $4, tokens_in = $5, tokens_out = $6, models = $7,
-           transcript = $8, runner_gate = $9, error = $10
+           transcript = $8, runner_gate = $9, error = $10, fingerprint = $11
          WHERE run_id = $1 AND idea_id = $2",
     )
     .bind(run_id)
@@ -755,6 +756,7 @@ pub async fn finish_run(
     .bind(&report.transcript)
     .bind(&report.runner_gate)
     .bind(&report.error)
+    .bind(report.fingerprint.as_ref().map(sqlx::types::Json))
     .execute(pool)
     .await?;
     if updated.rows_affected() == 0 {

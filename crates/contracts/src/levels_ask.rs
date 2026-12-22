@@ -8,6 +8,7 @@
 //! principle 1, DECISIONS 21). Hand-written and the only definition, so a
 //! change here is a change to the wire: additive only, like `brief_ops`.
 
+use crate::run_fingerprint::RunFingerprint;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -152,6 +153,9 @@ pub struct AnalystRun {
     pub tokens_out: Option<i64>,
     #[serde(default)]
     pub model: Option<String>,
+    /// What produced it (absent from a worker older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
 }
 
 /// `rationale` cut to [`RATIONALE_MAX_CHARS`] characters, at a character

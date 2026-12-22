@@ -21,6 +21,7 @@
 //! it, against `daily_cap_usd`.
 
 use chrono::{DateTime, Duration, Utc};
+use contracts::run_fingerprint::RunFingerprint;
 use contracts::watch::{
     clip, ReviewClaim, ReviewInput, ReviewOutput, ReviewReport, WatchBoard, WatchReview,
     REVIEW_ITEM_CHARS, REVIEW_LIST_MAX, REVIEW_TAKE_CHARS,
@@ -354,12 +355,14 @@ pub async fn report(pool: &PgPool, id: i64, rep: &ReviewReport) -> Result<(), Re
     let out = clip_output(&rep.output);
     let n = sqlx::query(
         "UPDATE watch_reviews SET state = 'done', output = $2, cost_usd = $3, model = $4, \
+                fingerprint = $5, \
                 finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
     )
     .bind(id)
     .bind(serde_json::to_value(&out).unwrap_or(Value::Null))
     .bind(rep.cost_usd.max(Decimal::ZERO))
     .bind(rep.model.as_deref().map(|m| clip(m, 80)))
+    .bind(rep.fingerprint.as_ref().map(sqlx::types::Json))
     .execute(pool)
     .await?
     .rows_affected();
@@ -381,14 +384,22 @@ async fn state_err(pool: &PgPool, id: i64) -> ReviewError {
     }
 }
 
-pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), ReviewError> {
+pub async fn fail(
+    pool: &PgPool,
+    id: i64,
+    cost: Decimal,
+    error: &str,
+    fingerprint: Option<&RunFingerprint>,
+) -> Result<(), ReviewError> {
     let n = sqlx::query(
         "UPDATE watch_reviews SET state = 'failed', cost_usd = $2, error = $3, \
+                fingerprint = $4, \
                 finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
     )
     .bind(id)
     .bind(cost.max(Decimal::ZERO))
     .bind(clip(error, 80))
+    .bind(fingerprint.map(sqlx::types::Json))
     .execute(pool)
     .await?
     .rows_affected();

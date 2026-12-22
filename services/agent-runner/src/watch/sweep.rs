@@ -366,6 +366,7 @@ pub async fn step<P: Provider, S: Sleeper>(
     router.provider().reset();
     let outcome = sweep(router, tier, prompts, &claim.input).await;
     let spent = router.provider().snapshot().spent;
+    let fingerprint = router.provider().fingerprint();
     match outcome {
         Ok((output, model)) => {
             tracing::info!(
@@ -383,6 +384,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                         output,
                         cost_usd: spent,
                         model: Some(model),
+                        fingerprint,
                     },
                 )
                 .await?;
@@ -395,6 +397,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                     &TriageFailure {
                         cost_usd: spent,
                         error: e.kind().to_string(),
+                        fingerprint,
                     },
                 )
                 .await?;
@@ -608,6 +611,12 @@ mod tests {
             assert_eq!(r[0].0, "report:3");
             assert_eq!(r[0].1["output"]["action"], "no_new_entries");
             assert!(r[0].1["cost_usd"].is_string(), "a decimal string");
+            let f = &r[0].1["fingerprint"]["roles"];
+            assert_eq!(f.as_array().unwrap().len(), 1);
+            assert_eq!(
+                (&f[0]["role"], &f[0]["tier"], &f[0]["calls"]),
+                (&json!(ROLE), &json!(tier), &json!(1))
+            );
         }
     }
 
@@ -617,5 +626,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].0, "fail:3");
         assert_eq!(r[0].1["error"], "unparseable");
+        // A failed run still says which agent failed, and that it was asked twice.
+        assert_eq!(r[0].1["fingerprint"]["roles"][0]["calls"], 2);
     }
 }
