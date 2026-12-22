@@ -20,14 +20,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(actions_enabled = cfg.actions_enabled, "mcp-server posture");
 
     let extra = if cfg.can_serve_mcp() {
-        // Checked by can_serve_mcp(): both tokens are present.
-        let bot_service_token = cfg
-            .bot_service_token
-            .clone()
-            .expect("checked by can_serve_mcp");
+        let core_token = cfg
+            .core_token()
+            .expect("checked by can_serve_mcp")
+            .to_string();
         let api_token = cfg.api_token.clone().expect("checked by can_serve_mcp");
 
-        let core = CoreApiClient::new(cfg.core_api_url.clone(), bot_service_token);
+        let core = CoreApiClient::new(cfg.core_api_url.clone(), core_token);
 
         // Bars store is best-effort: unreachable => get_bars errors, the rest
         // of the service still serves.
@@ -50,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
                 ))
             },
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
+            StreamableHttpServerConfig::default().with_allowed_hosts(cfg.allowed_hosts.clone()),
         );
 
         let mcp_auth = McpAuth {
@@ -61,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         )
     } else {
         tracing::warn!(
-            "MCP endpoint disabled: set MCP_API_TOKEN and BOT_SERVICE_TOKEN to enable (serving health only)"
+            "MCP endpoint disabled: set MCP_API_TOKEN, and a core-api bearer (CORE_API_READ_TOKEN, or BOT_SERVICE_TOKEN for actions), to enable (serving health only)"
         );
         axum::Router::new()
     };

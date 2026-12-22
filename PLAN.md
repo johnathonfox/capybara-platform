@@ -3296,6 +3296,15 @@ made it.
       interval" and registers no version; the next one is written about a day
       after version 83 (2026-12-22 15:51 UTC).
 
+## MCP read tools for ideas, watch and scanner (2026-12-22)
+
+- [x] Fifteen read tools in `services/mcp-server/src/research.rs`; list results
+      wrapped as `{"items": [...]}` and refusals marked `isError` (both change
+      what the nine older read tools return); read-only bearer while the actions
+      are off; `MCP_ALLOWED_HOSTS`.
+- [ ] Operator: add `MCP_API_TOKEN` to `trading-secrets` on the paper host. The
+      service is health-only there until then.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
