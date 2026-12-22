@@ -6,7 +6,7 @@ a read-only audit. The plan did lapse: universe-facts failed with 429s from
 2026-12-08, DECISIONS 46), universe-facts now reads Nasdaq Trader's symbol
 directory, SEC EDGAR and Alpaca's daily bars, and calls Massive not at all;
 see `universe-facts.md`. Rows 4–8 (idea-scout and the research tools) still
-read Massive and still stand as written (BACKLOG `F-50`).
+read Massive (BACKLOG `F-50`); rows 4 and 5 now pace to 5 calls a minute.
 
 ## The plan change
 
@@ -66,8 +66,8 @@ need nothing).
 |---|---|
 | 1 | Stop re-reading all ~12,800 symbols nightly. Shares outstanding and SIC barely change: refresh them in rotation, about 3,000 a night (a full pass every 4–5 nights), and recompute market cap daily from the stored shares × the day's close. Or read the same rotation from Finnhub's company profile (60 calls a minute). Either way the 5% detail-failure tolerance (`UNIVERSE_FACTS_MAX_DETAIL_FAILURE_PCT`) has to judge the rotation's slice, not the universe |
 | 2 | Move the schedule after midnight ET (the day's bars are then served) and keep the ADV20 baseline in the database, so a run reads one grouped bar instead of ~22. The 04:00 pre-market scan bounds how late it may run |
-| 4 | Set idea-scout's `MASSIVE_MIN_INTERVAL_MS` to at least 12000, so 2–4 calls take under a minute. A setting, not a code change |
-| 5 | Covered by item 4's pacing, or read report news from Alpaca, which the scan already uses for its main news |
+| 4 | **Done 2026-12-22, as the code's default (12,500 ms).** Set idea-scout's `MASSIVE_MIN_INTERVAL_MS` to at least 12000, so 2–4 calls take under a minute. A setting, not a code change |
+| 5 | **Done with 4.** Covered by item 4's pacing, or read report news from Alpaca, which the scan already uses for its main news |
 | 6–8 | Nothing |
 
 Every change above is ordinary code and config work under the usual rules: one
