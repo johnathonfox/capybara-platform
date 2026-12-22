@@ -11,6 +11,7 @@
 
 use chrono::{DateTime, Duration, NaiveDate, Timelike, Utc};
 use chrono_tz::America::Los_Angeles;
+use contracts::run_fingerprint::RunFingerprint;
 use contracts::watch::{
     clip, MorningBrief, MorningClaim, MorningInput, MorningOutput, MorningReport, WatchBoard,
     MORNING_HEADLINE_CHARS, MORNING_ITEM_CHARS, MORNING_LIST_MAX, MORNING_SUMMARY_CHARS,
@@ -316,12 +317,14 @@ pub async fn report(pool: &PgPool, id: i64, rep: &MorningReport) -> Result<(), M
     let out = clip_output(&rep.output);
     let n = sqlx::query(
         "UPDATE watch_morning SET state = 'done', output = $2, cost_usd = $3, model = $4, \
+                fingerprint = $5, \
                 finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
     )
     .bind(id)
     .bind(serde_json::to_value(&out).unwrap_or(Value::Null))
     .bind(rep.cost_usd.max(Decimal::ZERO))
     .bind(rep.model.as_deref().map(|m| clip(m, 80)))
+    .bind(rep.fingerprint.as_ref().map(sqlx::types::Json))
     .execute(pool)
     .await?
     .rows_affected();
@@ -343,14 +346,22 @@ async fn state_err(pool: &PgPool, id: i64) -> MorningError {
     }
 }
 
-pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), MorningError> {
+pub async fn fail(
+    pool: &PgPool,
+    id: i64,
+    cost: Decimal,
+    error: &str,
+    fingerprint: Option<&RunFingerprint>,
+) -> Result<(), MorningError> {
     let n = sqlx::query(
         "UPDATE watch_morning SET state = 'failed', cost_usd = $2, error = $3, \
+                fingerprint = $4, \
                 finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
     )
     .bind(id)
     .bind(cost.max(Decimal::ZERO))
     .bind(clip(error, 80))
+    .bind(fingerprint.map(sqlx::types::Json))
     .execute(pool)
     .await?
     .rows_affected();

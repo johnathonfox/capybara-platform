@@ -58,6 +58,36 @@ fn day_start() -> chrono::DateTime<Utc> {
     Utc::now() - Duration::hours(1)
 }
 
+/// A one-role run fingerprint whose id is `id`.
+fn print(id: &str) -> contracts::run_fingerprint::RunFingerprint {
+    use contracts::run_fingerprint::{RoleFingerprint, RunFingerprint, SCHEME};
+    RunFingerprint {
+        scheme: SCHEME,
+        roles: vec![RoleFingerprint {
+            role: "r".into(),
+            id: id.into(),
+            prompt: "p".into(),
+            model: "m".into(),
+            tier: "cheap".into(),
+            max_tokens: 1,
+            temperature: "0".into(),
+            input: "i".into(),
+            calls: 1,
+        }],
+    }
+}
+
+/// The stored run's first role id, read the way migration 0043 says to.
+async fn stored_role_id(pool: &sqlx::PgPool, table: &str, id: i64) -> Option<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT fingerprint -> 'roles' -> 0 ->> 'id' FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore]
 async fn events_dedupe_and_the_cursor_reads_oldest_first() {
@@ -207,6 +237,7 @@ async fn a_triage_becomes_an_event_by_the_rule_and_the_cap_holds() {
         },
         cost_usd: d("0.0004"),
         model: Some("deepseek-chat".into()),
+        fingerprint: None,
     };
     let (item, event) = db::report(&pool, first.id, &rep).await.unwrap();
     assert_eq!(item.triage_state, "done");
@@ -238,6 +269,7 @@ async fn a_triage_becomes_an_event_by_the_rule_and_the_cap_holds() {
         },
         cost_usd: d("0.0003"),
         model: None,
+        fingerprint: None,
     };
     let (_, event) = db::report(&pool, second.id, &quiet).await.unwrap();
     assert!(event.is_none(), "positive minor stays on the board");
@@ -276,11 +308,23 @@ async fn a_lapsed_claim_fails_at_its_cap_and_a_failure_is_recorded() {
         panic!("expected work")
     };
     assert_ne!(lapsing.id, failing.id);
-    db::fail(&pool, failing.id, d("0.001"), "unparseable")
-        .await
-        .unwrap();
+    db::fail(
+        &pool,
+        failing.id,
+        d("0.001"),
+        "unparseable",
+        Some(&print("dddd")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_news", failing.id)
+            .await
+            .as_deref(),
+        Some("dddd")
+    );
     assert!(matches!(
-        db::fail(&pool, failing.id, d("0"), "again").await,
+        db::fail(&pool, failing.id, d("0"), "again", None).await,
         Err(WatchDbError::NotClaimed(_))
     ));
     let items = db::list_news(&pool, None, 10).await.unwrap();
@@ -574,11 +618,16 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
             output: sweep_out("no_new_entries"),
             cost_usd: d("0.01"),
             model: Some("claude-haiku-5-5".into()),
+            fingerprint: Some(print("aaaa")),
         },
     )
     .await
     .unwrap();
     let rec_id = rec.expect("the first answer is a change");
+    assert_eq!(
+        stored_role_id(&pool, "watch_sweeps", c.id).await.as_deref(),
+        Some("aaaa")
+    );
     let recs = core_api::watch::desk::list_recommendations(&pool, None, 10)
         .await
         .unwrap();
@@ -595,6 +644,7 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
                 output: sweep_out("wait"),
                 cost_usd: d("0"),
                 model: None,
+                fingerprint: None,
             }
         )
         .await,
@@ -628,6 +678,7 @@ async fn a_sweep_is_claimed_when_due_and_a_changed_answer_becomes_a_recommendati
             output: sweep_out("no_new_entries"),
             cost_usd: d("0.20"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -715,7 +766,7 @@ async fn a_lapsed_sweep_fails_at_its_cap() {
     assert_eq!(lapsed.cost_usd, d("0.05"));
     // Failing an already-failed sweep is refused.
     assert!(matches!(
-        sweep::fail(&pool, c.id, d("0"), "late").await,
+        sweep::fail(&pool, c.id, d("0"), "late", None).await,
         Err(sweep::SweepError::NotClaimed(_))
     ));
 }
@@ -808,9 +859,15 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
     assert!(matches!(claim("10").await, MClaim::NotDue));
 
     // A failure: due again only after the retry wait.
-    morning::fail(&pool, c.id, d("0.02"), "unparseable")
+    morning::fail(&pool, c.id, d("0.02"), "unparseable", Some(&print("bbbb")))
         .await
         .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_morning", c.id)
+            .await
+            .as_deref(),
+        Some("bbbb")
+    );
     assert!(matches!(claim("10").await, MClaim::NotDue));
     sqlx::query("UPDATE watch_morning SET created_at = now() - interval '11 minutes'")
         .execute(&pool)
@@ -831,6 +888,7 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
             output: morning_out(),
             cost_usd: d("0.04"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -849,6 +907,7 @@ async fn the_morning_brief_is_once_a_day_retries_after_a_failure_and_shares_the_
                 output: morning_out(),
                 cost_usd: d("0"),
                 model: None,
+                fingerprint: None,
             }
         )
         .await,
@@ -1258,6 +1317,7 @@ async fn a_wave_of_pages_is_one_take_and_a_later_page_its_own() {
             },
             cost_usd: d("0.07"),
             model: Some("claude-opus-5-5".into()),
+            fingerprint: None,
         },
     )
     .await
@@ -1268,9 +1328,15 @@ async fn a_wave_of_pages_is_one_take_and_a_later_page_its_own() {
     };
     assert_eq!(c2.input.event["symbol"], "MU");
     assert!(c2.input.wave.is_empty());
-    review::fail(&pool, c2.id, d("0.01"), "unparseable")
+    review::fail(&pool, c2.id, d("0.01"), "unparseable", Some(&print("cccc")))
         .await
         .unwrap();
+    assert_eq!(
+        stored_role_id(&pool, "watch_reviews", c2.id)
+            .await
+            .as_deref(),
+        Some("cccc")
+    );
     // A failed attempt waits five minutes before its second.
     assert!(matches!(claim().await.unwrap(), Claim::NotDue));
     let done = review::list_done(&pool, None, 20).await.unwrap();

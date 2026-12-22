@@ -3,6 +3,7 @@
 //! only claims, reports and fails.
 
 use chrono::NaiveDate;
+use contracts::run_fingerprint::RunFingerprint;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +67,8 @@ pub struct RunReport {
     pub tokens_out: Option<i64>,
     pub models: Option<Value>,
     pub transcript: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<RunFingerprint>,
     pub runner_gate: Option<Value>,
 }
 

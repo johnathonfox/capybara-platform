@@ -351,7 +351,14 @@ async fn triage(
     if let Err(why) = rep.triage.check_labels() {
         // A label outside the closed set is the worker's bug: fail the item
         // at what it cost rather than store a label nothing can read.
-        let _ = db::fail(&st.pool, id, rep.cost_usd, "bad_labels").await;
+        let _ = db::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_labels",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_labels", why);
     }
     match db::report(&st.pool, id, &rep).await {
@@ -369,7 +376,7 @@ async fn fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match db::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match db::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_triage_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -558,7 +565,14 @@ async fn sweep_report(
     if let Err(why) = rep.output.check() {
         // The worker validates before reporting; one that slips through is
         // its bug, and the sweep fails at what it cost.
-        let _ = sweep::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = sweep::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match sweep::report(&st.pool, id, &rep).await {
@@ -576,7 +590,7 @@ async fn sweep_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match sweep::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match sweep::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_sweep_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -675,7 +689,14 @@ async fn review_report(
     Json(rep): Json<contracts::watch::ReviewReport>,
 ) -> Response {
     if let Err(why) = rep.output.check() {
-        let _ = review::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = review::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match review::report(&st.pool, id, &rep).await {
@@ -692,7 +713,7 @@ async fn review_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match review::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match review::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_review_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()
@@ -780,7 +801,14 @@ async fn morning_report(
     Json(rep): Json<MorningReport>,
 ) -> Response {
     if let Err(why) = rep.output.check() {
-        let _ = morning::fail(&st.pool, id, rep.cost_usd, "bad_output").await;
+        let _ = morning::fail(
+            &st.pool,
+            id,
+            rep.cost_usd,
+            "bad_output",
+            rep.fingerprint.as_ref(),
+        )
+        .await;
         return err(StatusCode::BAD_REQUEST, "bad_output", why);
     }
     match morning::report(&st.pool, id, &rep).await {
@@ -797,7 +825,7 @@ async fn morning_fail(
     Path(id): Path<i64>,
     Json(f): Json<TriageFailure>,
 ) -> Response {
-    match morning::fail(&st.pool, id, f.cost_usd, &f.error).await {
+    match morning::fail(&st.pool, id, f.cost_usd, &f.error, f.fingerprint.as_ref()).await {
         Ok(()) => {
             metrics::counter!("watch_morning_total", "outcome" => "failed").increment(1);
             StatusCode::NO_CONTENT.into_response()

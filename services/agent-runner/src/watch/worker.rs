@@ -231,6 +231,7 @@ pub async fn step<P: Provider, S: Sleeper>(
     router.provider().reset();
     let outcome = triage::triage(router, prompts, &item).await;
     let spent = router.provider().snapshot().spent;
+    let fingerprint = router.provider().fingerprint();
     match outcome {
         Ok((t, model)) => {
             let NewsTriage {
@@ -246,6 +247,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                         triage: t.clone(),
                         cost_usd: spent,
                         model: Some(model),
+                        fingerprint,
                     },
                 )
                 .await?;
@@ -258,6 +260,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                     &TriageFailure {
                         cost_usd: spent,
                         error: e.kind().to_string(),
+                        fingerprint,
                     },
                 )
                 .await?;

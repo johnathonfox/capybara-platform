@@ -317,6 +317,7 @@ pub async fn step<P: Provider, S: Sleeper>(
     router.provider().reset();
     let outcome = write(router, prompts, &claim.input).await;
     let spent = router.provider().snapshot().spent;
+    let fingerprint = router.provider().fingerprint();
     match outcome {
         Ok((output, model)) => {
             tracing::info!(id = claim.id, day = %claim.day, risk = %output.risk_level, cost_usd = %spent, "morning worker: brief written");
@@ -327,6 +328,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                         output,
                         cost_usd: spent,
                         model: Some(model),
+                        fingerprint,
                     },
                 )
                 .await?;
@@ -339,6 +341,7 @@ pub async fn step<P: Provider, S: Sleeper>(
                     &TriageFailure {
                         cost_usd: spent,
                         error: e.kind().to_string(),
+                        fingerprint,
                     },
                 )
                 .await?;

@@ -16,6 +16,7 @@
 //! never a headline. Untrusted vendor text never reaches it.
 
 use chrono::{DateTime, Duration, Utc};
+use contracts::run_fingerprint::RunFingerprint;
 use contracts::watch::{
     self as w, clip, NewRecommendation, Sweep, SweepClaim, SweepInput, SweepOutput, SweepReport,
     WatchBoard,
@@ -717,12 +718,14 @@ pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<
     .flatten();
     sqlx::query(
         "UPDATE watch_sweeps SET state = 'done', output = $2, cost_usd = $3, model = $4, \
+                fingerprint = $5, \
                 finished_at = now(), lease_until = NULL WHERE id = $1",
     )
     .bind(id)
     .bind(serde_json::to_value(&out).unwrap_or(Value::Null))
     .bind(rep.cost_usd.max(Decimal::ZERO))
     .bind(rep.model.as_deref().map(|m| clip(m, 80)))
+    .bind(rep.fingerprint.as_ref().map(sqlx::types::Json))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -764,14 +767,22 @@ pub async fn report(pool: &PgPool, id: i64, rep: &SweepReport) -> Result<Option<
     Ok(rec_id)
 }
 
-pub async fn fail(pool: &PgPool, id: i64, cost: Decimal, error: &str) -> Result<(), SweepError> {
+pub async fn fail(
+    pool: &PgPool,
+    id: i64,
+    cost: Decimal,
+    error: &str,
+    fingerprint: Option<&RunFingerprint>,
+) -> Result<(), SweepError> {
     let n = sqlx::query(
         "UPDATE watch_sweeps SET state = 'failed', cost_usd = $2, error = $3, \
+                fingerprint = $4, \
                 finished_at = now(), lease_until = NULL WHERE id = $1 AND state = 'claimed'",
     )
     .bind(id)
     .bind(cost.max(Decimal::ZERO))
     .bind(clip(error, 80))
+    .bind(fingerprint.map(sqlx::types::Json))
     .execute(pool)
     .await?
     .rows_affected();
@@ -829,6 +840,37 @@ mod tests {
             lease_secs: 300,
             daily_cap_usd: Decimal::new(5, 0),
         }
+    }
+
+    /// The run fingerprint cannot see what core-api puts in the snapshot, so
+    /// `VERSION` records it by hand, and by hand it was once missed: `market`
+    /// was added with the constant left at 5. A new or renamed field fails
+    /// here: bump `VERSION`, start a new record in the pre-registration, and
+    /// update both sides below together.
+    #[test]
+    fn a_new_snapshot_field_needs_a_new_version() {
+        let input = SweepInput {
+            as_of_ns: 0,
+            wake: String::new(),
+            scores: None,
+            board: vec![],
+            events: vec![],
+            news: vec![],
+            previous: None,
+            flows: vec![],
+            earnings: None,
+            market: None,
+        };
+        let v = serde_json::to_value(input).unwrap();
+        let mut fields: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            (VERSION, fields.join(" ").as_str()),
+            (
+                9,
+                "as_of_ns board earnings events flows market news previous scores wake"
+            )
+        );
     }
 
     #[test]

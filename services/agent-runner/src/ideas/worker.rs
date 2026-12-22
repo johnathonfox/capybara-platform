@@ -158,6 +158,7 @@ pub fn report<P: Provider, S: Sleeper>(
         tokens_out: i64::try_from(ledger.output_tokens).ok(),
         models: out.map(|o| json!(o.models)),
         transcript: out.map(|o| json!(o.transcript)),
+        fingerprint: router.provider().fingerprint(),
         runner_gate: out
             .and_then(|o| o.idea.as_ref())
             .and_then(|i| runner_gate(i, c)),

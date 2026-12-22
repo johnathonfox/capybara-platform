@@ -750,6 +750,8 @@ struct RunIn {
     tokens_out: Option<i64>,
     models: Option<serde_json::Value>,
     transcript: Option<serde_json::Value>,
+    #[serde(default)]
+    fingerprint: Option<contracts::run_fingerprint::RunFingerprint>,
     /// The runner's own gate report, kept for comparison. Never trusted.
     runner_gate: Option<serde_json::Value>,
 }
@@ -766,6 +768,7 @@ impl RunIn {
             tokens_out: self.tokens_out,
             models: self.models.clone(),
             transcript: self.transcript.clone(),
+            fingerprint: self.fingerprint.clone(),
             runner_gate: self.runner_gate.clone(),
             error,
         })
