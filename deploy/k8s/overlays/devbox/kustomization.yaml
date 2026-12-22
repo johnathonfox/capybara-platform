@@ -113,7 +113,7 @@ configMapGenerator:
       # The committee reads IDEA_LLM_* (scoped) first and falls back to the
       # shared LLM_* keys, which the strategy factory below uses. Every IDEA_
       # key it relies on is set here, so the factory's settings do not reach it.
-      # Prices are $ per 1k tokens: claude-opus-5-5 $4/$20 per MTok;
+      # Prices are $ per 1k tokens: claude-opus-5-6 $4/$20 per MTok;
       # claude-haiku-5-5 $0.10/$0.50 per MTok for prompts of 100K tokens or
       # fewer ($0.50/$2.50 above, which no committee prompt approaches: news
       # is cut to 4000 chars and bars to 20; the B6 run averaged ~1.2K tokens
@@ -200,7 +200,7 @@ configMapGenerator:
       - TRIAGE_LLM_TOKEN_FLOOR_CHEAP=2048
       # DECISIONS 45 (W5, operator 2026-11-30: "30-min LLM sweep"): a desk
       # read every 30 minutes on the cheap tier (Haiku 5.5, about a tenth of
-      # a cent), on the frontier tier (Opus 5.5, about 4 cents) when a page
+      # a cent), on the frontier tier (Opus 5.6, about 4 cents) when a page
       # or major/negative news woke it. Per sweep: $0.05 cheap, $0.50
       # frontier; per day: the base's $5 sweep share of the desk's $10.
       # Recommendations only, graded and labelled unvalidated.
@@ -217,7 +217,7 @@ configMapGenerator:
       - SWEEP_LLM_TOKEN_FLOOR_CHEAP=2048
       - SWEEP_LLM_TOKEN_FLOOR_FRONTIER=4096
       # DECISIONS 45 (W6, operator 2026-11-30: "daily brief"): one brief a
-      # day from 5:00 Pacific on the frontier tier (Opus 5.5, about ten
+      # day from 5:00 Pacific on the frontier tier (Opus 5.6, about ten
       # cents), under $0.50 a brief and the desk's $10 a day.
       # The funds' flows (operator 2026-11-30): SOXS on the board for its
       # volume, and FINRA's short-sale volume each evening after 18:15 ET.
@@ -262,7 +262,7 @@ configMapGenerator:
       - IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
       # Prompt caching (F-44): the case-file roles write the case file to
       # the cache at $5 per MTok (1.25x, 5-minute TTL) and read it at
-      # $0.20 (Opus 5.5 reads at 0.05x). Unset, a cache price is derived
+      # $0.20 (Opus 5.6 reads at 0.05x). Unset, a cache price is derived
       # from the input price (1.25x, 0.1x), which meters reads high.
       - IDEA_LLM_PRICE_FRONTIER_CACHE_WRITE_PER_1K=0.005
       - IDEA_LLM_PRICE_FRONTIER_CACHE_READ_PER_1K=0.0002
@@ -283,7 +283,7 @@ configMapGenerator:
       # committee's $5, the two capped workers spend at most $11 a New York
       # day. BRIEF_LLM_* is its own scope; the scheduled factory below uses
       # the shared LLM_* keys and has no cap of its own.
-      # Same prices as the committee (same models). Opus 5.5 always thinks,
+      # Same prices as the committee (same models). Opus 5.6 always thinks,
       # and the architect asks for ~2K tokens of spec: the frontier floor
       # leaves room for both. To stop: BRIEF_WORKER_ENABLED=false.
       - BRIEF_WORKER_ENABLED=true
@@ -307,7 +307,7 @@ configMapGenerator:
       # core-api refuses a claim once the day's spend plus every claim in
       # flight would pass LEVELS_ANALYST_DAILY_COST_CAP_USD; at most
       # LEVELS_ANALYST_DAILY_MAX asks a New York day. The frontier floor is
-      # room for Opus 5.5's thinking before a short JSON answer: worst case
+      # room for Opus 5.6's thinking before a short JSON answer: worst case
       # about $0.09 a call at these prices. To stop: both flags false.
       - LEVELS_ANALYST_ENABLED=true
       - LEVELS_ANALYST_DAILY_COST_CAP_USD=2
@@ -326,7 +326,7 @@ configMapGenerator:
       # can run its own models with BRIEF_ANTHROPIC_MODEL_* or
       # IDEA_ANTHROPIC_MODEL_* (BACKLOG SB-3); with neither set, as here, both
       # use these two. Its BRIEF_/IDEA_LLM_PRICE_* must then match its models.
-      - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
+      - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-6
       - ANTHROPIC_MODEL_CHEAP=claude-haiku-5-5
       # THE SCANNER AND THE STRATEGY FACTORY RUN HERE TOO (operator decision
       # 2026-10-17: "arm the scanner and workers on the dev box, until we set
@@ -375,7 +375,7 @@ configMapGenerator:
       # `insufficient_history` for $0 if their bars are missing, as the
       # crypto trade stream is off here.
       #
-      # Token floors as for briefs: the architect on Opus 5.5 thinks, then
+      # Token floors as for briefs: the architect on Opus 5.6 thinks, then
       # writes ~2K tokens of spec. Prices match the models above. To stop:
       # FACTORY_SCHEDULE_ENABLED=false (and LLM_LIVE_ENABLED=false for mock).
       - FACTORY_SCHEDULE_ENABLED=true

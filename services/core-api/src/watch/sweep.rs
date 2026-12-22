@@ -40,8 +40,9 @@ pub const CHEAP: &str = "cheap";
 /// (W10), among the scores it reads; 9 the board's change named
 /// `since_last_close_pct` instead of `day_pct` while the market is closed
 /// before a session (weekends, holidays, before 04:00 ET), and no
-/// recommendation from a sweep while the market is closed (2026-12-06).
-pub const VERSION: i32 = 9;
+/// recommendation from a sweep while the market is closed (2026-12-06); 10
+/// the frontier tier on Claude Opus 5.6 (2026-12-22).
+pub const VERSION: i32 = 10;
 pub const FRONTIER: &str = "frontier";
 
 #[derive(Debug, Clone)]
@@ -877,7 +878,7 @@ mod tests {
         assert_eq!(
             (VERSION, fields.join(" ").as_str()),
             (
-                9,
+                10,
                 "as_of_ns board earnings events flows market news previous scores wake"
             )
         );
