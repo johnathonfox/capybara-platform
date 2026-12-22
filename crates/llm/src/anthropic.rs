@@ -49,7 +49,7 @@ impl AnthropicProvider {
         Self::with_config(
             api_key,
             or("ANTHROPIC_API_BASE_URL", "https://api.anthropic.com"),
-            or("ANTHROPIC_MODEL_FRONTIER", "claude-opus-4-5"),
+            or("ANTHROPIC_MODEL_FRONTIER", "claude-opus-5-6"),
             or("ANTHROPIC_MODEL_CHEAP", "claude-haiku-5-5"),
         )
     }

@@ -958,6 +958,20 @@ narrower sweeps.
       Still open: the per-turn cheap cost and any token-limit flags, which
       are on each idea's Runs view rather than in the logs.
 
+### Claude Opus 5.6 on the frontier tier (2026-12-22)
+
+- [x] The frontier Anthropic model is `claude-opus-5-6` (code default and
+      devbox), at Opus 5.5's prices ($4/$20 per MTok), so no `*_LLM_PRICE_*`
+      or cap moves. The provider already handles what it refuses
+      (`temperature`) and its leading `thinking` blocks. Effort is unset, so
+      it runs at the model default, `medium`. Starts `sweep` version 10
+      (logged in the pre-registration). The cheap tier stays on Haiku 5.5.
+- [ ] **Live check** after the deploy: the factory's boot cycle, a frontier
+      sweep and an idea run answer on `claude-opus-5-6` with no 400, refusal
+      or exhausted tokens, at about their Opus 5.5 cost. The API refuses the
+      model to an organization without 30-day retention. To go back:
+      `ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5`, and a new sweep version.
+
 ### Overnight-gap statistics in-cluster, `F-21` (2026-10-09)
 
 - [x] A `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill
